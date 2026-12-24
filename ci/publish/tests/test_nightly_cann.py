@@ -66,72 +66,19 @@ class SnapshotTests(unittest.TestCase):
                                      "Ascend-cann-toolkit_9.3.0_linux-aarch64.run")
 
     def test_release_bypasses_nightly_and_missing_daily_snapshot_is_fatal(self):
-        with patch.object(subprocess, "check_output", return_value="stable-id\n"), \
+        with patch.object(subprocess, "check_output", return_value="stable-id\n") as lookup, \
                 patch.object(subprocess, "run") as build, patch.object(cann, "download") as download:
             with patch("sys.stdout", new_callable=io.StringIO) as output:
                 cann.main({"channel": "release"}, "arm", "base")
                 self.assertEqual(output.getvalue(), "stable-id 9.2.1\n")
+            lookup.assert_called_once_with(["docker", "image", "inspect", "--format", "{{.Id}}", "base"], text=True)
             for plan in [dict(channel="daily"), dict(channel="daily", cann={"version": "9.4.0"}),
                          dict(channel="release", cann={"version": "9.3.0"})]:
                 with self.assertRaises(ValueError):
                     cann.prepare(plan, "arm", "base")
-            build.assert_not_called()
+            build.assert_called_once()
+            self.assertEqual(build.call_args.args[0][-5:], ["stable-id", "-", "inspect", "aarch64", "9.2.1"])
             download.assert_not_called()
-
-    def test_daily_preflight_checks_default_entrypoint_before_emitting_image(self):
-        with patch.object(cann, "prepare", return_value=("daily-id", "9.3.0")), \
-                patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "docker")) as run, \
-                patch("sys.stdout", new_callable=io.StringIO) as output:
-            with self.assertRaises(subprocess.CalledProcessError):
-                cann.main({"channel": "daily"}, "arm", "base")
-            args = run.call_args.args[0]
-            self.assertNotIn("--entrypoint", args)
-            self.assertEqual(args[-4:-1], ["daily-id", "bash", "-lc"])
-            self.assertTrue(run.call_args.kwargs["check"])
-            self.assertEqual(output.getvalue(), "")
-
-    def test_only_identical_snapshot_reuses_image(self):
-        cached = subprocess.CompletedProcess([], 1)
-        items = {"toolkit": dict(etag=ETAG, size=3), "950-ops": dict(etag=ETAG, size=3)}
-        plan = dict(channel="daily", cann=dict(version="9.3.0", packages={"x86": items}))
-
-        def docker(args, **kwargs):
-            if args[1:3] == ["image", "inspect"]:
-                return cached
-            if args[1:3] == ["image", "tag"]:
-                self.assertEqual(args[3:], ["base-id", "fla-npu-nightly:base-x86"])
-                return
-            self.assertIn("BASE_IMAGE=fla-npu-nightly:base-x86", args)
-            self.assertEqual(args[args.index("-t") + 1], "fla-npu-nightly:x86")
-            key = args[args.index("--label") + 1].split("=")[1]
-            cached.stdout, cached.returncode = f"daily-id {key}", 0
-
-        with patch.object(subprocess, "check_output", return_value="base-id") as base, \
-                patch.object(subprocess, "run", side_effect=docker), patch.object(cann, "download") as download:
-            for _ in range(2):
-                self.assertEqual(cann.prepare(plan, "x86", "base"), ("daily-id", "9.3.0"))
-            self.assertEqual(download.call_count, 2)
-            with patch.object(cann, "OBS", "https://other.invalid"):
-                cann.prepare(plan, "x86", "base")
-            self.assertEqual(download.call_count, 4)
-            cann.prepare(plan, "x86", "base")
-            self.assertEqual(download.call_count, 6)
-            items["toolkit"]["etag"] = ETAG.replace("a", "b")
-            cann.prepare(plan, "x86", "base")
-            self.assertEqual(download.call_count, 8)
-            base.return_value = "updated-base"
-            download.side_effect = OSError("unavailable")
-            with self.assertRaisesRegex(OSError, "unavailable"):
-                cann.prepare(plan, "x86", "base")
-
-    def test_wrong_image_after_build_never_reaches_the_pipeline(self):
-        items = {"toolkit": {}, "910b-ops": {}}
-        plan = dict(channel="daily", cann=dict(version="9.3.0", packages={"arm": items}))
-        wrong = subprocess.CompletedProcess([], 0, "wrong-id stale-snapshot")
-        with patch.object(subprocess, "check_output", return_value="base-id"), \
-                patch.object(subprocess, "run", return_value=wrong), patch.object(cann, "download"), \
-                self.assertRaisesRegex(RuntimeError, "does not match CANN"):
-            cann.prepare(plan, "arm", "base")
 
     def test_mixed_toolkit_versions_are_visible_to_the_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,3 +87,145 @@ class SnapshotTests(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (folder / "ascend_toolkit_install.info").write_text(f"version={version}\n")
             self.assertEqual(build_env.installed_cann(Path(tmp)), ["9.2.1", "9.3.0"])
+
+
+class RotationTests(unittest.TestCase):
+    base = "sha256:" + "a" * 64
+    old = "sha256:" + "b" * 64
+    new = "sha256:" + "c" * 64
+    tag = "fla-npu-nightly:x86"
+
+    def setUp(self):
+        self.items = {kind: dict(etag=ETAG, size=3) for kind in ("toolkit", "950-ops")}
+        self.plan = dict(channel="daily", cann=dict(version="9.3.0", packages={"x86": self.items}))
+        self.images = {self.tag: (self.old, "0" * 64)}
+        self.calls = []
+        self.failure = ""
+        self.download = self.enter_patch(patch.object(cann, "download"))
+        self.enter_patch(patch.object(subprocess, "run", side_effect=self.docker))
+        self.enter_patch(patch.object(subprocess, "check_output", side_effect=self.output))
+
+    def enter_patch(self, mock):
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def docker(self, args, **kwargs):
+        self.calls.append(args[1:])
+        if args[1:3] == ["image", "inspect"]:
+            if args[-1] not in self.images:
+                return subprocess.CompletedProcess(args, 1)
+            return subprocess.CompletedProcess(args, 0, " ".join(self.images[args[-1]]))
+        self.assertTrue(kwargs["check"])
+        self.assertIs(kwargs["stdout"], cann.sys.stderr)
+        if args[1] == "build":
+            self.assertIn("BASE_IMAGE=fla-npu-nightly:base-x86", args)
+            self.assertIn("fla.cann.daily=x86", args)
+            self.candidate = args[args.index("-t") + 1]
+            self.assertTrue(self.candidate.startswith(self.tag + "-fla-cann-"))
+            key = args[args.index("--label") + 1].split("=")[1]
+            self.images[self.candidate] = (self.new, "1" * 64 if self.failure == "label" else key)
+            stage = "build"
+        elif args[1] == "run":
+            stage = "inspect" if "--entrypoint" in args else "launch"
+            if stage == "inspect":
+                self.assertEqual(args[-5:], [self.new, "-", "inspect", "x86_64", "9.3.0"])
+                self.assertTrue(kwargs["stdin"].name.endswith("build_env.py"))
+            else:
+                self.assertEqual(args[-4:-1], [self.new, "bash", "-lc"])
+        elif args[1:3] == ["image", "tag"]:
+            if args[-1] != self.tag:
+                self.assertEqual(args[3:], [self.base, "fla-npu-nightly:base-x86"])
+                return
+            stage = "promote"
+            if self.failure != stage:
+                self.assertEqual(args[-2], self.new)
+                self.images[self.tag] = self.images[self.candidate]
+        else:
+            self.fail(str(args))
+        if self.failure == stage:
+            raise subprocess.CalledProcessError(1, args)
+
+    def output(self, args, **kwargs):
+        self.calls.append(args[1:])
+        if args[1:3] == ["image", "inspect"]:
+            return self.base if args[-1] == "base" else "[]"
+        if args[1:3] == ["image", "rm"]:
+            self.assertEqual(args[3], "--no-prune")
+            self.images.pop(args[-1], None)
+        elif args[1:3] == ["image", "ls"]:
+            self.assertIn("dangling=true", args)
+            self.assertIn("label=fla.cann.daily=x86", args)
+        elif args[1:3] == ["buildx", "prune"]:
+            self.assertEqual(args[3:], ["--force", "--filter", "description~=fla-npu-daily-cann-install",
+                                        "--filter", "until=48h"])
+        else:
+            self.fail(str(args))
+        return ""
+
+    def test_promote_only_after_both_gates_then_retire_previous(self):
+        self.assertEqual(cann.prepare(self.plan, "x86", "base"), (self.new, "9.3.0"))
+        self.assertEqual(self.images[self.tag][0], self.new)
+        self.assertNotIn(self.candidate, self.images)
+        checks = [i for i, cmd in enumerate(self.calls) if cmd[0] == "run"]
+        self.assertEqual(len(checks), 2)
+        promote = self.calls.index(["image", "tag", self.new, self.tag])
+        self.assertLess(max(checks), promote)
+        self.assertGreater(self.calls.index(["image", "rm", "--no-prune", self.old]), promote)
+        self.assertEqual(self.calls[-1][:2], ["buildx", "prune"])
+        self.assertIn("fla-npu-daily-cann-install", cann.DOCKERFILE.read_text())
+
+    def test_failed_rotation_keeps_previous_and_does_not_prune(self):
+        for failure in ("build", "label", "launch", "inspect", "promote"):
+            with self.subTest(failure=failure), patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.failure = failure
+                self.calls.clear()
+                with self.assertRaises(RuntimeError if failure == "label" else subprocess.CalledProcessError):
+                    cann.main(self.plan, "x86", "base")
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(self.images[self.tag][0], self.old)
+                self.assertNotIn(["image", "rm", "--no-prune", self.old], self.calls)
+                self.assertFalse(any(cmd[:2] == ["buildx", "prune"] for cmd in self.calls))
+                self.assertNotIn(self.candidate, self.images)
+
+    def test_foreign_image_is_not_replaced_or_removed(self):
+        self.images[self.tag] = (self.old, "")
+        with self.assertRaisesRegex(RuntimeError, "Missing Daily snapshot label"):
+            cann.prepare(self.plan, "x86", "base")
+        self.download.assert_not_called()
+        self.assertTrue(all(cmd[:2] == ["image", "inspect"] for cmd in self.calls))
+
+    def test_only_identical_snapshot_reuses_image(self):
+        self.images.clear()
+        for _ in range(2):
+            cann.prepare(self.plan, "x86", "base")
+        self.assertEqual(self.download.call_count, 2)
+        self.assertEqual(sum(cmd[0] == "run" for cmd in self.calls), 4)
+        self.assertNotIn(["image", "rm", "--no-prune", self.new], self.calls)
+        with patch.object(cann, "OBS", "https://other.invalid"):
+            cann.prepare(self.plan, "x86", "base")
+            self.assertEqual(self.download.call_count, 4)
+            self.items["toolkit"]["etag"] = ETAG.replace("a", "b")
+            cann.prepare(self.plan, "x86", "base")
+            self.assertEqual(self.download.call_count, 6)
+            self.base = "sha256:" + "d" * 64
+            self.download.side_effect = OSError("unavailable")
+            with self.assertRaisesRegex(OSError, "unavailable"):
+                cann.prepare(self.plan, "x86", "base")
+
+    def test_skip_tagged_images_and_never_force_busy_or_global_cleanup(self):
+        busy = "sha256:" + "d" * 64
+
+        def output(args, **kwargs):
+            if args[1:3] == ["image", "ls"]:
+                return "\n".join([busy, self.base, self.new])
+            if args[1:3] == ["image", "inspect"]:
+                return '["other:tag"]' if args[-1] == self.old else "[]"
+            raise subprocess.CalledProcessError(1, args)
+
+        with patch.object(subprocess, "check_output", side_effect=output) as run, \
+                patch("sys.stderr", new_callable=io.StringIO) as log:
+            cann.retire_images("x86", self.old, self.new, self.base)
+        calls = [c.args[0] for c in run.call_args_list]
+        self.assertEqual([c for c in calls if "rm" in c], [["docker", "image", "rm", "--no-prune", busy]])
+        self.assertEqual(sum("prune" in c for c in calls), 1)
+        self.assertEqual(log.getvalue().count("::warning::"), 2)

@@ -49,7 +49,6 @@ export TMPDIR="$state/tmp"
 image=$(python3 "$base/build_env.py" "$arch" --runner)
 selection=$(python3 "$base/nightly_cann.py" "$arch" "$image")
 read -r id version <<< "$selection"
-docker run --rm -i --network none --entrypoint python3 "$id" - inspect "$(uname -m)" "$version" < "$base/build_env.py"
 
 python="$state/venv/bin/python"
 if python3 -c 'import ensurepip' 2>/dev/null; then

@@ -47,6 +47,10 @@ Daily 每次生成计划时从 `obs://ascend-cann-open/version_combo_snapshot/9.
 
 Daily 需要本机 Docker BuildKit。它以现有 CI 镜像为基础构建独立的 `fla-npu-nightly:arm` 或 `fla-npu-nightly:x86`。基础镜像 ID、构建文件、取包地址或本机安装包标识变化时重建。Release 直接使用原有 CANN 9.2.1 镜像，不查询 Nightly 源。
 
+Daily 先用临时标签构建候选镜像，核对快照标识、默认入口和 Python 工具链后再切换本机的 Daily 标签。下载、构建或检查失败时保留原标签，本次任务报错退出。安装包随临时目录清理。
+
+每次 Daily 环境检查通过后，任务尝试删除已失去标签的上一版镜像，并重试回收带本架构 `fla.cann.daily` 标记的无标签镜像。保留基础镜像、当前镜像、有其他标签的镜像及容器仍在使用的镜像。Buildx 只回收描述含 `fla-npu-daily-cann-install` 且超过 48 小时未使用的构建缓存。清理失败时记录警告，不扩大清理范围。Release 跳过以上清理。
+
 Daily 的容器入口和登录脚本通过 `/usr/local/Ascend/cann` 加载当前工具链。新建或复用镜像后，编包前先通过默认入口启动 `bash -lc`，检查 `ASCEND_HOME_PATH` 和 `bisheng`。此检查不占用 NPU。若真机在 `set_device` 阶段报 `E30009`，请按设备日志核对被拒绝的软件包，选择与驱动、固件及设备签名要求配套的官方发行包，在相同设备上先验证初始化，再复测算子。
 
 每台机器用同一个镜像 ID 编译 A2、A3、A5 三个 wheel，并执行 CPU 安装验证和计划内的本机回归。CPU 验证记录还须匹配发布渠道、镜像 ID 和 CANN 版本。可在回归报告 `installed.json` 中核对 `channel`、`image` 和 `cann_version`。

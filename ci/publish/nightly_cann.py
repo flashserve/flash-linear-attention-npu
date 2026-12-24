@@ -79,12 +79,55 @@ def download(path, arch, kind, item):
     print(f"{digest.hexdigest()}  {name}", file=sys.stderr)
 
 
-def matching_image(tag, fingerprint):
+def snapshot_image(tag):
     result = subprocess.run(["docker", "image", "inspect", "--format",
-                             '{{.Id}} {{index .Config.Labels "fla.cann.snapshot"}}', tag],
+                             '{{.Id}} {{with .Config.Labels}}{{index . "fla.cann.snapshot"}}{{end}}', tag],
                             text=True, capture_output=True)
-    fields = result.stdout.split() if result.returncode == 0 else []
-    return fields[0] if fields[1:] == [fingerprint] else None
+    if result.returncode:
+        return None, None
+    fields = result.stdout.split()
+    if len(fields) != 2 or not re.fullmatch(r"[0-9a-f]{64}", fields[1]):
+        raise RuntimeError(f"Missing Daily snapshot label on {tag}")
+    return fields[0], fields[1]
+
+
+def verify_image(image, arch, version, *, daily):
+    # Exercise the build entrypoint as well as the independent Python toolchain gate.
+    if daily:
+        subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", "0:0", "-e", "HOME=/tmp",
+                        image, "bash", "-lc",
+                        '[[ "$ASCEND_HOME_PATH" -ef /usr/local/Ascend/cann ]] || '
+                        '{ echo "Unexpected ASCEND_HOME_PATH=$ASCEND_HOME_PATH" >&2; exit 1; }; '
+                        'command -v bisheng'], check=True, stdout=sys.stderr)
+    with Path(__file__).with_name("build_env.py").open("rb") as script:
+        subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--entrypoint", "python3",
+                        image, "-", "inspect", ARCH_TO_WHEEL[arch], version],
+                       stdin=script, check=True, stdout=sys.stderr)
+
+
+def cleanup(*args):
+    # Housekeeping must neither hide a build error nor corrupt the shell's image selection.
+    try:
+        return subprocess.check_output(["docker", *args], text=True, timeout=120).strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"::warning::Daily cleanup skipped: {error}", file=sys.stderr)
+        return ""
+
+
+def retire_images(arch, previous, current, base_id):
+    # Retry untagged Daily builds that were still in use during a previous rotation.
+    stale = cleanup("image", "ls", "--no-trunc", "--quiet", "--filter", "dangling=true",
+                    "--filter", f"label=fla.cann.daily={arch}")
+    for image in (set(stale.split()) | {previous}) - {None, current, base_id}:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+            continue
+        tags = cleanup("image", "inspect", "--format", "{{json .RepoTags}}", image)
+        if tags in ("null", "[]"):
+            # No force: Docker protects images referenced by running or stopped containers.
+            cleanup("image", "rm", "--no-prune", image)
+    # Only expire the marked install step. Never fall back to an unfiltered prune.
+    cleanup("buildx", "prune", "--force", "--filter", "description~=fla-npu-daily-cann-install",
+            "--filter", "until=48h")
 
 
 def prepare(plan, arch, base):
@@ -92,6 +135,7 @@ def prepare(plan, arch, base):
     base_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", base],
                                       text=True).strip()
     if plan["channel"] == "release":
+        verify_image(base_id, arch, version, daily=False)
         return base_id, version
     if version != CANN_VERSION:
         raise ValueError(f"Daily CANN version {version} does not match the {CANN_VERSION} snapshot source")
@@ -100,11 +144,13 @@ def prepare(plan, arch, base):
     recipe = DOCKERFILE.read_bytes()
     key = json.dumps([base_id, OBS, prefix(ARCH_TO_WHEEL[arch]), items], sort_keys=True).encode()
     fingerprint = hashlib.sha256(recipe + key).hexdigest()
-    # One rolling tag per native runner. Downstream jobs only consume the immutable image ID.
+    # prepare_runner.sh holds the native runner lock through verification and promotion.
     tag = f"fla-npu-nightly:{arch}"
-    cached = matching_image(tag, fingerprint)
-    if cached:
-        return cached, version
+    previous, existing = snapshot_image(tag)
+    if existing == fingerprint:
+        verify_image(previous, arch, version, daily=True)
+        retire_images(arch, previous, previous, base_id)
+        return previous, version
 
     with tempfile.TemporaryDirectory(prefix="fla-cann-") as tmp:
         context = Path(tmp)
@@ -114,24 +160,25 @@ def prepare(plan, arch, base):
         # BuildKit resolves FROM itself, outside the runner's account-specific image aliases.
         parent = f"fla-npu-nightly:base-{arch}"
         subprocess.run(["docker", "image", "tag", base_id, parent], check=True, stdout=sys.stderr)
-        subprocess.run(["docker", "build", "--pull=false", "--build-arg", f"BASE_IMAGE={parent}",
-                        "--label", f"fla.cann.snapshot={fingerprint}", "-t", tag, tmp],
-                       check=True, stdout=sys.stderr, env=dict(os.environ, DOCKER_BUILDKIT="1"))
-    image = matching_image(tag, fingerprint)
-    if not image:
-        raise RuntimeError(f"Built image {tag} does not match CANN {version} snapshot {fingerprint}")
+        candidate = f"fla-npu-nightly:{arch}-{context.name}"
+        try:
+            subprocess.run(["docker", "build", "--pull=false", "--build-arg", f"BASE_IMAGE={parent}",
+                            "--label", f"fla.cann.snapshot={fingerprint}", "--label", f"fla.cann.daily={arch}",
+                            "-t", candidate, tmp],
+                           check=True, stdout=sys.stderr, env=dict(os.environ, DOCKER_BUILDKIT="1"))
+            image, actual = snapshot_image(candidate)
+            if actual != fingerprint:
+                raise RuntimeError(f"Built image {candidate} does not match CANN {version} snapshot {fingerprint}")
+            verify_image(image, arch, version, daily=True)
+            subprocess.run(["docker", "image", "tag", image, tag], check=True, stdout=sys.stderr)
+        finally:
+            cleanup("image", "rm", "--no-prune", candidate)
+    retire_images(arch, previous, image, base_id)
     return image, version
 
 
 def main(plan, arch, base):
     image, version = prepare(plan, arch, base)
-    if plan["channel"] == "daily":
-        # The Python inspection overrides ENTRYPOINT. Exercise the wheel builder's real launch too.
-        subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", "0:0", "-e", "HOME=/tmp",
-                        image, "bash", "-lc",
-                        '[[ "$ASCEND_HOME_PATH" -ef /usr/local/Ascend/cann ]] || '
-                        '{ echo "Unexpected ASCEND_HOME_PATH=$ASCEND_HOME_PATH" >&2; exit 1; }; '
-                        'command -v bisheng'], check=True, stdout=sys.stderr)
     print(image, version)
 
 

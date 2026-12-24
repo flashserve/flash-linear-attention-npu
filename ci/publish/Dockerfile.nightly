@@ -4,7 +4,9 @@ FROM ${BASE_IMAGE}
 USER root
 SHELL ["/bin/bash", "-ec"]
 
+# Keep a unique marker in the BuildKit RUN description for scoped cache expiration.
 RUN --mount=type=bind,target=/tmp/cann-packages \
+    : fla-npu-daily-cann-install; \
     if ! command -v xz >/dev/null; then \
         apt-get update && apt-get install -y --no-install-recommends xz-utils; \
     fi; \
@@ -15,10 +17,8 @@ RUN --mount=type=bind,target=/tmp/cann-packages \
     done; \
     test -f /usr/local/Ascend/ascend-toolkit/set_env.sh; \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh; \
-    python3 -c 'import torch, torch_npu'
-
-# The base image pins its old CANN directory in both login scripts and ENTRYPOINT.
-RUN for profile in /etc/profile /root/.bashrc; do \
+    python3 -c 'import torch, torch_npu'; \
+    for profile in /etc/profile /root/.bashrc; do \
         if [[ -f "$profile" ]]; then \
             sed -Ei 's@/usr/local/Ascend/cann-[0-9][^/[:space:]]*/share/info/ascendnpu-ir/@/usr/local/Ascend/cann/share/info/ascendnpu-ir/@g' "$profile"; \
         fi; \
