@@ -483,12 +483,8 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         // or under-occupied small-batch decode (B*HV < aivNum), adaptively split
         // V=128 into 64- or 32-row slices when doing so reduces wave-adjusted cost
         // across A6 AIV cores.
-        constexpr uint64_t shortTokenTile = 4;
-        constexpr uint64_t maxTokenTile = 32;
         const uint64_t tokenTile =
-            (tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / shortTokenTile &&
-             tilingData_.totalTokens <= tilingData_.batchSize * shortTokenTile) ?
-            shortTokenTile : maxTokenTile;
+            RecurrentGatedDeltaRule::SelectA6TokenTile(tilingData_.totalTokens, tilingData_.batchSize);
         constexpr uint64_t stateBanks = 3;
         constexpr uint64_t inputBuffers = 2;
         constexpr uint64_t dim = RGDR_REQUIRED_DIM;
@@ -524,14 +520,18 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
             tilingData_.valueStrides[0] >= 32ULL &&
             tilingData_.valueStrides[0] - 32ULL <= maxDmaElements &&
             tilingData_.valueHeads * dim - 32ULL <= maxDmaElements) {
-            // Per-token Q/K norm + gate/beta header equals ~14 V-rows of 4-row unrolled
-            // compute; require >=10% wave-adjusted cost reduction to avoid marginal splits.
-            constexpr uint64_t headerRowCost = 14;
+            // Long-sequence per-token Q/K norm + gate/beta header equals ~14 V-rows;
+            // short-sequence decode carries higher fixed per-task overhead (~24 V-rows)
+            // and is restricted to single-wave occupancy (waves == 1).
+            const uint64_t headerRowCost = isLongSeq ? 14ULL : 24ULL;
             uint64_t bestCost = ((baseTasks - 1) / compileInfo_.aivNum + 1) * (dim + headerRowCost);
             for (uint32_t candidateVStep : {64U, 32U}) {
                 const uint64_t slices = dim / candidateVStep;
                 const uint64_t subTasks = baseTasks * slices;
                 const uint64_t waves = (subTasks - 1) / compileInfo_.aivNum + 1;
+                if (!isLongSeq && waves > 1ULL) {
+                    continue;
+                }
                 const uint64_t cost = waves * (candidateVStep + headerRowCost);
                 if (cost + bestCost / 10ULL < bestCost) {
                     bestCost = cost;
