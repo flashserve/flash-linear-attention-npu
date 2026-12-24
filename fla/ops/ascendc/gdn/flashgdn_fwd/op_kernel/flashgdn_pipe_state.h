@@ -7,8 +7,9 @@ namespace FlashGdn::Stream32 {
 #if defined(__DAV_C220_CUBE__)
 
 struct StateCube {
-    // KiB：高位 H 双槽 80/112，低位 H 单槽 144，两个 γI 和 −I 占 48..49.5。
-    // L0A 高半分时读三次状态矩阵，L0B 48..49.5 驻留三个对角阵。
+    // L1（KiB）：K-/Q/V 合用 [0,24)，A/Attn 合用 [24,28)，I 28，Kres 52，
+    // Corr/Vnew 32/40，Gamma 48，H 双槽 80/112，最高 144。
+    // L0A 最高 64 KiB，L0B 最高 49 KiB；L0C 的 H 为 [64,128) KiB。
     static constexpr uint32_t KB = 1024;
     static constexpr AscendC::FixpipeConfig NZ{AscendC::CO2Layout::NZ, false};
     static constexpr AscendC::FixpipeConfig ND{AscendC::CO2Layout::ROW_MAJOR, false};
@@ -88,9 +89,9 @@ struct StateCube {
 
     __aicore__ inline void Init()
     {
-        l1 = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 176 * KB / 2);
+        l1 = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 144 * KB / 2);
         a = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A2, 0, 64 * KB / 2);
-        b = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 48 * KB / 2 + 768);
+        b = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 48 * KB / 2 + 512);
         c = AscendC::LocalTensor<float>(AscendC::TPosition::CO1, 0, 128 * KB / 4);
         constantsLoaded = false;
     }
@@ -102,18 +103,13 @@ struct StateCube {
         if (!constantsLoaded) {
             ReadNd<128, 128>(48 * KB, j.zero);
             ReadNd<32, 32>(28 * KB, j.eye);
-            ReadNd<16, 16>(49 * KB, j.eye + 2048);
         }
-        if (j.first) {
-            ReadNd<128, 128>(oldH, j.seed);
-            ReadNd<128, 128>(144 * KB, j.seedLo);
-        }
+        if (j.first) ReadNd<128, 128>(oldH, j.seed);
         // 三份 32×128 在 GM 连续，视为一个 96×128，NZ 每列六个块。
         ReadNd<96, 128>(0, j.rec);
         Fence<AscendC::HardEvent::MTE2_MTE1>();
         if (!constantsLoaded) {
             Left<32, 32>(28 * KB, 28 * KB);
-            Right<16,16>(49*KB,49*KB);
             constantsLoaded = true;
         }
         Left<32, 128, 96>(0, 0);
@@ -148,15 +144,8 @@ struct StateCube {
         Right<16,16>(48*KB,48*KB);
         Right<16,16>(48*KB+512,48*KB+512);
         Fence<AscendC::HardEvent::MTE1_M>();
-        // 四个乘积都加进同一份 FP32 L0C，低位不参与预测或 O 乘法。
+        // ①③ 顺序累加到同一份 FP32 L0C，预测和 O 保持高位快照。
         Multiply(64*KB,32*KB,48*KB,1024,16,true,16);
-        Multiply(64*KB,32*KB,48*KB+512,1024,16,false,16);
-        Fence<AscendC::HardEvent::M_MTE1>();
-        // 双次 1024×16 运算连续读取同一个高半区；低位覆盖前先排空。
-        AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::LoadData(a[32*KB/2],l1[144*KB/2],stateBlocks);
-        Fence<AscendC::HardEvent::MTE1_M>();
-        Multiply(64*KB,32*KB,48*KB,1024,16,false,16);
         Multiply(64*KB,32*KB,48*KB+512,1024,16,false,16);
 
         WaitSolve(j);
@@ -202,15 +191,6 @@ struct StateCube {
             AscendC::Fixpipe<float, float, ND>(ht, c[64 * KB / 4], p);
         } else {
             StoreNz(newH, 64 * KB, 128);
-            // FIX 先读完完整 H 才允许原位扣除高位。单槽低位已被本块消费完。
-            Fence<AscendC::HardEvent::FIX_MTE1>();
-            Fence<AscendC::HardEvent::FIX_M>();
-            Fence<AscendC::HardEvent::M_MTE1>();
-            AscendC::LoadData(a[32*KB/2],l1[newH/2],stateBlocks);
-            Fence<AscendC::HardEvent::MTE1_M>();
-            Multiply(64*KB,32*KB,49*KB,1024,16,false,16);
-            Fence<AscendC::HardEvent::M_FIX>();
-            StoreNz(144*KB,64*KB,128);
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
         }
         AscendC::GlobalTensor<bfloat16_t> out;
