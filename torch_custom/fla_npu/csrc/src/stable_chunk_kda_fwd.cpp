@@ -54,6 +54,10 @@ constexpr const char* kChunkKdaFwdLayoutNames[] = {"BSND", "BNSD", "TND",
 // 两条后端才会逐位一致。门控值取自 A2 实测：head 数 16、T=8192（2048 work item）
 // 时组合略慢，head 数 32 及以上组合领先 15% 以上。
 constexpr int64_t kChunkKdaFwdV2MinWorkItems = 4096;
+// P2-8 (risk-hardened): lower V2 threshold only on SoCs where the 3-launch
+// path has been measured faster (A3/Ascend910_93). Other SoCs keep 4096
+// until their own V1-vs-V2 A/B data exists (see p28 risk audit).
+constexpr int64_t kChunkKdaFwdV2MinWorkItemsA3 = 256;
 constexpr double kChunkKdaFwdDefaultEpsilon = 1e-6;
 
 constexpr const char* kSchema_chunk_kda_fwd =
@@ -177,10 +181,23 @@ run_npu_chunk_kda_fwd(
   const bool switches_requested =
       epsilon != kChunkKdaFwdDefaultEpsilon || use_qk_l2norm_in_kernel ||
       use_beta_sigmoid_in_kernel || allow_neg_eigval || !use_exp2;
+  // P2-8 alignment with aclnn CanUseKdaFwdV2Path's AllOutputsContiguous guard:
+  // aclnnChunkKdaFwdV2 rejects non-contiguous outputs with ACLNN_ERR_PARAM_INVALID
+  // instead of falling back, so keep the binding-layer route predicate identical.
+  auto opt_contiguous = [](const std::optional<Tensor>& t) {
+    return !t.has_value() || meta_of(*t).contiguous;
+  };
+  const bool v2_outputs_contiguous =
+      meta_of(out_attn).contiguous && opt_contiguous(out_final_state) &&
+      opt_contiguous(out_gk) && opt_contiguous(out_aqk) &&
+      opt_contiguous(out_akk) && opt_contiguous(out_w) &&
+      opt_contiguous(out_u) && opt_contiguous(out_qg) &&
+      opt_contiguous(out_kg) && opt_contiguous(out_v_new) &&
+      opt_contiguous(out_h);
   const bool v2_scenario =
       q_meta.scalar_type == kBFloat16 && k_dim == 128 && v_dim == 128 &&
       (chunk_size == 64 || chunk_size == 32) &&
-      (chunk_size == 32 || cu_strictly_increasing);
+      (chunk_size == 32 || cu_strictly_increasing) && v2_outputs_contiguous;
   const int64_t work_items =
       heads * layout_math::chunks(cu, ci, chunk_size, tokens);
   // A6（Ascend960DT / DAV_9201）没有融合单 kernel（aclnnChunkKdaFwd 未注册），
@@ -191,9 +208,11 @@ run_npu_chunk_kda_fwd(
       fla_npu_stable::Runtime::instance().symbol("aclrtGetSocName"));
   const char* soc = soc_name ? soc_name() : nullptr;
   const bool arch960 = soc && std::strstr(soc, "Ascend960");
+  const bool arch93 = soc && std::strstr(soc, "Ascend910_93");
   const bool use_v2 = v2_scenario &&
                       (switches_requested || arch960 ||
-                       work_items >= kChunkKdaFwdV2MinWorkItems);
+                       work_items >= (arch93 ? kChunkKdaFwdV2MinWorkItemsA3
+                                : kChunkKdaFwdV2MinWorkItems));
 
   if (chunk_size == 32 && wants_saved) {
     throw std::runtime_error(
