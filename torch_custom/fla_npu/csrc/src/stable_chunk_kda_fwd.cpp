@@ -209,10 +209,16 @@ run_npu_chunk_kda_fwd(
   const char* soc = soc_name ? soc_name() : nullptr;
   const bool arch960 = soc && std::strstr(soc, "Ascend960");
   const bool arch93 = soc && std::strstr(soc, "Ascend910_93");
+  // Only lower the A3 threshold for gate inputs accepted by Prepare.
+  // Precomputed gates require safe_gate=false and no A_log or dt_bias.
+  const bool a3_gate_supported =
+      use_gate_in_kernel ||
+      (!safe_gate && !A_log.has_value() && !dt_bias.has_value());
   const bool use_v2 = v2_scenario &&
                       (switches_requested || arch960 ||
-                       work_items >= (arch93 ? kChunkKdaFwdV2MinWorkItemsA3
-                                : kChunkKdaFwdV2MinWorkItems));
+                       work_items >= kChunkKdaFwdV2MinWorkItems ||
+                       (arch93 && a3_gate_supported &&
+                        work_items >= kChunkKdaFwdV2MinWorkItemsA3));
 
   if (chunk_size == 32 && wants_saved) {
     throw std::runtime_error(
