@@ -113,6 +113,37 @@ const aclTensor *MaybeReshapeToHeadMajor4(const aclTensor *tensor, bool packed, 
 }
 
 
+bool HasEmptySequence(const aclIntArray *cu)
+{
+    for (size_t i = 1; cu != nullptr && i < cu->Size(); ++i) {
+        if ((*cu)[i] == (*cu)[i - 1]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PrefillFinalState(const KdaFwdV2Args &args, aclOpExecutor *executor)
+{
+    // Some FwdH kernels skip empty spans entirely. Nonempty slots are
+    // overwritten by FwdH, so one copy suffices for all empty spans.
+    const aclTensor *source = args.initialState;
+    if (source == nullptr) {
+        const aclScalar *zero = executor->AllocScalar(0.0f);
+        const aclTensor *scalar = zero == nullptr ? nullptr : executor->ConvertToTensor(zero, DataType::DT_FLOAT);
+        if (scalar == nullptr) {
+            return false;
+        }
+        source = executor->CreateView(scalar, args.finalStateOut->GetViewShape(), scalar->GetStorageShape(),
+                                      op::Strides{0, 0, 0, 0}, 0);
+        // ViewCopy requires a contiguous source. Materialize the broadcast before copying.
+        if (source != nullptr) {
+            source = l0op::Contiguous(source, executor);
+        }
+    }
+    return source != nullptr && l0op::ViewCopy(source, args.finalStateOut, executor) != nullptr;
+}
+
 } // namespace
 
 int64_t KdaFwdV2OutputMode(const KdaFwdV2Args &args)
@@ -178,6 +209,10 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         return packed ? MakeShape({args.qkHeads, args.seqLen})
                       : MakeShape({args.batch, args.qkHeads, args.seqLen});
     };
+
+    if (args.finalStateOut != nullptr && HasEmptySequence(args.cuSeqlens) && !PrefillFinalState(args, executor)) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
 
     // ---- Stage 1: ChunkKdaFwdPrepare -------------------------------------
     const aclTensor *gkCompute =
