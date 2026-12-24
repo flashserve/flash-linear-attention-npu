@@ -28,7 +28,8 @@ class DailyPlanTests(unittest.TestCase):
             list(sha_by_branch.items()),
         )
 
-    def test_cron_and_commit_query_cross_midnight_in_beijing(self):
+    @patch.object(package_plan, "resolve_snapshot", return_value={"version": "9.3.0"})
+    def test_cron_and_commit_query_cross_midnight_in_beijing(self, snapshot):
         import yaml
 
         workflow = Path(__file__).resolve().parents[3] / ".github/workflows/Nightly-CI-Version-pipeline_fla.yml"
@@ -43,6 +44,9 @@ class DailyPlanTests(unittest.TestCase):
             with self.subTest(event=event, delay=delay), patch.object(package_plan, "DEFAULT_BRANCHES", ("main",)), \
                     patch.object(package_plan, "request_json", return_value=[{"sha": "a" * 40}]) as get:
                 plan = package_plan.workflow_plan("daily", event, {"DAILY_MODEL_WEEKDAY": "5"}, day)
+                self.assertEqual(plan["cann"], snapshot.return_value)
+                self.assertEqual(snapshot.call_count, 1)
+                snapshot.reset_mock()
                 self.assertEqual(plan["date"], "20270101")
                 self.assertTrue(plan["run_models"])  # Friday in Beijing, Thursday in UTC.
                 self.assertEqual(plan["cutoff"], "2027-01-01T05:45:00+08:00")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use the preloaded native CI image. No OBS credentials or NPU devices are needed here.
+# Resolve the native image before publishing credentials or NPU devices are available.
 set -euo pipefail
 umask 077
 
@@ -47,8 +47,8 @@ flock 8
 export TMPDIR="$state/tmp"
 
 image=$(python3 "$base/build_env.py" "$arch" --runner)
-id=$(docker image inspect --format '{{.Id}}' "$image")
-docker run --rm -i --network none --entrypoint python3 "$id" - inspect "$(uname -m)" < "$base/build_env.py"
+selection=$(python3 "$base/nightly_cann.py" "$arch" "$image")
+read -r id version <<< "$selection"
 
 python="$state/venv/bin/python"
 if python3 -c 'import ensurepip' 2>/dev/null; then
@@ -68,4 +68,4 @@ fi
     echo "FLA_PKG_X86_DOCKER_IMAGE=$id"
     echo "TMPDIR=$state/tmp"
 } >> "$GITHUB_ENV"
-echo "Native runner ready: $arch $id"
+echo "Native runner ready: $arch CANN $version $id"

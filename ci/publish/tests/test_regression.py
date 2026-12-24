@@ -19,6 +19,7 @@ class DailySmokeTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.plan = {"schema": "fla-npu-daily-plan-v1", "date": "20261214",
+                     "channel": "daily", "cann": {"version": "9.3.0"},
                      "branches": [{"branch": "main", "sha": "a"*40},
                                   {"branch": "v26.11.0", "sha": "b"*40}]}
 
@@ -31,7 +32,8 @@ class DailySmokeTests(unittest.TestCase):
         wheel = out / "wheels" / f"{soc}-{arch}" / name
         wheel.parent.mkdir(parents=True)
         wheel.write_bytes(b"test-wheel")
-        receipt = dict(arch=arch, wheel=name, status="success", sha256=hashlib.sha256(b"test-wheel").hexdigest())
+        receipt = dict(arch=arch, wheel=name, status="success", sha256=hashlib.sha256(b"test-wheel").hexdigest(),
+                       channel="daily", cann_version="9.3.0", image_id="sha256:" + "c"*64)
         result = dict(arch=arch, soc=soc, status="success", wheels=[name], cpu_install_checks=[receipt])
         manifest = dict(image="sha256:" + "c"*64, branch=branch, daily_date=row["date"], daily_run_id="42-1", build_type="daily",
                         head_sha=row["sha"], package_version=row["version"], results=[result])
@@ -87,6 +89,16 @@ class DailySmokeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 regression.local_wheel(self.root, self.plan, "main", "arm", "42-1")
 
+    def test_cpu_check_from_a_different_environment_is_rejected(self):
+        manifest = self.build().parents[2] / "manifest.json"
+        data = json.loads(manifest.read_bytes())
+        receipt, = data["results"][0]["cpu_install_checks"]
+        for field, value in (("channel", "release"), ("cann_version", "9.2.1"), ("image_id", "another")):
+            with self.subTest(field=field), patch.dict(receipt, {field: value}):
+                manifest.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "CPU install environment"):
+                    regression.local_wheel(self.root, self.plan, "main", "arm", "42-1")
+
     def test_failure_does_not_stop_remaining_groups_or_upload_tensors(self):
         entries = [dict(op="first", platform="A2"), dict(op="disabled", platform="A2", ci_enabled=False),
                    dict(op="other", platform="A5"), dict(op="last", platform="A2")]
@@ -122,22 +134,29 @@ class DailySmokeTests(unittest.TestCase):
             regression.enabled_groups(SimpleNamespace(load_catalog=lambda: ({}, [])), "A5")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux runner device policy")
-    def test_only_default_arm_may_use_idle_warning_cards_three_and_four(self):
+    def test_both_platforms_accept_idle_warning_cards_and_keep_runner_limits(self):
         (self.root / "ci").mkdir()
         (self.root / "ci/atk_release.py").touch()
         (self.root / "ci/detect_npu.sh").write_text("""\
-if [[ $1 == --candidates ]]; then echo '3 4 0 1 2 5'; exit; fi
-echo NPU_SOC=ascend910b
+if [[ $1 == --candidates ]]; then echo '0 1 2 3 4 5'; exit; fi
+if [[ $2 == 1 ]]; then echo NPU_SOC=other
+elif [[ $DAILY_ARCH == arm ]]; then echo NPU_SOC=ascend910b
+else echo NPU_SOC=ascend950; fi
 echo NPU_SELECTED_FREE=$(( $2 != 4 ))
-if (( $2 == 3 || $2 == 4 )); then echo NPU_SELECTED_HEALTH=Warning; else echo NPU_SELECTED_HEALTH=OK; fi
+case $2 in
+    0) echo NPU_SELECTED_HEALTH=Alarm ;;
+    5) echo NPU_SELECTED_HEALTH=OK ;;
+    *) echo NPU_SELECTED_HEALTH=Warning ;;
+esac
 """)
         for name, body in (("python3", "echo /tmp/wheel.whl"),
                            ("docker", 'if [[ "$1" == run ]]; then printf "%s\\n" "$@" > devices; fi')):
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
-        for host, expected in (("fla-npu-a2-179-176-3-3", ["3"]), ("manual-arm", ["0", "1"])):
-            env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH="arm", GITHUB_RUN_ID="1",
+        for host, arch, expected in (("fla-npu-a2-179-176-3-3", "arm", ["3"]),
+                                     ("fla-npu-a5-179-228-2-2", "x86", ["2", "3"])):
+            env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH=arch, GITHUB_RUN_ID="1",
                        REPORTS=str(self.root / host), CI_CACHE_ROOT=str(self.root),
                        CI_NPU_LOCK_DIR=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
             script = (Path(__file__).resolve().parents[1] / "run_regression.sh")
