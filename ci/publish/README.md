@@ -53,7 +53,11 @@ Daily 和 Release 每次生成计划时都从 `obs://ascend-cann-open/version_co
 
 A2、A5 都可使用空闲且状态为 `OK` 或 `Warning` 的匹配设备。A2 固定机器限 3、4 卡，每台机器最多锁定两张卡。
 
-Daily 的 `main` 和未安排 ATK 的分支只上传父目录。版本分支的 [发布分组和回滚流程](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程) 由两台机器的回归结果决定。发布账号需要能列举、写入和删除对象，并能读取 `latest/` 和 `rollback/` 中的对象以执行服务端复制。
+Daily 的 `main` 和未安排 ATK 的分支只上传父目录。其余分支由 `verdict` 统一核对[两组回归和上传结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)，再由 `finalize` 回到原 ARM 和 x86 构建机，各自处理本机的三个包。
+
+构建任务和 `finalize` 都将环境变量 `FLA_PKG_RUN_ROOT` 固定为 `$HOME/.local/state/fla-daily`，覆盖进程继承的值。两台机器各自在该目录的 `latest-approved/` 下保存通过回归的 wheel，后续构建不会清空它。换机或清理缓存后，如同名旧包缺失或与 OBS 的大小、ETag 不符，任务会拒绝覆盖。可从原构建机恢复经核对的同名副本。首次发布新文件名无需旧副本。
+
+OBS 的 `rollback/` 只存临时状态记录。发布使用列举、写入和删除权限，无需下载或服务端复制旧包。
 
 ## 文件调用关系
 
@@ -76,8 +80,8 @@ Daily 的 `main` 和未安排 ATK 的分支只上传父目录。版本分支的 
 | 文件 | 调用关系与职责 |
 | --- | --- |
 | [upload_plan.py](upload_plan.py) | 按构建清单上传 wheel，核对大小和 ETag。Release 只写正式目录。 |
-| [daily_latest.py](daily_latest.py) | 管理 Daily 的同名备份、回滚记录及重试。 |
-| [finalize_daily.py](finalize_daily.py) | 读取两个架构的 `upload.json`，按分支和冒烟结果分别清理旧版本或回滚本轮 `latest/`。 |
+| [daily_latest.py](daily_latest.py) | 维护本机已通过的 wheel，处理回滚记录、重新上传和重试。 |
+| [finalize_daily.py](finalize_daily.py) | 汇总两个架构的 `upload.json`，在原构建机上按统一结果保留或恢复本机的包。 |
 | [obs_publish.py](obs_publish.py) | 为 `upload_plan.py` 创建 OBS 客户端、查询对象并解析响应。凭证来自 `daily-mirror` 环境的 `OBS_ACCESS_KEY` 和 `OBS_SECRET_KEY`。 |
 | [run_regression.sh](run_regression.sh) | 调用 `regression.py prepare` 选择 910B ARM 或 950 x86 的本地包，锁定空闲 NPU，启动容器并依次执行安装和回归。 |
 | [install_wheel.sh](install_wheel.sh) | 在容器内离线安装本地 wheel，核对版本、实际导入路径和 OPP 路径。 |

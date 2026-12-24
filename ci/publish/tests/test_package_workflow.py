@@ -133,14 +133,22 @@ class TriggerTests(unittest.TestCase):
         shared = load("build-regression.yml")
         self.assertEqual(list(shared["on"]), ["workflow_call"])
         jobs = shared["jobs"]
-        self.assertEqual(set(jobs), {"plan", "native", "finalize"})
+        self.assertEqual(set(jobs), {"plan", "native", "verdict", "finalize"})
+        verdict = jobs["verdict"]
+        self.assertEqual(verdict["needs"], ["plan", "native"])
+        self.assertIn("inputs.channel == 'daily'", verdict["if"])
         final = jobs["finalize"]
-        self.assertEqual(final["needs"], ["plan", "native"])
+        self.assertEqual(final["needs"], ["plan", "verdict"])
         self.assertIn("always() && inputs.channel == 'daily'", final["if"])
         self.assertIn("needs.plan.outputs.attempt == github.run_attempt", final["if"])
         self.assertEqual(final["environment"], "daily-mirror")
-        self.assertEqual(final["steps"][-2]["with"]["pattern"], "daily-${{ github.run_id }}-${{ github.run_attempt }}-*")
-        self.assertEqual(final["steps"][-1]["run"], "python3 ci/publish/finalize_daily.py")
+        self.assertEqual(verdict["steps"][-2]["with"]["pattern"], "daily-${{ github.run_id }}-${{ github.run_attempt }}-*")
+        self.assertEqual(verdict["steps"][-1]["run"], "python3 ci/publish/finalize_daily.py decide")
+        self.assertEqual(final["runs-on"], jobs["native"]["runs-on"])
+        self.assertEqual(final["strategy"], jobs["native"]["strategy"])
+        self.assertIn("RUNNER_NAME", final["steps"][0]["run"])
+        self.assertIn("needs.verdict.outputs.approved", final["steps"][-1]["env"]["APPROVED_JSON"])
+        self.assertIn("ci/publish/finalize_daily.py", final["steps"][-1]["run"])
         native = jobs["native"]
         self.assertEqual(native["needs"], "plan")
         self.assertEqual(native["environment"], "daily-mirror")
@@ -399,7 +407,6 @@ class RegressionTests(unittest.TestCase):
 class SourceTests(unittest.TestCase):
     def setUp(self):
         self.objects = {}
-        self.copies = []
         self.removed = []
         self.puts = []
         self.package = wheels.SOC_TO_PACKAGE["ascend910b"]
@@ -409,8 +416,10 @@ class SourceTests(unittest.TestCase):
         self.wheel.write_bytes(b"built bytes")
         self.info = dict(package=self.package, channel="daily", sha256=build_env.digest(self.wheel),
                          branch="main", build_id="42-1")
-        headers = patch.dict(sys.modules, {"obs": SimpleNamespace(PutObjectHeader=SimpleNamespace,
-                                                                  CopyObjectHeader=SimpleNamespace)})
+        env = patch.dict(os.environ, FLA_PKG_RUN_ROOT=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+        headers = patch.dict(sys.modules, {"obs": SimpleNamespace(PutObjectHeader=SimpleNamespace)})
         headers.start()
         self.addCleanup(headers.stop)
         sleep = patch("daily_latest.time.sleep")
@@ -433,13 +442,6 @@ class SourceTests(unittest.TestCase):
 
     def putContent(self, bucket, key, data):
         self.objects[key] = obs.RemoteObject(len(data), hashlib.md5(data, usedforsecurity=False).hexdigest())
-        return SimpleNamespace(status=200)
-
-    def copyObject(self, bucket, source, dest_bucket, dest, headers):
-        self.assertEqual(bucket, dest_bucket)
-        self.assertEqual(headers.if_match, self.objects[source].etag)
-        self.copies.append((source, dest))
-        self.objects[dest] = self.objects[source]
         return SimpleNamespace(status=200)
 
     def deleteObject(self, bucket, key):
@@ -473,7 +475,9 @@ class SourceTests(unittest.TestCase):
                 if row["arch"] != arch:
                     continue
                 name = wheels.wheel_name(row["package"], branch, row["date"], SHA, row["wheel_arch"])
-                wheel = self.folder / name
+                slot = f"{row['soc']}-{arch}"
+                wheel = self.folder / "out" / "daily" / branch / "wheels" / slot / name
+                wheel.parent.mkdir(parents=True, exist_ok=True)
                 wheel.write_bytes(name.encode())
                 info = dict(row, wheel=name, channel="daily", build_id="42-1", sha256=build_env.digest(wheel))
                 key = upload_plan.obs_prefix("daily", row["package"]) + "/latest/" + name
@@ -481,6 +485,9 @@ class SourceTests(unittest.TestCase):
                 self.objects[key.replace("20261214", "20261213")] = obs.RemoteObject(3, "0" * 32)
                 if previous:
                     self.objects[key] = previous
+                    path = daily_latest.approved_path(key)
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(b"old")
                 receipts.append(upload_plan.publish(self, wheel, info))
             report = self.folder / f"daily-42-1-{platform}" / branch / "upload.json"
             report.parent.mkdir(parents=True, exist_ok=True)
@@ -491,14 +498,93 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(len(self.puts), 12)
         self.assertEqual(len(self.objects), 24)
 
-    def finish(self):
-        return finalize_daily.finalize(self, self.plan, "42-1", self.folder)
+    def finish(self, run_id="42-1"):
+        approved = finalize_daily.decide(self, self.plan, run_id, self.folder)
+        return max(finalize_daily.finalize(self, self.plan, run_id, arch, approved) for arch in wheels.TARGETS)
+
+    @staticmethod
+    def original():
+        return obs.RemoteObject(3, hashlib.md5(b"old", usedforsecurity=False).hexdigest())
+
+    def built_wheel(self, key):
+        return next((self.folder / "out").rglob(key.rsplit("/", 1)[1]))
 
     def test_both_pass_retire_old_only_after_all_uploads(self):
         self.stage_daily()
         self.assertEqual(self.finish(), 0)
         self.assertEqual(set(self.objects), set(self.puts))
         self.assertEqual(len(self.removed), 6)
+        for key in self.groups["A2"] | self.groups["A5"]:
+            self.assertEqual(daily_latest.approved_path(key).read_bytes(), self.built_wheel(key).read_bytes())
+
+    def test_failed_marker_cleanup_cannot_undo_approved_replacement(self):
+        self.stage_daily(previous=self.original())
+        key = next(iter(self.groups["A2"]))
+        approved = self.objects[key]
+        marker = daily_latest.pending(self, key, "42-1").path
+        delete = self.deleteObject
+
+        def busy(bucket, name):
+            return SimpleNamespace(status=503) if name == marker else delete(bucket, name)
+
+        with patch.object(self, "deleteObject", side_effect=busy):
+            self.assertEqual(self.finish(), 1)
+        self.assertTrue(daily_latest.pending(self, key, "42-1").approved)
+        wheel = self.built_wheel(key)
+        expected = wheel.read_bytes()
+        self.assertEqual(daily_latest.approved_path(key).read_bytes(), expected)
+        wheel.write_bytes(b"next attempt")
+        rebuilt = obs.RemoteObject(wheel.stat().st_size, hashlib.md5(wheel.read_bytes(), usedforsecurity=False).hexdigest())
+        upload_plan.ensure_object(self, wheel, key, rebuilt, run_id="42-2")
+        self.assertEqual(daily_latest.pending(self, key, "42-2").previous, approved)
+        daily_latest.resolve(self, key, "42-2")
+        self.assertEqual(self.objects[key], approved)
+        self.assertEqual(daily_latest.approved_path(key).read_bytes(), expected)
+
+    def test_rollback_on_wrong_runner_is_blocked_until_original_cache_is_available(self):
+        self.stage_daily(previous=self.original())
+        key = next(iter(self.groups["A2"]))
+        current = self.objects.copy()
+        with tempfile.TemporaryDirectory() as other, patch.dict(os.environ, FLA_PKG_RUN_ROOT=other):
+            with self.assertRaisesRegex(RuntimeError, "Missing or invalid"):
+                daily_latest.resolve(self, key, "42-2")
+            self.assertEqual(self.objects, current)
+        daily_latest.resolve(self, key, "42-2")
+        self.assertEqual(self.objects[key], self.original())
+
+    def test_one_verdict_two_independent_native_caches(self):
+        self.stage_daily(a5=False, previous=self.original())
+        approved = finalize_daily.decide(self, self.plan, "42-1", self.folder)
+        self.assertEqual(set(approved), {k.split("/")[-1] for k in self.groups["A2"]})
+        for arch in wheels.TARGETS:
+            root = self.folder / arch
+            owned = {k for k, row in finalize_daily.candidates(self.plan) if row["arch"] == arch}
+            for key in owned:
+                wheel = self.built_wheel(key)
+                dest = root / wheel.relative_to(self.folder)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(wheel.read_bytes())
+                old = daily_latest.approved_path(key)
+                cache = root / old.relative_to(self.folder)
+                cache.parent.mkdir(exist_ok=True)
+                cache.write_bytes(old.read_bytes())
+            with patch.dict(os.environ, FLA_PKG_RUN_ROOT=str(root)):
+                self.assertEqual(finalize_daily.finalize(self, self.plan, "42-1", arch, approved), 1)
+                self.assertEqual(set((root / "latest-approved").iterdir()),
+                                 {daily_latest.approved_path(k) for k in owned})
+                for key in owned:
+                    daily_latest.verify_file(daily_latest.approved_path(key), self.objects[key])
+        self.assertTrue(all(self.objects[k] == self.original() for k in self.groups["A5"]))
+        self.assertFalse(any("/rollback/" in key for key in self.objects))
+
+    def test_failed_local_retention_never_promotes_wrong_bytes_or_deletes_older_latest(self):
+        self.stage_daily(previous=self.original())
+        key = next(iter(self.groups["A5"]))
+        self.built_wheel(key).write_bytes(b"bad")
+        self.assertEqual(self.finish(), 1)
+        self.assertIn(key.replace("20261214", "20261213"), self.objects)
+        self.assertEqual(daily_latest.approved_path(key).read_bytes(), b"old")
+        self.assertTrue(daily_latest.pending(self, key, "42-1").approved)
 
     def test_smoke_rolls_back_only_its_own_cross_arch_group(self):
         for a2, a5 in ((False, True), (True, False), (False, False)):
@@ -536,18 +622,19 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(self.groups["A5"].issubset(self.objects))
 
     def test_same_name_replacement_restores_only_failed_group_and_keeps_parents(self):
-        previous = obs.RemoteObject(3, "b" * 32)
+        previous = self.original()
         self.stage_daily(a2=False, previous=previous)
-        self.assertEqual(len(self.copies), 6)
+        self.assertEqual(sum("/rollback/" in k for k in self.objects), 6)
         uploaded = {key: self.objects[key] for key in self.puts}
         self.assertNotIn(previous, uploaded.values())
-        for key, backup in self.copies:
-            self.assertIn("/latest/", key)
-            self.assertIn("/rollback/", backup)
-            self.assertEqual(self.objects[backup], previous)
+        for key in self.groups["A2"] | self.groups["A5"]:
+            self.assertEqual(daily_latest.approved_path(key).read_bytes(), b"old")
+            self.assertEqual(daily_latest.pending(self, key, "42-1").previous, previous)
         self.assertEqual(self.finish(), 1)
         self.assertEqual(self.finish(), 1)
-        self.assertEqual(len(self.copies), 10)
+        self.assertEqual(len(self.puts), 16)
+        for key in self.groups["A5"]:
+            self.assertEqual(daily_latest.approved_path(key).read_bytes(), self.built_wheel(key).read_bytes())
         for key, candidate in uploaded.items():
             self.assertEqual(self.objects[key], previous if key in self.groups["A2"] else candidate)
         self.assertFalse(any("/rollback/" in key for key in self.objects))
@@ -556,45 +643,47 @@ class SourceTests(unittest.TestCase):
         self.stage_daily()
         self.assertEqual(self.finish(), 0)
         key = next(iter(self.groups["A5"]))
-        wheel = self.folder / key.rsplit("/", 1)[1]
+        wheel = self.built_wheel(key)
         identity = self.objects[key]
         self.assertEqual(upload_plan.ensure_object(self, wheel, key, identity, run_id="43-1"), "verified-existing")
-        daily_latest.resolve(self, key, "43-1", passed=False)
+        daily_latest.resolve(self, key, "43-1")
         self.assertEqual(self.objects[key], identity)
-        self.assertFalse(self.copies)
+        self.assertEqual(len(self.puts), 12)
 
-    def test_copy_denied_or_missing_backup_stops_before_overwrite(self):
-        previous = obs.RemoteObject(3, "b" * 32)
+    def test_missing_or_corrupt_cache_stops_before_same_name_overwrite(self):
         key = "nightly/project/latest/build.whl"
-        self.objects[key] = previous
-        for status in (403, 200):
-            with patch.object(self, "copyObject", return_value=SimpleNamespace(status=status)):
-                with self.assertRaises(RuntimeError):
-                    upload_plan.ensure_object(self, self.wheel, key, obs.RemoteObject(3, "c" * 32), run_id="42-1")
-        self.assertEqual(self.objects, {key: previous})
-        self.assertFalse(self.puts)
+        self.objects[key] = self.original()
+        path = daily_latest.approved_path(key)
+        path.parent.mkdir()
+        for data in (None, b"bad"):
+            if data:
+                path.write_bytes(data)
+            with self.assertRaises(RuntimeError):
+                upload_plan.ensure_object(self, self.wheel, key, obs.RemoteObject(3, "c" * 32), run_id="42-1")
+            self.assertEqual(self.objects, {key: self.original()})
+            self.assertFalse(self.puts)
 
     def test_three_restore_retries_then_recover_on_next_failed_attempt(self):
-        previous = obs.RemoteObject(3, "b" * 32)
+        previous = self.original()
         self.stage_daily(a5=False, previous=previous)
         key = next(iter(self.groups["A5"]))
         candidate = self.objects[key]
-        copy = self.copyObject
+        put = self.putFile
 
-        def fail_one(bucket, source, dest_bucket, dest, headers):
+        def fail_one(bucket, dest, path, headers):
             if dest == key:
                 return SimpleNamespace(status=503)
-            return copy(bucket, source, dest_bucket, dest, headers)
+            return put(bucket, dest, path, headers)
 
-        with patch.object(self, "copyObject", side_effect=fail_one) as calls:
+        with patch.object(self, "putFile", side_effect=fail_one) as calls:
             self.assertEqual(self.finish(), 1)
-            self.assertEqual(sum(call.args[3] == key for call in calls.call_args_list), 4)
+            self.assertEqual(sum(call.args[1] == key for call in calls.call_args_list), 4)
         self.assertEqual(self.sleep.call_count, 3)
         self.assertEqual(self.objects[key], candidate)
-        wheel = self.folder / key.rsplit("/", 1)[1]
+        wheel = self.built_wheel(key)
         upload_plan.ensure_object(self, wheel, key, candidate, run_id="42-2")
         self.assertEqual(self.objects[key], candidate)
-        self.assertEqual(finalize_daily.finalize(self, self.plan, "42-2", self.folder), 1)
+        self.assertEqual(self.finish("42-2"), 1)
         for saved in self.groups["A5"]:
             self.assertEqual(self.objects[saved], previous)
             self.assertNotEqual(self.objects[saved.replace("/latest/", "/")], previous)
@@ -612,7 +701,7 @@ class SourceTests(unittest.TestCase):
             return result
 
         with patch.object(self, "deleteObject", side_effect=lost_response):
-            self.assertEqual(finalize_daily.finalize(self, self.plan, "42-2", self.folder), 1)
+            self.assertEqual(self.finish("42-2"), 1)
         self.assertEqual(self.sleep.call_count, 1)
         self.assertEqual(self.removed.count(key), 1)
         self.assertFalse(any("/rollback/" in k for k in self.objects))
@@ -620,48 +709,48 @@ class SourceTests(unittest.TestCase):
     def test_old_attempt_cannot_undo_a_newer_candidate(self):
         self.stage_daily()
         before = self.objects.copy()
-        self.assertEqual(finalize_daily.finalize(self, self.plan, "41-3", self.folder), 1)
+        self.assertEqual(self.finish("41-3"), 1)
         self.assertEqual(self.objects, before)
 
     def test_restore_succeeds_on_third_retry(self):
-        previous = obs.RemoteObject(3, "b" * 32)
+        previous = self.original()
         self.stage_daily(previous=previous)
         key = next(iter(self.groups["A2"]))
-        copy = self.copyObject
+        put = self.putFile
         attempts = []
 
-        def flaky_copy(*args, **kwargs):
+        def flaky_put(*args, **kwargs):
             attempts.append(args)
             if len(attempts) < 4:
                 return SimpleNamespace(status=503)
-            return copy(*args, **kwargs)
+            return put(*args, **kwargs)
 
-        with patch.object(self, "copyObject", side_effect=flaky_copy):
-            daily_latest.resolve(self, key, "42-1", passed=False)
+        with patch.object(self, "putFile", side_effect=flaky_put):
+            daily_latest.resolve(self, key, "42-1")
         self.assertEqual(self.objects[key], previous)
         self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 2, 4])
         self.assertIsNone(daily_latest.pending(self, key, "42-1"))
 
     def test_changed_rebuild_recovers_original_instead_of_failed_candidate(self):
-        previous = obs.RemoteObject(3, "b" * 32)
+        previous = self.original()
         self.stage_daily(previous=previous)
         key = next(iter(self.groups["A2"]))
-        wheel = self.folder / key.rsplit("/", 1)[1]
+        wheel = self.built_wheel(key)
         wheel.write_bytes(b"new snapshot")
         rebuilt = obs.RemoteObject(12, hashlib.md5(wheel.read_bytes(), usedforsecurity=False).hexdigest())
         upload_plan.ensure_object(self, wheel, key, rebuilt, run_id="43-1")
         self.assertEqual(self.objects[key], rebuilt)
-        daily_latest.resolve(self, key, "43-1", passed=False)
+        daily_latest.resolve(self, key, "43-1")
         self.assertEqual(self.objects[key], previous)
 
     def test_damaged_backup_prevents_rollback_and_cleanup(self):
-        previous = obs.RemoteObject(3, "b" * 32)
+        previous = self.original()
         self.stage_daily(previous=previous)
-        key, backup = self.copies[0]
-        self.objects[backup] = obs.RemoteObject(previous.size, "0" * 32)
+        key = next(iter(self.groups["A2"]))
+        daily_latest.approved_path(key).write_bytes(b"bad")
         before = self.objects.copy()
-        with self.assertRaisesRegex(RuntimeError, "Damaged"):
-            daily_latest.resolve(self, key, "42-1", passed=False)
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            daily_latest.resolve(self, key, "42-1")
         self.assertEqual(self.objects, before)
 
     def test_release_replaces_six_wheels_and_skips_identical_retries(self):

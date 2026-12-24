@@ -103,8 +103,8 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-  finalize:
-    name: Resolve Daily latest from A2 ARM and A5 x86 smoke results
+  verdict:
+    name: Check both CPU uploads and A2 ARM and A5 x86 smoke results
     needs: [plan, native]
     if: >-
       always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
@@ -112,6 +112,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: daily-mirror
     timeout-minutes: 15
+    outputs:
+      approved: ${{ steps.decide.outputs.approved }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,10 +127,44 @@ jobs:
         with:
           pattern: daily-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: native-reports
-      - name: Keep passed groups and roll back failed or missing smoke results
+      - name: Decide which groups passed
+        id: decide
         if: always() && steps.sdk.outcome == 'success'
         env:
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
-        run: python3 ci/publish/finalize_daily.py
+        run: python3 ci/publish/finalize_daily.py decide
+
+  finalize:
+    name: Retain or restore Daily wheels / ${{ matrix.arch }}
+    needs: [plan, verdict]
+    if: >-
+      always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
+      needs.plan.outputs.attempt == github.run_attempt
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: [self-hosted, linux, "${{ matrix.cpu }}", "${{ matrix.runner }}"]
+    environment: daily-mirror
+    timeout-minutes: 30
+    steps:
+      - name: Require the original native runner
+        env:
+          EXPECTED_RUNNER: ${{ matrix.runner }}
+        run: test "$RUNNER_NAME" = "$EXPECTED_RUNNER"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Retain approved wheels or restore local backups
+        env:
+          DAILY_ARCH: ${{ matrix.arch }}
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          APPROVED_JSON: ${{ needs.verdict.outputs.approved || '{}' }}
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+        run: |
+          export FLA_PKG_RUN_ROOT="$HOME/.local/state/fla-daily"
+          "$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/finalize_daily.py

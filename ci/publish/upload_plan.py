@@ -1,8 +1,7 @@
 """Publish one validated native wheel to OBS."""
-import base64
 import hashlib
 
-from daily_latest import prepare, resolve, stat_object
+from daily_latest import prepare, put_verified, resolve, stat_object
 from package_plan import stale_latest_keys
 import obs_publish as obs
 from regression import should_run_atk
@@ -31,13 +30,7 @@ def ensure_object(client, wheel, key, identity, *, run_id=None):
     elif stat_object(client, key) == identity:
         return "verified-existing"
 
-    from obs import PutObjectHeader
-    md5 = base64.b64encode(bytes.fromhex(identity.etag)).decode("ascii")
-    headers = PutObjectHeader(md5=md5, contentLength=identity.size)
-    response = client.putFile(obs.DEFAULT_BUCKET, key, str(wheel), headers=headers)
-    status, message = obs.resp_status(response)
-    if not obs.is_ok(status) or stat_object(client, key) != identity:
-        raise RuntimeError(f"OBS PUT or size/ETag verification failed: {key}: {status} {message}")
+    put_verified(client, wheel, key, identity)
     return "uploaded"
 
 
@@ -65,7 +58,7 @@ def publish(client, wheel, info):
         latest = prefix + "/latest"
         stale = stale_latest_keys(list_project(client, obs.DEFAULT_BUCKET, latest), latest, [wheel.name])
         for old in stale:
-            resolve(client, old, info["build_id"], passed=False)
+            resolve(client, old, info["build_id"])
         key = f"{latest}/{wheel.name}"
         results[key] = ensure_object(client, wheel, key, identity, run_id=info["build_id"])
     return dict(info, size=identity.size, md5=identity.etag, objects=results)

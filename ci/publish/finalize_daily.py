@@ -1,11 +1,12 @@
-"""Resolve Daily latest across both native jobs. Never remove a parent-directory wheel."""
+"""Decide once for both CPUs, then finalize each wheel on its original build runner."""
 import json
 import os
 from pathlib import Path
+import sys
 import traceback
 
 import obs_publish as obs
-from daily_latest import remove, resolve, stat_object
+from daily_latest import approved_path, remove, resolve, stat_object
 from package_plan import stale_latest_keys
 from upload_plan import list_project, obs_prefix, uses_latest
 from wheel_contract import TARGETS, expected_rows, wheel_name
@@ -23,21 +24,8 @@ def read_report(folder, run_id, branch, arch):
     return {}
 
 
-def resolve_group(client, keys, run_id, *, passed):
-    # Only touch keys derived from the pinned plan, including when a runner lost its report.
-    complete = True
-    for key in keys:
-        try:
-            resolve(client, key, run_id, passed=passed)
-        except Exception:
-            complete = False
-            traceback.print_exc()
-            print(f"::error::Could not finalize {key} after three retries")
-    return complete
-
-
 def check_group(client, candidates, reports, run_id):
-    stale = []
+    verified = {}
     for key, row in candidates.items():
         latest, name = key.rsplit("/", 1)
         parent = latest.removesuffix("/latest") + "/" + name
@@ -52,58 +40,84 @@ def check_group(client, candidates, reports, run_id):
         old = stale_latest_keys(listing, latest, [name])
         if len(old) > 200:
             raise RuntimeError(f"Too many obsolete latest objects under {latest}")
-        stale.extend(old)
-    return stale
+        verified[name] = [identity.size, identity.etag, receipt["sha256"]]
+    return verified
 
 
-def finalize(client, plan, run_id, folder):
-    if plan["channel"] != "daily" or not run_id:
-        raise ValueError("Expected a Daily plan and run attempt")
-    rows = expected_rows(plan)
-    failed = False
-    for item in plan["branches"]:
-        branch = item["branch"]
-        if not uses_latest(branch):
-            continue
+def candidates(plan):
+    if plan["channel"] != "daily":
+        raise ValueError("Expected a Daily plan")
+    for row in expected_rows(plan):
+        if uses_latest(row["branch"]):
+            name = wheel_name(row["package"], row["branch"], row["date"], row["sha"], row["wheel_arch"])
+            yield f"{obs_prefix('daily', row['package'])}/latest/{name}", row
+
+
+def decide(client, plan, run_id, folder):
+    # A2 ARM covers A2/A3 on both CPUs. A5 x86 covers A5 on both CPUs.
+    groups = {}
+    for key, row in candidates(plan):
+        owner = "x86" if row["soc"] == TARGETS["x86"][0] else "arm"
+        groups.setdefault((row["branch"], owner), {})[key] = row
+    approved = {}
+    for (branch, owner), group in groups.items():
         reports = {arch: read_report(folder, run_id, branch, arch) for arch in TARGETS}
-        # A2 ARM covers A2/A3 on both CPUs. A5 x86 covers A5 on both CPUs.
-        groups = {"arm": {}, "x86": {}}
-        for row in rows:
-            if row["branch"] != branch:
-                continue
-            owner = "x86" if row["soc"] == TARGETS["x86"][0] else "arm"
-            name = wheel_name(row["package"], branch, row["date"], row["sha"], row["wheel_arch"])
-            groups[owner][f"{obs_prefix('daily', row['package'])}/latest/{name}"] = row
-        for owner, candidates in groups.items():
-            label = f"{branch} {TARGETS[owner][1]} {owner}"
-            try:
-                if reports[owner].get("smoke_passed") is not True:
-                    raise ValueError(f"Missing or failed smoke test: {label}")
-                stale = check_group(client, candidates, reports, run_id)
-            except Exception:
-                traceback.print_exc()
+        label = f"{branch} {TARGETS[owner][1]} {owner}"
+        try:
+            if reports[owner].get("smoke_passed") is not True:
+                raise ValueError(f"Missing or failed smoke test: {label}")
+            approved.update(check_group(client, group, reports, run_id))
+        except Exception:
+            traceback.print_exc()
+            print(f"::error::Rolling back latest for {label}")
+    return approved
+
+
+def finalize(client, plan, run_id, arch, approved):
+    # The plan, never the artifact, selects the local paths and OBS keys to change.
+    if arch not in TARGETS or not run_id or not isinstance(approved, dict):
+        raise ValueError("Expected native architecture, run attempt and approvals")
+    root = Path(os.environ["FLA_PKG_RUN_ROOT"])
+    failed = False
+    for key, row in candidates(plan):
+        if row["arch"] != arch:
+            continue
+        latest, name = key.rsplit("/", 1)
+        try:
+            if name not in approved:
                 failed = True
-                print(f"::error::Rolling back latest for {label}")
-                resolve_group(client, candidates, run_id, passed=False)
+                resolve(client, key, run_id)
                 continue
-            if not resolve_group(client, candidates, run_id, passed=True):
-                failed = True
-                continue
-            # Never roll back new files once old-version cleanup has started.
-            for key in stale:
-                try:
-                    remove(client, key)
-                except Exception:
-                    traceback.print_exc()
-                    failed = True
-            print(f"Verified latest for {label}: {len(candidates)} wheels")
+            size, etag, sha256 = approved[name]
+            slot = f"{row['soc']}-{arch}"
+            wheel = root / "out" / "daily" / row["branch"] / "wheels" / slot / name
+            resolve(client, key, run_id, approval=(wheel, obs.RemoteObject(size, etag), sha256))
+            listing = list_project(client, obs.DEFAULT_BUCKET, latest)
+            old = stale_latest_keys(listing, latest, [name])
+            if listing.get(key) != obs.RemoteObject(size, etag) or len(old) > 200:
+                raise RuntimeError(f"Unexpected latest contents before cleanup: {name}")
+            for stale in old:
+                remove(client, stale)
+                approved_path(stale).unlink(missing_ok=True)
+            print(f"Verified and retained {name} on {arch}")
+        except Exception:
+            failed = True
+            traceback.print_exc()
+            print(f"::error::Could not finalize {key}")
     return int(failed)
 
 
 if __name__ == "__main__":
+    plan = json.loads(os.environ["PLAN_JSON"])
+    run_id = os.environ["FLA_DAILY_RUN_ID"]
     client = obs.build_client(obs.DEFAULT_ENDPOINT, os.environ["OBS_ACCESS_KEY"], os.environ["OBS_SECRET_KEY"])
     try:
-        raise SystemExit(finalize(client, json.loads(os.environ["PLAN_JSON"]), os.environ["FLA_DAILY_RUN_ID"],
-                                  Path("native-reports")))
+        if sys.argv[1:] == ["decide"]:
+            approved = decide(client, plan, run_id, Path("native-reports"))
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as stream:
+                print("approved=" + json.dumps(approved, separators=(",", ":")), file=stream)
+        else:
+            raise SystemExit(finalize(client, plan, run_id, os.environ["DAILY_ARCH"],
+                                      json.loads(os.environ["APPROVED_JSON"])))
     finally:
         client.close()
