@@ -20,7 +20,7 @@ from wheel_contract import SCHEMA, SHA_RE, TARGETS, validate_date, validate_plan
 # timezone keeps the planner portable even on minimal Python installations
 # without the optional tzdata package.
 TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
-DAILY_CUTOFF = dt.time(5, 45)  # Asia/Shanghai, 15 minutes before the scheduled run
+DAILY_CUTOFF = dt.time(1, 45)  # Asia/Shanghai, 15 minutes before the scheduled run
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
 DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
 DEFAULT_RUNNERS = {
