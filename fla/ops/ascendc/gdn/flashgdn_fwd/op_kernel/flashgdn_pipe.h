@@ -11,7 +11,7 @@ constexpr uint32_t GAMMA = 32768, SOL = 36864, ATT = 38912;
 constexpr uint32_t RECORD = 40960, DEPTH = 8, LINE = 128;
 using DeviceAddress = __gm__ uint8_t *;
 struct Job {
-    DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
+    DeviceAddress q, k, v, g, beta, o, seed, seedLo, ht, rec, score, flag, scoreFlag, eye, zero;
     uint64_t qStride, kStride, vStride, gStride, betaStride, outStride;
     uint32_t valid, local, epoch, gateLane;
     float scale;
@@ -79,13 +79,13 @@ struct Plan {
         ready = flags + slots * 3 * LINE;
         flagsBytes = (slots * 3 + scoreCount) * LINE;
         // ValidContract 已限定链数与总块头数，按实际布局计算最后一个分数槽的末端。
-        const uint64_t required = flagsBytes + 32768 + 2048 + (hasSeed ? chains * 32768 : 0) +
+        const uint64_t required = flagsBytes + 32768 + 2560 + (hasSeed ? chains * 65536 : 0) +
                                   slots * RECORD + scoreCount * 8192;
         if (required > t.userWorkspaceBytes) return false;
         zero = flags + flagsBytes;
         eye = zero + 32768;
-        seeds = eye + 2048;
-        records = seeds + (hasSeed ? chains * 32768 : 0);
+        seeds = eye + 2560;
+        records = seeds + (hasSeed ? chains * 65536 : 0);
         matrices = records + slots * RECORD;
         return true;
     }
@@ -132,7 +132,8 @@ struct Plan {
         j.o = o + ((b * tokens + row) * hv + h) * 256;
         const uint64_t chain = uint64_t(s) * hv + h;
         j.ht = ht + chain * 65536;
-        j.seed = hasSeed ? seeds + chain * 32768 : zero;
+        j.seed = hasSeed ? seeds + chain * 65536 : zero;
+        j.seedLo = hasSeed ? j.seed + 32768 : zero;
         j.eye = eye;
         j.zero = zero;
         // 相邻序列的起点之差至少为 ceil(length/32)，尾块独占一份。
@@ -168,6 +169,18 @@ struct Plan {
             identity.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(eye));
             AscendC::DataCopy(identity, y, 1024);
             AscendC::PipeBarrier<PIPE_ALL>();
+            // 常数 −I16，供 Cube 计算 H-Hhi。与 I32 分开。
+            AscendC::Duplicate(x, 0.0f, 256);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            for (uint32_t i=0;i<16;++i) x.SetValue(i*17,-1.0f);
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::Cast(y,x,AscendC::RoundMode::CAST_RINT,256);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::DataCopy(identity[1024],y,256);
+            AscendC::PipeBarrier<PIPE_ALL>();
         }
         if (hasSeed) {
             seedGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(seeds));
@@ -179,7 +192,18 @@ struct Plan {
                 AscendC::Cast(y, x, AscendC::RoundMode::CAST_RINT, tile);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::DataCopy(seedGm[ch * tile], y, tile);
+                AscendC::DataCopy(seedGm[ch * tile * 2], y, tile);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                // 仅用户提供的初态拆分一次；后续 H 不经过 AIV。
+                auto tmp = AscendC::LocalTensor<float>(AscendC::TPosition::VECCALC, tile*6, tile);
+                AscendC::Cast(tmp,y,AscendC::RoundMode::CAST_NONE,tile);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Sub(tmp,x,tmp,tile);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(y,tmp,AscendC::RoundMode::CAST_RINT,tile);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::DataCopy(seedGm[ch * tile * 2 + tile],y,tile);
                 AscendC::PipeBarrier<PIPE_ALL>();
             }
         }

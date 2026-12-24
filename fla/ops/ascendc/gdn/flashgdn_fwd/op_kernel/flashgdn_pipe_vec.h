@@ -477,11 +477,20 @@ struct PrepareVec {
         Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
             uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
         PipeBarrier<PIPE_V>();
-        auto gamma = Ub<bfloat16_t>(FactorOut + GAMMA, 256);
-        Cast(gamma, Ub<float>(MatrixTmp, 256), RoundMode::CAST_RINT, 256);
+        // 复用 MatrixTmp，前四笔 MTE3 完成后才复用该区域。
+        auto gamma = Ub<bfloat16_t>(MatrixTmp+2048,512);
+        auto value = Ub<float>(MatrixTmp,256);
+        auto tmpGamma = Ub<float>(MatrixTmp+1024,256);
+        Cast(gamma,value,RoundMode::CAST_RINT,256);
+        PipeBarrier<PIPE_V>();
+        Cast(tmpGamma,gamma,RoundMode::CAST_NONE,256);
+        PipeBarrier<PIPE_V>();
+        Sub(tmpGamma,value,tmpGamma,256);
+        PipeBarrier<PIPE_V>();
+        Cast(gamma[256],tmpGamma,RoundMode::CAST_RINT,256);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 256);
+        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 512);
         // 前四笔完成才发布首批。后续注意力写出前的 MTE3_V 也先于下一块复用。
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         // 预先标记旧打分缓冲可写，未命中才配对。MTE2 不依赖下面的门控计算。
