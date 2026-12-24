@@ -39,8 +39,10 @@ def daily(day, *args):
 
 def release():
     with patch.object(ci, "request_json", return_value=REF) as get, \
-            patch.object(ci, "resolve_snapshot", side_effect=AssertionError("Release reached nightly OBS")):
+            patch.object(ci, "resolve_snapshot", return_value={"version": "9.3.0"}) as snapshot:
         plan = ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
+        snapshot.assert_called_once_with()
+        assert plan["cann"] == snapshot.return_value
         assert get.call_args.args[0].endswith("/git/ref/heads/v26.11.0")
     return plan
 
@@ -94,6 +96,12 @@ class TriggerTests(unittest.TestCase):
         for ref in (dict(REF, ref="refs/tags/v26.11.0"), dict(REF, object=dict(type="commit", sha="1234567"))):
             with patch.object(ci, "request_json", return_value=ref), self.assertRaises(ValueError):
                 ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
+
+    def test_release_stops_if_the_snapshot_is_unavailable(self):
+        with patch.object(ci, "request_json", return_value=REF), \
+                patch.object(ci, "resolve_snapshot", side_effect=ValueError("missing toolkit")), \
+                self.assertRaisesRegex(ValueError, "missing toolkit"):
+            ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
 
     def test_trigger_modes_and_independent_native_jobs(self):
         import yaml
@@ -313,7 +321,7 @@ class NativeBuildTests(unittest.TestCase):
                     self.assertEqual(len(uploads), 3)
                     self.assertIn((local, meta["sha256"]), [(w, i["sha256"]) for w, i in uploads])
                     self.assertEqual(meta["run_models"], plan["run_models"])
-                    self.assertEqual(meta["cann_version"], "9.2.1" if plan["channel"] == "release" else "9.3.0")
+                    self.assertEqual(meta["cann_version"], "9.3.0")
                     self.assertEqual(meta["target"], wheels.TARGETS[arch][1])
                     names.update(path.name for path, _ in uploads)
                     with self.assertRaises(ValueError):

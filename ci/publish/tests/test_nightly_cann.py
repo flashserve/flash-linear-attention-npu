@@ -65,20 +65,13 @@ class SnapshotTests(unittest.TestCase):
                                      "version_combo_snapshot/9.3.0/latest/run/aarch64-linux/"
                                      "Ascend-cann-toolkit_9.3.0_linux-aarch64.run")
 
-    def test_release_bypasses_nightly_and_missing_daily_snapshot_is_fatal(self):
-        with patch.object(subprocess, "check_output", return_value="stable-id\n") as lookup, \
-                patch.object(subprocess, "run") as build, patch.object(cann, "download") as download:
-            with patch("sys.stdout", new_callable=io.StringIO) as output:
-                cann.main({"channel": "release"}, "arm", "base")
-                self.assertEqual(output.getvalue(), "stable-id 9.2.1\n")
-            lookup.assert_called_once_with(["docker", "image", "inspect", "--format", "{{.Id}}", "base"], text=True)
-            for plan in [dict(channel="daily"), dict(channel="daily", cann={"version": "9.4.0"}),
-                         dict(channel="release", cann={"version": "9.3.0"})]:
-                with self.assertRaises(ValueError):
-                    cann.prepare(plan, "arm", "base")
-            build.assert_called_once()
-            self.assertEqual(build.call_args.args[0][-5:], ["stable-id", "-", "inspect", "aarch64", "9.2.1"])
-            download.assert_not_called()
+    def test_both_channels_require_the_planned_snapshot_before_running_docker(self):
+        with patch.object(subprocess, "check_output") as lookup:
+            for channel in ("daily", "release"):
+                for snapshot in ({}, {"version": "9.2.1"}, {"version": "9.4.0"}):
+                    with self.subTest(channel=channel, snapshot=snapshot), self.assertRaises(ValueError):
+                        cann.prepare(dict(channel=channel, cann=snapshot), "arm", "base")
+            lookup.assert_not_called()
 
     def test_mixed_toolkit_versions_are_visible_to_the_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +81,7 @@ class SnapshotTests(unittest.TestCase):
                 (folder / "ascend_toolkit_install.info").write_text(f"version={version}\n")
             self.assertEqual(build_env.installed_cann(Path(tmp)), ["9.2.1", "9.3.0"])
 
-    def test_daily_accepts_only_the_planned_version_or_its_numeric_patch(self):
+    def test_accepts_only_the_planned_version_or_its_numeric_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "cann/aarch64-linux"
             folder.mkdir(parents=True)
@@ -99,17 +92,11 @@ class SnapshotTests(unittest.TestCase):
                     info.write_text(f"version={version}\n")
                     versions = build_env.installed_cann(Path(tmp))
                     self.assertEqual(versions, [version])
-                    self.assertEqual(build_env.matches_cann(versions, "9.3.0", daily=True),
+                    self.assertEqual(build_env.matches_cann(versions, "9.3.0"),
                                      version in ("9.3.0", "9.3.0.P036", "9.3.0.P101"))
             info.write_text("version=9.3.0.P036\nversion_dir=9.3.0.P037\n")
-            self.assertFalse(build_env.matches_cann(build_env.installed_cann(Path(tmp)), "9.3.0", daily=True))
-            self.assertFalse(build_env.matches_cann([], "9.3.0", daily=True))
-
-    def test_release_keeps_exact_cann_version(self):
-        self.assertTrue(build_env.matches_cann(["9.2.1"], "9.2.1", daily=False))
-        for versions in ([], ["9.2.1.P036"], ["9.3.0.P036"], ["9.2.1", "9.3.0"]):
-            self.assertFalse(build_env.matches_cann(versions, "9.2.1", daily=False))
-        self.assertFalse(build_env.matches_cann(["9.3.0.P036"], "9.3.0", daily=False))
+            self.assertFalse(build_env.matches_cann(build_env.installed_cann(Path(tmp)), "9.3.0"))
+            self.assertFalse(build_env.matches_cann([], "9.3.0"))
 
 
 class RotationTests(unittest.TestCase):
@@ -151,7 +138,7 @@ class RotationTests(unittest.TestCase):
         elif args[1] == "run":
             stage = "inspect" if "--entrypoint" in args else "launch"
             if stage == "inspect":
-                self.assertEqual(args[-6:], [self.new, "-", "inspect", "x86_64", "9.3.0", "--daily"])
+                self.assertEqual(args[-5:], [self.new, "-", "inspect", "x86_64", "9.3.0"])
                 self.assertTrue(kwargs["stdin"].name.endswith("build_env.py"))
             else:
                 self.assertEqual(args[-4:-1], [self.new, "bash", "-lc"])
@@ -212,15 +199,24 @@ class RotationTests(unittest.TestCase):
 
     def test_foreign_image_is_not_replaced_or_removed(self):
         self.images[self.tag] = (self.old, "")
-        with self.assertRaisesRegex(RuntimeError, "Missing Daily snapshot label"):
+        with self.assertRaisesRegex(RuntimeError, "Missing CANN snapshot label"):
             cann.prepare(self.plan, "x86", "base")
         self.download.assert_not_called()
         self.assertTrue(all(cmd[:2] == ["image", "inspect"] for cmd in self.calls))
 
+    def test_release_builds_and_daily_reuses_the_same_verified_snapshot(self):
+        self.images.clear()
+        release = dict(self.plan, channel="release")
+        self.assertEqual(cann.prepare(release, "x86", "base"), (self.new, "9.3.0"))
+        self.assertEqual(cann.prepare(self.plan, "x86", "base"), (self.new, "9.3.0"))
+        self.assertEqual(self.download.call_count, 2)
+        self.assertEqual(sum(cmd[0] == "build" for cmd in self.calls), 1)
+        self.assertEqual(sum(cmd[0] == "run" for cmd in self.calls), 4)
+
     def test_only_identical_snapshot_reuses_image(self):
         self.images.clear()
-        for _ in range(2):
-            cann.prepare(self.plan, "x86", "base")
+        for channel in ("daily", "release"):
+            cann.prepare(dict(self.plan, channel=channel), "x86", "base")
         self.assertEqual(self.download.call_count, 2)
         self.assertEqual(sum(cmd[0] == "run" for cmd in self.calls), 4)
         self.assertNotIn(["image", "rm", "--no-prune", self.new], self.calls)

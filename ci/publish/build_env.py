@@ -65,15 +65,12 @@ def installed_cann(root=Path('/usr/local/Ascend')):
     return sorted(versions)
 
 
-def matches_cann(versions, expected, *, daily):
-    # OBS names the base version, while a Daily toolkit may report e.g. 9.3.0.P036.
-    if len(versions) != 1:
-        return False
-    return versions[0] == expected or (
-        daily and re.fullmatch(re.escape(expected) + r'\.P[0-9]+', versions[0]) is not None)
+def matches_cann(versions, expected):
+    # OBS names the base version, while the toolkit may report e.g. 9.3.0.P036.
+    return len(versions) == 1 and re.fullmatch(re.escape(expected) + r'(?:\.P[0-9]+)?', versions[0]) is not None
 
 
-def inspect(architecture, expected_cann, *, daily=False):
+def inspect(architecture, expected_cann):
     facts = {'architecture': platform.machine(), 'python': platform.python_version(),
              'glibc': platform.libc_ver()[1], 'cann': installed_cann(), 'expected_cann': expected_cann}
     for name in ('torch', 'torch-npu'):
@@ -89,7 +86,7 @@ def inspect(architecture, expected_cann, *, daily=False):
         errors.append('torch/torch-npu')
     if tuple(sys.version_info[:2]) != (3, 12):
         errors.append('python')
-    if not matches_cann(facts['cann'], expected_cann, daily=daily):
+    if not matches_cann(facts['cann'], expected_cann):
         errors.append('cann')
     if tuple(int(x) for x in facts['glibc'].split('.')[:2]) < (2, 34):
         errors.append('glibc')
@@ -163,12 +160,8 @@ def ensure_cpu_install(wheel: Path, arch: str, channel: str, cann_version: str) 
     for key in ('http_proxy', 'https_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
         if key in os.environ:
             command += ['-e', key]
-    # The Daily entrypoint replaces the base image's stale CANN paths.
-    if channel == 'daily':
-        command += [image_id, 'python3']
-    else:
-        command += ['--entrypoint', 'python3', image_id]
-    command += ['/gate/build_env.py', '--inside', '/wheel/' + wheel.name]
+    # Use the snapshot image's entrypoint to load the pinned CANN environment.
+    command += [image_id, 'python3', '/gate/build_env.py', '--inside', '/wheel/' + wheel.name]
     log = reports / 'install.log'
     print('[cpu-install] START ' + wheel.name, flush=True)
     for attempt in range(2):
@@ -312,7 +305,7 @@ def install(wheel, report):
 
 def main():
     if sys.argv[1:2] == ["inspect"]:
-        facts = inspect(sys.argv[2], sys.argv[3], daily=sys.argv[4:] == ["--daily"])
+        facts = inspect(sys.argv[2], sys.argv[3])
         print(json.dumps(facts, sort_keys=True))
         return 0 if facts["passed"] else 1
     if sys.argv[1:2] == ["--inside"]:

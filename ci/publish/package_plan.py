@@ -188,11 +188,11 @@ def workflow_plan(channel, event, env, day):
             raise ValueError("DAILY_MODEL_WEEKDAY must be 0 (off) or 1..7 (Monday..Sunday)")
         plan = build_plan(day, list(DEFAULT_BRANCHES), DEFAULT_REPO, api, token)
         plan["run_models"] = day.isoweekday() == int(weekday)
-        plan["cann"] = resolve_snapshot()
     else:
         raise ValueError(f"Unsupported channel: {channel}")
     plan["channel"] = channel
     validate_plan(plan)
+    plan["cann"] = resolve_snapshot()
     return plan
 
 

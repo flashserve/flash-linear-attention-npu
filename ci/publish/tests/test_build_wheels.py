@@ -298,22 +298,19 @@ class InstallGateTests(unittest.TestCase):
         self.assertFalse(commands[0].exists())
         self.assertEqual(json.loads((self.root / 'plan-runtime.json').read_text()), build_env.EXPECTED_RUNTIME)
 
-    def test_only_daily_cpu_install_uses_cann_entrypoint(self):
+    def test_both_channels_use_the_cann_entrypoint_for_cpu_install(self):
         with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='base', FLA_PKG_RUN_ROOT=str(self.root)), \
                 patch.object(build_env.platform, 'machine', return_value='aarch64'), \
                 patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
                 patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
                 patch.object(build_env.subprocess, 'check_output', return_value='sha256:test'), \
                 patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('probe')) as run:
-            for channel, version in [('daily', '9.3.0'), ('release', '9.2.1')]:
+            for channel in ('daily', 'release'):
                 with self.subTest(channel=channel), self.assertRaisesRegex(RuntimeError, 'probe'):
-                    build_env.ensure_cpu_install(self.wheel, 'arm', channel, version)
+                    build_env.ensure_cpu_install(self.wheel, 'arm', channel, '9.3.0')
                 command = run.call_args.args[0]
-                if channel == 'daily':
-                    self.assertNotIn('--entrypoint', command)
-                    self.assertEqual(command[-5:-3], ['sha256:test', 'python3'])
-                else:
-                    self.assertEqual(command[-6:-3], ['--entrypoint', 'python3', 'sha256:test'])
+                self.assertNotIn('--entrypoint', command)
+                self.assertEqual(command[-5:-3], ['sha256:test', 'python3'])
 
     def test_receipt_is_bound_to_bytes_policy_and_environment(self):
         receipt = {'policy': build_env.POLICY, 'policy_sha256': build_env.policy_digest(),
