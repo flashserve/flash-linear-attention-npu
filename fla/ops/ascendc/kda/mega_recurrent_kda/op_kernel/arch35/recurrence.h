@@ -466,6 +466,7 @@ struct RecurrencePreload {
     bool knownSpan;
     bool pendM2M3;
     bool loadedInit;
+    bool inactive;
 };
 
 class Recurrence {
@@ -562,6 +563,25 @@ public:
             sync.pendVM2 = false;
         }
 
+        uint32_t b = wholeSeq == UINT32_MAX ? owner(a, global) : wholeSeq;
+        while (b + 1 < a.batch && prefix(a, b + 1) <= global) {
+            ++b;
+        }
+        prep.b = b;
+        prep.completeWindow =
+            valid <= 16 && (!carry || global / 64 == (global + valid - 1) / 64) &&
+            (wholeSeq != UINT32_MAX || (prefix(a, b) == global && prefix(a, b + 1) == global + valid));
+        prep.knownSpan = prep.completeWindow;
+        const int32_t rawIdx0 = prep.knownSpan ? gm<int32_t>(a.indices).GetValue(b) : 0;
+        prep.inactive = prep.knownSpan && (rawIdx0 < 0);
+        prep.shortIndex = (prep.knownSpan && !prep.inactive) ? static_cast<uint32_t>(rawIdx0) : 0u;
+        if (prep.inactive) {
+            prep.loadedInit = false;
+            prep.pendM2M3 = false;
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(sync.m2v);
+            return prep;
+        }
+
         if (!reuseHead) {
             for (uint32_t kind = 0; kind < 3; ++kind) {
                 if (a.convLayout == 0) {
@@ -578,16 +598,6 @@ public:
         }
 
         prep.aLog = gm<float>(a.alphaLog).GetValue(head);
-        uint32_t b = wholeSeq == UINT32_MAX ? owner(a, global) : wholeSeq;
-        while (b + 1 < a.batch && prefix(a, b + 1) <= global) {
-            ++b;
-        }
-        prep.b = b;
-        prep.completeWindow =
-            valid <= 16 && (!carry || global / 64 == (global + valid - 1) / 64) &&
-            (wholeSeq != UINT32_MAX || (prefix(a, b) == global && prefix(a, b + 1) == global + valid));
-        prep.knownSpan = prep.completeWindow;
-        prep.shortIndex = prep.knownSpan ? gm<int32_t>(a.indices).GetValue(b) : 0;
 
         const uint32_t start = prep.knownSpan ? global : prefix(a, b);
         const uint32_t t = global - start;
@@ -663,6 +673,31 @@ public:
         auto keyRows = resource.ubBuf.template GetBufferByByte<half>(shortOut + window * 256);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(sync.m2v);
+        if (prep.inactive) {
+            if (sync.pendM3V) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+                sync.pendM3V = false;
+            }
+            if constexpr (RawFp32Y) {
+                AscendC::Duplicate<float>(chunkY, 0.0f, valid * ValueRows);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(sync.vm3);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(sync.vm3);
+                AscendC::DataCopyPad(
+                    gm<float>(gated, uint64_t(ringRow) * width + head * 128 + valueBegin), chunkY,
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(valid), static_cast<uint32_t>(ValueRows) * 4u,
+                                               0, (width - ValueRows) * 4u, 0});
+            } else {
+                AscendC::Duplicate<uint16_t>(gatedRows.template ReinterpretCast<uint16_t>(), 0, valid * 128);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(sync.vm3);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(sync.vm3);
+                AscendC::DataCopyPad(
+                    gm<Bf>(gated, uint64_t(ringRow) * width + head * 128), gatedRows,
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(valid), 256, 0, (width - 128) * 2, 0});
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+            sync.pendM3V = true;
+            return;
+        }
         bool pendM2M3 = prep.pendM2M3;
         uint32_t b = prep.b;
         const bool completeWindow = prep.completeWindow;
@@ -920,6 +955,38 @@ public:
         auto keyRow = resource.ubBuf.template GetBufferByByte<half>(tmp + 8 * 512 + 256);
         uint32_t width = heads * 128;
         auto qkv = f, u = f[384], dec = f[512], y = f[640], bias = f[768], gamma = f[896];
+        uint32_t b = wholeSeq == UINT32_MAX ? owner(a, global) : wholeSeq;
+        auto chunk = resource.ubBuf.template GetBufferByByte<float>(tmp + 10 * 512);
+        constexpr uint32_t window = MxQkv && ValueRows == 128 ? 8 : 4;
+        auto chunkDec = chunk[window * 384], chunkBeta = chunkDec[window * 128];
+        auto chunkU = chunkBeta[window * 64], chunkY = chunkU[window * 128];
+        const bool completeWindow =
+            (MxQkv || (a.staged >= 2 && valid < 16)) && valid <= 16 &&
+            (!carry || global / 64 == (global + valid - 1) / 64) &&
+            (wholeSeq != UINT32_MAX || (prefix(a, b) == global && prefix(a, b + 1) == global + valid));
+        const bool shortSequence = !MxQkv && a.staged >= 2 && valid < 16 && completeWindow;
+        const bool knownSpan = MxQkv ? completeWindow : shortSequence;
+        const int32_t rawShortIdx = knownSpan ? gm<int32_t>(a.indices).GetValue(b) : 0;
+        if (knownSpan && rawShortIdx < 0) {
+            constexpr uint32_t shortOutZero = tmp + 10 * 512 + (window == 8 ? 7 : 5) * 4096;
+            if constexpr (RawFp32Y) {
+                AscendC::Duplicate<float>(chunkY, 0.0f, valid * ValueRows);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::DataCopyPad(
+                    gm<float>(gated, uint64_t(ringRow) * width + head * 128 + valueBegin), chunkY,
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(valid), static_cast<uint32_t>(ValueRows) * 4u,
+                                               0, (width - ValueRows) * 4u, 0});
+            } else {
+                auto zRows = resource.ubBuf.template GetBufferByByte<Bf>(shortOutZero);
+                AscendC::Duplicate<uint16_t>(zRows.template ReinterpretCast<uint16_t>(), 0, valid * 128);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::DataCopyPad(
+                    gm<Bf>(gated, uint64_t(ringRow) * width + head * 128), zRows,
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(valid), 256, 0, (width - 128) * 2, 0});
+            }
+            return;
+        }
+        uint32_t shortIndex = knownSpan ? static_cast<uint32_t>(rawShortIdx) : 0u;
         if (!reuseHead) {
             for (uint32_t kind = 0; kind < 3; ++kind) {
                 if (a.convLayout == 0) {
@@ -935,18 +1002,6 @@ public:
             AscendC::DataCopy(gamma, gm<float>(a.gamma), 128);
         }
         float aLog = gm<float>(a.alphaLog).GetValue(head);
-        uint32_t b = wholeSeq == UINT32_MAX ? owner(a, global) : wholeSeq;
-        auto chunk = resource.ubBuf.template GetBufferByByte<float>(tmp + 10 * 512);
-        constexpr uint32_t window = MxQkv && ValueRows == 128 ? 8 : 4;
-        auto chunkDec = chunk[window * 384], chunkBeta = chunkDec[window * 128];
-        auto chunkU = chunkBeta[window * 64], chunkY = chunkU[window * 128];
-        const bool completeWindow =
-            (MxQkv || (a.staged >= 2 && valid < 16)) && valid <= 16 &&
-            (!carry || global / 64 == (global + valid - 1) / 64) &&
-            (wholeSeq != UINT32_MAX || (prefix(a, b) == global && prefix(a, b + 1) == global + valid));
-        const bool shortSequence = !MxQkv && a.staged >= 2 && valid < 16 && completeWindow;
-        const bool knownSpan = MxQkv ? completeWindow : shortSequence;
-        uint32_t shortIndex = knownSpan ? gm<int32_t>(a.indices).GetValue(b) : 0;
         constexpr uint32_t shortOut = tmp + 10 * 512 + (window == 8 ? 7 : 5) * 4096;
         static_assert(ValueRows == 16 || ValueRows == 32 || ValueRows == 64 || ValueRows == 128,
                       "Unsupported ValueRows shard width");

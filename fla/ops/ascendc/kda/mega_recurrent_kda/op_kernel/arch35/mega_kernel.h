@@ -114,7 +114,11 @@ public:
             const uint32_t actIdx = task / p.heads, h = task % p.heads;
             const uint32_t b = p.hasEmptySeq ? activeSeqs[actIdx] : (beginSeq + actIdx);
             const uint32_t start = rec.prefix(a, b);
-            const uint32_t slot = mem<int32_t>(a.indices).GetValue(b);
+            const int32_t rawSlot = mem<int32_t>(a.indices).GetValue(b);
+            if (rawSlot < 0) {
+                continue;
+            }
+            const uint32_t slot = static_cast<uint32_t>(rawSlot);
             const uint32_t accepted = mem<int32_t>(a.accepted).GetValue(b);
             const uint32_t hs = first > start ? first - start - 1 : (accepted ? accepted - 1 : 0);
             const uint64_t base = uint64_t(slot) * a.convStride + uint64_t(hs) * 3 * width + h * 128;
@@ -1418,16 +1422,19 @@ private:
                 const uint32_t head = firstHead + lane;
                 const uint32_t b = firstSeq + actIdx;
                 const uint32_t start = rec.prefix(a, b);
-                const uint32_t slot = mem<int32_t>(a.indices).GetValue(b);
-                const uint32_t accepted = mem<int32_t>(a.accepted).GetValue(b);
-                const uint32_t hs = first > start ? first - start - 1 : (accepted ? accepted - 1 : 0);
-                const uint64_t base = uint64_t(slot) * a.convStride + uint64_t(hs) * 3 * width + head * 128;
-                auto local = resource_.ubBuf.template GetBufferByByte<Bf>(kMxUbOffset);
-                AscendC::DataCopyPad(local, mem<Bf>(a.conv, base),
-                                     AscendC::DataCopyExtParams{9, 256, (width - 128u) * 2u, 0, 0},
-                                     AscendC::DataCopyPadExtParams<Bf>{});
-                AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::DataCopy(mem<Bf>(histBase, uint64_t(worker) * 9 * 128), local, 9 * 128);
+                const int32_t rawSlot = mem<int32_t>(a.indices).GetValue(b);
+                if (rawSlot >= 0) {
+                    const uint32_t slot = static_cast<uint32_t>(rawSlot);
+                    const uint32_t accepted = mem<int32_t>(a.accepted).GetValue(b);
+                    const uint32_t hs = first > start ? first - start - 1 : (accepted ? accepted - 1 : 0);
+                    const uint64_t base = uint64_t(slot) * a.convStride + uint64_t(hs) * 3 * width + head * 128;
+                    auto local = resource_.ubBuf.template GetBufferByByte<Bf>(kMxUbOffset);
+                    AscendC::DataCopyPad(local, mem<Bf>(a.conv, base),
+                                         AscendC::DataCopyExtParams{9, 256, (width - 128u) * 2u, 0, 0},
+                                         AscendC::DataCopyPadExtParams<Bf>{});
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::DataCopy(mem<Bf>(histBase, uint64_t(worker) * 9 * 128), local, 9 * 128);
+                }
             }
             AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(4u);
             AscendC::CrossCoreWaitFlag<0, PIPE_MTE2>(4u);
