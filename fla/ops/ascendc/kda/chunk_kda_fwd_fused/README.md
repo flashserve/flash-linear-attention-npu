@@ -19,6 +19,12 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 - 状态：可选 initial_state / final_state（FP32，[任务头数,128,128] 拍平视图，
   varlen 时任务头 = 序列数 × HV）。
 
+## H2U1 双头调度
+
+Ascend950 上，单 batch 的 BNSD 输入在 `H=HV=64`、T 为 128 的整数倍、进入 L0 的
+g/beta 均为 FP32 且无需读写外部 state 时，按相邻两头分配一个 block。
+其他场景沿用原有调度。详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
+
 ## 输出
 
 | 输出 | dtype | 说明 |

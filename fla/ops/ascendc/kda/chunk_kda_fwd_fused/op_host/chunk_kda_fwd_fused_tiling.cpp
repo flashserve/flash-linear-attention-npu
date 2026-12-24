@@ -166,9 +166,14 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
 
-    // 每个 block 只处理一个 task；超出物理核数的 block 由 runtime 调度，
-    // 避免软件多 task 共享同步状态时发生死锁。
-    const uint64_t blockNum = taskCount;
+    const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
+                               (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
+    const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
+    // H2U1 interleaves two independent dense heads in each AIC/AIV group.
+    const bool dualHead = !isVarlen && !hasInitialState && !outputFinalState &&
+                          headNum == 64 && hvNum == headNum && hvReal == hvNum && gateFlags == 3 &&
+                          seqLen % KDA_FD32_CHUNK_TOKENS == 0;
+    const uint64_t blockNum = dualHead ? taskCount / 2 : taskCount;
     context->SetBlockDim(static_cast<uint32_t>(blockNum));
     if (context->GetWorkspaceSizes(1) != nullptr) {
         context->GetWorkspaceSizes(1)[0] = 0;
@@ -187,10 +192,8 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_hvNumReal(hvReal);
     tiling.set_blockNum(blockNum);
     tiling.set_varlenMode(headMajorVarlen ? 2 : (isVarlen ? 1 : 0));
-    tiling.set_outTokenMajor(!isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0 ? 1 : 0);
+    tiling.set_outTokenMajor(outTokenMajor ? 1 : 0);
     tiling.set_epsilonBits(Fp32Bits(KDA_FD32_EPSILON));
-    const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
-                               (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
     tiling.set_gateFlags(gateFlags);
     if (isVarlen) {
         tiling.set_nChunks(0);

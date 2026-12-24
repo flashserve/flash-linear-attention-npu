@@ -187,9 +187,18 @@ kernel 常量 `chunk_size=32`、`tokens_per_group=4*chunk_size=128`：一个流�
 - state 按 K 维分成两个 64 行半幅，每个 subcore 独立持有和更新 `64x128`。
 
 host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 为 `B*HV` 个，varlen 为
-`nSeq*HV` 个。`blockDim=min(taskCount, aicCoreNum)`，AIC 与 AIV 都以
-`task=get_block_idx(); task+=blockNum` 静态步进领取任务。GVA 中 q/k head 由 value-head 任务号
-除以 `qkGroup=HV/H` 映射；`A_log/dt_bias` 始终按真实 `HV` 寻址，batch 间共享参数。
+`nSeq*HV` 个。通用路径每个 block 处理一个任务，`blockDim=taskCount`。GVA 中 q/k head 由
+value-head 任务号除以 `qkGroup=HV/H` 映射，`A_log/dt_bias` 按真实 HV 寻址。
+
+H2U1（u1qdki）用于单 batch、头连续、`H=HV=64`、`T%128=0`、L0 的 g/beta 均为 FP32
+且无初始或最终状态读写的 dense 调用。逻辑任务数仍为 64，block 数为 32。
+block `b` 交错处理头 `2b` 和 `2b+1`。每个头每步推进 64 token，两个 AIV 各准备一个
+32-token chunk，按 16 行半块写回。BNSD 输入直接跨头写 BSND 输出。
+
+- 两个头各自在 UB 常驻 FP32 state。Vector 用 FP32 计算，按 Cube 输入类型转换。
+- 每个头的 Q/K/G/beta 槽在最后一次读取后预取下一步，V 的两个槽按消费顺序复用。
+- Cube 与 Vector 使用同一份槽位表，按启动、稳态、排空三个阶段执行。
+  头 0 的 KI 和头 1 的 QD 在对应搬运完成后提前通知 Cube。
 
 dense、TND varlen、NTD varlen 分别使用 tiling `varlenMode=0/1/2`。varlen 的
 `cu_seqlens` 由 host 校验并非递减、首项为 0、末项为 `T_total`；kernel 直接从 GM 逐任务解析 `[tok0,tok1)`，所以 varlen 的 group 数不由 host 的

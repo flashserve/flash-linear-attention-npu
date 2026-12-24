@@ -2,7 +2,7 @@
 
 #include "chunk_kda_fwd_32_common.h"
 
-// 唯一的 chunk32 算子类；C/V 仅提供该类在不同执行单元上的成员函数实现。
+// 通用 chunk32 算子类；C/V 仅提供该类在不同执行单元上的成员函数实现。
 template <typename T, bool IsVarlen = false, bool HasTail = false>
 class Kernel
 {
@@ -1010,6 +1010,14 @@ public:
 #include "chunk_kda_fwd_32_vec.h"
 #endif
 
+#include "h2u1/layout.h"
+#if defined(__DAV_C310_CUBE__)
+#include "h2u1/cube_schedule.h"
+#elif defined(__DAV_C310_VEC__)
+#include "h2u1/vector_ops.h"
+#include "h2u1/vector_schedule.h"
+#endif
+
 namespace KdaForward {
 namespace Chunk32 {
 
@@ -1025,6 +1033,20 @@ __aicore__ inline void Run(
     (void)w; (void)u; (void)qg; (void)kg; (void)vNew; (void)h;
     (void)qgScaled; (void)uSeed;
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
+    // Only the paired tiling has two tasks per block. Each step advances 64 tokens per head.
+    if (td->blockNum * 2 == td->taskCount) {
+#if defined(__DAV_C310_CUBE__)
+        H2U1::CubeSchedule pair;
+        pair.Init();
+        pair.RunPairs(static_cast<int>(2 * td->nChunks));
+#elif defined(__DAV_C310_VEC__)
+        H2U1::VectorSchedule pair;
+        pair.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, 0);
+        pair.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, 1);
+        pair.RunPairs(static_cast<int>(2 * td->nChunks));
+#endif
+        return;
+    }
 #if defined(__DAV_C310_CUBE__)
     (void)q; (void)k; (void)v; (void)g; (void)beta; (void)aLog; (void)dtBias;
     (void)attnOut; (void)initialState; (void)finalState;
