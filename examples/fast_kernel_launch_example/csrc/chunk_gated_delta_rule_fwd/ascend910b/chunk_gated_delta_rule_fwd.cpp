@@ -23,10 +23,11 @@ __aicore__ inline GM_ADDR DirectUserWorkspace(GM_ADDR workspace)
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
 
 #define GDN_FWD_H_TILING_KEY(g, v, gk, exp, fp32, svf, final, dense) \
-    (static_cast<uint64_t>(g) | (static_cast<uint64_t>(v) << 1) | (static_cast<uint64_t>(gk) << 2) | \
-     (static_cast<uint64_t>(exp) << 3) | (static_cast<uint64_t>(fp32) << 4) | \
-     (static_cast<uint64_t>(svf) << 5) | (static_cast<uint64_t>(final) << 6) | \
-     (static_cast<uint64_t>(dense) << 7))
+    (static_cast<uint64_t>(g) | \
+     (static_cast<uint64_t>((v) == 128 ? 0 : 1) << 8) | \
+     (static_cast<uint64_t>(gk) << 9) | (static_cast<uint64_t>(exp) << 10) | \
+     (static_cast<uint64_t>(fp32) << 11) | (static_cast<uint64_t>(svf) << 12) | \
+     (static_cast<uint64_t>(final) << 13) | (static_cast<uint64_t>(dense) << 14))
 #define GET_TPL_TILING_KEY(...) GDN_FWD_H_TILING_KEY(__VA_ARGS__)
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_tiling_key.h"
 #undef TORCH_MODE
@@ -72,7 +73,7 @@ void LaunchFwdH(const LaunchArguments &a)
     });
     });
     if (launched) return;
-    throw std::runtime_error("FwdH: unsupported production TilingKey");
+    throw std::runtime_error("FwdH: unsupported production TilingKey " + std::to_string(a.key));
 }
 }
 

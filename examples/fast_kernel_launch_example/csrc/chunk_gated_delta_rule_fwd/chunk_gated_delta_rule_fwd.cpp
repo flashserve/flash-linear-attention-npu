@@ -3,9 +3,26 @@
 #include "acl/acl.h"
 #include "tiling/context/context_builder.h"
 #include "platform/platform_ascendc.h"
+#include "graph/utils/type_utils.h"
 #include <stdexcept>
 
 #include "../../../../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_host/chunk_gated_delta_rule_fwd_prepare_tiling.cpp"
+#include "register/op_impl_registry.h"
+struct GdnDirectNoopOpTiling {
+    template <typename T> GdnDirectNoopOpTiling &Tiling(T) { return *this; }
+    template <typename T, typename U> GdnDirectNoopOpTiling &TilingParse(U) { return *this; }
+};
+#define IMPL_OP_OPTILING(x) static GdnDirectNoopOpTiling gdn_fwd_h_noop_optiling = GdnDirectNoopOpTiling()
+#include "../../../../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/chunk_fwd_h_tiling.cpp"
+#undef IMPL_OP_OPTILING
+#undef GdnDirectNoopOpTiling
+#define OP_NAME GDN_FWD_O_OP_NAME
+#define g_tilingDeclareParams g_fwd_o_tilingDeclareParams
+#define IMPL_OP_OPTILING(x) static GdnDirectNoopOpTiling gdn_fwd_o_noop_optiling = GdnDirectNoopOpTiling()
+#include "../../../../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_o/op_host/chunk_fwd_o_tiling.cpp"
+#undef IMPL_OP_OPTILING
+#undef g_tilingDeclareParams
+#undef OP_NAME
 
 namespace optiling {
 ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *);
@@ -122,7 +139,19 @@ RawPlan TileHost(Stage stage, const Metadata &inputs, const Metadata &outputs,
 #include <unordered_map>
 #include <vector>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
-#include "torch_npu/csrc/framework/OpCommand.h"
+
+namespace c10::detail {
+[[noreturn]] void torchCheckFail(const char *file, const char *function, unsigned line,
+                                 const std::string &message)
+{
+    throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + " " + function + ": " + message);
+}
+[[noreturn]] void torchCheckFail(const char *file, const char *function, unsigned line,
+                                 const char *message)
+{
+    throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + " " + function + ": " + message);
+}
+}
 
 namespace ascend_ops::gdn {
 
@@ -255,7 +284,7 @@ void Run(Stage stage, const Tensor &like, const Tensors &inputs, const Tensors &
         launch(args);
         return 0;
     };
-    at_npu::native::OpCommand::RunOpApi("ChunkGatedDeltaRuleFwdDirect", call);
+    call();
 }
 
 void Check(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const Tensor &beta,
@@ -329,8 +358,10 @@ Direct(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const
     // The production Prepare kernel uses one GateDtype template for both g and
     // beta.  A mixed public pair therefore uses the FP32 template and both
     // inputs are promoted before the launch.
-    const auto gateKernelType = (g.scalar_type() == at::kFloat || beta.scalar_type() == at::kFloat)
-        ? at::kFloat : at::kBFloat16;
+    // A2's standalone Prepare tiling accepts FP32 gate and beta storage.  Use
+    // the common FP32 path on both architectures so the direct wrapper has one
+    // valid contract for mixed and BF16 public gate inputs.
+    const auto gateKernelType = at::kFloat;
     auto gh = packed ? g.to(gateKernelType).transpose(0, 1).unsqueeze(0).contiguous()
                      : g.to(gateKernelType).transpose(1, 2).contiguous();
     auto bh = packed ? beta.to(gateKernelType).transpose(0, 1).unsqueeze(0).contiguous()
@@ -410,14 +441,40 @@ Direct(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const
 }
 } // namespace
 
-TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
+extern "C" void gdn_direct_clear_cache_bridge()
 {
-    m.def("_chunk_gdn_direct_clear_cache() -> ()");
-    m.def("chunk_gated_delta_rule_fwd_direct(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, *, Tensor? initial_state=None, bool output_final_state=False, int chunk_size=64, int[]? cu_seqlens=None, int[]? chunk_indices=None, float scale=1.0, bool use_exp2=False, bool use_qk_l2norm_in_kernel=False, bool use_beta_sigmoid_in_kernel=False, bool allow_neg_eigval=False, bool disable_recompute=True, bool return_intermediate_states=False, bool state_v_first=False, str layout=\"BNSD\") -> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)");
+    ClearCache();
 }
-TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
+
+extern "C" void gdn_forward_direct_bridge(
+    const Tensor *q, const Tensor *k, const Tensor *v, const Tensor *g,
+    const Tensor *beta, const Tensor *initial, bool outputFinal, int64_t chunk,
+    const int64_t *cuData, size_t cuSize, const int64_t *indexData, size_t indexSize,
+    double scale, bool useExp2, bool useNorm, bool useBetaSigmoid, bool allowNeg,
+    bool disableRecompute, bool returnStates, bool stateVFirst, const char *layout,
+    Tensor *outputs, bool *defined)
 {
-    m.impl("_chunk_gdn_direct_clear_cache", ClearCache);
-    m.impl("chunk_gated_delta_rule_fwd_direct", Direct);
+    OptionalInts cu = cuSize ? OptionalInts(c10::ArrayRef<int64_t>(cuData, cuSize)) : c10::nullopt;
+    OptionalInts indices = indexSize ? OptionalInts(c10::ArrayRef<int64_t>(indexData, indexSize)) : c10::nullopt;
+    OptionalTensor initialTensor = initial ? OptionalTensor(*initial) : c10::nullopt;
+    auto result = Direct(*q, *k, *v, *g, *beta, initialTensor, outputFinal, chunk,
+                         cu, indices, scale, useExp2, useNorm, useBetaSigmoid, allowNeg,
+                         disableRecompute, returnStates, stateVFirst, std::string(layout));
+    size_t slot = 0;
+    outputs[slot] = std::get<0>(result); defined[slot++] = true;
+    auto store = [&](const OptionalTensor &value) {
+        defined[slot] = value.has_value();
+        if (value) outputs[slot] = *value;
+        ++slot;
+    };
+    store(std::get<1>(result));
+    store(std::get<2>(result));
+    store(std::get<3>(result));
+    store(std::get<4>(result));
+    store(std::get<5>(result));
+    store(std::get<6>(result));
+    store(std::get<7>(result));
+    store(std::get<8>(result));
+    store(std::get<9>(result));
 }
 } // namespace ascend_ops::gdn
