@@ -6,7 +6,7 @@ Daily 用于日常验证，只发布到华为云内源镜像的 [nightly/](https
 
 | 包类型 | 调整前 | 调整后 | 触发方式 |
 | --- | --- | --- | --- |
-| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，并更新 `latest/` | 每天北京时间 06:00 定时触发，也可手动触发 |
+| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，安排 ATK 的版本分支还写入 `latest/` | 每天北京时间 06:00 定时触发，也可手动触发 |
 | Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 设置版本号并开启发布开关后手动触发 |
 
 Daily 按北京时间当天 05:45 的源码截点构建 `main` 和计划内尚未正式发布的版本分支。定时任务使用 UTC 前一天 22:00 的 Cron 表达式，手动触发沿用相同截点。Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
@@ -19,7 +19,9 @@ ARM 和 x86 各自处理发布计划中的分支。Daily 只选 `main` 和尚未
 
 每台机器优先为各分支编译回归用包，ARM 先编 A2，x86 先编 A5。每个 wheel 通过版本、架构、CPU 安装和 SHA-256 校验后立即进入 OBS 上传队列。回归用包同时进入本机的回归队列，直接安装已校验的本地文件，无需等待其他包、另一台机器、OBS 上传或镜像同步。
 
-同机的回归按分支依次用卡，期间继续编译和上传其余档位的包。Daily 按配置的星期执行模型回归，Release 每次都执行。模型回归跳过或失败时，仍会执行该平台的全量 ATK。某个包失败时，已上传的包保留，其他独立任务继续执行，最终工作流标记为失败。
+同机的回归按分支依次用卡，期间继续编译和上传其余档位的包。Daily 按配置的星期执行模型回归，当前仅对入选的 `v26.12.0` 执行全量 ATK。Release 每次都执行模型回归和全量 ATK。模型回归跳过或失败时仍执行计划内的 ATK。
+
+Daily 为每个分支单独汇总两台机器的结果。A2 ARM 的冒烟决定 A2 和 A3 的 ARM、x86 共四个包，A5 x86 的冒烟决定 A5 的 ARM、x86 两个包。两组分别处理，任一组失败都会导致工作流失败。
 
 ```mermaid
 flowchart TD
@@ -29,16 +31,16 @@ flowchart TD
     P --> X["x86 · 各分支优先编译 A5<br/>再编译 A2、A3"]
     A --> C["每个 wheel 在本机独立校验"]
     X --> C
-    C -->|每个通过的包| U["上传 OBS 并核对大小和 ETag"]
-    C -->|仅通过的 A2 ARM 或 A5 x86| H["本机按分支排队<br/>锁定设备并安装该 wheel"]
-    H --> Q{"本次需要模型回归吗？"}
-    Q -->|是| M["模型回归"]
-    Q -->|否| T["全量 ATK"]
-    M -->|成功或失败| T
-    C -->|失败的包| F["记录失败并继续其他包"]
-    F --> S["按平台和分支汇总构建、上传及回归报告"]
-    U --> S
+    C -->|通过| U["上传构建产物，按计划写入 latest 并保留旧包"]
+    C -->|需要回归的 A2 ARM 或 A5 x86| H["本机锁定设备并安装该 wheel"]
+    H --> T["按计划执行模型和 ATK 回归"]
+    C -->|失败| F["记录失败并继续其他包"]
+    U --> S["汇总两台机器的构建、上传及回归报告"]
     T --> S
+    F --> S
+    S -->|Daily 有 ATK 的版本分支| G{"各组的回归和上传校验是否通过？"}
+    G -->|通过| P["保留新包，清理该组旧 latest"]
+    G -->|失败或缺少报告| ROLLBACK["删除该组本轮新写入的 latest，保留父目录产物"]
 ```
 
 此前安装 Daily 需要从 GitHub Release 选择附件、下载 wheel 再安装。现在可直接用 pip 从镜像选择包、分支和日期。
@@ -89,20 +91,14 @@ python -m pip install --upgrade --no-deps \
 
 指定 `.dev日期` 时 pip 会接受开发版本，并匹配该日期下的本地版本（`+` 后的部分），无需写完整提交号。同一天有多次不同提交构建时，pip 按版本号排序，SHA 不代表构建时间先后；需要最近一次成功发布的包时使用下一节的 `latest`。
 
-### 3.3 从 latest 安装最近一次成功发布的 Daily
+### 3.3 从 latest 安装 Daily 版本分支包
 
-`latest/` 中保留 main、v26.10.0 两个分支及 ARM、x86 两种架构。仍需选择分支，但不必填写日期或 SHA：
+`main` 和未安排 ATK 的分支只上传到项目父目录，可按上一节指定版本安装。安装 `latest/` 中的版本分支包前，请先确认对应 Daily 工作流的冒烟和清理结果。以 A2 的 `v26.12.0` 为例：
 
 ```sh
-# main
 python -m pip install --pre --force-reinstall --no-cache-dir --no-deps --no-index \
   --find-links https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/flash-linear-attention-npu-a2/latest/ \
-  "flash-linear-attention-npu-a2==0.*"
-
-# v26.10.0
-python -m pip install --pre --force-reinstall --no-cache-dir --no-deps --no-index \
-  --find-links https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/flash-linear-attention-npu-a2/latest/ \
-  "flash-linear-attention-npu-a2==26.10.0.*"
+  "flash-linear-attention-npu-a2==26.12.0.*"
 ```
 
 这里使用 `--force-reinstall`，确保同日切换提交时也安装 `latest` 当前提供的包；`--no-index` 将候选包限定为该目录。
@@ -178,26 +174,24 @@ pypi/
     ├── flash-linear-attention-npu-a2/
     │   ├── flash_linear_attention_npu_a2-0.dev20261102+main.fb3d47d-py3-none-manylinux_2_34_aarch64.whl
     │   ├── flash_linear_attention_npu_a2-0.dev20261102+main.fb3d47d-py3-none-manylinux_2_34_x86_64.whl
-    │   ├── flash_linear_attention_npu_a2-26.10.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_aarch64.whl
-    │   ├── flash_linear_attention_npu_a2-26.10.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_x86_64.whl
+    │   ├── flash_linear_attention_npu_a2-26.12.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_aarch64.whl
+    │   ├── flash_linear_attention_npu_a2-26.12.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_x86_64.whl
     │   └── latest/
-    │       ├── flash_linear_attention_npu_a2-0.dev20261102+main.fb3d47d-py3-none-manylinux_2_34_aarch64.whl
-    │       ├── flash_linear_attention_npu_a2-0.dev20261102+main.fb3d47d-py3-none-manylinux_2_34_x86_64.whl
-    │       ├── flash_linear_attention_npu_a2-26.10.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_aarch64.whl
-    │       └── flash_linear_attention_npu_a2-26.10.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_x86_64.whl
+    │       ├── flash_linear_attention_npu_a2-26.12.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_aarch64.whl
+    │       └── flash_linear_attention_npu_a2-26.12.0.dev20261102+ea56c7a-py3-none-manylinux_2_34_x86_64.whl
     ├── flash-linear-attention-npu-a3/
     │   └── latest/
     └── flash-linear-attention-npu-a5/
         └── latest/
 ```
 
-`nightly` 已表示每日包，不再增加日期目录或分支目录。原项目目录保留历史包；每个 `latest/` 按“分支 × CPU 架构”各保留 1 份最近成功包，当前每个 NPU 目录共 4 份。
+`nightly/<项目>/` 保留构建产物。对于安排 ATK 的版本分支，新包编译校验通过后同时写入 `latest/`，冒烟期间新旧包可能并存。不要将候选包已出现视为冒烟通过。
 
-新包上传并确认公开可下载后，才删除对应组合的旧 `latest` 文件；当天构建或上传失败则保留旧包。因此 `latest` 表示最近一次成功发布，不保证所有组合都来自当天；镜像同步期间可能短暂看到新旧文件并存。
+同组冒烟和所有上传校验通过后，清理该分支、该架构的旧版。失败时只回滚本轮新写入的 `latest/` 对象，父目录保留所有已上传产物。镜像同步可能有延迟。
 
 ## 5. 调整后的优点
 
 1. **渠道清楚**：Daily 集中到镜像，GitHub Releases 保留正式交付入口。
 2. **安装方便**：支持 pip 按分支、日期或完整版本安装，适合脚本和容器部署。
 3. **方便追溯**：Daily 名称同时包含日期和提交号；历史目录保留旧包，便于复现。
-4. **更新有保障**：`latest` 提供最近成功包；当天失败时保留可用版本。
+4. **便于回滚**　根据两个平台的冒烟结果分别保留或回滚本轮 `latest/`。

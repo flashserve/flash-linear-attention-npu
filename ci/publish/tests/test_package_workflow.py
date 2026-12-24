@@ -16,6 +16,7 @@ import zipfile
 
 import build_env
 import build_wheels
+import finalize_daily
 import package_plan as ci
 import pipeline
 import regression as smoke
@@ -123,7 +124,14 @@ class TriggerTests(unittest.TestCase):
         shared = load("build-regression.yml")
         self.assertEqual(list(shared["on"]), ["workflow_call"])
         jobs = shared["jobs"]
-        self.assertEqual(set(jobs), {"plan", "native"})
+        self.assertEqual(set(jobs), {"plan", "native", "finalize"})
+        final = jobs["finalize"]
+        self.assertEqual(final["needs"], ["plan", "native"])
+        self.assertIn("always() && inputs.channel == 'daily'", final["if"])
+        self.assertIn("needs.plan.outputs.attempt == github.run_attempt", final["if"])
+        self.assertEqual(final["environment"], "daily-mirror")
+        self.assertEqual(final["steps"][-2]["with"]["pattern"], "daily-${{ github.run_id }}-${{ github.run_attempt }}-*")
+        self.assertEqual(final["steps"][-1]["run"], "python3 ci/publish/finalize_daily.py")
         native = jobs["native"]
         self.assertEqual(native["needs"], "plan")
         self.assertEqual(native["environment"], "daily-mirror")
@@ -204,7 +212,12 @@ class PipelineTests(unittest.TestCase):
             if "main" in branches:
                 self.assertIn("按计划跳过", (reports / "main/summary.md").read_text(encoding="utf-8"))
             for branch in branches:
-                verified = json.loads((reports / branch / "upload.json").read_bytes())["verified"]
+                report = json.loads((reports / branch / "upload.json").read_bytes())
+                verified = report["verified"]
+                if plan["channel"] == "daily":
+                    self.assertEqual((report["branch"], report["arch"], report["build_id"]), (branch, arch, "42-1"))
+                    self.assertEqual(report["smoke_passed"], branch == "v26.12.0" and (branch, arch) in tests
+                                     and not (fail == "regression" and tests[0][0] == branch))
                 expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
                 self.assertEqual([r["soc"] for r in verified], expected)
 
@@ -377,6 +390,7 @@ class RegressionTests(unittest.TestCase):
 class SourceTests(unittest.TestCase):
     def setUp(self):
         self.objects = {}
+        self.metadata = {}
         self.removed = []
         self.puts = []
         self.package = wheels.SOC_TO_PACKAGE["ascend910b"]
@@ -384,7 +398,8 @@ class SourceTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.wheel = Path(tmp.name) / wheels.wheel_name(self.package, "main", "20261214", SHA, "aarch64")
         self.wheel.write_bytes(b"built bytes")
-        self.info = dict(package=self.package, channel="daily", sha256=build_env.digest(self.wheel))
+        self.info = dict(package=self.package, channel="daily", sha256=build_env.digest(self.wheel),
+                         branch="main", build_id="42-1")
         headers = patch.dict(sys.modules, {"obs": SimpleNamespace(PutObjectHeader=SimpleNamespace)})
         headers.start()
         self.addCleanup(headers.stop)
@@ -394,30 +409,119 @@ class SourceTests(unittest.TestCase):
                     for k, v in self.objects.items() if k.startswith(prefix)]
         return SimpleNamespace(status=200, body=SimpleNamespace(contents=contents, isTruncated=False))
 
-    def putFile(self, bucket, key, path, headers):
+    def putFile(self, bucket, key, path, headers, metadata=None):
         data = Path(path).read_bytes()
         md5 = hashlib.md5(data, usedforsecurity=False)
         self.assertEqual(base64.b64decode(headers.md5), md5.digest())
         self.assertEqual(headers.contentLength, len(data))
         self.puts.append(key)
+        self.metadata[key] = metadata or {}
         self.objects[key] = obs.RemoteObject(len(data), md5.hexdigest())
         return SimpleNamespace(status=200)
+
+    def getObjectMetadata(self, bucket, key):
+        return SimpleNamespace(status=200 if key in self.objects else 404, header=self.metadata.get(key, {}))
 
     def deleteObject(self, bucket, key):
         self.removed.append(key)
         del self.objects[key]
         return SimpleNamespace(status=204)
 
-    def test_daily_verifies_both_keys_and_retires_only_same_slot(self):
+    def test_main_and_unplanned_branches_only_upload_parent(self):
         prefix = obs.NIGHTLY_PREFIX + "/flash-linear-attention-npu-a2/latest/"
         old = prefix + self.wheel.name.replace("20261214", "20261213")
         other = old.replace("aarch64", "x86_64")
         self.objects[old] = self.objects[other] = obs.RemoteObject(3, "0" * 32)
         report = upload_plan.publish(self, self.wheel, self.info)
-        self.assertEqual(len(report["objects"]), 2)
-        self.assertEqual(self.removed, [old])
+        self.assertEqual(len(report["objects"]), 1)
+        self.assertFalse(self.removed)
+        self.assertIn(old, self.objects)
         self.assertIn(other, self.objects)
-        self.assertTrue(all(key.startswith(obs.NIGHTLY_PREFIX + "/") for key in self.puts))
+        self.assertTrue(all("/latest/" not in key for key in self.puts))
+        self.assertFalse(upload_plan.uses_latest("v26.11.0"))
+
+    def stage_daily(self, a2=True, a5=True):
+        branch = "v26.12.0"
+        self.plan = dict(daily(MONDAY), channel="daily", branches=[dict(branch=branch, sha=SHA)])
+        self.folder = self.wheel.parent
+        self.groups = {"A2": set(), "A5": set()}
+        self.reports = {}
+        for arch, platform, passed in (("arm", "A2", a2), ("x86", "A5", a5)):
+            receipts = []
+            for row in wheels.expected_rows(self.plan):
+                if row["arch"] != arch:
+                    continue
+                name = wheels.wheel_name(row["package"], branch, row["date"], SHA, row["wheel_arch"])
+                wheel = self.folder / name
+                wheel.write_bytes(name.encode())
+                info = dict(row, wheel=name, channel="daily", build_id="42-1", sha256=build_env.digest(wheel))
+                key = upload_plan.obs_prefix("daily", row["package"]) + "/latest/" + name
+                self.groups["A5" if row["soc"] == "ascend950" else "A2"].add(key)
+                self.objects[key.replace("20261214", "20261213")] = obs.RemoteObject(3, "0" * 32)
+                receipts.append(upload_plan.publish(self, wheel, info))
+            report = self.folder / f"daily-42-1-{platform}" / branch / "upload.json"
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(json.dumps(dict(branch=branch, arch=arch, build_id="42-1",
+                                              smoke_passed=passed, verified=receipts)))
+            self.reports[platform] = report
+        self.assertFalse(self.removed)
+        self.assertEqual(len(self.puts), 12)
+        self.assertEqual(len(self.objects), 18)
+
+    def finish(self):
+        return finalize_daily.finalize(self, self.plan, "42-1", self.folder)
+
+    def test_both_pass_retire_old_only_after_all_uploads(self):
+        self.stage_daily()
+        self.assertEqual(self.finish(), 0)
+        self.assertEqual(set(self.objects), set(self.puts))
+        self.assertEqual(len(self.removed), 6)
+
+    def test_smoke_rolls_back_only_its_own_cross_arch_group(self):
+        for a2, a5 in ((False, True), (True, False), (False, False)):
+            with self.subTest(a2=a2, a5=a5):
+                self.objects.clear()
+                self.removed.clear()
+                self.puts.clear()
+                self.stage_daily(a2, a5)
+                self.assertEqual(self.finish(), 1)
+                self.assertEqual(len(self.groups["A2"]), 4)
+                self.assertEqual(len(self.groups["A5"]), 2)
+                self.assertEqual({k for k in self.objects if "/latest/" not in k},
+                                 {k for k in self.puts if "/latest/" not in k})
+                for group, passed in (("A2", a2), ("A5", a5)):
+                    for key in self.groups[group]:
+                        self.assertEqual(key in self.objects, passed)
+                        self.assertEqual(key.replace("20261214", "20261213") in self.objects, not passed)
+
+    def test_lost_report_and_stale_attempt_keep_prior_and_unowned_objects(self):
+        self.stage_daily()
+        self.reports["A2"].unlink()
+        path = self.reports["A5"]
+        path.write_text(path.read_text().replace("42-1", "42-0"))
+        existing = next(iter(self.groups["A2"]))
+        self.metadata[existing] = {"fla-run": "42-0"}
+        self.assertEqual(self.finish(), 1)
+        self.assertEqual(set(self.removed), (self.groups["A2"] | self.groups["A5"]) - {existing})
+        self.assertIn(existing, self.objects)
+
+    def test_missing_parent_blocks_cleanup_for_entire_affected_group(self):
+        self.stage_daily()
+        del self.objects[next(iter(self.groups["A2"])).replace("/latest/", "/")]
+        self.assertEqual(self.finish(), 1)
+        self.assertTrue(self.groups["A2"].isdisjoint(self.objects))
+        self.assertTrue(self.groups["A5"].issubset(self.objects))
+
+    def test_latest_retries_never_overwrite_preexisting_bytes_or_reassign_ownership(self):
+        self.stage_daily()
+        key = next(iter(self.groups["A5"]))
+        wheel = self.folder / key.rsplit("/", 1)[1]
+        identity = self.objects[key]
+        self.assertEqual(upload_plan.ensure_object(self, wheel, key, identity, run_id="43-1"), "verified-existing")
+        self.assertEqual(self.metadata[key]["fla-run"], "42-1")
+        with self.assertRaisesRegex(RuntimeError, "overwrite"):
+            upload_plan.ensure_object(self, wheel, key, obs.RemoteObject(1, "b" * 32), run_id="43-1")
+        self.assertEqual(self.objects[key], identity)
 
     def test_release_replaces_six_wheels_and_skips_identical_retries(self):
         expected = {}

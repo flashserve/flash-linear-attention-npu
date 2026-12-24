@@ -2,7 +2,7 @@
 
 | 入口 | 触发方式 | 模型回归 | 全量 ATK |
 | --- | --- | --- | --- |
-| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 06:00，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
+| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 06:00，或手动运行 | 按仓库变量指定的星期执行 | 仅限入选的 `v26.12.0` |
 | [FLA NPU Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
 ## 手动触发
@@ -14,7 +14,7 @@
 1. 在 Actions 左侧选择 **FLA NPU Daily**，点击 **Run workflow**。
 2. 在 **Branch** 中选择 `main`，再次点击 **Run workflow** 确认。
 
-**手动 Daily 会上传 OBS 并更新 `latest`。** 它与定时任务使用相同的北京时间 05:45 源码截点和模型回归规则。关闭定时开关后仍可手动执行。
+**手动 Daily 会上传 OBS。** 它与定时任务使用相同的北京时间 05:45 源码截点、回归计划和 `latest/` 规则。关闭定时开关后仍可手动执行。
 
 ### Release
 
@@ -40,6 +40,19 @@
 ## 共用流程
 
 两个入口都调用 [build-regression.yml](../../.github/workflows/build-regression.yml)。[构建与回归流程图](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)展示了六包校验、并行上传和本地回归的执行顺序。
+
+### Daily 上传和冒烟
+
+每个 wheel 通过构建和 CPU 安装校验后立即上传到 `nightly/<项目>/`。`main` 和没有安排 ATK 的分支只写这个目录。安排了 ATK 的版本分支同时写入 `latest/`，保留旧包直到两台机器结束。冒烟期间新旧版本可能同时可见。
+
+| 同一分支的冒烟结果 | 负责的 latest 包 |
+| --- | --- |
+| A2 ARM | A2、A3 各自的 ARM 和 x86 包，共 4 个 |
+| A5 x86 | A5 的 ARM 和 x86 包，共 2 个 |
+
+两个组独立处理。目标机回归通过且组内所有包的上传记录、大小和 ETag 校验一致后，才清理对应的旧版。冒烟失败、报告缺失或整组校验失败时，只删除该组由本次运行新写入的 `latest/` 对象。父目录构建产物保留。同名同内容的旧对象复用，禁止覆盖 `latest/` 中同名不同内容的对象。回滚失败时检查 `finalize` 日志。
+
+A2、A5 都可以选用空闲且健康状态为 `OK` 或 `Warning` 的匹配设备。A2 固定机器仍限 3、4 卡，每台机器最多锁定两张卡。
 
 ### CANN 环境
 
@@ -77,7 +90,8 @@ Daily 的 OBS 包名使用基础版本（如 `9.3.0`），安装记录可能带�
 
 | 文件 | 调用关系与职责 |
 | --- | --- |
-| [upload_plan.py](upload_plan.py) | 按构建清单上传 wheel，核对源端大小和 ETag。Daily 写入 `nightly/<项目>/` 并更新 `latest/`，Release 写入正式目录 `<项目>/`。 |
+| [upload_plan.py](upload_plan.py) | 按构建清单上传 wheel，核对大小和 ETag。Daily 为新写入的 `latest/` 对象标记运行轮次，Release 只写正式目录。 |
+| [finalize_daily.py](finalize_daily.py) | 读取两个架构的 `upload.json`，按分支和冒烟结果分别清理旧版本或回滚本轮 `latest/`。 |
 | [obs_publish.py](obs_publish.py) | 为 `upload_plan.py` 创建 OBS 客户端、查询对象并解析响应。凭证来自 `daily-mirror` 环境的 `OBS_ACCESS_KEY` 和 `OBS_SECRET_KEY`。 |
 | [run_regression.sh](run_regression.sh) | 调用 `regression.py prepare` 选择 910B ARM 或 950 x86 的本地包，锁定空闲 NPU，启动容器并依次执行安装和回归。 |
 | [install_wheel.sh](install_wheel.sh) | 在容器内离线安装本地 wheel，核对版本、实际导入路径和 OPP 路径。 |

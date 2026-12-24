@@ -134,22 +134,29 @@ class DailySmokeTests(unittest.TestCase):
             regression.enabled_groups(SimpleNamespace(load_catalog=lambda: ({}, [])), "A5")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux runner device policy")
-    def test_only_default_arm_may_use_idle_warning_cards_three_and_four(self):
+    def test_both_platforms_accept_idle_warning_cards_and_keep_runner_limits(self):
         (self.root / "ci").mkdir()
         (self.root / "ci/atk_release.py").touch()
         (self.root / "ci/detect_npu.sh").write_text("""\
-if [[ $1 == --candidates ]]; then echo '3 4 0 1 2 5'; exit; fi
-echo NPU_SOC=ascend910b
+if [[ $1 == --candidates ]]; then echo '0 1 2 3 4 5'; exit; fi
+if [[ $2 == 1 ]]; then echo NPU_SOC=other
+elif [[ $DAILY_ARCH == arm ]]; then echo NPU_SOC=ascend910b
+else echo NPU_SOC=ascend950; fi
 echo NPU_SELECTED_FREE=$(( $2 != 4 ))
-if (( $2 == 3 || $2 == 4 )); then echo NPU_SELECTED_HEALTH=Warning; else echo NPU_SELECTED_HEALTH=OK; fi
+case $2 in
+    0) echo NPU_SELECTED_HEALTH=Alarm ;;
+    5) echo NPU_SELECTED_HEALTH=OK ;;
+    *) echo NPU_SELECTED_HEALTH=Warning ;;
+esac
 """)
         for name, body in (("python3", "echo /tmp/wheel.whl"),
                            ("docker", 'if [[ "$1" == run ]]; then printf "%s\\n" "$@" > devices; fi')):
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
-        for host, expected in (("fla-npu-a2-179-176-3-3", ["3"]), ("manual-arm", ["0", "1"])):
-            env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH="arm", GITHUB_RUN_ID="1",
+        for host, arch, expected in (("fla-npu-a2-179-176-3-3", "arm", ["3"]),
+                                     ("fla-npu-a5-179-228-2-2", "x86", ["2", "3"])):
+            env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH=arch, GITHUB_RUN_ID="1",
                        REPORTS=str(self.root / host), CI_CACHE_ROOT=str(self.root),
                        CI_NPU_LOCK_DIR=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
             script = (Path(__file__).resolve().parents[1] / "run_regression.sh")

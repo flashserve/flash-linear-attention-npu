@@ -102,3 +102,33 @@ jobs:
           path: ${{ env.REPORTS }}
           retention-days: 14
           if-no-files-found: warn
+
+  finalize:
+    name: Resolve Daily latest from A2 ARM and A5 x86 smoke results
+    needs: [plan, native]
+    if: >-
+      always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
+      needs.plan.outputs.attempt == github.run_attempt
+    runs-on: ubuntu-latest
+    environment: daily-mirror
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Install OBS client
+        id: sdk
+        run: python3 -m pip install -r ci/publish/requirements-publish.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: daily-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: native-reports
+      - name: Keep passed groups and roll back failed or missing smoke results
+        if: always() && steps.sdk.outcome == 'success'
+        env:
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+        run: python3 ci/publish/finalize_daily.py
