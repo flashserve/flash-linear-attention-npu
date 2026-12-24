@@ -325,7 +325,7 @@ public:
     {
         auto s1_ub_addr = Ub(addrUB[s1_ub_h0] * 512);
         auto s1_addr = L1b(addrL1[s1_h0] * 1024 + 64 * 16 * 2 * kdaImp0.subid);
-        if (is_s1 && loop_id == 0) {
+        if (is_s1 && loop_id == 0 && !kdaImp0.initial) {
             s1_ub_addr = Ub(32 * ub_addr_unit);
         }
         ub_l1_dst_strided_nz<64, 128, 2>(s1_ub_addr, s1_addr);
@@ -423,7 +423,7 @@ public:
     {
         auto s1_ub_addr = Ub(addrUB[s1_ub_h1] * 512);
         auto s1_addr = L1b(addrL1[s1_h1] * 1024 + 64 * 16 * 2 * kdaImp1.subid);
-        if (is_s1 && loop_id == 0) {
+        if (is_s1 && loop_id == 0 && !kdaImp1.initial) {
             s1_ub_addr = Ub(96 * ub_addr_unit);
         }
         ub_l1_dst_strided_nz<64, 128, 2>(s1_ub_addr, s1_addr);
@@ -765,6 +765,9 @@ public:
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(out1_ub_h0);
         }
         AscendC::Mutex::Unlock<PIPE_V>(fp_s1_h1);
+        if constexpr (phase == Fill) {
+            kdaImp1.PackInitial(addrUB[s1_ub_h1] * 512);
+        }
         AscendC::Mutex::Unlock<PIPE_V>(s1_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h1);
         if constexpr (phase != Fill) {
@@ -1107,6 +1110,9 @@ public:
             vec_iter_final2_h0(iter - 1, fp_s1_h0, s1_ub_h0, fp_s1_partial_h0, s1_partial_ub_h0, s2_delta_ub3_h0,
                                s2_delta_ub4_h0, gamma_ub_h0);
         }
+        if constexpr (phase == Fill) {
+            kdaImp0.PackInitial(addrUB[s1_ub_h0] * 512);
+        }
         AscendC::Mutex::Unlock<PIPE_V>(s1_ub_h0);
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<VtoMTE1_UBRelease>(gamma_ub_h0);
@@ -1164,21 +1170,19 @@ public:
     }
     __aicore__ inline void RunPairs(int count)
     {
-        syncCV.Init();
-
-        AscendC::Mutex::Lock<PIPE_V>(s1_ub_h0);
-        kdaImp0.InitState((__ubuf__ void *)Ub(addrUB[s1_ub_h0] * 512).GetPhyAddr());
-        AscendC::Mutex::Unlock<PIPE_V>(s1_ub_h0);
-        AscendC::Mutex::Lock<PIPE_V>(s1_ub_h1);
-        kdaImp1.InitState((__ubuf__ void *)Ub(addrUB[s1_ub_h1] * 512).GetPhyAddr());
-        AscendC::Mutex::Unlock<PIPE_V>(s1_ub_h1);
-
-        Step<Fill>(0);
-        for (int i = 1; i < count; ++i) {
-            Step<Steady>(i);
+        kdaImp0.InitState();
+        kdaImp1.InitState();
+        if (count) {
+            syncCV.Init();
+            Step<Fill>(0);
+            for (int i = 1; i < count; ++i) {
+                Step<Steady>(i);
+            }
+            Step<Drain>(count);
+            syncCV.Finalize();
         }
-        Step<Drain>(count);
-        syncCV.Finalize();
+        kdaImp0.StoreState();
+        kdaImp1.StoreState();
     }
 };
 } // namespace KdaForward::Chunk32::H2U1

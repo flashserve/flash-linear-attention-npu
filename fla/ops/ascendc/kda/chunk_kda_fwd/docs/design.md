@@ -190,12 +190,16 @@ host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 
 `nSeq*HV` 个。通用路径每个 block 处理一个任务，`blockDim=taskCount`。GVA 中 q/k head 由
 value-head 任务号除以 `qkGroup=HV/H` 映射，`A_log/dt_bias` 按真实 HV 寻址。
 
-H2U1（u1qdki）用于单 batch、头连续、`H=HV=64`、`T%128=0`、L0 的 g/beta 均为 FP32
-且无初始或最终状态读写的 dense 调用。逻辑任务数仍为 64，block 数为 32。
-block `b` 交错处理头 `2b` 和 `2b+1`。每个头每步推进 64 token，两个 AIV 各准备一个
-32-token chunk，按 16 行半块写回。BNSD 输入直接跨头写 BSND 输出。
+当每条序列的 HV 为偶数时，H2U1（u1qdki）令 `blockDim=taskCount/2`，block `b`
+交错处理任务 `2b` 和 `2b+1`，两个任务始终属于同一序列。HV 为奇数时沿用单头调度。
+每头独立维护状态，GVA 按各自的 value head 编号选取 Q/K。两个 AIV 各准备一个 32-token
+chunk，按 16 行半块写回。每条长度为 L 的序列执行 `ceil(L/64)` 步。
 
-- 两个头各自在 UB 常驻 FP32 state。Vector 用 FP32 计算，按 Cube 输入类型转换。
+- TND 按头数跨步读取，NTD 按头连续读取。beta 在进入 L0 前已转成头连续布局。
+  尾块仅搬运有效行，Q/K/V 补零，原始 G 补负无穷，使无效行不更新状态。
+- BF16 G 和 beta 在 UB 中转 FP32。每个 AIV 为两个头分别常驻半幅 FP32 state。
+  有初始状态时，将 ND 数据按 16 列分组读入，首次送往 Cube 时再生成 BF16 快照。
+  需要 final state 时，从 FP32 常驻区恢复 ND 布局。空序列跳过计算，保留初始值或输出零。
 - 每个头的 Q/K/G/beta 槽在最后一次读取后预取下一步，V 的两个槽按消费顺序复用。
 - Cube 与 Vector 使用同一份槽位表，按启动、稳态、排空三个阶段执行。
   头 0 的 KI 和头 1 的 QD 在对应搬运完成后提前通知 Cube。
@@ -210,7 +214,7 @@ NTD varlen 不做整调用 TND 物化：q/k/v/g 以
 中都按 `[HV,T_total]` 头连续读取，TND 的 beta 由 host 先转置。公开 `attnOut` 即使输入为
 NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 
-### AIC/AIV Stage 职责
+### 单头调度的 AIC/AIV Stage 职责
 
 `chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录
 `op_kernel/arch35/chunk_kda_fwd_fused/`，分别按 CUBE/VEC pass 编译实现。
@@ -235,7 +239,7 @@ AIC 使用裸 `mmad/fixpipe`，AIV 使用 MicroAPI；AIC 不读写 q/k/v/g/beta/
 AIC 和 AIV 都按 prologue、steady、drain 组织跨 group 流水；Stage 的 `iter` 条件表达相邻
 group 的生产/消费重叠，而不是数学上的额外递推。
 
-### FP32 中间量与 BF16 cast 边界
+### 单头调度的 FP32 中间量与 BF16 cast 边界
 
 `vec_prepare_qplus_kplus_kminus_kres` 的输入是已归一化并存为 BF16 的 q/k，以及 FP32 的
 gate/cumsum/gamma。函数先显式将 q/k 从 BF16 cast 到 FP32；qPlus（含 scale）、kPlus、

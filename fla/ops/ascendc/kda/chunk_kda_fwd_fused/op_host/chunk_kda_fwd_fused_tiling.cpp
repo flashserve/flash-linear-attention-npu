@@ -169,10 +169,8 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
     const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
-    // H2U1 interleaves two independent dense heads in each AIC/AIV group.
-    const bool dualHead = !isVarlen && !hasInitialState && !outputFinalState &&
-                          headNum == 64 && hvNum == headNum && hvReal == hvNum && gateFlags == 3 &&
-                          seqLen % KDA_FD32_CHUNK_TOKENS == 0;
+    // Keep pairs inside one sequence, including flattened dense batches.
+    const bool dualHead = hvReal % 2 == 0;
     const uint64_t blockNum = dualHead ? taskCount / 2 : taskCount;
     context->SetBlockDim(static_cast<uint32_t>(blockNum));
     if (context->GetWorkspaceSizes(1) != nullptr) {

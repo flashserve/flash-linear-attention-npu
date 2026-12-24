@@ -8,7 +8,11 @@ public:
     __gm__ void *g_gm, *q_gm, *k_gm, *v_gm, *b_gm, *dt_gm, *o_gm;
     __gm__ void *a_gm;
     float a;
-    uint32_t N;
+    uint64_t length;
+    uint32_t qStride, vStride;
+    uint32_t gateFlags;
+    __gm__ float *initial, *final;
+    uint32_t validV[2];
     uint16_t scale16;
 
     float gate_scale;
@@ -19,26 +23,87 @@ public:
 
     __ubuf__ void *g_ub[2], *q_ub[2], *k_ub[2], *v_ub[2], *b_ub[2], *dt_ub, *tmp_ub[2], *strict_tril_mask,
         *identity;
-    __aicore__ inline void InitState(__ubuf__ void *s_ub)
+    // GM state is [K,V]. Use the inactive schedule region to gather eight 64x16
+    // stripes before fill, and scatter them back only after drain.
+    __aicore__ inline void InitState()
     {
-        __ubuf__ float *resident = state32;
+        auto resident = state32;
+        if (!initial) {
+            AscendC::Duplicate<float>(Ub((uint32_t)(uint64_t)resident).ReinterpretCast<float>(), 0.0f, 8192);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            return;
+        }
+        auto stage = Ub(160 * 512).ReinterpretCast<float>();
+        AscendC::GlobalTensor<float> src;
+        src.SetGlobalBuffer(initial);
+        AscendC::DataCopyParams stripes{64, 2, 14, 0};
+        for (int i = 0; i < 8; ++i)
+            AscendC::DataCopy(stage[i * 1024], src[i * 16], stripes);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        auto raw = (__ubuf__ float *)stage.GetPhyAddr();
         __VEC_SCOPE__
         {
-            MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
-            RegTensor<uint16_t> vreg;
-            Duplicate(vreg, (uint16_t)0);
-            for (uint16_t r = 0; r < 128; ++r) {
-                DataCopy((__ubuf__ uint16_t *)resident + r * 128, vreg, preg_all);
+            MaskReg all = CreateMask<uint8_t, MaskPattern::ALL>();
+            for (uint16_t i = 0; i < 64; ++i) {
+                RegTensor<float> even, odd;
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(even, odd, raw + i * 128);
+                DataCopy(resident + i * 128, even, all);
+                DataCopy(resident + i * 128 + 64, odd, all);
             }
-            for (uint16_t i = 0; i < 64; i += 4) {
-                DataCopy((__ubuf__ uint16_t *)s_ub + (i + 0) * 128, vreg, preg_all);
-                DataCopy((__ubuf__ uint16_t *)s_ub + (i + 1) * 128, vreg, preg_all);
-                DataCopy((__ubuf__ uint16_t *)s_ub + (i + 2) * 128, vreg, preg_all);
-                DataCopy((__ubuf__ uint16_t *)s_ub + (i + 3) * 128, vreg, preg_all);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    // The two heads share a BF16 Cube slot. Materialize the first snapshot
+    // under its Vector lock, immediately before the corresponding MTE3 read.
+    __aicore__ inline void PackInitial(uint32_t offset)
+    {
+        if (!initial)
+            return;
+        auto resident = state32;
+        auto output = (__ubuf__ bfloat16_t *)Ub(offset).GetPhyAddr();
+        __VEC_SCOPE__
+        {
+            MaskReg all = CreateMask<uint8_t, MaskPattern::ALL>();
+            for (uint16_t i = 0; i < 64; ++i) {
+                RegTensor<float> even, odd;
+                RegTensor<bfloat16_t> lo, hi, packed;
+                DataCopy(even, resident + i * 128);
+                DataCopy(odd, resident + i * 128 + 64);
+                Cast<bfloat16_t, float, f2bfZero>(lo, even, all);
+                Cast<bfloat16_t, float, f2bfOne>(hi, odd, all);
+                Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, all);
+                DataCopy(output + i * 128, packed, all);
             }
         }
     }
 
+    __aicore__ inline void StoreState()
+    {
+        if (!final)
+            return;
+        AscendC::PipeBarrier<PIPE_ALL>();
+        auto stage = Ub(160 * 512).ReinterpretCast<float>();
+        auto raw = (__ubuf__ float *)stage.GetPhyAddr();
+        auto resident = state32;
+        __VEC_SCOPE__
+        {
+            MaskReg all = CreateMask<uint8_t, MaskPattern::ALL>();
+            for (uint16_t i = 0; i < 64; ++i) {
+                RegTensor<float> even, odd;
+                DataCopy(even, resident + i * 128);
+                DataCopy(odd, resident + i * 128 + 64);
+                DataCopy<float, StoreDist::DIST_INTLV_B32>(raw + i * 128, even, odd, all);
+            }
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::GlobalTensor<float> dst;
+        dst.SetGlobalBuffer(final);
+        AscendC::DataCopyParams stripes{64, 2, 0, 14};
+        for (int i = 0; i < 8; ++i)
+            AscendC::DataCopy(dst[i * 16], stage[i * 1024], stripes);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
     template <uint32_t rows, uint32_t cols, uint32_t width>
     __aicore__ inline void gm_ub_single(__ubuf__ void *ub, __gm__ void *mem)
     {
@@ -53,11 +118,13 @@ public:
     __aicore__ inline void StoreOutput(uint32_t offset, uint64_t step, uint32_t chunk)
     {
         const uint64_t row = 64 * step + 32 * chunk + 16 * subid;
+        if (row >= length)
+            return;
         AscendC::GlobalTensor<bfloat16_t> dst;
         dst.SetGlobalBuffer((__gm__ bfloat16_t *)o_gm + row * outputStride * 128);
         AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC, offset, 16 * 128);
         AscendC::DataCopyParams copy{};
-        copy.blockCount = 16;
+        copy.blockCount = ValidRows(row, 16);
         copy.blockLen = 128 * sizeof(bfloat16_t) / 32;
         copy.dstStride = (outputStride - 1) * copy.blockLen;
         AscendC::DataCopy(dst, src, copy);
@@ -65,27 +132,46 @@ public:
 
     __aicore__ inline void Init(const __gm__ KdaFd32TilingData *td, GM_ADDR a_gm_, GM_ADDR g_gm_, GM_ADDR q_gm_,
                                 GM_ADDR k_gm_, GM_ADDR v_gm_, GM_ADDR b_gm_, GM_ADDR dt_gm_, GM_ADDR o_gm_,
-                                uint32_t head_slot)
+                                GM_ADDR initialState, GM_ADDR finalState, uint32_t task, uint64_t start,
+                                uint64_t tokens)
     {
-        const uint32_t head = (AscendC::GetBlockIdx() / AscendC::GetSubBlockNum()) * 2 + head_slot;
+        const uint32_t head_slot = task % 2;
+        const uint32_t head = task % td->hvNumReal;
+        const uint32_t hv = td->hvNumReal;
+        const uint32_t flat = td->varlenMode ? head : task;
+        const uint32_t qHead = flat / td->qkGroup;
+        const uint32_t batch = td->varlenMode ? 0 : task / hv;
         subid = AscendC::GetSubBlockIdx();
-        N = td->nChunks;
+        length = tokens;
+        gateFlags = td->gateFlags;
+        const uint64_t stateOffset = (uint64_t(task) * 128 + subid * 64) * 128;
+        initial = td->hasInitialState ? (__gm__ float *)initialState + stateOffset : nullptr;
+        final = td->outputFinalState ? (__gm__ float *)finalState + stateOffset : nullptr;
+        state32 = (__ubuf__ float *)Ub((head_slot ? 96 : 32) * 512).GetPhyAddr();
+        if (!tokens)
+            return;
         epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(td->epsilonBits));
         scale16 = td->scaleBf16;
         gate_scale = __builtin_bit_cast(float, static_cast<uint32_t>(td->gateScaleBits));
         a_gm = a_gm_;
-        g_gm = (__gm__ void *)((__gm__ float *)g_gm_ + td->seqLen * 128 * head);
-        q_gm = (__gm__ void *)((__gm__ bfloat16_t *)q_gm_ + td->seqLen * 128 * head);
-        k_gm = (__gm__ void *)((__gm__ bfloat16_t *)k_gm_ + td->seqLen * 128 * head);
-        v_gm = (__gm__ void *)((__gm__ bfloat16_t *)v_gm_ + td->seqLen * 128 * head);
-        b_gm = (__gm__ void *)((__gm__ float *)b_gm_ + td->seqLen * head);
-        dt_gm = (__gm__ void *)((__gm__ float *)dt_gm_ + 128 * head);
-
-        outputStride = td->outTokenMajor ? td->hvNumReal : 1;
-        o_gm = (__gm__ bfloat16_t *)o_gm_ + (td->outTokenMajor ? 1 : td->seqLen) * 128 * head;
+        const bool tnd = td->varlenMode == 1;
+        qStride = tnd ? td->headNum : 1;
+        vStride = tnd ? hv : 1;
+        const uint64_t qRow = tnd ? start * qStride + qHead : qHead * td->seqLen + start;
+        const uint64_t vRow = tnd ? start * hv + head : flat * td->seqLen + start;
+        q_gm = (__gm__ bfloat16_t *)q_gm_ + qRow * 128;
+        k_gm = (__gm__ bfloat16_t *)k_gm_ + qRow * 128;
+        v_gm = (__gm__ bfloat16_t *)v_gm_ + vRow * 128;
+        g_gm = g_gm_ + vRow * 128 * ((gateFlags & 1) ? 4 : 2);
+        // The host always supplies beta in head-major order.
+        b_gm = b_gm_ + (flat * td->seqLen + start) * ((gateFlags & 2) ? 4 : 2);
+        dt_gm = (__gm__ float *)dt_gm_ + 128 * head;
+        outputStride = td->outTokenMajor || td->varlenMode ? hv : 1;
+        const uint64_t outRow =
+            td->outTokenMajor || td->varlenMode ? (batch * td->seqLen + start) * hv + head : vRow;
+        o_gm = (__gm__ bfloat16_t *)o_gm_ + outRow * 128;
         a = *((__gm__ float *)a_gm + head);
         a = a == 0.0F ? -1.17549435e-38F : -a;
-        state32 = (__ubuf__ float *)Ub((head_slot ? 96 : 32) * 512).GetPhyAddr();
         // The solver owns slots [0, 354). Each head has one prefetch slot above them.
         uint64_t addr = 354 * 512;
         q_ub[0] = (__ubuf__ void *)Ub(addr).GetPhyAddr();
@@ -131,26 +217,120 @@ public:
 
         gm_ub_single<1, 128, 4>(dt_ub, dt_gm);
     }
+    __aicore__ inline uint32_t ValidRows(uint64_t row, uint32_t count) const
+    {
+        if (row >= length)
+            return 0;
+        return length - row < count ? length - row : count;
+    }
+
+    template <class D>
+    __aicore__ inline void LoadRows(__ubuf__ void *ub, __gm__ void *gm, uint64_t row, uint32_t rows,
+                                    uint32_t stride)
+    {
+        if (!rows)
+            return;
+        AscendC::GlobalTensor<D> src;
+        src.SetGlobalBuffer((__gm__ D *)gm + row * stride * 128);
+        AscendC::LocalTensor<D> dst(AscendC::TPosition::VECIN, (uint32_t)(uint64_t)ub, rows * 128);
+        if (stride == 1) {
+            AscendC::DataCopy(dst, src, rows * 128);
+        } else {
+            AscendC::DataCopyParams copy{};
+            copy.blockCount = rows;
+            copy.blockLen = 128 * sizeof(D) / 32;
+            copy.srcStride = (stride - 1) * copy.blockLen;
+            AscendC::DataCopy(dst, src, copy);
+        }
+    }
+
+    template <class D> __aicore__ inline void LoadBeta(__ubuf__ void *ub, uint64_t row, uint32_t rows)
+    {
+        if (!rows)
+            return;
+        AscendC::GlobalTensor<D> src;
+        src.SetGlobalBuffer((__gm__ D *)b_gm + row);
+        AscendC::LocalTensor<D> dst(AscendC::TPosition::VECIN, (uint32_t)(uint64_t)ub, 32);
+        if (rows == 32) {
+            AscendC::DataCopy(dst, src, 32);
+        } else {
+            AscendC::DataCopyParams copy{1, static_cast<uint16_t>(rows * sizeof(D)), 0, 0};
+            AscendC::DataCopyPadParams pad{false, 0, 0, 0};
+            AscendC::DataCopyPad(dst, src, copy, pad);
+        }
+    }
+
+    template <uint32_t id> __aicore__ inline void Prefetch()
+    {
+        const uint64_t row = 64ULL * gqkdb_cnt++ + 32 * subid;
+        const uint32_t rows = ValidRows(row, 32);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(id);
+        if (gateFlags & 1)
+            LoadRows<float>(g_ub[id], g_gm, row, rows, vStride);
+        else
+            LoadRows<bfloat16_t>((__ubuf__ bfloat16_t *)g_ub[id] + 4096, g_gm, row, rows, vStride);
+        LoadRows<bfloat16_t>(q_ub[id], q_gm, row, rows, qStride);
+        LoadRows<bfloat16_t>(k_ub[id], k_gm, row, rows, qStride);
+        if (gateFlags & 2)
+            LoadBeta<float>(b_ub[id], row, rows);
+        else
+            LoadBeta<bfloat16_t>((__ubuf__ bfloat16_t *)b_ub[id] + 128, row, rows);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(id);
+    }
+
+    __aicore__ inline void ZeroRows(__ubuf__ void *ub, uint32_t rows, uint32_t capacity)
+    {
+        if (rows < capacity) {
+            auto dst = Ub((uint32_t)(uint64_t)ub).ReinterpretCast<uint16_t>();
+            AscendC::Duplicate<uint16_t>(dst[rows * 128], 0, (capacity - rows) * 128);
+        }
+    }
+
+    template <uint32_t id> __aicore__ inline void PrepareInputs(uint32_t rows)
+    {
+        auto gate = (__ubuf__ float *)g_ub[id];
+        auto beta = Ub((uint32_t)(uint64_t)b_ub[id]).ReinterpretCast<float>();
+        if (!(gateFlags & 1)) {
+            // Expand forwards from the upper half. Each source row is read before its bytes are reused.
+            auto raw = (__ubuf__ bfloat16_t *)gate + 4096;
+            __VEC_SCOPE__
+            {
+                MaskReg all = CreateMask<uint8_t, MaskPattern::ALL>();
+                for (uint16_t i = 0; i < 32; ++i) {
+                    RegTensor<bfloat16_t> packed;
+                    RegTensor<float> even, odd;
+                    DataCopy(packed, raw + i * 128);
+                    Cast<float, bfloat16_t, bf2fZero>(even, packed, all);
+                    Cast<float, bfloat16_t, bf2fOne>(odd, packed, all);
+                    DataCopy<float, StoreDist::DIST_INTLV_B32>(gate + i * 128, even, odd, all);
+                }
+            }
+        }
+        if (!(gateFlags & 2)) {
+            AscendC::Cast(beta, beta.ReinterpretCast<bfloat16_t>()[128], AscendC::RoundMode::CAST_NONE, 32);
+        }
+        if (rows < 32) {
+            // Padded keys contribute zero. A -inf raw gate gives exactly zero log decay.
+            ZeroRows(q_ub[id], rows, 32);
+            ZeroRows(k_ub[id], rows, 32);
+            auto g = Ub((uint32_t)(uint64_t)gate).ReinterpretCast<float>();
+            AscendC::Duplicate<float>(g[rows * 128], __builtin_bit_cast(float, 0xff800000U), (32 - rows) * 128);
+            uint64_t mask[2] = {0xffffffffULL << rows, 0};
+            AscendC::Duplicate<float>(beta, 0.0f, mask, 1, 1, 8);
+        }
+    }
+
     uint32_t gqkdb_use_cnt = 0;
     template <uint32_t id>
     __aicore__ inline void vec_prepare_g3(__ubuf__ void *gamma_ub, __ubuf__ void *beta_ub, __ubuf__ void *qq2_ub,
                                           __ubuf__ void *kk2_ub)
     {
         if (gqkdb_use_cnt == gqkdb_cnt) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(id);
-            gm_ub_single<32, 128, 4>(
-                g_ub[id], (__gm__ void *)((__gm__ float *)g_gm + 64 * 128 * gqkdb_cnt + 32 * 128 * subid));
-            gm_ub_single<32, 128, 2>(
-                q_ub[id], (__gm__ void *)((__gm__ bfloat16_t *)q_gm + 64 * 128 * gqkdb_cnt + 32 * 128 * subid));
-            gm_ub_single<32, 128, 2>(
-                k_ub[id], (__gm__ void *)((__gm__ bfloat16_t *)k_gm + 64 * 128 * gqkdb_cnt + 32 * 128 * subid));
-            gm_ub_single<1, 32, 4>(b_ub[id],
-                                   (__gm__ void *)((__gm__ float *)b_gm + 1 * 64 * gqkdb_cnt + 1 * 32 * subid));
-            gqkdb_cnt++;
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(id);
+            Prefetch<id>();
         }
-        gqkdb_use_cnt++;
+        const auto rows = ValidRows(64ULL * gqkdb_use_cnt++ + 32 * subid, 32);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(id);
+        PrepareInputs<id>(rows);
         __ubuf__ float *q_sq_sum = (__ubuf__ float *)tmp_ub[id];
         __ubuf__ float *k_sq_sum = (__ubuf__ float *)tmp_ub[id] + 64;
         __ubuf__ float *q_sq_sum2 = (__ubuf__ float *)tmp_ub[id];
@@ -539,18 +719,8 @@ public:
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(id);
-        if (gqkdb_cnt < N * 2) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(id);
-            gm_ub_single<32, 128, 4>(
-                g_ub[id], (__gm__ void *)((__gm__ float *)g_gm + 64 * 128 * gqkdb_cnt + 32 * 128 * subid));
-            gm_ub_single<32, 128, 2>(
-                q_ub[id], (__gm__ void *)((__gm__ bfloat16_t *)q_gm + 64 * 128 * gqkdb_cnt + 32 * 128 * subid));
-            gm_ub_single<32, 128, 2>(
-                k_ub[id], (__gm__ void *)((__gm__ bfloat16_t *)k_gm + 64 * 128 * gqkdb_cnt + 32 * 128 * subid));
-            gm_ub_single<1, 32, 4>(b_ub[id],
-                                   (__gm__ void *)((__gm__ float *)b_gm + 1 * 64 * gqkdb_cnt + 1 * 32 * subid));
-            gqkdb_cnt++;
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(id);
+        if (64ULL * gqkdb_cnt < length) {
+            Prefetch<id>();
         }
     }
     __aicore__ inline void vec_tril(__ubuf__ void *mqk_ub, __ubuf__ void *l_ub, __ubuf__ void *kdki_ub,
@@ -1289,8 +1459,9 @@ public:
     template <uint16_t slot> __aicore__ inline void load_v(uint32_t chunk)
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot + 2);
-        gm_ub_single<16, 128, 2>(v_ub[slot],
-                                 (__gm__ void *)((__gm__ bfloat16_t *)v_gm + 32 * 128 * chunk + 16 * 128 * subid));
+        const uint64_t row = 32ULL * chunk + 16 * subid;
+        validV[slot] = ValidRows(row, 16);
+        LoadRows<bfloat16_t>(v_ub[slot], v_gm, row, validV[slot], vStride);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(slot + 2);
     }
     template <uint16_t unroll_id, uint16_t iter_id>
@@ -1298,6 +1469,7 @@ public:
     {
         uint16_t vid = iter_id;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vid + 2);
+        ZeroRows(v_ub[vid], validV[vid], 16);
         __VEC_SCOPE__
         {
             MaskReg preg_all = CreateMask<uint8_t, MaskPattern::ALL>();

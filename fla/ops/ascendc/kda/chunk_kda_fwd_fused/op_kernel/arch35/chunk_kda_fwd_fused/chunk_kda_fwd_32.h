@@ -1035,15 +1035,30 @@ __aicore__ inline void Run(
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
     // Only the paired tiling has two tasks per block. Each step advances 64 tokens per head.
     if (td->blockNum * 2 == td->taskCount) {
+        uint32_t block = AscendC::GetBlockIdx();
+#if defined(__DAV_C310_VEC__)
+        block /= AscendC::GetSubBlockNum();
+#endif
+        uint64_t start = 0;
+        uint64_t length = td->seqLen;
+        if (td->varlenMode) {
+            const uint32_t seq = (block * 2) / td->hvNumReal;
+            const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
+            start = cu[seq];
+            length = cu[seq + 1] - start;
+        }
+        const int steps = static_cast<int>((length + 63) / 64);
 #if defined(__DAV_C310_CUBE__)
-        H2U1::CubeSchedule pair;
-        pair.Init();
-        pair.RunPairs(static_cast<int>(2 * td->nChunks));
+        if (steps) {
+            H2U1::CubeSchedule pair;
+            pair.Init();
+            pair.RunPairs(steps);
+        }
 #elif defined(__DAV_C310_VEC__)
         H2U1::VectorSchedule pair;
-        pair.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, 0);
-        pair.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, 1);
-        pair.RunPairs(static_cast<int>(2 * td->nChunks));
+        pair.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState, block * 2, start, length);
+        pair.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState, block * 2 + 1, start, length);
+        pair.RunPairs(steps);
 #endif
         return;
     }

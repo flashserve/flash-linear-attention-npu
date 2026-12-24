@@ -12,7 +12,7 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 - 形状：q/k 头连续 [H,T,K]，v [HV,T,V]，g [HV,T,K]，beta [HV,T]；K=V=128；
   HV % H == 0；a_log [HV_real] 且 HV % HV_real == 0；T > 0 任意（尾块核内钳制）。
 - 布局：dense 由路由侧统一转置到头连续后传入；varlen 支持 BSND（`B=1`）、
-  BNSD（`B=1`）、TND、NTD，经 cu_seqlens（int64，host ValueDepend 进 tiling）驱动，（int64，host ValueDepend 进 tiling）驱动，
+  BNSD（`B=1`）、TND、NTD，经 cu_seqlens（int64，host ValueDepend 进 tiling）驱动，
   序列数由输入元数据决定，允许空序列；kernel 直接从 GM 读取 `cu_seqlens` 和每个任务的边界。
 - 语义固定：chunk_size=32、核内 q/k L2 归一（epsilon 固定 1e-6，由 tiling 写入）、
   核内 beta sigmoid、safe_gate（lower_bound 经 sigmoid 下界）、exp2 gate。
@@ -21,15 +21,15 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 
 ## H2U1 双头调度
 
-Ascend950 上，单 batch 的 BNSD 输入在 `H=HV=64`、T 为 128 的整数倍、进入 L0 的
-g/beta 均为 FP32 且无需读写外部 state 时，按相邻两头分配一个 block。
-其他场景沿用原有调度。详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
+每条序列的 value head 数为偶数时，一个 block 交错处理两个相邻的 value head。
+支持 dense、变长、尾块、GVA、BF16/FP32 门控和可选的 FP32 状态读写。
+奇数 value head 数沿用单头调度。详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
 
 ## 输出
 
 | 输出 | dtype | 说明 |
 | --- | --- | --- |
-| attn_out | BF16 | 头连续 [HV,T,V]（路由侧负责转置回公开布局） |
+| attn_out | BF16 | V2 直接写 BSND/TND，L0 也支持头连续输出 |
 | final_state | FP32，可选 | 缺省时按"未请求"处理，kernel 不写 |
 
 不提供 gk/Aqk/Akk/w/u/qg/kg/v_new/h 等中间量导出；V2 的反向保存值出口
