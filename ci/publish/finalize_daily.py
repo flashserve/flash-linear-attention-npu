@@ -5,8 +5,9 @@ from pathlib import Path
 import traceback
 
 import obs_publish as obs
+from daily_latest import remove, resolve, stat_object
 from package_plan import stale_latest_keys
-from upload_plan import list_project, obs_prefix, stat_object, uses_latest
+from upload_plan import list_project, obs_prefix, uses_latest
 from wheel_contract import TARGETS, expected_rows, wheel_name
 
 
@@ -22,29 +23,17 @@ def read_report(folder, run_id, branch, arch):
     return {}
 
 
-def remove(client, key):
-    status, message = obs.resp_status(client.deleteObject(obs.DEFAULT_BUCKET, key))
-    if not obs.is_ok(status):
-        raise RuntimeError(f"Could not remove {key}: {status} {message}")
-    print(f"Removed {key}")
-
-
-def rollback(client, keys, run_id):
-    # A runner may fail after PUT but before sending its artifact. Derive keys from the
-    # pinned plan and check the object's writer, never trust an artifact as a delete list.
+def resolve_group(client, keys, run_id, *, passed):
+    # Only touch keys derived from the pinned plan, including when a runner lost its report.
+    complete = True
     for key in keys:
         try:
-            head = client.getObjectMetadata(obs.DEFAULT_BUCKET, key)
-            status, message = obs.resp_status(head)
-            if status == 404:
-                continue
-            if not obs.is_ok(status):
-                raise RuntimeError(f"Could not check {key}: {status} {message}")
-            if dict(head.header).get("fla-run") == run_id:
-                remove(client, key)
+            resolve(client, key, run_id, passed=passed)
         except Exception:
+            complete = False
             traceback.print_exc()
-            print(f"::error::Could not roll back {key}")
+            print(f"::error::Could not finalize {key} after three retries")
+    return complete
 
 
 def check_group(client, candidates, reports, run_id):
@@ -95,7 +84,10 @@ def finalize(client, plan, run_id, folder):
                 traceback.print_exc()
                 failed = True
                 print(f"::error::Rolling back latest for {label}")
-                rollback(client, candidates, run_id)
+                resolve_group(client, candidates, run_id, passed=False)
+                continue
+            if not resolve_group(client, candidates, run_id, passed=True):
+                failed = True
                 continue
             # Never roll back new files once old-version cleanup has started.
             for key in stale:

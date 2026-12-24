@@ -2,6 +2,7 @@
 import base64
 import hashlib
 
+from daily_latest import prepare, resolve, stat_object
 from package_plan import stale_latest_keys
 import obs_publish as obs
 from regression import should_run_atk
@@ -23,25 +24,17 @@ def list_project(client, bucket, prefix):
     return objects
 
 
-def stat_object(client, key):
-    status, message, objects = obs.list_all(client, obs.DEFAULT_BUCKET, key, page_size=10)
-    if not obs.is_ok(status):
-        raise RuntimeError(f"OBS listing failed: {key}: {status} {message}")
-    return objects.get(key)
-
-
 def ensure_object(client, wheel, key, identity, *, run_id=None):
-    existing = stat_object(client, key)
-    if existing == identity:
+    if run_id:
+        if not prepare(client, key, identity, run_id):
+            return "verified-existing"
+    elif stat_object(client, key) == identity:
         return "verified-existing"
-    if run_id and existing is not None:
-        raise RuntimeError(f"Refusing to overwrite an existing Daily candidate: {key}")
 
     from obs import PutObjectHeader
     md5 = base64.b64encode(bytes.fromhex(identity.etag)).decode("ascii")
     headers = PutObjectHeader(md5=md5, contentLength=identity.size)
-    metadata = {"fla-run": run_id} if run_id else None
-    response = client.putFile(obs.DEFAULT_BUCKET, key, str(wheel), headers=headers, metadata=metadata)
+    response = client.putFile(obs.DEFAULT_BUCKET, key, str(wheel), headers=headers)
     status, message = obs.resp_status(response)
     if not obs.is_ok(status) or stat_object(client, key) != identity:
         raise RuntimeError(f"OBS PUT or size/ETag verification failed: {key}: {status} {message}")
@@ -70,7 +63,9 @@ def publish(client, wheel, info):
         if not info.get("build_id"):
             raise ValueError("Missing Daily run attempt for latest")
         latest = prefix + "/latest"
-        stale_latest_keys(list_project(client, obs.DEFAULT_BUCKET, latest), latest, [wheel.name])
+        stale = stale_latest_keys(list_project(client, obs.DEFAULT_BUCKET, latest), latest, [wheel.name])
+        for old in stale:
+            resolve(client, old, info["build_id"], passed=False)
         key = f"{latest}/{wheel.name}"
         results[key] = ensure_object(client, wheel, key, identity, run_id=info["build_id"])
     return dict(info, size=identity.size, md5=identity.etag, objects=results)
