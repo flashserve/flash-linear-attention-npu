@@ -55,6 +55,8 @@ Daily 的容器入口和登录脚本通过 `/usr/local/Ascend/cann` 加载当前
 
 每台机器用同一个镜像 ID 编译 A2、A3、A5 三个 wheel，并执行 CPU 安装验证和计划内的本机回归。CPU 验证记录还须匹配发布渠道、镜像 ID 和 CANN 版本。可在回归报告 `installed.json` 中核对 `channel`、`image` 和 `cann_version`。
 
+Daily 的 OBS 包名使用基础版本（如 `9.3.0`），安装记录可能带有补丁号（如 `9.3.0.P036`）。编包前和冒烟前都要求仅检测到一个版本，允许计划版本或其 `.P` 加数字的后缀。预检日志中 `expected_cann` 为计划版本，`cann` 保留实际安装版本。Release 始终要求精确匹配 `9.2.1`。
+
 ## 文件调用关系
 
 ### 入口与构建

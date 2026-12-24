@@ -88,6 +88,29 @@ class SnapshotTests(unittest.TestCase):
                 (folder / "ascend_toolkit_install.info").write_text(f"version={version}\n")
             self.assertEqual(build_env.installed_cann(Path(tmp)), ["9.2.1", "9.3.0"])
 
+    def test_daily_accepts_only_the_planned_version_or_its_numeric_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "cann/aarch64-linux"
+            folder.mkdir(parents=True)
+            info = folder / "ascend_toolkit_install.info"
+            for version in ("9.3.0", "9.3.0.P036", "9.3.0.P101", "9.3.1.P036", "9.2.1",
+                            "9.3.0.P", "9.3.0.P036.extra", "9.3.0-beta", "9.3.0xP036"):
+                with self.subTest(version=version):
+                    info.write_text(f"version={version}\n")
+                    versions = build_env.installed_cann(Path(tmp))
+                    self.assertEqual(versions, [version])
+                    self.assertEqual(build_env.matches_cann(versions, "9.3.0", daily=True),
+                                     version in ("9.3.0", "9.3.0.P036", "9.3.0.P101"))
+            info.write_text("version=9.3.0.P036\nversion_dir=9.3.0.P037\n")
+            self.assertFalse(build_env.matches_cann(build_env.installed_cann(Path(tmp)), "9.3.0", daily=True))
+            self.assertFalse(build_env.matches_cann([], "9.3.0", daily=True))
+
+    def test_release_keeps_exact_cann_version(self):
+        self.assertTrue(build_env.matches_cann(["9.2.1"], "9.2.1", daily=False))
+        for versions in ([], ["9.2.1.P036"], ["9.3.0.P036"], ["9.2.1", "9.3.0"]):
+            self.assertFalse(build_env.matches_cann(versions, "9.2.1", daily=False))
+        self.assertFalse(build_env.matches_cann(["9.3.0.P036"], "9.3.0", daily=False))
+
 
 class RotationTests(unittest.TestCase):
     base = "sha256:" + "a" * 64
@@ -128,7 +151,7 @@ class RotationTests(unittest.TestCase):
         elif args[1] == "run":
             stage = "inspect" if "--entrypoint" in args else "launch"
             if stage == "inspect":
-                self.assertEqual(args[-5:], [self.new, "-", "inspect", "x86_64", "9.3.0"])
+                self.assertEqual(args[-6:], [self.new, "-", "inspect", "x86_64", "9.3.0", "--daily"])
                 self.assertTrue(kwargs["stdin"].name.endswith("build_env.py"))
             else:
                 self.assertEqual(args[-4:-1], [self.new, "bash", "-lc"])

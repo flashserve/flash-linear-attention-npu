@@ -6,11 +6,11 @@ install_local_wheel() {
     python3 - "$1" "$2" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
-from ci.publish.build_env import installed_cann
+from ci.publish.build_env import installed_cann, matches_cann
 
 info = json.loads(Path(sys.argv[1]).read_bytes())
 versions = installed_cann()
-if versions != [info["cann_version"]]:
+if not matches_cann(versions, info["cann_version"], daily=info["channel"] == "daily"):
     raise SystemExit(f"Unexpected CANN versions {versions}, expected {info['cann_version']}")
 wheel = Path(sys.argv[2]) / info["wheel"]
 if wheel.name != info["wheel"] or wheel.is_symlink() or list(wheel.parent.glob("*.whl")) != [wheel]:

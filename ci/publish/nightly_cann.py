@@ -99,9 +99,10 @@ def verify_image(image, arch, version, *, daily):
                         '[[ "$ASCEND_HOME_PATH" -ef /usr/local/Ascend/cann ]] || '
                         '{ echo "Unexpected ASCEND_HOME_PATH=$ASCEND_HOME_PATH" >&2; exit 1; }; '
                         'command -v bisheng'], check=True, stdout=sys.stderr)
+    flags = ["--daily"] if daily else []
     with Path(__file__).with_name("build_env.py").open("rb") as script:
         subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--entrypoint", "python3",
-                        image, "-", "inspect", ARCH_TO_WHEEL[arch], version],
+                        image, "-", "inspect", ARCH_TO_WHEEL[arch], version, *flags],
                        stdin=script, check=True, stdout=sys.stderr)
 
 

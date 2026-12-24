@@ -59,13 +59,21 @@ def installed_cann(root=Path('/usr/local/Ascend')):
     versions = set()
     for path in infos:
         for line in path.read_text(errors='replace').splitlines():
-            match = re.fullmatch(r'(?:version|version_dir)\s*=\s*[\"\']?([0-9]+\.[0-9]+\.[0-9]+)[\"\']?', line.strip())
+            match = re.fullmatch(r'(?:version|version_dir)\s*=\s*["\']?([^"\'\s]+)["\']?', line.strip())
             if match:
                 versions.add(match[1])
     return sorted(versions)
 
 
-def inspect(architecture, expected_cann):
+def matches_cann(versions, expected, *, daily):
+    # OBS names the base version, while a Daily toolkit may report e.g. 9.3.0.P036.
+    if len(versions) != 1:
+        return False
+    return versions[0] == expected or (
+        daily and re.fullmatch(re.escape(expected) + r'\.P[0-9]+', versions[0]) is not None)
+
+
+def inspect(architecture, expected_cann, *, daily=False):
     facts = {'architecture': platform.machine(), 'python': platform.python_version(),
              'glibc': platform.libc_ver()[1], 'cann': installed_cann(), 'expected_cann': expected_cann}
     for name in ('torch', 'torch-npu'):
@@ -81,7 +89,7 @@ def inspect(architecture, expected_cann):
         errors.append('torch/torch-npu')
     if tuple(sys.version_info[:2]) != (3, 12):
         errors.append('python')
-    if facts['cann'] != [expected_cann]:
+    if not matches_cann(facts['cann'], expected_cann, daily=daily):
         errors.append('cann')
     if tuple(int(x) for x in facts['glibc'].split('.')[:2]) < (2, 34):
         errors.append('glibc')
@@ -300,7 +308,7 @@ def install(wheel, report):
 
 def main():
     if sys.argv[1:2] == ["inspect"]:
-        facts = inspect(sys.argv[2], sys.argv[3])
+        facts = inspect(sys.argv[2], sys.argv[3], daily=sys.argv[4:] == ["--daily"])
         print(json.dumps(facts, sort_keys=True))
         return 0 if facts["passed"] else 1
     if sys.argv[1:2] == ["--inside"]:
