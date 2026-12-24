@@ -95,15 +95,17 @@ A5 回归使用 223 条 ATK 矩阵，并使用 issue 679 的 36 个模型 shape 
 ## 4. A6 arch92 流水
 
 A6（`ascend960dt`，`__NPU_ARCH__ == 9201`）采用面向 384 KiB 向量 UB 与三发射向量流水定制的
-32-token tile 架构：默认任务域 `[0,B*HV)`，长序列 Prefill（平均长度 `>= 16`）或不满核小 Batch
+自适应双路径架构：默认任务域 `[0,B*HV)`，长序列 Prefill（平均长度 `>= 16`）或不满核小 Batch
 场景（`B*HV < aivNum`）在波次调整成本下降 `>= 10%` 时沿独立的 `V` 行维度自适应切分为
-`vStep ∈ {128, 64, 32}`（任务域 `[0, B*HV*(128/vStep))`）；
-每 tile 32 token，Q/K/V 双输入 buffer，递推 State 使用三个 FP32 bank 轮换。
+`vStep ∈ {128, 64, 32}`（任务域 `[0, B*HV*(128/vStep))`）；短序列（`T <= 4*B`，含单步 Decode
+与 MTP 投机校验）使用紧凑的 4-token tile，长序列（`T > 4*B`）使用 32-token tile，Q/K/V 双输入
+buffer，递推 State 使用三个 FP32 bank 轮换。
 与 A5 的差异在于：
 
 - 不使用 `TPipe`，UB 由 `InitBuffers` 以静态偏移一次性划分（`TPosition::VECCALC` 上的
-  `LocalTensor`），host 侧 `CalUbSize` 按同一布局核算预算（32-token tile 下 BF16 State 路径
-  `331,776 B`，FP32 State 路径 `266,240 B`）。
+  `LocalTensor`），host 侧 `CalUbSize` 按同一 `tokenTile` 布局核算预算（4-token tile 下
+  BF16 State 路径 `268,288 B` / FP32 State 路径 `202,752 B`；32-token tile 下 BF16 State
+  路径 `331,776 B` / FP32 State 路径 `266,240 B`）。
 - 除 State bank 与双输入 buffer 外，State 为 BF16 时使用两块轮换的 BF16
   checkpoint staging buffer（`stateIo_[2]`），并在计算 VF 产生 FP32 next State 的同时
   按 `CAST_RINT` 写出对应 BF16 checkpoint，避免独立 `STORE_STATE` 全矩阵转换 pass。
@@ -114,24 +116,27 @@ A6（`ascend960dt`，`__NPU_ARCH__ == 9201`）采用面向 384 KiB 向量 UB 与
   等待消费者完成。FP32 State 继续直接从 FP32 State bank 写回，不分配 staging；输出侧沿用
   VF 循环内 `StoreUnAlign` 直接写出，并移除无用的跨步搬运暂存与初始化循环。
 - TilingKey 只编入三个 dtype 维度，四个融合开关与 `hasG` 由 kernel 入口 `DispatchQk` /
-  `DispatchBeta` / `ProcessImpl` 一次性分发为编译期常量；单步向量计算 `RecurrentGatedDeltaRuleStepVf`
+  `DispatchBeta` / `ProcessImpl` 一次性分发为编译期常量；单步向量计算 `RecurrentGatedDeltaRuleVf`
   按 **4 行展开（`row += 4`）** 组织单基本块无分支循环，将 4 路 `Value` 加载/转换与 4 路 `State`
   写回分别填入前后两组 4 路长延迟 `ReduceSum` 的发射阴影以匹配 A6 一长两短三发射流水，并将
-  可选临时寄存器下沉至局部作用域使活跃向量寄存器数严格 `< 32`。
-- 在每个 32-token tile 内，通过单步滑窗预扫连续无需中间落盘的 token 区间 `[runStart, runEnd]`：
-  当 `runLen == 1`（如 `T=1` decode 或 MTP 逐 token 异槽）时直接调用单步 `RecurrentGatedDeltaRuleVf`；
-  当 `runLen >= 2`（如连接同槽的 Prefill 连续区间，单次可覆盖整个 32-token tile）时合并为单次
-  `RecurrentGatedDeltaRuleRunVf` 发射与单次 `STATE_MUTEX` 窗口，在片上 FP32 bank 内连续推进多步
-  递推，将 S→V VF 发射间隔与逐 token `STATE_MUTEX` 同步压缩最高 32 倍。
+  可选临时寄存器下沉至局部作用域使活跃向量寄存器数严格 `<= 25`。移除多份内联的 `RunVf` 组合以将
+  kernel 指令体积压缩 75%，降低小 Batch 启动期的 I-Cache 未命中底噪。
+- **单步 Decode 专用快路径（`ProcessSingleTokenHead`）与多步 Tile 路径（`ProcessMultiTokenHead`）分流**：
+  当 `task.seq1 - task.seq0 == 1` 时直接进入极简无外层 Tile 循环、无 checkpoint 预扫描滑窗的单步快路径，
+  单 task 仅占用单个 `stateBanks_[bank]`（BF16 直出 `stateIo_`，FP32 单 bank 原地逐 4 行更新，省去
+  次级 `nextBank` 锁对并将全部 3 个 State bank 用于跨 task 三缓冲轮换）；首 task 在扫描下一 task 元数据前
+  同步下发初态与首输入 MTE2，且在将当前 task 的 VF 推入 `PIPE_V` 队列后再发起下一 task 的 MTE2 预取，
+  在保持跨 task MTE2/Vector/MTE3 重叠的同时消除首 task 启动气泡。多步序列（`tokenCount > 1`）在每个
+  tile 内预扫连续同槽区间 `[runStart, runEnd]`，单次锁定双 State bank 乒乓递推以摊薄 `STATE_MUTEX` 开销。
 - 跨 MTE2/Vector/MTE3 的依赖由显式 mutex 管理，不依赖 `--cce-auto-sync=on`。
 - BF16 checkpoint 的转换与计算融合；两份 staging slot 和独立 mutex 保护 producer /
   MTE3 consumer 生命周期；无 `accepted` 时首 token 直接复用初始 `task.stateSlot`，相邻 token
   映射至同一物理槽位时无损折叠跳过必然被下一步覆盖的中间 BF16 转换与 MTE3 写回，仅在切换物理
   槽位或序列末 token 时落盘（MTP 多槽位场景仍逐 token 完整写出）；FP32 非相邻重槽通过标量寄存器
-  检测并插入 `PIPE_MTE3` 屏障保序；State 读写按 `vStep` 行 `DataCopyPad`（行间距由
-  `stateStrides[2] - 128` 指定），兼容稠密与非 32B 对齐 `storage_offset` 跨步视图。所有最终
-  可见的逐 token checkpoint 及其 State slot 映射不变，递推继续使用 FP32 bank，不把 BF16
-  checkpoint 反馈到下一 token。
+  检测并插入 `PIPE_MTE3` 屏障保序；当 State / `out` 的 GM 基址与元素字节偏移均满足 32B 对齐且行内连续
+  （`stateStrides[2] == 128`）时走单块 `DataCopy` 突发搬运，非 32B 对齐 `storage_offset` 或跨步视图
+  自动回退至按 `vStep` 行 `DataCopyPad`。所有最终可见的逐 token checkpoint 及其 State slot 映射不变，
+  递推继续使用 FP32 bank，不把 BF16 checkpoint 反馈到下一 token。
 - 每个 BF16 staging slot 大小为 `128*128*2 = 32 KiB`，由跨 task 持久化的 `stateIoPhase`
   奇偶轮换。Vector 获取 slot mutex 后写满 checkpoint 并释放，MTE3 获取同一 slot mutex 后
   整块写回再释放；下次复用该 slot 时 Vector 会等待 MTE3 消费完成。BF16 MTE3 只读 staging，

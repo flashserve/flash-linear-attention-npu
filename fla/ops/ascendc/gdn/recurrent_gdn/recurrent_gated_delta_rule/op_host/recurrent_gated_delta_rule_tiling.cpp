@@ -476,13 +476,19 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         return ge::GRAPH_SUCCESS;
     }
     if (compileInfo_.isA6) {
-        // A6/arch92: RGDRV2 uses a 32-token tile, 3 FP32 state banks, and two BF16
+        // A6/arch92: RGDRV2 uses an adaptive 4-token (short-sequence decode/MTP) or
+        // 32-token (long-sequence prefill) tile, 3 FP32 state banks, and two BF16
         // checkpoint buffers (stateIo_[2] in
         // op_kernel/arch92/recurrent_gated_delta_rule.h). For long-sequence prefill
         // or under-occupied small-batch decode (B*HV < aivNum), adaptively split
         // V=128 into 64- or 32-row slices when doing so reduces wave-adjusted cost
         // across A6 AIV cores.
-        constexpr uint64_t tokenTile = 32;
+        constexpr uint64_t shortTokenTile = 4;
+        constexpr uint64_t maxTokenTile = 32;
+        const uint64_t tokenTile =
+            (tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / shortTokenTile &&
+             tilingData_.totalTokens <= tilingData_.batchSize * shortTokenTile) ?
+            shortTokenTile : maxTokenTile;
         constexpr uint64_t stateBanks = 3;
         constexpr uint64_t inputBuffers = 2;
         constexpr uint64_t dim = RGDR_REQUIRED_DIM;

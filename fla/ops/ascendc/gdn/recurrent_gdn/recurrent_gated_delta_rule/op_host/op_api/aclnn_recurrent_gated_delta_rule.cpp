@@ -280,7 +280,8 @@ inline aclnnStatus CheckParams(const Params &p)
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
-    if (!op::IsContiguous(p.out)) {
+    const bool outContiguous = op::IsContiguous(p.out);
+    if (!outContiguous) {
         OP_LOGE_FOR_INVALID_STRIDE(entity,"out",rgdn_error::StrideText(p.out->GetViewStrides()),"contiguous [T,HV,128]");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -318,7 +319,7 @@ inline aclnnStatus CheckParams(const Params &p)
     for (const auto &input : tensors) {
         if (!input.second || input.second == p.state || input.second == p.out) continue;
         const bool overlapsState = HasTensorOverlapWithRange(p.state, stateRange, stateContiguous, input.second);
-        if (overlapsState || HasTensorOverlapWithRange(p.out, outRange, true, input.second)) {
+        if (overlapsState || HasTensorOverlapWithRange(p.out, outRange, outContiguous, input.second)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity,input.first,
                 std::string("read-only input overlaps writable ")+(overlapsState ? "state" : "out"));
             return ACLNN_ERR_PARAM_INVALID;
