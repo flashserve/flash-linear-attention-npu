@@ -5,7 +5,7 @@
 #include <cstring>
 #include "platform/soc_spec.h"
 #include <register/op_impl_registry.h>
-#include "arch35/chunk_kda_fwd_tiling_impl.h"
+#include "chunk_kda_fwd_tiling_processor.h"
 #include "tiling/platform/platform_ascendc.h"
 
 namespace optiling {
@@ -38,25 +38,7 @@ constexpr size_t ATTR_STAGE_IDX = 7;
 constexpr int64_t KDA_STAGE_FULL = -1;
 constexpr int64_t KDA_STAGE_FINALIZE = 3;
 
-constexpr uint64_t KDA_ALIGN = 512;
-constexpr uint64_t KDA_SOLVE_SCRATCH_SLOTS = 5;
-constexpr uint64_t KDA_SOLVE_PIPELINE_DEPTH = 4;
-constexpr uint64_t KDA_SCORE_QUEUE_SLOTS = 4;
-constexpr uint64_t KDA_SCORE_SCRATCH_PLANES = 3;
-constexpr uint64_t KDA_GDN_PIPELINE_DEPTH = 2;
 constexpr uint32_t KDA_BATCH_MODE = 1;
-
-uint64_t AlignWorkspace(uint64_t bytes)
-{
-    return (bytes + KDA_ALIGN - 1) / KDA_ALIGN * KDA_ALIGN;
-}
-
-uint64_t AllocateWorkspace(uint64_t &cursor, uint64_t bytes)
-{
-    const uint64_t offset = AlignWorkspace(cursor);
-    cursor = offset + bytes;
-    return offset;
-}
 
 bool HasOutput(gert::TilingContext *context, size_t index)
 {
@@ -206,183 +188,113 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     const bool storeH = HasOutput(context, OUTPUT_H_IDX);
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    const uint32_t blockDim = std::max<uint32_t>(platform.GetCoreNumAic(), 1);
-    const bool isAscend950 =
-        platform.GetCurNpuArch() == NpuArch::DAV_3510;
-    const bool useChunk64K128V128Template =
-        chunkSize == 64 && shape.kDim == 128 && shape.vDim == 128;
-    const auto arch35Options = arch35::ConfigureChunkKdaFwdArch35(
-        isAscend950, qDesc->GetDataType() == ge::DT_BF16,
-        gDesc->GetDataType() == ge::DT_FLOAT, hasALog, useGateInKernel,
-        safeGate, isVarLen, shape.seqlen, shape.vHeads, chunkSize,
-        shape.kDim, shape.vDim, storeQG, storeVNew, storeH);
-
-    const uint64_t dataBytes =
-        qDesc->GetDataType() == ge::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);
-    const uint64_t tokenHeads = static_cast<uint64_t>(shape.batch) *
-        shape.vHeads * shape.seqlen;
-    const uint64_t kTensorBytes = tokenHeads * shape.kDim * dataBytes;
-    const uint64_t vTensorBytes = tokenHeads * shape.vDim * dataBytes;
-    const uint64_t gkBytes = tokenHeads * shape.kDim * sizeof(float);
-    const uint64_t stateElements = static_cast<uint64_t>(seqNum) *
-        shape.vHeads * shape.kDim * shape.vDim;
-    const uint64_t hChunkCount = isVarLen
-        ? static_cast<uint64_t>(totalChunks)
-        : static_cast<uint64_t>(shape.batch) * totalChunks;
-    const uint64_t hBytes = hChunkCount * shape.vHeads * shape.kDim *
-        shape.vDim * dataBytes;
-
-    uint64_t cursor = 0;
-    const uint64_t gkStorageOffset = storeGk ? 0 : AllocateWorkspace(cursor, gkBytes);
-    const uint64_t finalStateStorageOffset = storeFinalState ? 0 :
-        AllocateWorkspace(cursor, stateElements * sizeof(float));
-    const uint64_t wStorageOffset = storeW ? 0 : AllocateWorkspace(cursor, kTensorBytes);
-    const uint64_t uStorageOffset = storeU ? 0 : AllocateWorkspace(cursor, vTensorBytes);
-    const uint64_t qgStorageOffset = storeQG ? 0 : AllocateWorkspace(cursor, kTensorBytes);
-    const uint64_t kgStorageOffset = storeKg ? 0 : AllocateWorkspace(cursor, kTensorBytes);
-    const uint64_t vNewStorageBytes =
-        arch35Options.useDenseFwdH && !storeVNew
-            ? static_cast<uint64_t>(shape.batch) * shape.vHeads * chunkSize *
-                  shape.vDim * dataBytes
-            : vTensorBytes;
-    const uint64_t vNewStorageOffset = storeVNew ? 0 :
-        AllocateWorkspace(cursor, vNewStorageBytes);
-    const uint64_t hStorageBytes =
-        arch35Options.useDenseFwdH && !storeH
-            ? static_cast<uint64_t>(shape.batch) * shape.vHeads * shape.kDim *
-                  shape.vDim * dataBytes
-            : hBytes;
-    const uint64_t hStorageOffset = storeH ? 0 : AllocateWorkspace(cursor, hStorageBytes);
-    const uint64_t qgScaledOffset = AllocateWorkspace(cursor, kTensorBytes);
-
-    const uint64_t matrixBytes = tokenHeads * chunkSize * sizeof(float);
-    const uint64_t prepareAqkFp32Offset = AllocateWorkspace(cursor, matrixBytes);
-    const uint64_t prepareAkkFp32Offset = AllocateWorkspace(cursor, matrixBytes);
-    const uint64_t prepareScratchOffset = AlignWorkspace(cursor);
-    const uint64_t solveDepth = safeGate ? KDA_SOLVE_PIPELINE_DEPTH : 1;
-    const uint64_t solveBytes = static_cast<uint64_t>(blockDim) * solveDepth *
-        KDA_SOLVE_SCRATCH_SLOTS * chunkSize * chunkSize * sizeof(float);
-    const uint64_t scoreBytes = static_cast<uint64_t>(blockDim) *
-        KDA_SCORE_QUEUE_SLOTS * KDA_SCORE_SCRATCH_PLANES * chunkSize *
-        shape.kDim * dataBytes;
-    cursor = prepareScratchOffset + AlignWorkspace(solveBytes) + scoreBytes;
-
-    const uint64_t postWuScratchOffset = AlignWorkspace(cursor);
-    if (!arch35Options.fusePostWu && !arch35Options.fusePostWuIntoFwdH) {
-        // kernel 侧 WScratchOffset 按 (b, hv, flatChunk, BT_, K_) 索引，元素数上界是
-        // B*HV*totalChunks*chunkSize*K：varLen 每个序列的尾块都会补足到 chunkSize，
-        // 因此不能按 tokenHeads*K 分配，否则尾块场景会越界写到后面的 workspace。
-        const uint64_t chunkAlignedTokens =
-            static_cast<uint64_t>(hChunkCount) * chunkSize;
-        const uint64_t postWuScratchElements =
-            chunkAlignedTokens * shape.vHeads * shape.kDim;
-        // 不变式一：补齐到整块后的 token 数必须覆盖真实 token 数。totalChunks 由 host
-        // 侧按 cu_seqlens 算出，一旦与实际序列长度口径分叉，这里就会退化成尾块越界。
-        if (chunkAlignedTokens < tokenHeads / shape.vHeads) {
-            return ge::GRAPH_FAILED;
-        }
-        // 不变式二：保留区间必须覆盖 kernel 侧 WScratchOffset 的最坏下标。该表达式
-        // 与 kernel 索引口径一一对应，防止后续把分配公式改回按 token 计数。
-        const uint64_t postWuScratchBytes = postWuScratchElements * sizeof(float);
-        const uint64_t postWuKernelRequiredBytes =
-            static_cast<uint64_t>(hChunkCount) * shape.vHeads * chunkSize *
-            shape.kDim * sizeof(float);
-        if (postWuScratchBytes < postWuKernelRequiredBytes) {
-            return ge::GRAPH_FAILED;
-        }
-        cursor = postWuScratchOffset + postWuScratchBytes;
+    ChunkKdaFwdTilingContext tilingContext;
+    tilingContext.rank = shape.rank;
+    tilingContext.batch = shape.batch;
+    tilingContext.seqlen = shape.seqlen;
+    tilingContext.qHeads = shape.qHeads;
+    tilingContext.vHeads = shape.vHeads;
+    tilingContext.kDim = shape.kDim;
+    tilingContext.vDim = shape.vDim;
+    tilingContext.sequenceMajor = shape.sequenceMajor;
+    tilingContext.seqNum = seqNum;
+    tilingContext.totalChunks = totalChunks;
+    tilingContext.chunkSize = chunkSize;
+    tilingContext.stage = stage;
+    tilingContext.scale = scale;
+    tilingContext.lowerBound = lowerBound;
+    tilingContext.isVarLen = isVarLen;
+    tilingContext.safeGate = safeGate;
+    tilingContext.useGateInKernel = useGateInKernel;
+    tilingContext.hasALog = hasALog;
+    tilingContext.hasDtBias = hasDtBias;
+    tilingContext.hasInitialState = hasInitialState;
+    tilingContext.storeFinalState = storeFinalState;
+    tilingContext.storeGk = storeGk;
+    tilingContext.storeW = storeW;
+    tilingContext.storeU = storeU;
+    tilingContext.storeQG = storeQG;
+    tilingContext.storeKg = storeKg;
+    tilingContext.storeVNew = storeVNew;
+    tilingContext.storeH = storeH;
+    tilingContext.qIsBf16 = qDesc->GetDataType() == ge::DT_BF16;
+    tilingContext.qIsFp32 = qDesc->GetDataType() == ge::DT_FLOAT;
+    tilingContext.gIsBf16 = gDesc->GetDataType() == ge::DT_BF16;
+    tilingContext.gIsFp32 = gDesc->GetDataType() == ge::DT_FLOAT;
+    tilingContext.isAscend950 = platform.GetCurNpuArch() == NpuArch::DAV_3510;
+    tilingContext.aicCoreNum = platform.GetCoreNumAic();
+    tilingContext.libApiWorkspaceBytes = platform.GetLibApiWorkSpaceSize();
+    ::ChunkKdaFwdPlainTilingData plain{};
+    uint32_t blockDim = 0;
+    size_t workspaceBytes = 0;
+    uint64_t tilingKey = 0;
+    if (!ChunkKdaFwdTilingProcessor(tilingContext).Process(plain, blockDim, workspaceBytes, tilingKey)) {
+        return ge::GRAPH_FAILED;
     }
-
-    const uint64_t fwdHWorkspaceBaseOffset = AlignWorkspace(cursor);
-    uint64_t fwdHCursor = 0;
-    const uint64_t vWorkspaceOffset = AllocateWorkspace(
-        fwdHCursor, static_cast<uint64_t>(blockDim) * chunkSize * shape.vDim *
-                        sizeof(float) * KDA_GDN_PIPELINE_DEPTH);
-    const uint64_t vUpdateWorkspaceOffset = AllocateWorkspace(
-        fwdHCursor, static_cast<uint64_t>(blockDim) * chunkSize * shape.vDim *
-                        sizeof(float) * KDA_GDN_PIPELINE_DEPTH);
-    const uint64_t kDecayWorkspaceOffset = AllocateWorkspace(
-        fwdHCursor, static_cast<uint64_t>(blockDim) * chunkSize * shape.kDim *
-                        sizeof(float) * KDA_GDN_PIPELINE_DEPTH);
-    const uint64_t hWorkspaceOffset = AllocateWorkspace(
-        fwdHCursor, static_cast<uint64_t>(blockDim) * shape.kDim * shape.vDim *
-                        sizeof(float) * KDA_GDN_PIPELINE_DEPTH);
-    const uint64_t tokenBatch = isVarLen ? static_cast<uint64_t>(seqNum) : 1;
-    const uint64_t numSeqWorkspaceOffset = AllocateWorkspace(
-        fwdHCursor, (tokenBatch + 1) * sizeof(int64_t));
-    const uint64_t numChunksWorkspaceOffset = AllocateWorkspace(
-        fwdHCursor, (tokenBatch + 1) * sizeof(int64_t));
-    cursor = fwdHWorkspaceBaseOffset + AlignWorkspace(fwdHCursor);
-
-    const uint64_t outputScratchOffset = AllocateWorkspace(
-        cursor, 2 * tokenHeads * shape.vDim * sizeof(float));
-    const uint64_t totalWorkspace = AlignWorkspace(cursor);
-
     context->SetBlockDim(blockDim);
-    context->SetTilingKey(useChunk64K128V128Template ? 2 : 1);
+    context->SetTilingKey(tilingKey);
     context->SetScheduleMode(KDA_BATCH_MODE);
-    context->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize() + totalWorkspace;
+    context->GetWorkspaceSizes(1)[0] = workspaceBytes;
 
     ChunkKdaFwdTilingData tiling;
-    tiling.set_batch(shape.batch);
-    tiling.set_seqNum(seqNum);
-    tiling.set_qHeadNum(shape.qHeads);
-    tiling.set_vHeadNum(shape.vHeads);
-    tiling.set_seqlen(shape.seqlen);
-    tiling.set_kHeadDim(shape.kDim);
-    tiling.set_vHeadDim(shape.vDim);
-    tiling.set_chunkSize(chunkSize);
-    tiling.set_totalChunks(totalChunks);
-    tiling.set_inputRank(shape.rank);
-    tiling.set_scale(scale);
-    tiling.set_lowerBound(lowerBound);
-    tiling.set_hasInitialState(hasInitialState);
-    tiling.set_isVarLen(isVarLen);
-    tiling.set_safeGate(safeGate);
-    tiling.set_inputSequenceMajor(shape.sequenceMajor);
-    tiling.set_useGateInKernel(useGateInKernel);
-    tiling.set_hasALog(hasALog);
-    tiling.set_hasDtBias(hasDtBias);
-    tiling.set_computeGateInPrepare(arch35Options.computeGateInPrepare);
-    tiling.set_fusePostWu(arch35Options.fusePostWu);
-    tiling.set_fusePostWuIntoFwdH(arch35Options.fusePostWuIntoFwdH);
-    tiling.set_useDenseFwdH(arch35Options.useDenseFwdH);
-    tiling.set_storeFinalState(storeFinalState);
-    tiling.set_storeGk(storeGk);
-    tiling.set_storeW(storeW);
-    tiling.set_storeU(storeU);
-    tiling.set_storeQG(storeQG);
-    tiling.set_storeKg(storeKg);
-    tiling.set_storeVNew(storeVNew);
-    tiling.set_storeH(storeH);
-    tiling.set_stage(stage);
-    tiling.set_gateDataType(gDesc->GetDataType() == ge::DT_FLOAT ? 2 :
-        (gDesc->GetDataType() == ge::DT_BF16 ? 1 : 0));
-    tiling.set_gateUsedCoreNum(static_cast<int64_t>(blockDim) * 2);
-    tiling.set_prepareUsedCoreNum(blockDim);
-    tiling.set_postWuUsedCoreNum(blockDim);
-    tiling.set_outputUsedCoreNum(blockDim);
-    tiling.set_gkStorageOffset(gkStorageOffset);
-    tiling.set_finalStateStorageOffset(finalStateStorageOffset);
-    tiling.set_wStorageOffset(wStorageOffset);
-    tiling.set_uStorageOffset(uStorageOffset);
-    tiling.set_qgStorageOffset(qgStorageOffset);
-    tiling.set_kgStorageOffset(kgStorageOffset);
-    tiling.set_vNewStorageOffset(vNewStorageOffset);
-    tiling.set_hStorageOffset(hStorageOffset);
-    tiling.set_qgScaledOffset(qgScaledOffset);
-    tiling.set_prepareAqkFp32Offset(prepareAqkFp32Offset);
-    tiling.set_prepareAkkFp32Offset(prepareAkkFp32Offset);
-    tiling.set_prepareScratchOffset(prepareScratchOffset);
-    tiling.set_postWuScratchOffset(postWuScratchOffset);
-    tiling.set_outputScratchOffset(outputScratchOffset);
-    tiling.set_fwdHWorkspaceBaseOffset(fwdHWorkspaceBaseOffset);
-    tiling.set_vWorkspaceOffset(vWorkspaceOffset);
-    tiling.set_vUpdateWorkspaceOffset(vUpdateWorkspaceOffset);
-    tiling.set_kDecayWorkspaceOffset(kDecayWorkspaceOffset);
-    tiling.set_hWorkspaceOffset(hWorkspaceOffset);
-    tiling.set_numSeqWorkspaceOffset(numSeqWorkspaceOffset);
-    tiling.set_numChunksWorkspaceOffset(numChunksWorkspaceOffset);
+    tiling.set_batch(plain.batch);
+    tiling.set_seqNum(plain.seqNum);
+    tiling.set_qHeadNum(plain.qHeadNum);
+    tiling.set_vHeadNum(plain.vHeadNum);
+    tiling.set_seqlen(plain.seqlen);
+    tiling.set_kHeadDim(plain.kHeadDim);
+    tiling.set_vHeadDim(plain.vHeadDim);
+    tiling.set_chunkSize(plain.chunkSize);
+    tiling.set_totalChunks(plain.totalChunks);
+    tiling.set_inputRank(plain.inputRank);
+    tiling.set_scale(plain.scale);
+    tiling.set_lowerBound(plain.lowerBound);
+    tiling.set_hasInitialState(plain.hasInitialState);
+    tiling.set_isVarLen(plain.isVarLen);
+    tiling.set_safeGate(plain.safeGate);
+    tiling.set_inputSequenceMajor(plain.inputSequenceMajor);
+    tiling.set_useGateInKernel(plain.useGateInKernel);
+    tiling.set_hasALog(plain.hasALog);
+    tiling.set_hasDtBias(plain.hasDtBias);
+    tiling.set_computeGateInPrepare(plain.computeGateInPrepare);
+    tiling.set_fusePostWu(plain.fusePostWu);
+    tiling.set_fusePostWuIntoFwdH(plain.fusePostWuIntoFwdH);
+    tiling.set_useDenseFwdH(plain.useDenseFwdH);
+    tiling.set_storeFinalState(plain.storeFinalState);
+    tiling.set_storeGk(plain.storeGk);
+    tiling.set_storeW(plain.storeW);
+    tiling.set_storeU(plain.storeU);
+    tiling.set_storeQG(plain.storeQG);
+    tiling.set_storeKg(plain.storeKg);
+    tiling.set_storeVNew(plain.storeVNew);
+    tiling.set_storeH(plain.storeH);
+    tiling.set_stage(plain.stage);
+    tiling.set_gateDataType(plain.gateDataType);
+    tiling.set_gateUsedCoreNum(plain.gateUsedCoreNum);
+    tiling.set_prepareUsedCoreNum(plain.prepareUsedCoreNum);
+    tiling.set_postWuUsedCoreNum(plain.postWuUsedCoreNum);
+    tiling.set_outputUsedCoreNum(plain.outputUsedCoreNum);
+    tiling.set_gkStorageOffset(plain.gkStorageOffset);
+    tiling.set_finalStateStorageOffset(plain.finalStateStorageOffset);
+    tiling.set_wStorageOffset(plain.wStorageOffset);
+    tiling.set_uStorageOffset(plain.uStorageOffset);
+    tiling.set_qgStorageOffset(plain.qgStorageOffset);
+    tiling.set_kgStorageOffset(plain.kgStorageOffset);
+    tiling.set_vNewStorageOffset(plain.vNewStorageOffset);
+    tiling.set_hStorageOffset(plain.hStorageOffset);
+    tiling.set_qgScaledOffset(plain.qgScaledOffset);
+    tiling.set_prepareAqkFp32Offset(plain.prepareAqkFp32Offset);
+    tiling.set_prepareAkkFp32Offset(plain.prepareAkkFp32Offset);
+    tiling.set_prepareScratchOffset(plain.prepareScratchOffset);
+    tiling.set_postWuScratchOffset(plain.postWuScratchOffset);
+    tiling.set_outputScratchOffset(plain.outputScratchOffset);
+    tiling.set_fwdHWorkspaceBaseOffset(plain.fwdHWorkspaceBaseOffset);
+    tiling.set_vWorkspaceOffset(plain.vWorkspaceOffset);
+    tiling.set_vUpdateWorkspaceOffset(plain.vUpdateWorkspaceOffset);
+    tiling.set_kDecayWorkspaceOffset(plain.kDecayWorkspaceOffset);
+    tiling.set_hWorkspaceOffset(plain.hWorkspaceOffset);
+    tiling.set_numSeqWorkspaceOffset(plain.numSeqWorkspaceOffset);
+    tiling.set_numChunksWorkspaceOffset(plain.numChunksWorkspaceOffset);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
