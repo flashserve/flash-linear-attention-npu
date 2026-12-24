@@ -118,7 +118,7 @@ class TriggerTests(unittest.TestCase):
             caller = load(name)
             triggers = {"workflow_dispatch": ""}
             if channel == "daily":
-                triggers["schedule"] = [{"cron": "0 22 * * *"}]
+                triggers["schedule"] = [{"cron": "0 18 * * *"}]
             self.assertEqual(caller["on"], triggers)
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
