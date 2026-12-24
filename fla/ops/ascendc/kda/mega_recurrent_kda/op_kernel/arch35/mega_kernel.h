@@ -1619,25 +1619,30 @@ private:
                 const uint32_t endRow = carry && endSeq > first + rows ? first + rows : endSeq;
                 for (uint32_t row = beginRow; row < endRow; row += kSliceRows) {
                     uint32_t m = endRow - row < kSliceRows ? endRow - row : kSliceRows;
-                    if constexpr (MxQkv) {
-                        LoadProjected(p, row, head, m, 0);
-                    }
-                    for (uint32_t i = MxQkv ? 3 : 0; i < 6; ++i) {
-                        AscendC::GlobalTensor<Bf> src;
-                        src.SetGlobalBuffer(reinterpret_cast<__gm__ Bf *>(planes) +
-                                            uint64_t(i - SkippedPlanes) * planeRows * width);
-                        auto tile = LocalTile(0, static_cast<Plane>(i));
-                        uint64_t row0 = row - first;
-                        if (i == 5) {
-                            AscendC::DataCopyPad(
-                                tile, src[row0 * betaStride + head],
-                                AscendC::DataCopyExtParams{static_cast<uint16_t>(m), 2, (betaStride - 1) * 2, 0, 0},
-                                AscendC::DataCopyPadExtParams<Bf>{});
-                        } else {
-                            AscendC::DataCopyPad(
-                                tile, src[row0 * width + head * 128],
-                                AscendC::DataCopyExtParams{static_cast<uint16_t>(m), 256, (width - 128) * 2, 0, 0},
-                                AscendC::DataCopyPadExtParams<Bf>{});
+                    const bool skipNegStage =
+                        MxQkv && (row == start && row + m == endSeq) &&
+                        (mem<int32_t>(p.recurrence.indices).GetValue(b) < 0);
+                    if (!skipNegStage) {
+                        if constexpr (MxQkv) {
+                            LoadProjected(p, row, head, m, 0);
+                        }
+                        for (uint32_t i = MxQkv ? 3 : 0; i < 6; ++i) {
+                            AscendC::GlobalTensor<Bf> src;
+                            src.SetGlobalBuffer(reinterpret_cast<__gm__ Bf *>(planes) +
+                                                uint64_t(i - SkippedPlanes) * planeRows * width);
+                            auto tile = LocalTile(0, static_cast<Plane>(i));
+                            uint64_t row0 = row - first;
+                            if (i == 5) {
+                                AscendC::DataCopyPad(
+                                    tile, src[row0 * betaStride + head],
+                                    AscendC::DataCopyExtParams{static_cast<uint16_t>(m), 2, (betaStride - 1) * 2, 0, 0},
+                                    AscendC::DataCopyPadExtParams<Bf>{});
+                            } else {
+                                AscendC::DataCopyPad(
+                                    tile, src[row0 * width + head * 128],
+                                    AscendC::DataCopyExtParams{static_cast<uint16_t>(m), 256, (width - 128) * 2, 0, 0},
+                                    AscendC::DataCopyPadExtParams<Bf>{});
+                            }
                         }
                     }
                     rec.consume<AllowColumnMajor, MxQkv, ValueRows>(
@@ -1690,7 +1695,12 @@ private:
             for (uint32_t row = beginRow; row < endRow; row += kSliceRows) {
                 uint32_t m = endRow - row < kSliceRows ? endRow - row : kSliceRows;
                 if (!primed) {
-                    StageSlice(p, planeSrc, first, head, row, m, ph, width, betaStride);
+                    const bool skipInitStage =
+                        (row == start && row + m == endSeq) &&
+                        (mem<int32_t>(p.recurrence.indices).GetValue(b) < 0);
+                    if (!skipInitStage) {
+                        StageSlice(p, planeSrc, first, head, row, m, ph, width, betaStride);
+                    }
                     primed = true;
                 }
                 const uint16_t valueBegin = static_cast<uint16_t>((lane % shards) * ValueRows);
@@ -1701,12 +1711,15 @@ private:
                     (row == start && row + m == endSeq) ? b : UINT32_MAX, valueBegin, histSnap,
                     previousHead == head, ph, sync);
 
-                uint32_t nh = 0, nr = 0, nm = 0;
+                uint32_t nh = 0, nr = 0, nm = 0, nb = 0, ns = 0, ne = 0;
                 bool more = false;
                 if (row + kSliceRows < endRow) {
                     nh = head;
                     nr = row + kSliceRows;
                     nm = endRow - nr < kSliceRows ? endRow - nr : kSliceRows;
+                    nb = b;
+                    ns = start;
+                    ne = endSeq;
                     more = true;
                 } else {
                     for (uint64_t t2 = task + tstep; t2 < end; t2 += tstep) {
@@ -1725,17 +1738,27 @@ private:
                         nh = h2;
                         nr = br2;
                         nm = er2 - br2 < kSliceRows ? er2 - br2 : kSliceRows;
+                        nb = b2;
+                        ns = s2;
+                        ne = e2;
                         more = true;
                         break;
                     }
                 }
                 if (more && nm) {
                     const uint32_t nextPh = ph ^ 1u;
-                    if (sync.pendSlotM3M2[nextPh]) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[nextPh]);
-                        sync.pendSlotM3M2[nextPh] = false;
+                    const bool skipNextStage =
+                        (nr == ns && nr + nm == ne) &&
+                        (mem<int32_t>(p.recurrence.indices).GetValue(nb) < 0);
+                    if (!skipNextStage) {
+                        if (sync.pendSlotM3M2[nextPh]) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[nextPh]);
+                            sync.pendSlotM3M2[nextPh] = false;
+                        } else {
+                            AscendC::PipeBarrier<PIPE_MTE2>();
+                        }
+                        StageSlice(p, planeSrc, first, nh, nr, nm, nextPh, width, betaStride);
                     }
-                    StageSlice(p, planeSrc, first, nh, nr, nm, nextPh, width, betaStride);
                 }
                 rec.executePreloaded<AllowColumnMajor, MxQkv, ValueRows>(
                     resource_, p.recurrence, ValueRows == 128 ? gated : (yOut ? yOut : planes), carry, p.heads, head,
