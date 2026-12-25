@@ -245,7 +245,7 @@ struct PrepareVec {
     __aicore__ inline void QueueQkv(const Job &j, bool hit)
     {
         const uint32_t valid = j.valid;
-        // 先完成三份尾行清零，再连续下发全部搬运，首个 Cast 前只等待一次。
+        // 先完成尾行清零，矩阵输入只等一次，命中时仅搬 V。
         if (valid < 32) {
             auto kInput = Ub<bfloat16_t>(Input, 4096);
             auto vInput = Ub<bfloat16_t>(VInput, 4096);
@@ -264,90 +264,84 @@ struct PrepareVec {
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
-    __aicore__ inline void CastMatrix(uint32_t offset, uint32_t dst = Fp)
+    __aicore__ inline void CastInputs(bool hit)
     {
-        Cast(Ub<float>(dst, 4096), Ub<bfloat16_t>(offset, 4096), RoundMode::CAST_NONE, 4096);
+        static_assert(Coeff + 4096 * sizeof(float) <= Eye);
+        // 旧解只剩 Output 的 GM 写出。Coeff 在下一次 Solve 的 Brcb 前空闲。
+        Cast(Ub<float>(Coeff, 4096), Ub<bfloat16_t>(VInput, 4096), RoundMode::CAST_NONE, 4096);
+        if (!hit) {
+            Cast(Ub<float>(KFloat, 4096), Ub<bfloat16_t>(Input, 4096), RoundMode::CAST_NONE, 4096);
+            Cast(Ub<float>(QFloat, 4096), Ub<bfloat16_t>(QInput, 4096), RoundMode::CAST_NONE, 4096);
+        }
         PipeBarrier<PIPE_V>();
     }
 
-    template <uint32_t Offset>
-    __aicore__ inline void ComputeFactor(LocalTensor<float> factor, uint32_t valid)
+    __aicore__ inline void PrepareFactors(uint32_t valid)
     {
-        auto broadcast = factor;
-        auto tmp = Ub<float>(MatrixTmp, 4096);
-        constexpr uint32_t source = Offset == VB ? Fp : (Offset == QG ? QFloat : KFloat);
-        for (uint32_t col = 0; col < 128; col += 64)
-            Mul(tmp[col], Ub<float>(source, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
-                {1, 1, 0, 16, 16, 1});
-        // 仅 QG 使用 QInput 的 [0,3072) 字节，FP32 Q 缓存已就绪。
-        if constexpr (Offset == QG) {
-            const uint32_t last = valid == 0 ? 0 : valid - 1;
-            Mul(Ub<float>(QInput, 256), Ub<float>(GammaEye, 256), Ub<float>(Columns + 2048, 256)[last * 8],
-                uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
-        }
-        PipeBarrier<PIPE_V>();
-        static_assert(Offset == NEGK || Offset == KRES || Offset == VB || Offset == QG);
-        auto output = Ub<bfloat16_t>(FactorOut + Offset, 4096);
-        Cast(output, tmp, RoundMode::CAST_RINT, 4096);
-        if constexpr (Offset == QG)
-            Cast(Ub<bfloat16_t>(QInput + 2048, 512), Ub<float>(QInput, 256), RoundMode::CAST_RINT, 256);
-        PipeBarrier<PIPE_V>();
-        if (valid < 32) {
-            Duplicate(output[valid * 128].template ReinterpretCast<uint32_t>(),
-                      uint32_t{0}, (32 - valid) * 64);
-            PipeBarrier<PIPE_V>();
-        }
-        if constexpr (Offset == QG) {
-            // tmp 保留原 FP32 加权 Q。VB 已生成，Fp 和 VInput 到下一次输入前均可复用。
-            auto rounded = Ub<float>(Fp, 4096);
-            auto lo = Ub<bfloat16_t>(VInput, 4096);
-            Cast(rounded, output, RoundMode::CAST_NONE, 4096);
-            auto gamma = Ub<bfloat16_t>(QInput + 2048, 512);
-            auto roundGamma = Ub<float>(QInput + 1024, 256);
-            Cast(roundGamma, gamma, RoundMode::CAST_NONE, 256);
-            PipeBarrier<PIPE_V>();
-            Sub(tmp, tmp, rounded, 4096);
-            Sub(roundGamma, Ub<float>(QInput, 256), roundGamma, 256);
-            PipeBarrier<PIPE_V>();
-            Cast(lo, tmp, RoundMode::CAST_RINT, 4096);
-            Cast(gamma[256], roundGamma, RoundMode::CAST_RINT, 256);
-            PipeBarrier<PIPE_V>();
-            if (valid < 32) {
-                Duplicate(lo[valid * 128].template ReinterpretCast<uint32_t>(),
-                          uint32_t{0}, (32 - valid) * 64);
-                PipeBarrier<PIPE_V>();
-            }
-        }
-        // QG 高低位共用同一次就绪通知。
-        constexpr event_t ready = static_cast<event_t>(Offset / QG);
-        SetFlag<HardEvent::V_MTE3>(ready);
-    }
-
-    __aicore__ inline void BothKeys(uint32_t valid)
-    {
-        // 独立暂存，不改变输入和两次 FP32 乘。Fp 在临时门控列读完后、V 升型之前空闲。
+        // 临时门控列读完后，借用 Fp。两份 K 使用独立目标。
         auto neg = Ub<float>(MatrixTmp, 4096);
         auto res = Ub<float>(Fp, 4096);
+        static_assert(VInput + 4096 * sizeof(float) == FactorOut && X + 3072 <= Packed);
+        // V、Q 均已转入独立浮点位置。在下一次输入前，两个连续的原 BF16 区可借给 QG。
+        auto tmp = Ub<float>(VInput, 4096);
+        auto output = Ub<bfloat16_t>(FactorOut + QG, 4096);
+        auto vb = Ub<float>(Coeff, 4096);
         auto k = Ub<float>(KFloat, 4096);
         for (uint32_t col = 0; col < 128; col += 64) {
             Mul(neg[col], k[col], Ub<float>(Columns + 3072, 256), uint64_t{64}, uint8_t{32},
                 {1, 1, 0, 16, 16, 1});
             Mul(res[col], k[col], Ub<float>(Columns + 4096, 256), uint64_t{64}, uint8_t{32},
                 {1, 1, 0, 16, 16, 1});
+            Mul(tmp[col], Ub<float>(QFloat, 4096)[col], Ub<float>(Columns + 5120, 256), uint64_t{64}, uint8_t{32},
+                {1, 1, 0, 16, 16, 1});
+            // VB 的首地址和跨度与 V 完全相同，两次 col 位于互不覆盖的半行。
+            Mul(vb[col], vb[col], Ub<float>(Columns + 1024, 256), uint64_t{64}, uint8_t{32},
+                {1, 1, 0, 16, 16, 1});
         }
+        // γ 使用尚未进入 Solve 的 X 头部，首批搬完后由 MTE3→V 交还。
+        const uint32_t last = valid == 0 ? 0 : valid - 1;
+        Mul(Ub<float>(X, 256), Ub<float>(GammaEye, 256), Ub<float>(Columns + 2048, 256)[last * 8],
+            uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
         PipeBarrier<PIPE_V>();
+        Cast(output, tmp, RoundMode::CAST_RINT, 4096);
+        Cast(Ub<bfloat16_t>(X + 2048, 512), Ub<float>(X, 256), RoundMode::CAST_RINT, 256);
         auto n = Ub<bfloat16_t>(FactorOut + NEGK, 4096);
         auto r = Ub<bfloat16_t>(FactorOut + KRES, 4096);
+        auto v = Ub<bfloat16_t>(FactorOut + VB, 4096);
+        Cast(v, vb, RoundMode::CAST_RINT, 4096);
         Cast(n, neg, RoundMode::CAST_RINT, 4096);
         Cast(r, res, RoundMode::CAST_RINT, 4096);
         PipeBarrier<PIPE_V>();
         if (valid < 32) {
+            Duplicate(v[valid * 128].template ReinterpretCast<uint32_t>(), uint32_t{0}, (32 - valid) * 64);
+            Duplicate(output[valid * 128].template ReinterpretCast<uint32_t>(), uint32_t{0}, (32 - valid) * 64);
             Duplicate(n[valid * 128].template ReinterpretCast<uint32_t>(), uint32_t{0}, (32 - valid) * 64);
             Duplicate(r[valid * 128].template ReinterpretCast<uint32_t>(), uint32_t{0}, (32 - valid) * 64);
             PipeBarrier<PIPE_V>();
         }
+        SetFlag<HardEvent::V_MTE3>(static_cast<event_t>(VB / QG));
         SetFlag<HardEvent::V_MTE3>(static_cast<event_t>(NEGK / QG));
         SetFlag<HardEvent::V_MTE3>(static_cast<event_t>(KRES / QG));
+        // Fp 的 KRES 临时值已被读完，Input 的原始 K 已转换。
+        auto rounded = Ub<float>(Fp, 4096);
+        auto lo = Ub<bfloat16_t>(Input, 4096);
+        Cast(rounded, output, RoundMode::CAST_NONE, 4096);
+        auto gamma = Ub<bfloat16_t>(X + 2048, 512);
+        auto roundGamma = Ub<float>(X + 1024, 256);
+        Cast(roundGamma, gamma, RoundMode::CAST_NONE, 256);
+        PipeBarrier<PIPE_V>();
+        Sub(tmp, tmp, rounded, 4096);
+        Sub(roundGamma, Ub<float>(X, 256), roundGamma, 256);
+        PipeBarrier<PIPE_V>();
+        Cast(lo, tmp, RoundMode::CAST_RINT, 4096);
+        Cast(gamma[256], roundGamma, RoundMode::CAST_RINT, 256);
+        PipeBarrier<PIPE_V>();
+        if (valid < 32) {
+            Duplicate(lo[valid * 128].template ReinterpretCast<uint32_t>(),
+                      uint32_t{0}, (32 - valid) * 64);
+            PipeBarrier<PIPE_V>();
+        }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
     }
 
     template <uint32_t Offset>
@@ -356,13 +350,6 @@ struct PrepareVec {
         constexpr event_t ready = static_cast<event_t>(Offset / QG);
         WaitFlag<HardEvent::V_MTE3>(ready);
         DataCopy(Gm<bfloat16_t>(rec + Offset), Ub<bfloat16_t>(FactorOut + Offset, 4096), 4096);
-    }
-
-    template <uint32_t Offset>
-    __aicore__ inline void StoreFactor(GM_ADDR rec, LocalTensor<float> factor, uint32_t valid)
-    {
-        ComputeFactor<Offset>(factor, valid);
-        WriteFactor<Offset>(rec);
     }
 
     // 满 32 行时，系数起点和更新行数在编译期固定。主元依赖和屏障仍逐行保留。
@@ -525,13 +512,8 @@ struct PrepareVec {
         Brcb(Ub<float>(Columns + 3072, 768), Ub<float>(Factor, 96), 12, {1, 8});
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        if (!hit) CastMatrix(Input, KFloat);
-        // MTE2 只从用户输入搬入，NEGK 输出与待发布的解分开。
-        // 只早发片上计算。各自的 V→MTE3 事件待旧解发布、记录槽可写后才消费。
-        BothKeys(valid);
-        CastMatrix(VInput);
-        ComputeFactor<VB>(betaRows, valid);
-        if (!hit) CastMatrix(QInput, QFloat);
+        CastInputs(hit);
+        PrepareFactors(valid);
         bool issued = false;
         if (!hit) {
             // 与 QKV 搬入事件 0 分开。只试一次，未就绪则在因子发布后再等待。
@@ -542,7 +524,6 @@ struct PrepareVec {
                 QueuePublished(j);
             }
         }
-        ComputeFactor<QG>(Ub<float>(Columns + 5120, 256), valid);
         if constexpr (Pair) {
             // 上面的本块工作只用输入和独立 UB。先发布旧解，再等槽和写入新记录。
             FinishSolve();
@@ -551,9 +532,9 @@ struct PrepareVec {
         WriteFactor<NEGK>(j.rec);
         WriteFactor<VB>(j.rec);
         WriteFactor<QG>(j.rec);
-        DataCopy(Gm<bfloat16_t>(j.rec + QG_LOW), Ub<bfloat16_t>(VInput, 4096), 4096);
-        // QG 的 V→MTE3 已覆盖同批生成的 γ 高低位。这里写出后原有 MTE3→V 在下次预取前回收 QInput。
-        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), Ub<bfloat16_t>(QInput + 2048, 512), 512);
+        DataCopy(Gm<bfloat16_t>(j.rec + QG_LOW), Ub<bfloat16_t>(Input, 4096), 4096);
+        // QG 的 V→MTE3 已覆盖同批生成的 γ 高低位。这里写出后原有 MTE3→V 在 Solve 前回收 X。
+        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), Ub<bfloat16_t>(X + 2048, 512), 512);
         // 含低位的首批五笔完成后发布。后续注意力写出前的 MTE3_V 先于下一块复用。
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         // 只用本块 G，Delta / Work / Broadcast 与异步写回的 FactorOut 无交叠。
