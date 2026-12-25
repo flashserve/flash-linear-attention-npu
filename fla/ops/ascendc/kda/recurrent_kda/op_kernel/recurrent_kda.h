@@ -131,6 +131,9 @@ public:
         pipe_ = pipe;
         SetGlobalTensors(initParams);
         InitLocalBuffers();
+        for (uint64_t i = 0; i < kExpACacheSize; ++i) {
+            expACache_[i] = -1.0f; // sentinel: not yet read
+        }
     }
 
     __aicore__ inline void SetGlobalTensors(const RKDAInitParams &initParams)
@@ -508,7 +511,19 @@ private:
     __aicore__ inline void ApplyGateInKernel(uint64_t head, int32_t seqLen)
     {
         uint32_t total = static_cast<uint32_t>(seqLen) * alignK_;
-        float expA = hasALog_ ? ReadExpFloat(aLogGm_, head) : 1.0f;
+        // P2-6: exp(A_log[head]) is a per-head constant; read GM and run the
+        // full scalar sync chain only once per head, then reuse the cache.
+        float expA = 1.0f;
+        if (hasALog_) {
+            if (head < kExpACacheSize && expACache_[head] != -1.0f) {
+                expA = expACache_[head];
+            } else {
+                expA = ReadExpFloat(aLogGm_, head);
+                if (head < kExpACacheSize) {
+                    expACache_[head] = expA;
+                }
+            }
+        }
 
         if (hasDtBias_) {
             CopyVectorIn(broadTmpInUb, dtBiasGm_, head * realK_, realK_);
@@ -1293,6 +1308,12 @@ private:
     float beta_;
     float scale_;
     float lowerBound_;
+    // P2-6: per-head cached exp(A_log[head]).  A_log is a per-head constant;
+    // the raw-Gate path used to re-read it from GM and re-run the full scalar
+    // sync chain (DataCopyPad + SyncMte2ToV + Exp + barrier + SyncVToS) once
+    // per window.  Cache after the first read of each head.
+    static constexpr uint64_t kExpACacheSize = 128;
+    float expACache_[kExpACacheSize];
     uint64_t blockIdx;
     uint64_t coreTaskBegin_;
     uint64_t coreTaskEnd_;
