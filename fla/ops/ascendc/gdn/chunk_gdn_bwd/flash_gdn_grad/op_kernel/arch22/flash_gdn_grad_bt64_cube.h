@@ -45,7 +45,10 @@ public:
         cuRaw_ = reinterpret_cast<__gm__ int64_t *>(cuSeqlens);
         coreIdx_ = static_cast<uint64_t>(AscendC::GetBlockIdx());
         ws_.Init(coreIdx_, t_);
+        targetCkptBase_ = ws_.ckptBase;
         targetHeadsBase_ = ws_.headsBase;
+        winSRBase_ = ws_.headsBase;
+        winSRHeadStride_ = ws_.headSlotBytes;
         disableL2Stream_ = false;
         disableL2DO_ = (t_->batchSize * t_->seqLen * t_->hv >= 65536ULL);
         cacheWinA4K_ = (t_->flags & FLAG_CACHE_WINA4K) != 0ULL;
@@ -74,6 +77,36 @@ public:
             cuGm.SetGlobalBuffer(cuRaw_);
         }
 
+        const bool coopPass1FA = cacheWinA4K_ && (t_->blockDim > t_->workCount);
+        const bool helperSave1FB = coopPass1FA && (ws_.helperBufs > 0U);
+        if (coopPass1FA) {
+            RunCoopPass0And1FA(cuGm);
+        }
+
+        if (helperSave1FB && ws_.isHelperCore) {
+            const uint32_t helperIdx = static_cast<uint32_t>(coreIdx_ - t_->workCount);
+            HelperRingSim64 ring;
+            ring.Init(helperIdx, t_, cuGm);
+            RingStep64 st{};
+            while (ring.NextStep(st)) {
+                WaitCross(FLAG_AIV_TO_AIC_P4);
+                const SeqMeta seq = ResolveSeq64(st.seqIdx, t_, cuGm);
+                const uint64_t numSegs = (seq.numChunks + seg - 1ULL) / seg;
+                uint64_t cBegin = 0;
+                uint32_t winLen = 0;
+                GetSegRange64(seq.numChunks, seg, numSegs, static_cast<uint64_t>(st.s), cBegin, winLen);
+                targetCkptBase_ = static_cast<uint64_t>(st.w) * t_->coreStrideBytes;
+                targetHeadsBase_ = targetCkptBase_ + t_->ckptBytes + t_->winSBytes;
+                ws_.ResolveWinSRBuf(st.dstBuf, helperIdx, ring.K, ring.H, t_, winSRBase_, winSRHeadStride_);
+                RunFused1FBAndP2Pair2(seq, st.hk, 0ULL, cBegin, 0U, winLen, winLen, (st.s == 0), true, hasInitState,
+                                      static_cast<uint64_t>(st.s), true);
+            }
+            targetCkptBase_ = ws_.ckptBase;
+            targetHeadsBase_ = ws_.headsBase;
+            winSRBase_ = ws_.headsBase;
+            winSRHeadStride_ = ws_.headSlotBytes;
+        }
+
         VarlenLptScheduler64 sched;
         sched.Init(coreIdx_, t_, cuGm);
         uint64_t seqIdx = 0;
@@ -84,39 +117,66 @@ public:
                 continue;
             }
             const uint64_t numSegs = (seq.numChunks + seg - 1ULL) / seg;
-            const uint64_t stepH = (t_->winMetaBytes >= 1ULL && t_->winMetaBytes <= 4ULL)
-                ? t_->winMetaBytes
+            const uint64_t wmLow = t_->winMetaBytes & 0xFFULL;
+            const uint64_t stepH = (wmLow >= 1ULL && wmLow <= 4ULL)
+                ? wmLow
                 : ((G == 3ULL) ? 3ULL : 2ULL);
 
             for (uint64_t pairBegin = 0; pairBegin < G; pairBegin += stepH) {
                 const uint32_t pairCount = static_cast<uint32_t>((pairBegin + stepH < G) ? stepH : (G - pairBegin));
+                winSRBase_ = ws_.headsBase;
+                winSRHeadStride_ = ws_.headSlotBytes;
                 // Forward sweep across BIG_SEG segments (Continuous P0+1FA + Fused 1FB+P2!)
                 for (uint64_t s = 0; s < numSegs; ++s) {
                     uint64_t cBegin = 0;
                     uint32_t winLen = 0;
                     GetSegRange64(seq.numChunks, seg, numSegs, s, cBegin, winLen);
                     const bool isLastSeg = (s + 1ULL == numSegs);
-                    RunPass0And1FA(seq, hk, cBegin, pairCount, winLen);
+                    if (!coopPass1FA) {
+                        RunPass0And1FA(seq, hk, cBegin, pairCount, winLen);
+                    }
                     if (pairCount == 2U) {
-                        RunFused1FBAndP2Pair2(seq, hk, pairBegin, cBegin, 0U, winLen, winLen, (s == 0ULL), isLastSeg, hasInitState, s);
+                        RunFused1FBAndP2Pair2(seq, hk, pairBegin, cBegin, 0U, winLen, winLen, (s == 0ULL), isLastSeg, hasInitState, s, coopPass1FA && !isLastSeg);
+                    } else if (pairCount == 3U) {
+                        RunFused1FBAndP2Pair3(seq, hk, pairBegin, cBegin, 0U, winLen, (s == 0ULL), isLastSeg, hasInitState, s);
                     } else {
                         RunFused1FBAndP2General(seq, hk, pairCount, cBegin, 0U, winLen, (s == 0ULL), isLastSeg, hasInitState);
                     }
                 }
                 // Backward sweep across BIG_SEG segments, with 100% L2-hot 8-chunk MINI_SEG windows for P1B+P3+P4!
+                HelperRingSim64 ownRing;
+                uint32_t myHelperIdx = 0U;
+                uint32_t myR = 0U;
+                if (helperSave1FB && numSegs > 1ULL) {
+                    const uint32_t numH = static_cast<uint32_t>(t_->blockDim - t_->workCount);
+                    myHelperIdx = static_cast<uint32_t>(coreIdx_ % numH);
+                    myR = static_cast<uint32_t>(coreIdx_ / numH);
+                    ownRing.Init(myHelperIdx, t_, cuGm);
+                }
                 for (int64_t s = static_cast<int64_t>(numSegs) - 1; s >= 0; --s) {
                     uint64_t cBegin = 0;
                     uint32_t winLen = 0;
                     GetSegRange64(seq.numChunks, seg, numSegs, static_cast<uint64_t>(s), cBegin, winLen);
                     const bool isLastSeg = (s + 1 == static_cast<int64_t>(numSegs));
                     if (!isLastSeg) {
-                        if (!cacheWinA4K_) {
-                            RunPass0And1FA(seq, hk, cBegin, pairCount, winLen);
-                        }
-                        if (pairCount == 2U) {
-                            RunFused1FBAndP2Pair2(seq, hk, pairBegin, cBegin, 0U, winLen, winLen, (s == 0), true, hasInitState, static_cast<uint64_t>(s));
+                        if (helperSave1FB && !ownRing.IsLocalSave(myR, s)) {
+                            RingStep64 st{};
+                            while (ownRing.NextStep(st)) {
+                                if (st.w == static_cast<uint32_t>(coreIdx_) && st.s == s) break;
+                            }
+                            WaitCross(FLAG_AIV_TO_AIC_P4);
+                            ws_.ResolveWinSRBuf(st.dstBuf, myHelperIdx, ownRing.K, ownRing.H, t_, winSRBase_, winSRHeadStride_);
                         } else {
-                            RunFused1FBAndP2General(seq, hk, pairCount, cBegin, 0U, winLen, (s == 0), true, hasInitState);
+                            if (!cacheWinA4K_) {
+                                RunPass0And1FA(seq, hk, cBegin, pairCount, winLen);
+                            }
+                            if (pairCount == 2U) {
+                                RunFused1FBAndP2Pair2(seq, hk, pairBegin, cBegin, 0U, winLen, winLen, (s == 0), true, hasInitState, static_cast<uint64_t>(s));
+                            } else if (pairCount == 3U) {
+                                RunFused1FBAndP2Pair3(seq, hk, pairBegin, cBegin, 0U, winLen, (s == 0), true, hasInitState, static_cast<uint64_t>(s));
+                            } else {
+                                RunFused1FBAndP2General(seq, hk, pairCount, cBegin, 0U, winLen, (s == 0), true, hasInitState);
+                            }
                         }
                     }
                     const uint32_t numMini = (winLen + 7U) >> 3;
@@ -129,6 +189,10 @@ public:
                             const bool needMiniDhOut = (m > 0) || (s > 0);
                             const bool winS0IsNz = (cacheWinA4K_ && (s > 0)) || ((s == 0) && !hasInitState);
                             RunPass3Pair2(seq, seqIdx, hk, pairBegin, pairCount, cBegin, cStart, mLen, isLastMini, hasDht, needMiniDhOut, outDh0, winS0IsNz);
+                        } else if (pairCount == 3U) {
+                            const bool needMiniDhOut = (m > 0) || (s > 0);
+                            const bool winS0IsNz = (s == 0) && !hasInitState;
+                            RunPass3Pair3(seq, seqIdx, hk, pairBegin, cBegin, cStart, mLen, isLastMini, hasDht, needMiniDhOut, outDh0, winS0IsNz);
                         } else {
                             RunPass3(seq, hk, pairBegin, pairCount, cBegin, cStart, mLen, isLastMini, hasDht);
                             RunPass4(seq, hk, pairCount, cBegin, cStart, mLen);
@@ -149,14 +213,14 @@ private:
     {
         for (uint32_t e = 0; e < 8U; ++e) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(e);
         for (uint32_t s = 0; s < 2U; ++s) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
-        for (uint32_t e = 0; e < 6U; ++e) AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(e);
+        for (uint32_t e = 0; e < 7U; ++e) AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(e);
     }
 
     __aicore__ inline void DrainCubeEvents()
     {
         for (uint32_t e = 0; e < 8U; ++e) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(e);
         for (uint32_t s = 0; s < 2U; ++s) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
-        for (uint32_t e = 0; e < 6U; ++e) AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(e);
+        for (uint32_t e = 0; e < 7U; ++e) AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(e);
     }
 
     // ---- GM Workspace Pointers ----
@@ -217,6 +281,23 @@ private:
     {
         return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.scratchBase + 204800ULL + s * 32768ULL + h * 16384ULL);
     }
+    __aicore__ inline __gm__ Bf16 *P4Fused3Bf16(uint32_t slot, uint64_t off) const
+    {
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.scratchBase + slot * 32768ULL + off);
+    }
+    __aicore__ inline __gm__ Bf16 *P3Kbg3Bf16(uint32_t s, uint32_t h) const
+    {
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.scratchBase + 65536ULL + s * 98304ULL + h * 32768ULL);
+    }
+    __aicore__ inline __gm__ Bf16 *P3Qsg3Bf16(uint32_t s, uint32_t h) const
+    {
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.scratchBase + 65536ULL + s * 98304ULL + h * 32768ULL + 16384ULL);
+    }
+    __aicore__ inline __gm__ Bf16 *P3P3Bf16(uint32_t s, uint32_t h) const
+    {
+        const uint64_t base = (s == 0U) ? 262144ULL : Slot2Off64::P3_P_SLOT1_BASE;
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.scratchBase + base + h * 16384ULL);
+    }
     __aicore__ inline __gm__ float *CkptS(uint32_t h, uint64_t s) const
     {
         return reinterpret_cast<__gm__ float *>(
@@ -225,7 +306,7 @@ private:
     __aicore__ inline __gm__ Bf16 *CkptSBf16(uint32_t h, uint64_t s) const
     {
         return reinterpret_cast<__gm__ Bf16 *>(
-            wsRaw_ + ws_.ckptBase + (static_cast<uint64_t>(h) * ws_.maxCkpt + s) * ws_.stateBf16Stride);
+            wsRaw_ + targetCkptBase_ + (static_cast<uint64_t>(h) * ws_.maxCkpt + s) * ws_.stateBf16Stride);
     }
     __aicore__ inline __gm__ Bf16 *Slot2Bf16(uint32_t h, uint64_t off) const
     {
@@ -244,8 +325,17 @@ private:
     __aicore__ inline __gm__ Bf16 *LbotBf16(uint32_t h, uint32_t kkSlot, uint32_t j) const
     {
         return reinterpret_cast<__gm__ Bf16 *>(
-            wsRaw_ + ws_.scratchBase + Slot2Off64::P1FA_LBOT_BASE +
-            ((static_cast<uint64_t>(h) * 2ULL + kkSlot) * 8ULL + j) * 2048ULL);
+            wsRaw_ + ws_.lbotBase + ((static_cast<uint64_t>(h) * 2ULL + kkSlot) * 8ULL + j) * 2048ULL);
+    }
+    __aicore__ inline __gm__ Bf16 *TmpABf16(uint32_t kkSlot, uint32_t h, uint32_t j) const
+    {
+        return reinterpret_cast<__gm__ Bf16 *>(
+            wsRaw_ + ws_.tmpABase + ((static_cast<uint64_t>(kkSlot) * 2ULL + h) * 8ULL + j) * 4096ULL);
+    }
+    __aicore__ inline __gm__ Bf16 *CacheA(uint32_t h, uint64_t globalC) const
+    {
+        return reinterpret_cast<__gm__ Bf16 *>(
+            wsRaw_ + HeadBase(h) + ws_.offHeadCache + globalC * ws_.chunkCacheStride);
     }
     __aicore__ inline __gm__ Bf16 *MiniQK(uint32_t mc) const
     {
@@ -255,17 +345,21 @@ private:
     {
         return targetHeadsBase_ + static_cast<uint64_t>(h) * ws_.headSlotBytes;
     }
+    __aicore__ inline uint64_t WinSRBase(uint32_t h) const
+    {
+        return winSRBase_ + static_cast<uint64_t>(h) * winSRHeadStride_;
+    }
     __aicore__ inline __gm__ Bf16 *WinS(uint32_t h, uint32_t c) const
     {
-        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadS + c * ws_.stateBf16Stride);
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + WinSRBase(h) + ws_.offHeadS + c * ws_.stateBf16Stride);
     }
     __aicore__ inline __gm__ Bf16 *WinR(uint32_t h, uint32_t c) const
     {
-        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadR + c * ws_.chunkVStride);
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + WinSRBase(h) + ws_.offHeadR + c * ws_.chunkVStride);
     }
     __aicore__ inline __gm__ Bf16 *WinPRDOR(uint32_t h, uint32_t c) const
     {
-        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadPRDOR + c * ws_.chunkPRDORStride);
+        return reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + WinSRBase(h) + ws_.offHeadPRDOR + c * ws_.chunkPRDORStride);
     }
     __aicore__ inline __gm__ Bf16 *WinA(uint32_t h, uint32_t c) const
     {
@@ -1098,7 +1192,7 @@ private:
         }
         NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_0);
 
-        const bool earlyPrps0 = (pairCount == 2U) && notifyPrps0;
+        const bool earlyPrps0 = (pairCount == 2U) && notifyPrps0 && !cacheWinA4K_;
         uint32_t step = 0U;
         for (uint32_t c0 = 0; c0 < winLen; c0 += 8U) {
             const uint32_t blk = c0 >> 3;
@@ -1124,23 +1218,42 @@ private:
                 WaitCross(FlagAivToAic(step & 1U));
                 ++step;
                 if (c0 < cEnd) {
-                    const uint32_t gc0 = dstBaseC + c0;
-                    LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, 0U), 0U);
-                    LoadGmToL1<HBT, HBT, BT>(WinA(h, gc0), 2U);
-                    LoadGmToL1<HBT, HBT, BT>(WinA(h, gc0) + HBT * BT + HBT, 6U);
-                    for (uint32_t c = c0; c < cEnd; ++c) {
-                        const uint32_t j = c - c0;
-                        const uint32_t p = j & 1U;
-                        const uint32_t np = p ^ 1U;
-                        const uint32_t gc = dstBaseC + c;
-                        if (c + 1U < cEnd) {
-                            LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, j + 1U), np);
-                            LoadGmToL1<HBT, HBT, BT>(WinA(h, gc + 1U), 2U + np);
-                            LoadGmToL1<HBT, HBT, BT>(WinA(h, gc + 1U) + HBT * BT + HBT, 6U + np);
+                    if (cacheWinA4K_) {
+                        LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, 0U), 0U);
+                        LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, 0U), 2U);
+                        LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, 0U) + 1024U, 6U);
+                        for (uint32_t c = c0; c < cEnd; ++c) {
+                            const uint32_t j = c - c0;
+                            const uint32_t p = j & 1U;
+                            const uint32_t np = p ^ 1U;
+                            if (c + 1U < cEnd) {
+                                LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, j + 1U), np);
+                                LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, j + 1U), 2U + np);
+                                LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, j + 1U) + 1024U, 6U + np);
+                            }
+                            MmadToL1Async<false, false, HBT, HBT, HBT>(p, true, true, 2U + p, true, true, 4U + p, p);
+                            MmadFromFixL1Async<false, false, false, HBT, HBT, HBT, Bf16, HBT>(
+                                6U + p, 4U + p, p, CacheA(h, cBegin + c) + 1024U);
                         }
-                        MmadToL1Async<false, false, HBT, HBT, HBT>(p, true, true, 2U + p, true, true, 4U + p, p);
-                        MmadFromFixL1Async<false, false, false, HBT, HBT, HBT, Bf16, BT>(
-                            6U + p, 4U + p, p, WinA(h, gc) + HBT * BT);
+                    } else {
+                        const uint32_t gc0 = dstBaseC + c0;
+                        LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, 0U), 0U);
+                        LoadGmToL1<HBT, HBT, BT>(WinA(h, gc0), 2U);
+                        LoadGmToL1<HBT, HBT, BT>(WinA(h, gc0) + HBT * BT + HBT, 6U);
+                        for (uint32_t c = c0; c < cEnd; ++c) {
+                            const uint32_t j = c - c0;
+                            const uint32_t p = j & 1U;
+                            const uint32_t np = p ^ 1U;
+                            const uint32_t gc = dstBaseC + c;
+                            if (c + 1U < cEnd) {
+                                LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, j + 1U), np);
+                                LoadGmToL1<HBT, HBT, BT>(WinA(h, gc + 1U), 2U + np);
+                                LoadGmToL1<HBT, HBT, BT>(WinA(h, gc + 1U) + HBT * BT + HBT, 6U + np);
+                            }
+                            MmadToL1Async<false, false, HBT, HBT, HBT>(p, true, true, 2U + p, true, true, 4U + p, p);
+                            MmadFromFixL1Async<false, false, false, HBT, HBT, HBT, Bf16, BT>(
+                                6U + p, 4U + p, p, WinA(h, gc) + HBT * BT);
+                        }
                     }
                 }
             }
@@ -1158,6 +1271,74 @@ private:
                 NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_PRPS_1);
             }
         }
+    }
+
+    // ---- SPRINT V121: General Multi-Core Cooperative Pass0+1FA across ALL blockDim cores! ----
+    __aicore__ __attribute__((noinline)) void RunCoopPass0And1FA(AscendC::GlobalTensor<int64_t> &cuGm)
+    {
+        CoopBlockIter64 iter;
+        iter.Init(coreIdx_, t_, cuGm);
+        CoopBlock64 cur{}, nxt{};
+        bool hasCur = iter.Next(cur);
+        if (hasCur) {
+            const SeqMeta seq0 = ResolveSeq64(cur.seqIdx, t_, cuGm);
+            LoadKToL1(seq0, cur.hk, cur.cGlobal0, 0U, 0U);
+            for (uint32_t j = 0; j < cur.nBlk; ++j) {
+                const uint32_t p = j & 1U;
+                if (j + 1U < cur.nBlk) {
+                    LoadKToL1(seq0, cur.hk, cur.cGlobal0, j + 1U, p ^ 1U);
+                }
+                MmadAsync<false, true, BT, BT, KD, Bf16>(p, true, true, p, false, false, MiniKK(0U, j));
+            }
+            NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_0);
+
+            uint32_t kkSlot = 0U;
+            uint32_t step = 0U;
+            while (hasCur) {
+                const bool hasNxt = iter.Next(nxt);
+                const uint32_t nxtSlot = kkSlot ^ 1U;
+                if (hasNxt) {
+                    const SeqMeta seqN = ResolveSeq64(nxt.seqIdx, t_, cuGm);
+                    LoadKToL1(seqN, nxt.hk, nxt.cGlobal0, 0U, 0U);
+                    for (uint32_t j = 0; j < nxt.nBlk; ++j) {
+                        const uint32_t p = j & 1U;
+                        if (j + 1U < nxt.nBlk) {
+                            LoadKToL1(seqN, nxt.hk, nxt.cGlobal0, j + 1U, p ^ 1U);
+                        }
+                        MmadAsync<false, true, BT, BT, KD, Bf16>(p, true, true, p, false, false, MiniKK(nxtSlot, j));
+                    }
+                    NotifyCross<PIPE_FIX>(nxtSlot == 0U ? FLAG_AIC_TO_AIV_0 : FLAG_AIC_TO_AIV_1);
+                }
+
+                targetHeadsBase_ = static_cast<uint64_t>(cur.w) * t_->coreStrideBytes + t_->ckptBytes + t_->winSBytes;
+                for (uint32_t h = 0; h < 2U; ++h) {
+                    WaitCross(FlagAivToAic(step & 1U));
+                    ++step;
+                    LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, 0U), 0U);
+                    LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, 0U), 2U);
+                    LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, 0U) + 1024U, 6U);
+                    for (uint32_t j = 0; j < cur.nBlk; ++j) {
+                        const uint32_t p = j & 1U;
+                        const uint32_t np = p ^ 1U;
+                        if (j + 1U < cur.nBlk) {
+                            LoadGmToL1<HBT, HBT>(LbotBf16(h, kkSlot, j + 1U), np);
+                            LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, j + 1U), 2U + np);
+                            LoadGmToL1<HBT, HBT, HBT>(TmpABf16(kkSlot, h, j + 1U) + 1024U, 6U + np);
+                        }
+                        MmadToL1Async<false, false, HBT, HBT, HBT>(p, true, true, 2U + p, true, true, 4U + p, p);
+                        MmadFromFixL1Async<false, false, false, HBT, HBT, HBT, Bf16, HBT>(
+                            6U + p, 4U + p, p, CacheA(h, cur.cGlobal0 + j) + 1024U);
+                    }
+                }
+                cur = nxt;
+                hasCur = hasNxt;
+                kkSlot = nxtSlot;
+            }
+            Fence<AscendC::HardEvent::FIX_MTE2>();
+        }
+        targetHeadsBase_ = ws_.headsBase;
+        AscendC::SyncAll<false>();
+        NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_PRPS_0);
     }
 
     // ---- SPRINT V51B: -W on l0c_[0] Overlapped 100% with Fixpipe(dS) on l0c_[1] + AIV S Update! ----
@@ -1220,39 +1401,25 @@ private:
             }
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(h);
-        if (directV_) {
-            // SPRINT V92: P12Bv holds 8 KiB A_b (or A_rb in Fwd1FB); Cube reads V directly from vRaw_!
+        // SPRINT V92/V115: directV_ is ALWAYS true on BT64 -> P12Bv holds 8 KiB A_rb; Cube reads V directly!
+        {
             AscendC::GlobalTensor<Bf16> gAb;
             gAb.SetGlobalBuffer(P12BvBf16(sp, h));
             AscendC::Nd2NzParams nA{1, BT, BT, 0, BT, BT, 1, 0};
             AscendC::DataCopy(l1_[(16U + h) * L1_HALF_ELEMS], gAb, nA);
             const uint64_t hv = hk * t_->groupSize + pairBegin + h;
             LoadVToL1HalfNoEv(seq, hv, cBegin, c, 18U + h, (!saveAllWinS) && disableL2DO_);
-        } else {
-            AscendC::GlobalTensor<Bf16> gA, gBv;
-            gA.SetGlobalBuffer(WinA(h, c));
-            gBv.SetGlobalBuffer(P12BvBf16(sp, h));
-            AscendC::Nd2NzParams nA{1, BT, BT, 0, BT, BT, 1, 0};
-            AscendC::Nd2NzParams nBv{1, BT, VD, 0, VD, BT, 1, 0};
-            AscendC::DataCopy(l1_[(16U + h) * L1_HALF_ELEMS], gA, nA);
-            AscendC::DataCopy(l1_[(18U + h) * L1_HALF_ELEMS], gBv, nBv);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(h);
-        if (saveAllWinS) {
-            // SPRINT V99A: Pack lam16(h) (512 B) into ev 4+h alongside rK(h) -> frees ev 2/3 for dedicated WinS(0/1)!
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(4U + h);
-            AscendC::GlobalTensor<Bf16> gRk;
-            gRk.SetGlobalBuffer(P12RkBf16(sp, h));
-            AscendC::Nd2NzParams nRk{1, BT, KD, 0, KD, BT, 1, 0};
-            AscendC::DataCopy(l1_[(24U + h) * L1_HALF_ELEMS], gRk, nRk);
-            if (loadAbg) {
+        if (saveAllWinS && loadAbg && h == 1U) {
+            // SPRINT V115: absorbR eliminates rK -> pack both lam16(0..1) into ev 6U (frees ev 4/5 for K ping-pong)!
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+            for (uint32_t lh = 0; lh < 2U; ++lh) {
                 AscendC::GlobalTensor<Bf16> gLam;
-                gLam.SetGlobalBuffer(P12Lam16(sp, h));
-                AscendC::DataCopy(l1_[30U * L1_HALF_ELEMS + h * FRAC_ELEMS], gLam, FRAC_ELEMS);
+                gLam.SetGlobalBuffer(P12Lam16(sp, lh));
+                AscendC::DataCopy(l1_[30U * L1_HALF_ELEMS + lh * FRAC_ELEMS], gLam, FRAC_ELEMS);
             }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(4U + h);
-        } else if (!directV_) {
-            LoadGmToL1Half<BT, KD>(P12RkBf16(sp, h), 24U + h, 4U + h);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
         }
     }
 
@@ -1265,7 +1432,7 @@ private:
     //   - S_h stays resident in l0b_[1] from (-W_h @ S_h) directly into ((lam_h * I_128) @ S_h)!
     __aicore__ __attribute__((noinline)) void RunFused1FBAndP2Pair2(
         const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint64_t cBegin, uint32_t cStart, uint32_t mLen, uint32_t winLen,
-        bool isFirstSeg, bool saveAllWinS, bool hasInitState, uint64_t segIdx = 0ULL)
+        bool isFirstSeg, bool saveAllWinS, bool hasInitState, uint64_t segIdx = 0ULL, bool notifyEnd = false)
     {
         (void)pairBegin;
         (void)winLen;
@@ -1292,26 +1459,21 @@ private:
             }
         }
 
-        // SPRINT V99A: Fully-Overlapped Zero-Dual-Fixpipe saveAllWinS path (Rep1FB & Last1FB)!
-        // Packs lam16(h) into ev 4+h -> dedicated ev 2/3 for WinS(0/1), hiding WinR(0) in Step 3,
-        // WinR(1) + LoadChunk(j+1, 0) in Step 5, WinS(0, c+1) in Step 6, and WinS(1, c+1) in next Step 1!
+        // SPRINT V99A/V115: Fully-Overlapped Zero-Dual-Fixpipe + absorbR saveAllWinS path (ZERO rK MTE2!)
+        // K ping-pongs in L1[24..25](ev 4/5); lam16(0..1) packed in ev 6; dedicated ev 2/3 for WinS(0/1)!
         if (saveAllWinS) {
-            if (!skipWS0) {
-                LoadKToL1Half(seq, hk, cBegin, cStart, 6U, 6U);
-            } else if (mLen > 1U) {
-                LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 6U, 6U);
+            LoadKToL1Half(seq, hk, cBegin, cStart, 24U, 4U);
+            if (mLen > 1U) {
+                LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 25U, 5U);
             }
             WaitCross(FlagAivToAic(2U));
             LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, cStart, 0U, 0U, !skipWS0, true);
             if (!skipWS0) {
-                ComputeNegWOne(0U, true, true, true, false, 6U, 6U);
+                ComputeNegWOne(0U, true, true, true, false, 24U, 4U, 0U);
             }
             LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, cStart, 0U, 1U, !skipWS0, true);
             if (!skipWS0) {
-                ComputeNegWOne(1U, true, false, true, true, 6U, 6U);
-                if (mLen > 1U) {
-                    LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 6U, 6U);
-                }
+                ComputeNegWOne(1U, true, false, true, false, 24U, 4U, 1U);
             }
             if (2U < mLen) {
                 NotifyCross<PIPE_MTE2>(FlagAicToAiv(0U));
@@ -1324,7 +1486,7 @@ private:
                 const bool skipWS  = (j == 0U && skipWS0);
                 const bool needL1S = (j + 1U < mLen);
 
-                // 1) R_0 = A_b_0 @ V_0 + (-W_0) @ S_0 -> Single-Fixpipe WinR(0, c)
+                // 1) R_tilde_0 = A_rb_0 @ V_0 + (-W_r_0) @ S_0 -> Single-Fixpipe WinR(0, c)
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0U);
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
                 LoadL1HalfToL0A<false, BT, BT>(0U, 16U);
@@ -1353,10 +1515,10 @@ private:
                 IssueFixpipeNz<BT, VD>(0U, WinR(0U, c), 3U);
                 AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(2U);
 
-                // 2) lam_0 * S_0 -> l0c_[1] (unitFlag=2U, waits ev4 lam_0+rK_0 & releases ev2 WinS_0!)
+                // 2) lam_0 * S_0 -> l0c_[1] (unitFlag=2U, waits ev6 lam_0..1 & releases ev2 WinS_0!)
                 if (!skipWS) {
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
                     AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
                     AscendC::LoadData(l0a_[0], l1_[30U * L1_HALF_ELEMS], pA);
                     AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
@@ -1371,8 +1533,7 @@ private:
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
                 }
 
-                // 3) R_1 = A_b_1 @ V_1 + (-W_1) @ S_1 -> Single-Fixpipe WinR(1, c)
-                // Overlaps WinR(0, c) -> L1[26](ev0) MTE2 100% with (-W_1) @ S_1!
+                // 3) R_tilde_1 = A_rb_1 @ V_1 + (-W_r_1) @ S_1 -> Single-Fixpipe WinR(1, c)
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
                 LoadL1HalfToL0A<false, BT, BT>(0U, 17U);
@@ -1404,11 +1565,10 @@ private:
                 IssueFixpipeNz<BT, VD>(0U, WinR(1U, c), 3U);
                 AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(3U);
 
-                // 4) S_0_next -> Single-Fixpipe WinS(0, c+1) (WinR(0) ALREADY in L1[26]!)
+                // 4) S_0_next = lam_0*S_0 + K(24+sp)^T @ R_tilde_0 -> Single-Fixpipe WinS(0, c+1)
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
-                if (skipWS) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U);
-                LoadL1HalfToL0A<true, KD, BT>(1U, 24U);
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U);
+                if (skipWS) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U + sp);
+                LoadL1HalfToL0A<true, KD, BT>(1U, 24U + sp);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0U);
                 LoadL1HalfToL0B<false, BT, VD>(1U, 26U);
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0U);
@@ -1422,7 +1582,6 @@ private:
                 IssueFixpipeNz<KD, VD>(1U, WinS(0U, c + 1U), 3U);
                 if (needL1S) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0U);
 
-                // Overlap WinR(1, c) -> L1[27](ev1) + chunk j+1 h=0 loads 100% with Step 5 (lam_1*S_1)!
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(3U);
                 LoadGmNzToL1Half<BT, VD>(WinR(1U, c), 27U, 1U);
                 if (needL1S) {
@@ -1430,12 +1589,12 @@ private:
                     LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, c + 1U, nsp, 0U, true, true);
                 }
 
-                // 5) lam_1 * S_1 -> l0c_[0] (unitFlag=2U, waits ev5 lam_1+rK_1 & releases ev3 WinS_1!)
+                // 5) lam_1 * S_1 -> l0c_[0] (releases ev6 lam16 & ev3 WinS_1!)
                 if (!skipWS) {
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(5U);
                     AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
                     AscendC::LoadData(l0a_[0], l1_[30U * L1_HALF_ELEMS + FRAC_ELEMS], pA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
                     AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
                     AscendC::LoadData(l0b_[0], l1_[22U * L1_HALF_ELEMS], pB);
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(3U);
@@ -1448,17 +1607,15 @@ private:
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
                 }
 
-                // Overlap 32 KiB WinS(0, c+1) -> L1[20](ev2) 100% with Step 6 (S_1_next)!
                 if (needL1S) {
                     AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0U);
                     LoadGmNzToL1Half<KD, VD>(WinS(0U, c + 1U), 20U, 2U);
                 }
 
-                // 6) S_1_next -> Single-Fixpipe WinS(1, c+1) (WinR(1) ALREADY in L1[27]!)
+                // 6) S_1_next = lam_1*S_1 + K(24+sp)^T @ R_tilde_1 -> Single-Fixpipe WinS(1, c+1) (releases ev 4+sp!)
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
-                if (skipWS) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(5U);
-                LoadL1HalfToL0A<true, KD, BT>(1U, 25U);
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(5U);
+                LoadL1HalfToL0A<true, KD, BT>(1U, 24U + sp);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U + sp);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
                 LoadL1HalfToL0B<false, BT, VD>(1U, 27U);
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
@@ -1472,43 +1629,39 @@ private:
                 IssueFixpipeNz<KD, VD>(0U, WinS(1U, c + 1U), 3U);
                 if (needL1S) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(1U);
 
-                // 7) Compute -W_0 (on l0c_[1] overlapped with WinS(1) Fixpipe!), load h=1 -> NotifyCross IMMEDIATELY,
-                //    compute -W_1, overlap 32 KiB WinS(1, c+1) -> L1[22](ev3) BEFORE K(c+2)!
+                // 7) Compute -W_0 (on l0c_[1]), load h=1 -> NotifyCross, compute -W_1, reload WinS(1), LoadK(c+2)!
                 if (needL1S) {
-                    ComputeNegWOne(0U, true, true, true, false, 6U, 6U, 1U);
+                    ComputeNegWOne(0U, true, true, true, false, 24U + nsp, 4U + nsp, 1U);
                     LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, c + 1U, nsp, 1U, true, true);
                     if (j + 3U < mLen) {
                         NotifyCross<PIPE_MTE2>(FlagAicToAiv(nsp));
                     }
-                    ComputeNegWOne(1U, true, false, true, true, 6U, 6U, 0U);
+                    ComputeNegWOne(1U, true, false, true, false, 24U + nsp, 4U + nsp, 0U);
                     AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(1U);
                     LoadGmNzToL1Half<KD, VD>(WinS(1U, c + 1U), 22U, 3U);
                     if (j + 2U < mLen) {
-                        LoadKToL1Half(seq, hk, cBegin, c + 2U, 6U, 6U);
+                        LoadKToL1Half(seq, hk, cBegin, c + 2U, 24U + sp, 4U + sp);
                     }
                 }
             }
             Fence<AscendC::HardEvent::MTE1_FIX>();
             Fence<AscendC::HardEvent::FIX_MTE2>();
+            if (notifyEnd) {
+                NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_PRPS_0);
+            }
             curL0_ = 0U;
             return;
         }
 
-        // Prologue (V92/V95B): Fwd1FB (saveAllWinS == false, 100% Cube-L1 resident S_0/S_1, zero GM WinS/WinR!)
-        if (absorbR) {
-            LoadKToL1Half(seq, hk, cBegin, cStart, 24U, 4U);
-            if (skipWS0 && mLen > 1U) {
-                LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 25U, 5U);
-            }
-        } else if (!skipWS0) {
-            LoadKToL1Half(seq, hk, cBegin, cStart, 6U, 6U);
-        } else if (mLen > 1U) {
-            LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 6U, 6U);
+        // Prologue (V92/V95B/V115): Compact Fwd1FB (saveAllWinS == false, 100% Cube-L1 resident S_0/S_1 + absorbR!)
+        LoadKToL1Half(seq, hk, cBegin, cStart, 24U, 4U);
+        if (skipWS0 && mLen > 1U) {
+            LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 25U, 5U);
         }
         WaitCross(FlagAivToAic(2U));
         LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, cStart, 0U, 0U, !skipWS0, false);
         if (!skipWS0) {
-            ComputeNegWOne(0U, true, true, true, false, absorbR ? 24U : 6U, absorbR ? 4U : 6U);
+            ComputeNegWOne(0U, true, true, true, false, 24U, 4U);
         }
         LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, cStart, 0U, 1U, !skipWS0, false);
         if (2U < mLen) {
@@ -1525,7 +1678,7 @@ private:
             const bool skipWS  = (j == 0U && skipWS0);
             const bool needL1S = (j + 1U < mLen);
 
-            // Step 2: Term 1: l0c_[0] = A_b(16+h) @ V(18+h) (or WinA @ betaV)
+            // Step 2: Term 1: l0c_[0] = A_rb(16+h) @ V(18+h)
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(h);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
             LoadL1HalfToL0A<false, BT, BT>(0U, 16U + h);
@@ -1539,11 +1692,8 @@ private:
             // Step 3: Term 2: l0c_[0] += -W(h) @ S(h)
             if (!skipWS) {
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(2U + h);
-                if (j > 0U) {
-                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(4U + h);
-                } else {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(4U + h);
-                }
+                if (j > 0U) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(4U + h);
+                else        AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(4U + h);
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
                 LoadL1HalfToL0A<false, BT, KD>(1U, h);
                 LoadL1HalfToL0B<false, KD, VD>(1U, 20U + 2U * h);
@@ -1552,8 +1702,7 @@ private:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
                 AscendC::MmadParams mma2;
                 mma2.m = BT; mma2.n = VD; mma2.k = KD;
-                mma2.unitFlag = 3U;
-                mma2.cmatrixInitVal = false; mma2.cmatrixSource = false;
+                mma2.unitFlag = 3U; mma2.cmatrixInitVal = false; mma2.cmatrixSource = false;
                 AscendC::Mmad(l0c_[0], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mma2);
                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
             }
@@ -1563,18 +1712,14 @@ private:
             IssueFixpipeToL1Half<BT, VD>(0U, 26U + h, 3U);
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(h);
 
-            // Step 5A (V86B): 4x Faster Diagonal Scale l0c_[1] = (lam_h * I_16) @ S_reshaped[16, 1024]!
+            // Step 5A: l0c_[1] = (lam_h * I_16) @ S_reshaped[16, 1024]!
             if (!skipWS) {
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(2U + h);
-                AscendC::LoadData2DParams pA;
-                pA.startIndex = 0; pA.repeatTimes = 1; pA.srcStride = 1; pA.sid = 0; pA.dstGap = 0;
-                pA.ifTranspose = false; pA.addrMode = 0;
+                AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
                 AscendC::LoadData(l0a_[0], l1_[30U * L1_HALF_ELEMS + h * FRAC_ELEMS], pA);
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2U + h);
-                AscendC::LoadData2DParams pB;
-                pB.startIndex = 0; pB.repeatTimes = 64; pB.srcStride = 1; pB.sid = 0; pB.dstGap = 0;
-                pB.ifTranspose = true; pB.addrMode = 0;
+                AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
                 AscendC::LoadData(l0b_[0], l1_[(20U + 2U * h) * L1_HALF_ELEMS], pB);
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(4U + h);
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
@@ -1586,20 +1731,23 @@ private:
                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
             }
 
-            // Step 5B: l0c_[1] += K(24+sp)^T @ R_tilde(26+h) (absorbR!) OR rK(24+h)^T @ R(26+h)!
+            // SPRINT V119B: Issue next head's -W on l0c_[0] BEFORE Step 5B/5C so -W Fixpipe NEVER queues behind 32 KiB S_next!
+            if (h == 0U) {
+                if (!skipWS) {
+                    ComputeNegWOne(1U, true, false, true, false, 24U + sp, 4U + sp, 0U);
+                }
+            } else if (j + 1U < mLen) {
+                ComputeNegWOne(0U, true, true, true, false, 24U + nsp, 4U + nsp, 0U);
+            }
+
+            // Step 5B: l0c_[1] += K(24+sp)^T @ R_tilde(26+h)
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
-            if (absorbR) {
-                if (h == 0U && skipWS) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U + sp);
-                }
-                LoadL1HalfToL0A<true, KD, BT>(1U, 24U + sp);
-                if (h == 1U) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U + sp);
-                }
-            } else {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U + h);
-                LoadL1HalfToL0A<true, KD, BT>(1U, 24U + h);
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U + h);
+            if (h == 0U && skipWS) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U + sp);
+            }
+            LoadL1HalfToL0A<true, KD, BT>(1U, 24U + sp);
+            if (h == 1U) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U + sp);
             }
             AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(h);
             LoadL1HalfToL0B<false, BT, VD>(1U, 26U + h);
@@ -1612,36 +1760,27 @@ private:
             AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mma3);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
 
-            // Step 5C: Fixpipe S_{h, next} directly back to L1[20+2h] (or CkptS at end of segment!)
+            // Step 5C: Fixpipe S_{h, next} -> L1[20+2h] (or CkptS)
             if (needL1S) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(4U + h);
                 IssueFixpipeToL1Half<KD, VD>(1U, 20U + 2U * h, 3U);
                 AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(4U + h);
+            } else if (cacheWinA4K_) {
+                IssueFixpipeNz<KD, VD>(1U, CkptSBf16(h, segIdx + 1ULL), 3U);
             } else {
-                if (cacheWinA4K_) {
-                    IssueFixpipeNz<KD, VD>(1U, CkptSBf16(h, segIdx + 1ULL), 3U);
-                } else {
-                    IssueFixpipe<float, KD, VD, VD>(1U, CkptS(h, segIdx + 1ULL), 3U);
-                }
+                IssueFixpipe<float, KD, VD, VD>(1U, CkptS(h, segIdx + 1ULL), 3U);
             }
 
-            // Step 6: Compute NEXT head's -W on l0c_[0] + overlap chunk j+1 h=0 loads 100% with h=1!
+            // Step 6: Overlap chunk j+1 loads 100% with S_next Fixpipe!
             if (h == 0U) {
-                if (!skipWS) {
-                    ComputeNegWOne(1U, true, false, true, !absorbR,
-                                   absorbR ? (24U + sp) : 6U, absorbR ? (4U + sp) : 6U);
-                    if (j + 1U < mLen) {
-                        LoadKToL1Half(seq, hk, cBegin, c + 1U,
-                                      absorbR ? (24U + nsp) : 6U, absorbR ? (4U + nsp) : 6U);
-                    }
+                if (!skipWS && (j + 1U < mLen)) {
+                    LoadKToL1Half(seq, hk, cBegin, c + 1U, 24U + nsp, 4U + nsp);
                 }
                 if (j + 1U < mLen) {
                     WaitCross(FlagAivToAic(2U + nsp));
                     LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, c + 1U, nsp, 0U, true, false);
                 }
             } else if (j + 1U < mLen) {
-                ComputeNegWOne(0U, true, true, true, false,
-                               absorbR ? (24U + nsp) : 6U, absorbR ? (4U + nsp) : 6U);
                 LoadChunk1FBHeadPair2(seq, hk, pairBegin, cBegin, c + 1U, nsp, 1U, true, false);
                 if (j + 3U < mLen) {
                     NotifyCross<PIPE_MTE2>(FlagAicToAiv(nsp));
@@ -1650,10 +1789,534 @@ private:
         }
         Fence<AscendC::HardEvent::MTE1_FIX>();
         Fence<AscendC::HardEvent::FIX_MTE2>();
+        if (notifyEnd) {
+            NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_PRPS_0);
+        }
         curL0_ = 0U;
     }
 
-    // ---- SPRINT V76: Fused 1FB+P2 General (pairCount == 1 or 3; ZERO MiniD/MiniM/MiniUP GM round-trips!) ----
+    // ---- SPRINT V112: 100% Cube-L1 Resident S_0..2 + directV + absorbR + NZ WinS for pairCount == 3! ----
+    // L1Half layout (25 of 32 halves):
+    //   0..2:   -W_0..2 (FIX ev 0..2); 3..8: S_0..2 (saveAllWinS: ev 3; !saveAllWinS: FIX ev 3..5);
+    //   9..10:  K(c) (ev 5, or ev 4/5 ping-pong when absorbR); 11..13: -A_bg(0..2) (ev 6);
+    //   14..16: A_b/WinA(0..2) + 17..19: V/betaV(0..2) + 20..22: rK(0..2) + 23: lam16(0..2) (ev 0..2);
+    //   24:     R (saveAllWinS: ev 7; !saveAllWinS: FIX ev 6).
+    __aicore__ inline void LoadChunk1FBPair3(
+        const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint64_t cBegin,
+        uint32_t c, uint32_t sp, bool loadAbg, bool saveAllWinS)
+    {
+        const bool absorbR = directV_ && !saveAllWinS;
+        if (loadAbg) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+            AscendC::Nd2NzParams nAbg{1, BT, BT, 0, BT, BT, 1, 0};
+            for (uint32_t h = 0; h < 3U; ++h) {
+                AscendC::GlobalTensor<Bf16> gAbg;
+                gAbg.SetGlobalBuffer(P12AbgBf16(sp, h));
+                AscendC::DataCopy(l1_[(11U + h) * L1_HALF_ELEMS], gAbg, nAbg);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
+        }
+        AscendC::Nd2NzParams nA{1, BT, BT, 0, BT, BT, 1, 0};
+        AscendC::Nd2NzParams nBv{1, BT, VD, 0, VD, BT, 1, 0};
+        AscendC::Nd2NzParams nRk{1, BT, KD, 0, KD, BT, 1, 0};
+        for (uint32_t h = 0; h < 3U; ++h) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(h);
+            if (directV_) {
+                AscendC::GlobalTensor<Bf16> gAb;
+                gAb.SetGlobalBuffer(P12BvBf16(sp, h));
+                AscendC::DataCopy(l1_[(14U + h) * L1_HALF_ELEMS], gAb, nA);
+                const uint64_t hv = hk * t_->groupSize + pairBegin + h;
+                LoadVToL1HalfNoEv(seq, hv, cBegin, c, 17U + h, (!saveAllWinS) && disableL2DO_);
+            } else {
+                AscendC::GlobalTensor<Bf16> gA, gBv;
+                gA.SetGlobalBuffer(WinA(h, c));
+                gBv.SetGlobalBuffer(P12BvBf16(sp, h));
+                AscendC::DataCopy(l1_[(14U + h) * L1_HALF_ELEMS], gA,  nA);
+                AscendC::DataCopy(l1_[(17U + h) * L1_HALF_ELEMS], gBv, nBv);
+            }
+            if (!absorbR) {
+                AscendC::GlobalTensor<Bf16> gRk;
+                gRk.SetGlobalBuffer(P12RkBf16(sp, h));
+                AscendC::DataCopy(l1_[(20U + h) * L1_HALF_ELEMS], gRk, nRk);
+            }
+            if (loadAbg) {
+                AscendC::GlobalTensor<Bf16> gLam;
+                gLam.SetGlobalBuffer(P12Lam16(sp, h));
+                AscendC::DataCopy(l1_[23U * L1_HALF_ELEMS + h * FRAC_ELEMS], gLam, FRAC_ELEMS);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(h);
+        }
+    }
+
+    __aicore__ inline void ComputeNegWPair3(
+        uint32_t kHalf, uint32_t kEv, bool releaseK, uint32_t l0cSlot = 0U, bool releaseAbg = true)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
+        if (kEv != 6U) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(kEv);
+        for (uint32_t h = 0; h < 3U; ++h) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0cSlot);
+            LoadL1HalfToL0A<false, BT, BT>(l0cSlot, 11U + h);
+            LoadL1HalfToL0B<false, BT, KD>(l0cSlot, kHalf);
+            if (h == 2U) {
+                if (releaseAbg) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+                if (releaseK && kEv != 6U) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(kEv);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0cSlot);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0cSlot);
+            IssueMmad<BT, KD, BT>(l0cSlot, true, 3U);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0cSlot);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(h);
+            IssueFixpipeToL1Half<BT, KD>(l0cSlot, h, 3U);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(h);
+        }
+    }
+
+    __aicore__ inline void LoadChunk1FBPair3Save(
+        const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint64_t cBegin,
+        uint32_t c, uint32_t sp, bool loadAbg)
+    {
+        // SPRINT V115: ALWAYS load K(c) into L1[9U] under ev 6U (shared across -W_r and K^T @ R_tilde; ZERO rK MTE2!)
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+        const uint64_t chunkTok = (cBegin + c) * BT;
+        const uint32_t valid = (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
+        const uint64_t offK = t_->kOffset + seq.batch * t_->kBatchStride +
+                              (seq.seqStart + chunkTok) * t_->kTokenStride + hk * t_->kHeadStride;
+        LoadStrided64x128ToL1HalfNoEv(kRaw_ + offK, valid, static_cast<uint32_t>(t_->kTokenStride), 9U, disableL2Stream_);
+        if (loadAbg) {
+            AscendC::Nd2NzParams nAbg{1, BT, BT, 0, BT, BT, 1, 0};
+            for (uint32_t h = 0; h < 3U; ++h) {
+                AscendC::GlobalTensor<Bf16> gAbg;
+                gAbg.SetGlobalBuffer(P12AbgBf16(sp, h));
+                AscendC::DataCopy(l1_[(11U + h) * L1_HALF_ELEMS], gAbg, nAbg);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
+
+        AscendC::Nd2NzParams nA{1, BT, BT, 0, BT, BT, 1, 0};
+        for (uint32_t h = 0; h < 3U; ++h) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(h);
+            AscendC::GlobalTensor<Bf16> gAb;
+            gAb.SetGlobalBuffer(P12BvBf16(sp, h));
+            AscendC::DataCopy(l1_[(14U + h) * L1_HALF_ELEMS], gAb, nA);
+            const uint64_t hv = hk * t_->groupSize + pairBegin + h;
+            LoadVToL1HalfNoEv(seq, hv, cBegin, c, 17U + h, false);
+            if (loadAbg) {
+                AscendC::GlobalTensor<Bf16> gLam;
+                gLam.SetGlobalBuffer(P12Lam16(sp, h));
+                AscendC::DataCopy(l1_[23U * L1_HALF_ELEMS + h * FRAC_ELEMS], gLam, FRAC_ELEMS);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(h);
+        }
+    }
+
+    __aicore__ __attribute__((noinline)) void RunFused1FBAndP2Pair3(
+        const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint64_t cBegin, uint32_t cStart, uint32_t mLen,
+        bool isFirstSeg, bool saveAllWinS, bool hasInitState, uint64_t segIdx = 0ULL)
+    {
+        if (mLen == 0U) return;
+        const bool skipWS0 = (isFirstSeg && cStart == 0U && !hasInitState);
+        const bool absorbR = directV_;
+
+        // SPRINT V113A/V115: Zero-Stall Interleaved + absorbR saveAllWinS path for pairCount == 3 (ZERO rK MTE2!)
+        if (saveAllWinS) {
+            if (!skipWS0) {
+                WaitCross(FLAG_AIV_TO_AIC_P4);
+                LoadGmToL1Half<KD, VD>(WinS(0U, 0U), 3U, 3U);
+                LoadGmToL1Half<KD, VD>(WinS(1U, 0U), 5U, 4U);
+                LoadGmToL1Half<KD, VD>(WinS(2U, 0U), 7U, 5U);
+            }
+            WaitCross(FlagAivToAic(2U));
+            LoadChunk1FBPair3Save(seq, hk, pairBegin, cBegin, cStart, 0U, !skipWS0);
+            if (2U < mLen) {
+                NotifyCross<PIPE_MTE2>(FlagAicToAiv(0U));
+            }
+            if (!skipWS0) {
+                ComputeNegWPair3(9U, 6U, false, 0U, false);
+            }
+
+            for (uint32_t j = 0; j < mLen; ++j) {
+                const uint32_t c   = cStart + j;
+                const uint32_t sp  = j & 1U;
+                const uint32_t nsp = sp ^ 1U;
+                const bool skipWS  = (j == 0U && skipWS0);
+                const bool needL1S = (j + 1U < mLen);
+
+                // 1) R_tilde_0 -> WinR(0, c) on l0c_[0]
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                LoadL1HalfToL0A<false, BT, BT>(0U, 14U);
+                LoadL1HalfToL0B<false, BT, VD>(0U, 17U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                IssueMmad<BT, VD, BT>(0U, true, skipWS ? 3U : 2U);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(0U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(3U);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                    LoadL1HalfToL0A<false, BT, KD>(1U, 0U);
+                    LoadL1HalfToL0B<false, KD, VD>(1U, 3U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(0U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::MmadParams mma2;
+                    mma2.m = BT; mma2.n = VD; mma2.k = KD;
+                    mma2.unitFlag = 3U; mma2.cmatrixInitVal = false; mma2.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[0], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mma2);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                }
+                IssueFixpipeNz<BT, VD>(0U, WinR(0U, c), 3U);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0U);
+
+                // 2) lam_0 * S_0 -> l0c_[1] (releases ev 3 & ev 0!)
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                    AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
+                    AscendC::LoadData(l0a_[0], l1_[23U * L1_HALF_ELEMS + 0U * FRAC_ELEMS], pA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0U);
+                    AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
+                    AscendC::LoadData(l0b_[0], l1_[3U * L1_HALF_ELEMS], pB);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(3U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::MmadParams mmaL;
+                    mmaL.m = 16U; mmaL.n = 1024U; mmaL.k = 16U;
+                    mmaL.unitFlag = 2U; mmaL.cmatrixInitVal = true; mmaL.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[0], l0b_[0], mmaL);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                } else {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0U);
+                }
+
+                // 3) R_tilde_1 -> WinR(1, c) on l0c_[0] + OVERLAP WinR(0, c) -> L1[24](ev 7)!
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                LoadL1HalfToL0A<false, BT, BT>(0U, 15U);
+                LoadL1HalfToL0B<false, BT, VD>(0U, 18U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                IssueMmad<BT, VD, BT>(0U, true, skipWS ? 3U : 2U);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0U);
+                LoadGmNzToL1Half<BT, VD>(WinR(0U, c), 24U, 7U);
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                    LoadL1HalfToL0A<false, BT, KD>(1U, 1U);
+                    LoadL1HalfToL0B<false, KD, VD>(1U, 5U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(1U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::MmadParams mma2;
+                    mma2.m = BT; mma2.n = VD; mma2.k = KD;
+                    mma2.unitFlag = 3U; mma2.cmatrixInitVal = false; mma2.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[0], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mma2);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                }
+                IssueFixpipeNz<BT, VD>(0U, WinR(1U, c), 3U);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(1U);
+
+                // 4) S_0_next = lam_0*S_0 + K(9U)^T @ R_tilde_0 -> WinS(0, c+1) on l0c_[1]
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                if (skipWS) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
+                LoadL1HalfToL0A<true, KD, BT>(1U, 9U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(7U);
+                LoadL1HalfToL0B<false, BT, VD>(1U, 24U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::MmadParams mmaS0;
+                mmaS0.m = KD; mmaS0.n = VD; mmaS0.k = BT;
+                mmaS0.unitFlag = 3U; mmaS0.cmatrixInitVal = skipWS; mmaS0.cmatrixSource = false;
+                AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mmaS0);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                IssueFixpipeNz<KD, VD>(1U, WinS(0U, c + 1U), 3U);
+                if (needL1S) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(3U);
+
+                // 5) lam_1 * S_1 -> l0c_[0] (releases ev 4 & ev 1!) + OVERLAP WinR(1, c) -> L1[25](ev 7)!
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(1U);
+                LoadGmNzToL1Half<BT, VD>(WinR(1U, c), 25U, 7U);
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                    AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
+                    AscendC::LoadData(l0a_[0], l1_[23U * L1_HALF_ELEMS + 1U * FRAC_ELEMS], pA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
+                    AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
+                    AscendC::LoadData(l0b_[0], l1_[5U * L1_HALF_ELEMS], pB);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::MmadParams mmaL;
+                    mmaL.m = 16U; mmaL.n = 1024U; mmaL.k = 16U;
+                    mmaL.unitFlag = 2U; mmaL.cmatrixInitVal = true; mmaL.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[0], l0a_[0], l0b_[0], mmaL);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                } else {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
+                }
+
+                // 6) S_1_next = lam_1*S_1 + K(9U)^T @ R_tilde_1 -> WinS(1, c+1) on l0c_[0] + OVERLAP WinS(0, c+1)!
+                if (needL1S) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(3U);
+                    LoadGmNzToL1Half<KD, VD>(WinS(0U, c + 1U), 3U, 3U);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                LoadL1HalfToL0A<true, KD, BT>(1U, 9U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(7U);
+                LoadL1HalfToL0B<false, BT, VD>(1U, 25U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::MmadParams mmaS1;
+                mmaS1.m = KD; mmaS1.n = VD; mmaS1.k = BT;
+                mmaS1.unitFlag = 3U; mmaS1.cmatrixInitVal = skipWS; mmaS1.cmatrixSource = false;
+                AscendC::Mmad(l0c_[0], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mmaS1);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                IssueFixpipeNz<KD, VD>(0U, WinS(1U, c + 1U), 3U);
+                if (needL1S) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(4U);
+
+                // 7) R_tilde_2 -> WinR(2, c) on l0c_[1]
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(2U);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                LoadL1HalfToL0A<false, BT, BT>(0U, 16U);
+                LoadL1HalfToL0B<false, BT, VD>(0U, 19U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                AscendC::MmadParams mmaR2a;
+                mmaR2a.m = BT; mmaR2a.n = VD; mmaR2a.k = BT;
+                mmaR2a.unitFlag = skipWS ? 3U : 2U; mmaR2a.cmatrixInitVal = true; mmaR2a.cmatrixSource = false;
+                AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[0], l0b_[0], mmaR2a);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(2U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(5U);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                    LoadL1HalfToL0A<false, BT, KD>(1U, 2U);
+                    LoadL1HalfToL0B<false, KD, VD>(1U, 7U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(2U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::MmadParams mmaR2b;
+                    mmaR2b.m = BT; mmaR2b.n = VD; mmaR2b.k = KD;
+                    mmaR2b.unitFlag = 3U; mmaR2b.cmatrixInitVal = false; mmaR2b.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mmaR2b);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                }
+                IssueFixpipeNz<BT, VD>(1U, WinR(2U, c), 3U);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(2U);
+
+                // 8) lam_2 * S_2 -> l0c_[0] (releases ev 5 & ev 2!) + OVERLAP WinS(1, c+1) & WinR(2, c) reloads!
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                    AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
+                    AscendC::LoadData(l0a_[0], l1_[23U * L1_HALF_ELEMS + 2U * FRAC_ELEMS], pA);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2U);
+                    AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
+                    AscendC::LoadData(l0b_[0], l1_[7U * L1_HALF_ELEMS], pB);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(5U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::MmadParams mmaL;
+                    mmaL.m = 16U; mmaL.n = 1024U; mmaL.k = 16U;
+                    mmaL.unitFlag = 2U; mmaL.cmatrixInitVal = true; mmaL.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[0], l0a_[0], l0b_[0], mmaL);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                } else {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2U);
+                }
+                if (needL1S) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(4U);
+                    LoadGmNzToL1Half<KD, VD>(WinS(1U, c + 1U), 5U, 4U);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(2U);
+                LoadGmNzToL1Half<BT, VD>(WinR(2U, c), 24U, 7U);
+
+                // 9) S_2_next = lam_2*S_2 + K(9U)^T @ R_tilde_2 -> WinS(2, c+1) on l0c_[0] (releases ev 6U!)
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                LoadL1HalfToL0A<true, KD, BT>(1U, 9U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(7U);
+                LoadL1HalfToL0B<false, BT, VD>(1U, 24U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::MmadParams mmaS2;
+                mmaS2.m = KD; mmaS2.n = VD; mmaS2.k = BT;
+                mmaS2.unitFlag = 3U; mmaS2.cmatrixInitVal = skipWS; mmaS2.cmatrixSource = false;
+                AscendC::Mmad(l0c_[0], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mmaS2);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                IssueFixpipeNz<KD, VD>(0U, WinS(2U, c + 1U), 3U);
+                if (needL1S) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(5U);
+
+                // 10) Prefetch chunk j+1 -> ComputeNegW(j+1) on l0c_[1] (keeps ev 6U alive!) -> OVERLAP WinS(2, c+1) reload!
+                if (needL1S) {
+                    WaitCross(FlagAivToAic(2U + nsp));
+                    LoadChunk1FBPair3Save(seq, hk, pairBegin, cBegin, c + 1U, nsp, true);
+                    if (j + 3U < mLen) {
+                        NotifyCross<PIPE_MTE2>(FlagAicToAiv(nsp));
+                    }
+                    ComputeNegWPair3(9U, 6U, false, 1U, false);
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(5U);
+                    LoadGmNzToL1Half<KD, VD>(WinS(2U, c + 1U), 7U, 5U);
+                }
+            }
+            Fence<AscendC::HardEvent::MTE1_FIX>();
+            Fence<AscendC::HardEvent::FIX_MTE2>();
+            curL0_ = 0U;
+            return;
+        }
+
+        // Fwd1FB (saveAllWinS == false): 100% Cube-L1 Resident S_0..2 + absorbR (ZERO WinS/WinR GM writes!)
+        if (!skipWS0) {
+            WaitCross(FLAG_AIV_TO_AIC_P4);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(3U);
+            AscendC::Nd2NzParams nS{1, KD, VD, 0, VD, KD, 1, 0};
+            for (uint32_t h = 0; h < 3U; ++h) {
+                AscendC::GlobalTensor<Bf16> gS;
+                gS.SetGlobalBuffer(WinS(h, 0U));
+                AscendC::DataCopy(l1_[(3U + 2U * h) * L1_HALF_ELEMS], gS, nS);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(3U);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(3U);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(3U);
+        }
+        if (absorbR) {
+            LoadKToL1Half(seq, hk, cBegin, cStart, 9U, 4U);
+            if (mLen > 1U) {
+                LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 10U, 5U);
+            }
+        } else if (!skipWS0) {
+            LoadKToL1Half(seq, hk, cBegin, cStart, 9U, 5U);
+        } else if (mLen > 1U) {
+            LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 9U, 5U);
+        }
+
+        WaitCross(FlagAivToAic(2U));
+        LoadChunk1FBPair3(seq, hk, pairBegin, cBegin, cStart, 0U, !skipWS0, false);
+        if (2U < mLen) {
+            NotifyCross<PIPE_MTE2>(FlagAicToAiv(0U));
+        }
+        if (!skipWS0) {
+            ComputeNegWPair3(9U, absorbR ? 4U : 5U, !absorbR);
+            if (!absorbR && mLen > 1U) {
+                LoadKToL1Half(seq, hk, cBegin, cStart + 1U, 9U, 5U);
+            }
+        }
+
+        for (uint32_t j = 0; j < mLen; ++j) {
+            const uint32_t c   = cStart + j;
+            const uint32_t sp  = j & 1U;
+            const uint32_t nsp = sp ^ 1U;
+            const bool skipWS  = (j == 0U && skipWS0);
+            const bool needL1S = (j + 1U < mLen);
+
+            for (uint32_t h = 0; h < 3U; ++h) {
+                // 1) R_h = A_b(14+h) @ V(17+h) + (-W_h(h)) @ S_h(3+2h) on l0c_[0]
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(h);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                LoadL1HalfToL0A<false, BT, BT>(0U, 14U + h);
+                LoadL1HalfToL0B<false, BT, VD>(0U, 17U + h);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                IssueMmad<BT, VD, BT>(0U, true, skipWS ? 3U : 2U);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(h);
+                    if (j > 0U) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(3U + h);
+                    else        AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(3U + h);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                    LoadL1HalfToL0A<false, BT, KD>(1U, h);
+                    LoadL1HalfToL0B<false, KD, VD>(1U, 3U + 2U * h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                    AscendC::MmadParams mma2;
+                    mma2.m = BT; mma2.n = VD; mma2.k = KD;
+                    mma2.unitFlag = 3U; mma2.cmatrixInitVal = false; mma2.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[0], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mma2);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+                }
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(6U);
+                IssueFixpipeToL1Half<BT, VD>(0U, 24U, 3U);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(6U);
+
+                // 2) lam_h * S_h -> l0c_[1] (unitFlag=2U, hidden behind R_h Fixpipe!)
+                if (!skipWS) {
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0U);
+                    AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
+                    AscendC::LoadData(l0a_[0], l1_[23U * L1_HALF_ELEMS + h * FRAC_ELEMS], pA);
+                    AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
+                    AscendC::LoadData(l0b_[0], l1_[(3U + 2U * h) * L1_HALF_ELEMS], pB);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(3U + h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(0U);
+                    AscendC::MmadParams mmaLam;
+                    mmaLam.m = 16U; mmaLam.n = 1024U; mmaLam.k = 16U;
+                    mmaLam.unitFlag = 2U; mmaLam.cmatrixInitVal = true; mmaLam.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[0], l0b_[0], mmaLam);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0U);
+                }
+
+                // 3) S_{h, next} = lam_h*S_h + rK_h^T @ R_h (or K^T @ R_tilde when absorbR!)
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1U);
+                if (absorbR) {
+                    if (h == 0U && skipWS) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U + sp);
+                    }
+                    LoadL1HalfToL0A<true, KD, BT>(1U, 9U + sp);
+                    if (h == 2U) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4U + sp);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(h);
+                } else {
+                    LoadL1HalfToL0A<true, KD, BT>(1U, 20U + h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(h);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(6U);
+                LoadL1HalfToL0B<false, BT, VD>(1U, 24U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(6U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(1U);
+                AscendC::MmadParams mmaS;
+                mmaS.m = KD; mmaS.n = VD; mmaS.k = BT;
+                mmaS.unitFlag = 3U; mmaS.cmatrixInitVal = skipWS; mmaS.cmatrixSource = false;
+                AscendC::Mmad(l0c_[L0C_SLOT_ELEMS], l0a_[L0A_SLOT_ELEMS], l0b_[L0B_SLOT_ELEMS], mmaS);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1U);
+
+                if (needL1S) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(3U + h);
+                    IssueFixpipeToL1Half<KD, VD>(1U, 3U + 2U * h, 3U);
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(3U + h);
+                } else {
+                    IssueFixpipe<float, KD, VD, VD>(1U, CkptS(h, segIdx + 1ULL), 3U);
+                }
+            }
+
+            if (needL1S) {
+                WaitCross(FlagAivToAic(2U + nsp));
+                LoadChunk1FBPair3(seq, hk, pairBegin, cBegin, c + 1U, nsp, true, false);
+                if (j + 3U < mLen) {
+                    NotifyCross<PIPE_MTE2>(FlagAicToAiv(nsp));
+                }
+                ComputeNegWPair3(absorbR ? (9U + nsp) : 9U, absorbR ? (4U + nsp) : 5U, !absorbR);
+                if (j + 2U < mLen) {
+                    if (absorbR) {
+                        LoadKToL1Half(seq, hk, cBegin, c + 2U, 9U + sp, 4U + sp);
+                    } else {
+                        LoadKToL1Half(seq, hk, cBegin, c + 2U, 9U, 5U);
+                    }
+                }
+            }
+        }
+        Fence<AscendC::HardEvent::MTE1_FIX>();
+        Fence<AscendC::HardEvent::FIX_MTE2>();
+        curL0_ = 0U;
+    }
+
+    // ---- SPRINT V76: Fused 1FB+P2 General (pairCount == 1; ZERO MiniD/MiniM/MiniUP GM round-trips!) ----
     // L1Half layout (all 31 half-slots <= 32, all 8 MTE1_MTE2 events 0..7 + 5 FIX events 0..4 strictly disjoint!):
     //   0..2:   -W(0..2) (FIX_MTE1/MTE1_FIX 2..4);
     //   6:      K(c) (ev 6); 7..9: -A_bg(sp, 0..2) (packed ev 7);
@@ -1853,16 +2516,16 @@ private:
         // Loop 2: Per-chunk double-buffered Cq@A + M_c (K[mc] resident in L1[mc]; native CFG_NZ outputs!)
         for (uint32_t mc = 0; mc < mLen; ++mc) {
             WaitCross(FlagAivToAic(mc & 1U));
-            LoadGmToL1Half<BT, BT>(MiniWM(0U, mc),       16U, 0U);
-            LoadGmToL1Half<BT, BT>(WinA(0U, cStart + mc), 18U, 2U);
-            LoadGmToL1Half<BT, BT>(MiniUP(0U, mc),       20U, 4U);
+            LoadGmToL1Half<BT, BT>(MiniWM(0U, mc), 16U, 0U);
+            LoadGmToL1Half<BT, BT>(cacheWinA4K_ ? (MiniUP(0U, mc) + 4096U) : WinA(0U, cStart + mc), 18U, 2U);
+            LoadGmToL1Half<BT, BT>(MiniUP(0U, mc), 20U, 4U);
             for (uint32_t h = 0; h < pairCount; ++h) {
                 const uint32_t p = h & 1U;
                 const uint32_t np = p ^ 1U;
                 if (h + 1U < pairCount) {
-                    LoadGmToL1Half<BT, BT>(MiniWM(h + 1U, mc),       16U + np, np);
-                    LoadGmToL1Half<BT, BT>(WinA(h + 1U, cStart + mc), 18U + np, 2U + np);
-                    LoadGmToL1Half<BT, BT>(MiniUP(h + 1U, mc),       20U + np, 4U + np);
+                    LoadGmToL1Half<BT, BT>(MiniWM(h + 1U, mc), 16U + np, np);
+                    LoadGmToL1Half<BT, BT>(cacheWinA4K_ ? (MiniUP(h + 1U, mc) + 4096U) : WinA(h + 1U, cStart + mc), 18U + np, 2U + np);
+                    LoadGmToL1Half<BT, BT>(MiniUP(h + 1U, mc), 20U + np, 4U + np);
                 }
                 MmadHalfNzAsync<false, false, BT, BT, BT>(
                     16U + p, p, true, true, 18U + p, 2U + p, true, true, MiniWM(h, mc) + 4096U);
@@ -2153,10 +2816,6 @@ private:
             }
 
             // Stage 3B + Fused Pass 4 Cube(mc + 1) (SPRINT V98A/V108A):
-            // Zero-stall EVERYWHERE: P3Kbg(1) -> L1[18](ev1) BEFORE AQ_sum+BQK_sum;
-            // P3Kbg(0) -> L1[16](ev6) INSIDE BQK_sum right after Term 1 releases ev6 (hidden behind Term 2+3+Fixpipe!);
-            // P3Qsg(0) -> L1[17](ev0) after BQK_sum; P3Qsg(1) -> L1[16](ev6) after dH_0 Term 2;
-            // dO_0 & Cq@A_0(mc-1) after dH_0 Fixpipe (5 MMADs early!); MiniM(0, mc-1) after dH_1 Term 2 (3 MMADs early!)
             WaitCross(FlagAivToAic(sp));
             if (needDhOut && hasDhIn) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7U);
@@ -2298,6 +2957,374 @@ private:
             P4DirectBf16(0U, 0U, Slot2Off64::P4_D_AQ));
         MmadP4BAllHalfAsync<false, false>(16U, 6U, 8U, 17U, 0U, 0U,
                                           P4DirectBf16(0U, 0U, Slot2Off64::P4_D_BQK));
+        NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_PRPS_0);
+        Fence<AscendC::HardEvent::MTE1_MTE2>();
+        Fence<AscendC::HardEvent::FIX_MTE2>();
+    }
+
+    // ---- SPRINT V111: Fused Pass 3 + Pass 4 + Cube-L1 Resident dH_0..2 + GVA Sum Theorem for pairCount == 3! ----
+    // L1 half-slots (32 halves = 512 KiB exact!):
+    //   0..7: K[0..7] (resident!), 8..15: Q[0..7] (resident!)
+    //   16, 17, 21: P_0, P_1, P_2 (reused in PR_h, PS_h, AND Stage 2B K_bg^T @ P_h!)
+    //   18, 19, 20: dO_0, dO_1, dO_2 (ev 2, 3, 4; reused in P_h, dOR_h, dOS_raw_h, AND Stage 2B Q_sg^T @ dO_h!)
+    //   22..24: Scratch (Stage 1: Cq@A=22, MiniM=23; Stage 2A/3: WinR=22, WinS=23..24; Stage 3B/2B: Gq/Kbg0/2=22, Gkb/Qsg=23, Kbg1=24)
+    //   25..30: dH_0(25..26, FIX ev 3), dH_1(27..28, FIX ev 4), dH_2(29..30, FIX ev 5) (100% L1-resident!)
+    //   31: P3Lam16(0..2) at +16..18 * FRAC_ELEMS (ev 7)
+    __aicore__ __attribute__((noinline)) void RunPass3Pair3(
+        const SeqMeta &seq, uint64_t seqIdx, uint64_t hk, uint64_t pairBegin,
+        uint64_t cBegin, uint32_t cStart, uint32_t mLen, bool isLastMini, bool hasDht,
+        bool needMiniDhOut, bool outDh0, bool winS0IsNz = false)
+    {
+        if (mLen == 0U) return;
+        const bool hasInitDh = (!isLastMini || hasDht);
+
+        // Prologue: prefetch dO_0, Cq@A_0, MiniM_0, and all 3 initial MiniDhBf16(0..2) via ev 6!
+        {
+            const uint32_t mc0 = mLen - 1U;
+            LoadDOToL1Half(seq, hk * t_->groupSize + pairBegin, cBegin, cStart + mc0, 18U, 2U);
+            LoadGmNzToL1Half<BT, BT>(MiniWM(0U, mc0) + 4096U, 22U, 0U);
+            if (hasInitDh) {
+                LoadGmNzToL1Half<BT, KD>(MiniM(0U, mc0), 23U, 1U);
+                if (isLastMini && hasDht) {
+                    WaitCross(FLAG_AIV_TO_AIC_P4);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+                for (uint32_t h = 0; h < 3U; ++h) {
+                    AscendC::GlobalTensor<Bf16> gDh;
+                    gDh.SetGlobalBuffer(MiniDhBf16(h));
+                    if (isLastMini && hasDht) {
+                        AscendC::Nd2NzParams nd2nz{1, KD, VD, 0, VD, KD, 1, 0};
+                        AscendC::DataCopy(l1_[(25U + 2U * h) * L1_HALF_ELEMS], gDh, nd2nz);
+                    } else {
+                        AscendC::DataCopy(l1_[(25U + 2U * h) * L1_HALF_ELEMS], gDh, KD * VD);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
+            }
+        }
+
+        for (int32_t mci = static_cast<int32_t>(mLen) - 1; mci >= 0; --mci) {
+            const uint32_t mc = static_cast<uint32_t>(mci);
+            const uint32_t c = cStart + mc;
+            const uint32_t sp = mc & 1U;
+            const bool hasDhIn = (mc + 1U < mLen) || hasInitDh;
+            const bool needDhOut = (mc > 0U) || needMiniDhOut || outDh0;
+
+            // Stage 1: Compute P_0, P_1, P_2 -> P3PBf16(sp, 0..2) + NotifyCross(0..2)
+            for (uint32_t h = 0; h < 3U; ++h) {
+                const uint32_t s0 = curL0_;
+                const uint32_t s1 = s0 ^ 1U;
+                curL0_ = s1;
+
+                if (h + 1U < 3U) {
+                    LoadDOToL1Half(seq, hk * t_->groupSize + pairBegin + h + 1U, cBegin, c, 18U + h + 1U, 2U + h + 1U);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(2U + h);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s0);
+                LoadL1HalfToL0A<true,  BT, BT>(s0, 22U);
+                LoadL1HalfToL0B<false, BT, VD>(s0, 18U + h);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0U);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s0);
+                IssueMmad<BT, VD, BT>(s0, true, hasDhIn ? 2U : 3U);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s0);
+
+                if (h + 1U < 3U) {
+                    LoadGmNzToL1Half<BT, BT>(MiniWM(h + 1U, mc) + 4096U, 22U, 0U);
+                }
+                if (hasDhIn) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
+                    if (mc + 1U < mLen) {
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(3U + h);
+                    } else if (h == 0U) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(6U);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(6U);
+                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s1);
+                    LoadL1HalfToL0A<false, BT, KD>(s1, 23U);
+                    LoadL1HalfToL0B<false, KD, VD>(s1, 25U + 2U * h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s1);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s1);
+                    AscendC::MmadParams mma2;
+                    mma2.m = BT; mma2.n = VD; mma2.k = KD;
+                    mma2.unitFlag = 3U; mma2.cmatrixInitVal = false; mma2.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[s0 * L0C_SLOT_ELEMS], l0a_[s1 * L0A_SLOT_ELEMS], l0b_[s1 * L0B_SLOT_ELEMS], mma2);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s1);
+                    if (h + 1U < 3U) {
+                        LoadGmNzToL1Half<BT, KD>(MiniM(h + 1U, mc), 23U, 1U);
+                    }
+                }
+                IssueFixpipe<Bf16, BT, VD, VD>(s0, P3P3Bf16(sp, h), 3U);
+                NotifyCross<PIPE_FIX>(FlagAicToAiv(h));
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(h);
+            }
+
+            // Stage 2A + Stage 3 (h = 0, 1, 2): PR_h, dOR_h, state_dot_h, RDH_h, PS_h, dOS_raw_h!
+            // Keep P_0(16), P_1(17), P_2(21) and dO_0(18), dO_1(19), dO_2(20) resident for Stage 2B!
+            // Consistent event ownership: L1[22] ALWAYS uses ev 0U; L1[23..24] ALWAYS uses ev 1U!
+            LoadGmNzToL1Half<BT, VD>(WinR(0U, c), 22U, 0U);
+            if (hasDhIn) {
+                LoadGmNzToL1Half<KD, VD>(WinS(0U, c + 1U), 23U, 1U);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0U);
+            LoadGmToL1Half<BT, VD>(P3P3Bf16(sp, 0U), 16U, 5U);
+
+            for (uint32_t h = 0; h < 3U; ++h) {
+                const uint32_t pSlot = (h == 0U) ? 16U : ((h == 1U) ? 17U : 21U);
+
+                // PR_h = P_h @ WinR(22)^T -> WinPRDOR(h, c)
+                {
+                    const uint32_t s = curL0_;
+                    curL0_ ^= 1U;
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(5U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0U);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
+                    LoadL1HalfToL0A<false, BT, VD>(s, pSlot);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(5U);
+                    LoadL1HalfToL0B<true,  VD, BT>(s, 22U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s);
+                    IssueMmad<BT, BT, VD>(s, true, 3U);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
+                    IssueFixpipe<Bf16, BT, BT, BT>(s, WinPRDOR(h, c), 3U);
+                }
+                if (h + 1U < 3U) {
+                    const uint32_t pSlotN = (h == 0U) ? 17U : 21U;
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(h + 1U);
+                    LoadGmToL1Half<BT, VD>(P3P3Bf16(sp, h + 1U), pSlotN, 5U);
+                }
+                // dOR_h = dO_h(18+h) @ WinR(22)^T -> WinPRDOR(h, c) + BT*BT
+                {
+                    const uint32_t s = curL0_;
+                    curL0_ ^= 1U;
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
+                    LoadL1HalfToL0A<false, BT, VD>(s, 18U + h);
+                    LoadL1HalfToL0B<true,  VD, BT>(s, 22U);
+                    if (!hasDhIn) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s);
+                    IssueMmad<BT, BT, VD>(s, true, 3U);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
+                    IssueFixpipe<Bf16, BT, BT, BT>(s, WinPRDOR(h, c) + BT * BT, 3U);
+                }
+                if (hasDhIn) {
+                    // state_dot_h = Frob(WinS(h, c+1), dH_h) -> P3StateDotMat(h, mc)
+                    {
+                        const uint32_t s = curL0_;
+                        curL0_ ^= 1U;
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
+                        AscendC::LoadData2DParams pFrob{0, 64, 1, 0, 0, true, 0};
+                        AscendC::LoadData(l0a_[s * L0A_SLOT_ELEMS], l1_[23U * L1_HALF_ELEMS], pFrob);
+                        AscendC::LoadData(l0b_[s * L0B_SLOT_ELEMS], l1_[(25U + 2U * h) * L1_HALF_ELEMS], pFrob);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s);
+                        IssueMmad<16U, 16U, 1024U>(s, true, 3U);
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
+                        IssueFixpipe<float, 16U, 16U, 16U>(s, P3StateDotMat(h, mc), 3U);
+                    }
+                    if (c > 0U || winS0IsNz) {
+                        LoadGmNzToL1Half<KD, VD>(WinS(h, c), 23U, 1U);
+                    } else {
+                        LoadGmToL1Half<KD, VD>(WinS(h, c), 23U, 1U);
+                    }
+                    // RDH_h = WinR(22) @ dH_h(25+2h)^T -> MiniWM(h, mc)
+                    {
+                        const uint32_t s = curL0_;
+                        curL0_ ^= 1U;
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
+                        LoadL1HalfToL0A<false, BT, VD>(s, 22U);
+                        LoadL1HalfToL0B<true,  VD, KD>(s, 25U + 2U * h);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0U);
+                        if (!needDhOut && (mc + 1U < mLen)) {
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(3U + h);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s);
+                        IssueMmad<BT, KD, VD>(s, true, 3U);
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
+                        IssueFixpipe<Bf16, BT, KD, KD>(s, MiniWM(h, mc), 3U);
+                    }
+                } else {
+                    if (c > 0U || winS0IsNz) {
+                        LoadGmNzToL1Half<KD, VD>(WinS(h, c), 23U, 1U);
+                    } else {
+                        LoadGmToL1Half<KD, VD>(WinS(h, c), 23U, 1U);
+                    }
+                }
+                if (h + 1U < 3U) {
+                    LoadGmNzToL1Half<BT, VD>(WinR(h + 1U, c), 22U, 0U);
+                }
+                // PS_h = P_h(pSlot) @ WinS(23..24)^T -> MiniUP(h, mc)
+                {
+                    const uint32_t s = curL0_;
+                    curL0_ ^= 1U;
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
+                    LoadL1HalfToL0A<false, BT, VD>(s, pSlot);
+                    LoadL1HalfToL0B<true,  VD, KD>(s, 23U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s);
+                    IssueMmad<BT, KD, VD>(s, true, 3U);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
+                    IssueFixpipe<Bf16, BT, KD, KD>(s, MiniUP(h, mc), 3U);
+                }
+                // dOS_raw_h = dO_h(18+h) @ WinS(23..24)^T -> MiniM(h, mc)
+                {
+                    const uint32_t s = curL0_;
+                    curL0_ ^= 1U;
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s);
+                    LoadL1HalfToL0A<false, BT, VD>(s, 18U + h);
+                    LoadL1HalfToL0B<true,  VD, KD>(s, 23U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
+                    if (!needDhOut) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2U + h);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s);
+                    IssueMmad<BT, KD, VD>(s, true, 3U);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s);
+                    IssueFixpipe<Bf16, BT, KD, KD>(s, MiniM(h, mc), 3U);
+                    if (h == 2U) {
+                        NotifyCross<PIPE_FIX>(FlagAicToAiv(3U));
+                    }
+                }
+                if (h + 1U < 3U && hasDhIn) {
+                    LoadGmNzToL1Half<KD, VD>(WinS(h + 1U, c + 1U), 23U, 1U);
+                }
+            }
+
+            // Stage 3B + Fused Pass 4 Cube(mc + 1) + Stage 2B dH_0..2
+            WaitCross(FlagAivToAic(sp));
+            if (needDhOut && hasDhIn) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7U);
+                for (uint32_t lh = 0; lh < 3U; ++lh) {
+                    AscendC::GlobalTensor<Bf16> gLam;
+                    gLam.SetGlobalBuffer(P3Lam16(lh, mc));
+                    AscendC::DataCopy(l1_[31U * L1_HALF_ELEMS + (16U + lh) * FRAC_ELEMS], gLam, FRAC_ELEMS);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(7U);
+            }
+            if (mc + 1U < mLen) {
+                const uint32_t mcP4 = mc + 1U;
+                const uint32_t cP4  = cStart + mcP4;
+                const uint32_t p4s  = mcP4 & 1U;
+                LoadGmToL1Half<BT, BT>(WinPRDOR(0U, cP4), 22U, 0U); // Gamma_q_sum
+                LoadGmToL1Half<BT, BT>(WinPRDOR(1U, cP4), 23U, 1U); // Gamma_kb_sum
+                if (needDhOut) {
+                    LoadGmToL1Half<BT, KD>(P3Kbg3Bf16(sp, 1U), 24U, 6U);
+                }
+                MmadHalfAsync<false, false, BT, KD, BT, Bf16>(
+                    22U, 0U, true, false, mcP4, 0U, false, false,
+                    P4Fused3Bf16(p4s, Slot2Off64::P4_D_AQ));
+                MmadP4BAllHalfAsync<false, true>(22U, 0U, 8U + mcP4, 23U, 1U, mcP4,
+                                                 P4Fused3Bf16(p4s, Slot2Off64::P4_D_BQK),
+                                                 needDhOut ? P3Kbg3Bf16(sp, 0U) : nullptr);
+                NotifyCross<PIPE_FIX>(p4s == 0U ? FLAG_AIC_TO_AIV_PRPS_0 : FLAG_AIC_TO_AIV_PRPS_1);
+                if (needDhOut) {
+                    LoadGmToL1Half<BT, KD>(P3Qsg3Bf16(sp, 0U), 23U, 1U);
+                }
+            } else if (needDhOut) {
+                LoadGmToL1Half<BT, KD>(P3Kbg3Bf16(sp, 0U), 22U, 0U);
+                LoadGmToL1Half<BT, KD>(P3Qsg3Bf16(sp, 0U), 23U, 1U);
+                LoadGmToL1Half<BT, KD>(P3Kbg3Bf16(sp, 1U), 24U, 6U);
+            }
+
+            if (needDhOut) {
+                for (uint32_t h = 0; h < 3U; ++h) {
+                    const uint32_t pSlot   = (h == 0U) ? 16U : ((h == 1U) ? 17U : 21U);
+                    const uint32_t kbgHalf = (h == 1U) ? 24U : 22U;
+                    const uint32_t kbgEv   = (h == 1U) ? 6U  : 0U;
+                    const uint32_t s1 = curL0_;
+                    const uint32_t s2 = s1 ^ 1U;
+                    curL0_ = s2;
+
+                    if (hasDhIn) {
+                        if (h == 0U) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(7U);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s1);
+                        AscendC::LoadData2DParams pA{0, 1, 1, 0, 0, false, 0};
+                        auto lamSrc = l1_[31U * L1_HALF_ELEMS + (16U + h) * FRAC_ELEMS];
+                        AscendC::LoadData(l0a_[s1 * L0A_SLOT_ELEMS], lamSrc, pA);
+                        AscendC::LoadData2DParams pB{0, 64, 1, 0, 0, true, 0};
+                        AscendC::LoadData(l0b_[s1 * L0B_SLOT_ELEMS], l1_[(25U + 2U * h) * L1_HALF_ELEMS], pB);
+                        if (h == 2U) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7U);
+                        if (mc + 1U < mLen) AscendC::SetFlag<AscendC::HardEvent::MTE1_FIX>(3U + h);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s1);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s1);
+                        IssueMmad<16U, 1024U, 16U>(s1, true, 2U);
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s1);
+                    }
+
+                    // Term 2: += K_bg_h^T @ P_h(pSlot)
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(kbgEv);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s2);
+                    LoadL1HalfToL0A<true,  KD, BT>(s2, kbgHalf);
+                    LoadL1HalfToL0B<false, BT, VD>(s2, pSlot);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(kbgEv);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s2);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s2);
+                    AscendC::MmadParams mmaK;
+                    mmaK.m = KD; mmaK.n = VD; mmaK.k = BT;
+                    mmaK.unitFlag = 2U; mmaK.cmatrixInitVal = !hasDhIn; mmaK.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[s1 * L0C_SLOT_ELEMS], l0a_[s2 * L0A_SLOT_ELEMS], l0b_[s2 * L0B_SLOT_ELEMS], mmaK);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s2);
+
+                    if (h == 0U) {
+                        LoadGmToL1Half<BT, KD>(P3Kbg3Bf16(sp, 2U), 22U, 0U);
+                    }
+
+                    // Term 3: += Q_sg_h^T @ dO_h(18+h)
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1U);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(s1);
+                    LoadL1HalfToL0A<true,  KD, BT>(s1, 23U);
+                    LoadL1HalfToL0B<false, BT, VD>(s1, 18U + h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2U + h);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(s1);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(s1);
+                    AscendC::MmadParams mmaQ;
+                    mmaQ.m = KD; mmaQ.n = VD; mmaQ.k = BT;
+                    mmaQ.unitFlag = 3U; mmaQ.cmatrixInitVal = false; mmaQ.cmatrixSource = false;
+                    AscendC::Mmad(l0c_[s1 * L0C_SLOT_ELEMS], l0a_[s1 * L0A_SLOT_ELEMS], l0b_[s1 * L0B_SLOT_ELEMS], mmaQ);
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(s1);
+
+                    if (h + 1U < 3U) {
+                        LoadGmToL1Half<BT, KD>(P3Qsg3Bf16(sp, h + 1U), 23U, 1U);
+                    }
+
+                    if (mc > 0U) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_FIX>(3U + h);
+                        IssueFixpipeToL1Half<KD, VD>(s1, 25U + 2U * h, 3U);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(3U + h);
+                        if (h == 0U) {
+                            LoadDOToL1Half(seq, hk * t_->groupSize + pairBegin, cBegin, c - 1U, 18U, 2U);
+                        }
+                    } else if (needMiniDhOut) {
+                        IssueFixpipeNz<KD, VD>(s1, MiniDhBf16(h), 3U);
+                    } else {
+                        const uint64_t hv = hk * t_->groupSize + pairBegin + h;
+                        IssueFixpipe<float, KD, VD, VD>(s1, dh0Raw_ + (seqIdx * t_->hv + hv) * KD * VD, 3U);
+                    }
+                }
+                if (mc > 0U) {
+                    Fence<AscendC::HardEvent::MTE1_MTE2>();
+                    LoadGmNzToL1Half<BT, BT>(MiniWM(0U, mc - 1U) + 4096U, 22U, 0U);
+                    LoadGmNzToL1Half<BT, KD>(MiniM(0U, mc - 1U), 23U, 1U);
+                }
+            }
+        }
+        // Epilogue: Pass 4 Cube for final chunk mc == 0!
+        WaitCross(FLAG_AIV_TO_AIC_2);
+        LoadGmToL1Half<BT, BT>(WinPRDOR(0U, cStart), 22U, 0U);
+        LoadGmToL1Half<BT, BT>(WinPRDOR(1U, cStart), 23U, 1U);
+        MmadHalfAsync<false, false, BT, KD, BT, Bf16>(
+            22U, 0U, true, false, 0U, 0U, false, false,
+            P4Fused3Bf16(0U, Slot2Off64::P4_D_AQ));
+        MmadP4BAllHalfAsync<false, false>(22U, 0U, 8U, 23U, 1U, 0U,
+                                          P4Fused3Bf16(0U, Slot2Off64::P4_D_BQK));
         NotifyCross<PIPE_FIX>(FLAG_AIC_TO_AIV_PRPS_0);
         Fence<AscendC::HardEvent::MTE1_MTE2>();
         Fence<AscendC::HardEvent::FIX_MTE2>();
@@ -2534,52 +3561,7 @@ private:
             WaitCross(FLAG_AIV_TO_AIC_2);
         }
 
-        // SPRINT V90B: Full GVA Sum Theorem (AQ_sum + B_all_sum) for pairCount == 2!
-        // dOS_0/1 already computed in Pass 3 Stage 3 while WinS & dO_sg were resident in L1 ->
-        // ZERO WinS/dO_sg/Gamma_q_0/1 GM reload (-112 KiB/chunk = -900 MB MTE2 on Case 3!),
-        // only 2 outputs (AQ_sum + B_all_sum) and 1 single NotifyCross(s) per chunk!
-        if (pairCount == 2U) {
-            LoadGmToL1Half<BT, BT>(WinPRDOR(0U, cStart + mc0), 16U, 0U); // Gamma_q_sum
-            LoadGmToL1Half<BT, BT>(WinPRDOR(1U, cStart + mc0), 17U, 1U); // Gamma_kb_sum
-            for (uint32_t j = 0; j < subLen; ++j) {
-                const uint32_t mc = rev ? (subLen - 1U - j) : (mcOff + j);
-                const uint32_t c  = cStart + mc;
-                const uint32_t s  = j & 1U;
-                const uint32_t p  = s;
-                const uint32_t np = p ^ 1U;
-                const uint32_t hGq   = 16U + p * 2U;
-                const uint32_t hGkb  = 17U + p * 2U;
-                const uint32_t evGq  = p * 2U;
-                const uint32_t evGkb = p * 2U + 1U;
-                if (j >= 2U) {
-                    WaitCross(FlagAivToAic(s));
-                }
-                if (rev && mc == 0U && j > 0U) {
-                    WaitCross(FLAG_AIV_TO_AIC_2);
-                    LoadGmToL1Half<BT, BT>(WinPRDOR(0U, c), hGq,  evGq);
-                    LoadGmToL1Half<BT, BT>(WinPRDOR(1U, c), hGkb, evGkb);
-                }
-                if (j + 1U < subLen) {
-                    const uint32_t mcN = rev ? (subLen - 2U - j) : (mcOff + j + 1U);
-                    const uint32_t cN  = cStart + mcN;
-                    if (!(rev && mcN == 0U)) {
-                        LoadGmToL1Half<BT, BT>(WinPRDOR(0U, cN), 16U + np * 2U, np * 2U);
-                        LoadGmToL1Half<BT, BT>(WinPRDOR(1U, cN), 17U + np * 2U, np * 2U + 1U);
-                    }
-                }
-                // 1) AQ_sum = Gamma_q_sum @ K[mc] -> P4_D_AQ (keep Gamma_q_sum in L1 for B_all_sum!)
-                MmadHalfAsync<false, false, BT, KD, BT, Bf16>(
-                    hGq, evGq, true, false, mc, 0U, false, false,
-                    P4DirectBf16(s, 0U, Slot2Off64::P4_D_AQ));
-                // 2) B_all_sum = Gamma_q_sum^T@Q + Gamma_kb_sum^T@K + Gamma_kb_sum@K -> P4_D_BQK
-                MmadP4BAllHalfAsync<false, false>(hGq, evGq, 8U + mc, hGkb, evGkb, mc,
-                                                  P4DirectBf16(s, 0U, Slot2Off64::P4_D_BQK));
-                NotifyCross<PIPE_FIX>(FlagAicToAiv(s));
-            }
-            Fence<AscendC::HardEvent::MTE1_MTE2>();
-            return;
-        }
-
+        // SPRINT V113: Dead pairCount>=2 branches removed (RunPass4 only called for pairCount==1!)
         const uint32_t totalP4 = subLen * pairCount;
         LoadGmToL1Half<BT, BT>(WinPRDOR(0U, cStart + mc0),           16U, 0U);
         LoadGmToL1Half<BT, BT>(WinPRDOR(0U, cStart + mc0) + BT * BT, 17U, 1U);
@@ -2650,7 +3632,10 @@ private:
     __gm__ int64_t *cuRaw_ = nullptr;
     uint64_t coreIdx_ = 0;
     CoreWorkspaceOffsets64 ws_{};
+    uint64_t targetCkptBase_ = 0;
     uint64_t targetHeadsBase_ = 0;
+    uint64_t winSRBase_ = 0;
+    uint64_t winSRHeadStride_ = 0;
     uint32_t curL0_ = 0;
     bool disableL2Stream_ = false;
     bool disableL2DO_ = false;

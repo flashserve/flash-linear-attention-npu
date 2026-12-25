@@ -287,13 +287,19 @@ struct VarlenLptScheduler64 {
         AscendC::GlobalTensor<int64_t> &cuGm)
     {
         coreIdx = static_cast<uint32_t>(coreIdxIn);
-        blockDim = static_cast<uint32_t>(t->blockDim);
+        blockDim = static_cast<uint32_t>(
+            (t->workCount < t->blockDim && t->workCount > 0ULL) ? t->workCount : t->blockDim);
         hk = static_cast<uint32_t>(t->hk);
         workCount = t->workCount;
         curFlat = coreIdxIn;
+        if (coreIdxIn >= workCount) {
+            useLpt = false;
+            return;
+        }
         useLpt = ((t->flags & FLAG_IS_VARLEN) != 0ULL) &&
                  (t->numSeqs > 1ULL) && (t->numSeqs <= MAX_SEQS) &&
-                 (t->blockDim > 1ULL) && (t->blockDim <= MAX_CORES);
+                 (workCount > blockDim) &&
+                 (blockDim > 1U) && (blockDim <= MAX_CORES);
         if (!useLpt) {
             return;
         }
@@ -410,8 +416,17 @@ struct CoreWorkspaceOffsets64 {
     uint64_t headsBase;
     uint64_t headSlotBytes;
     uint64_t scratchBase;
+    uint64_t lbotBase;
+    uint64_t tmpABase;
+    uint64_t constBase;
+    uint64_t helperWinSRHeadBytes;
+    uint64_t helperWinSRBufBytes;
+    uint64_t helperStrideBytes;
+    uint64_t syncFlagsBase;
+    uint32_t helperBufs;
     uint64_t maxCkpt;
     uint64_t miniSeg;
+    bool isHelperCore;
 
     // Shared (192 KiB fixed): 2-slot ping-pong MiniKK[2][miniSeg] + MiniQK[miniSeg]
     uint64_t offMiniKK0;
@@ -445,18 +460,40 @@ struct CoreWorkspaceOffsets64 {
         offMiniKK1 = offMiniKK0 + AlignUp512(miniSeg * chunkMatBf16Stride);
         offMiniQK  = offMiniKK0 + AlignUp512(2ULL * miniSeg * chunkMatBf16Stride);
 
-        const uint64_t segABytes    = AlignUp512(seg * chunkMatBf16Stride);
+        const uint64_t segABytes    = cacheWinA4K ? 0ULL : AlignUp512(seg * chunkMatBf16Stride);
         const uint64_t segMetaBytes = AlignUp512((cacheWinA4K ? miniSeg : seg) * chunkMetaStride);
         const uint64_t mPsdosBytes  = AlignUp512(miniSeg * chunkPSDOSStride);
         const uint64_t mWmBytes     = AlignUp512(miniSeg * chunkKStride);
-        const uint64_t mDBytes      = AlignUp512(miniSeg * chunkMatBf16Stride);
+        const uint64_t mDBytes      = cacheWinA4K ? 0ULL : AlignUp512(miniSeg * chunkMatBf16Stride);
         const uint64_t mSdBytes     = AlignUp512(miniSeg * chunkSdStride);
 
-        const uint64_t base = coreIdx * t->coreStrideBytes;
-        ckptBase    = base;
-        sharedBase  = ckptBase + t->ckptBytes;
-        headsBase   = sharedBase + t->winSBytes;
-        scratchBase = headsBase + t->winABytes;
+        const uint64_t extraCores = (t->blockDim > t->workCount) ? (t->blockDim - t->workCount) : 0ULL;
+        helperBufs = (cacheWinA4K && extraCores > 0ULL) ? static_cast<uint32_t>(t->winMetaBytes >> 8) : 0U;
+        helperWinSRHeadBytes = AlignUp512((seg + 1ULL) * stateBf16Stride) + AlignUp512(seg * chunkVStride);
+        helperWinSRBufBytes  = AlignUp512(2ULL * helperWinSRHeadBytes);
+        helperStrideBytes    = 409600ULL + static_cast<uint64_t>(helperBufs) * helperWinSRBufBytes;
+        syncFlagsBase        = t->workCount * t->coreStrideBytes + extraCores * helperStrideBytes;
+
+        isHelperCore = cacheWinA4K && (coreIdx >= t->workCount);
+        if (isHelperCore) {
+            const uint64_t base = t->workCount * t->coreStrideBytes + (coreIdx - t->workCount) * helperStrideBytes;
+            ckptBase    = base;
+            sharedBase  = base;               // 0 .. 128 KiB: MiniKK0 + MiniKK1
+            headsBase   = base;
+            scratchBase = base;               // 0 .. 224 KiB: reused as P12(0..1) during Helper Save1FB!
+            lbotBase    = base + 131072ULL;   // 128 .. 224 KiB: LbotBf16 (96 KiB)
+            tmpABase    = base + 229376ULL;   // 224 .. 352 KiB: TmpA[2][2][8] (128 KiB)
+            constBase   = base + 360448ULL;   // 352 .. 400 KiB: Const tables (48 KiB, disjoint from P12!)
+        } else {
+            const uint64_t base = coreIdx * t->coreStrideBytes;
+            ckptBase    = base;
+            sharedBase  = ckptBase + t->ckptBytes;
+            headsBase   = sharedBase + t->winSBytes;
+            scratchBase = headsBase + t->winABytes;
+            lbotBase    = scratchBase + Slot2Off64::P1FA_LBOT_BASE;
+            tmpABase    = scratchBase; // 0 .. 128 KiB inside scratch (idle during Pass0+1FA!)
+            constBase   = scratchBase + Slot2Off64::CONST_BASE;
+        }
 
         offHeadS         = 0;
         offHeadR         = offHeadS + AlignUp512((seg + 1ULL) * stateBf16Stride);
@@ -468,12 +505,261 @@ struct CoreWorkspaceOffsets64 {
         offHeadD         = offHeadWM + mWmBytes;
         offHeadSD        = offHeadD + mDBytes;
         offHeadLastMeta4 = offHeadSD + mSdBytes;
-        offHeadCache     = offHeadLastMeta4 + AlignUp512(seg * 1024ULL);
+        offHeadCache     = offHeadLastMeta4;
     }
 
     __aicore__ inline uint64_t HeadBase(uint32_t h) const
     {
         return headsBase + static_cast<uint64_t>(h) * headSlotBytes;
+    }
+
+    __aicore__ inline void ResolveWinSRBuf(
+        uint32_t bufId, uint32_t helperIdx, uint32_t numPartners, uint32_t numHelpers,
+        const FlashGdnGradTilingData *__restrict t,
+        uint64_t &outBase, uint64_t &outHeadStride) const
+    {
+        if (bufId < numPartners) {
+            const uint64_t wb = static_cast<uint64_t>(bufId * numHelpers + helperIdx);
+            outBase = wb * t->coreStrideBytes + t->ckptBytes + t->winSBytes;
+            outHeadStride = t->winRBytes;
+        } else {
+            const uint64_t b = static_cast<uint64_t>(bufId - numPartners);
+            outBase = t->workCount * t->coreStrideBytes +
+                      static_cast<uint64_t>(helperIdx) * helperStrideBytes +
+                      409600ULL + b * helperWinSRBufBytes;
+            outHeadStride = helperWinSRHeadBytes;
+        }
+    }
+};
+
+// SPRINT V123: Deterministic deadlock-free FIFO Ring Schedule for 20-Core Asynchronous Helper Save1FB!
+// Identical deterministic sequence executed on Helper (AIC/AIV) and Partner Owning Cores (AIC/AIV).
+struct RingStep64 {
+    uint32_t r;
+    uint32_t w;
+    uint64_t seqIdx;
+    uint64_t hk;
+    int64_t s;
+    uint8_t dstBuf;
+    uint8_t prevR;
+    uint32_t prevW;
+    uint16_t prevRelNeed;
+    uint16_t rdySeq;
+    uint16_t relSeq;
+};
+
+struct HelperRingSim64 {
+    static constexpr uint32_t MAX_K = 20U;
+    static constexpr uint32_t MAX_B = 4U;
+
+    struct FreeSlot {
+        uint8_t  buf;
+        uint8_t  prevR;
+        uint16_t prevRelNeed;
+        uint64_t availT;
+    };
+
+    uint32_t p = 0;
+    uint32_t H = 1;
+    uint32_t B = 0;
+    uint32_t K = 0;
+    uint64_t hkNum = 1;
+    uint64_t seg = 1;
+    uint32_t wArr[MAX_K];
+    uint64_t numSegs[MAX_K];
+    uint64_t firstSegCh[MAX_K];
+    uint64_t ownerT[MAX_K];
+    int64_t  curS[MAX_K];
+    uint8_t  curBuf[MAX_K];
+    uint16_t relCount[MAX_K];
+    uint16_t rdyCount[MAX_K];
+    FreeSlot pool[MAX_B];
+    uint64_t helperT = 0;
+
+    // SPRINT V127: Staggered-phase 1-in-(K+1) local Save1FB (zero start-stagger, zero end tail!)
+    // Combined with deterministic event-driven buffer/owner selection -> ZERO ring stalls on local segments!
+    __aicore__ inline bool IsLocalSave(uint32_t r, int64_t s) const
+    {
+        if (K <= 1U || numSegs[r] < 3ULL || s <= 0 || s >= static_cast<int64_t>(numSegs[r]) - 2) {
+            return false;
+        }
+        const uint64_t stride = static_cast<uint64_t>(K + 1U);
+        const uint64_t idx = (numSegs[r] - 2ULL) - static_cast<uint64_t>(s);
+        return (idx % stride) == ((static_cast<uint64_t>(r) + 1ULL) % stride);
+    }
+
+    __aicore__ inline void Init(
+        uint32_t helperIdx, const FlashGdnGradTilingData *__restrict t,
+        AscendC::GlobalTensor<int64_t> &cuGm)
+    {
+        p = helperIdx;
+        H = static_cast<uint32_t>((t->blockDim > t->workCount) ? (t->blockDim - t->workCount) : 1ULL);
+        B = static_cast<uint32_t>(t->winMetaBytes >> 8);
+        if (B > MAX_B) B = MAX_B;
+        hkNum = (t->hk == 0ULL) ? 1ULL : t->hk;
+        seg = t->segChunks;
+        K = 0U;
+        for (uint32_t r = 0; r < MAX_K; ++r) {
+            const uint32_t w = r * H + p;
+            if (static_cast<uint64_t>(w) >= t->workCount) break;
+            wArr[r] = w;
+            const SeqMeta seq = ResolveSeq64(static_cast<uint64_t>(w) / hkNum, t, cuGm);
+            numSegs[r] = (seq.numChunks > 0ULL) ? ((seq.numChunks + seg - 1ULL) / seg) : 0ULL;
+            firstSegCh[r] = (seq.numChunks > 0ULL) ? (((seq.numChunks - 1ULL) % seg) + 1ULL) : 0ULL;
+            curBuf[r] = static_cast<uint8_t>(r);
+            relCount[r] = 0U;
+            rdyCount[r] = 0U;
+            ownerT[r] = seg * 122ULL;
+            curS[r] = static_cast<int64_t>(numSegs[r]) - 2;
+            ++K;
+        }
+        for (uint32_t r = 0; r < K; ++r) {
+            while (curS[r] >= 0 && IsLocalSave(r, curS[r])) {
+                const uint64_t ch = (curS[r] == 0) ? firstSegCh[r] : seg;
+                ownerT[r] += ch * 122ULL;
+                --curS[r];
+            }
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            pool[b] = FreeSlot{static_cast<uint8_t>(K + b), 0xFFU, 0U, 0ULL};
+        }
+        helperT = 0ULL;
+    }
+
+    __aicore__ inline bool NextStep(RingStep64 &out)
+    {
+        if (B == 0U || K == 0U) return false;
+        uint32_t bestR = K;
+        uint64_t bestOT = ~0ULL;
+        for (uint32_t r = 0U; r < K; ++r) {
+            if (curS[r] >= 0 && ownerT[r] < bestOT) {
+                bestOT = ownerT[r];
+                bestR = r;
+            }
+        }
+        if (bestR == K) return false;
+
+        uint32_t bestF = 0U;
+        for (uint32_t f = 1U; f < B; ++f) {
+            if (pool[f].availT < pool[bestF].availT) bestF = f;
+        }
+        const FreeSlot slot = pool[bestF];
+        const int64_t s = curS[bestR];
+        const uint64_t ch = (s == 0) ? firstSegCh[bestR] : seg;
+
+        const uint64_t startH = (helperT > slot.availT) ? helperT : slot.availT;
+        helperT = startH + ch * 30ULL;
+
+        ++rdyCount[bestR];
+        const uint8_t oldBuf = curBuf[bestR];
+        curBuf[bestR] = slot.buf;
+        ++relCount[bestR];
+        pool[bestF] = FreeSlot{oldBuf, static_cast<uint8_t>(bestR), relCount[bestR], ownerT[bestR]};
+
+        const uint64_t startO = (ownerT[bestR] > helperT) ? ownerT[bestR] : helperT;
+        ownerT[bestR] = startO + ch * 92ULL;
+        --curS[bestR];
+        while (curS[bestR] >= 0 && IsLocalSave(bestR, curS[bestR])) {
+            const uint64_t ch2 = (curS[bestR] == 0) ? firstSegCh[bestR] : seg;
+            ownerT[bestR] += ch2 * 122ULL;
+            --curS[bestR];
+        }
+
+        out.r = bestR;
+        out.w = wArr[bestR];
+        out.seqIdx = static_cast<uint64_t>(out.w) / hkNum;
+        out.hk = static_cast<uint64_t>(out.w) % hkNum;
+        out.s = s;
+        out.dstBuf = slot.buf;
+        out.prevR = slot.prevR;
+        out.prevW = (slot.prevR == 0xFFU) ? 0U : wArr[slot.prevR];
+        out.prevRelNeed = slot.prevRelNeed;
+        out.rdySeq = rdyCount[bestR];
+        out.relSeq = relCount[bestR];
+        return true;
+    }
+};
+
+// Deterministic 100%-general cooperative 8-chunk block iterator for Pass0+1FA across ALL blockDim cores
+// (identical sequence on AIC, AIV0, and AIV1; works for any fixed or varlen batch when workCount < blockDim).
+struct CoopBlock64 {
+    uint32_t w;
+    uint64_t seqIdx;
+    uint64_t hk;
+    uint64_t cGlobal0;
+    uint32_t nBlk;
+    bool isLastSegBlk;
+    uint32_t localDstC0;
+    uint64_t segCBegin;
+};
+
+struct CoopBlockIter64 {
+    const FlashGdnGradTilingData *__restrict t = nullptr;
+    AscendC::GlobalTensor<int64_t> cuGm;
+    uint64_t coreIdx = 0;
+    uint64_t blockDim = 1;
+    uint32_t curW = 0;
+    uint32_t phase = 0; // 0 = replay chunks [0, cLastSeg), 1 = last segment [cLastSeg, numChunks)
+    uint64_t cPos = 0;
+    uint64_t gBlk = 0;
+
+    SeqMeta curSeq{};
+    uint64_t curCLastSeg = 0;
+    uint32_t curLastWinLen = 0;
+    bool seqLoaded = false;
+
+    __aicore__ inline void Init(
+        uint64_t coreIdxIn, const FlashGdnGradTilingData *__restrict tIn,
+        AscendC::GlobalTensor<int64_t> &cuGmIn)
+    {
+        t = tIn;
+        cuGm = cuGmIn;
+        coreIdx = coreIdxIn;
+        blockDim = t->blockDim;
+        curW = 0;
+        phase = 0;
+        cPos = 0;
+        gBlk = 0;
+        seqLoaded = false;
+    }
+
+    __aicore__ inline bool Next(CoopBlock64 &out)
+    {
+        const uint64_t hkNum = (t->hk == 0ULL) ? 1ULL : t->hk;
+        while (curW < t->workCount) {
+            if (!seqLoaded) {
+                const uint64_t sIdx = static_cast<uint64_t>(curW) / hkNum;
+                curSeq = ResolveSeq64(sIdx, t, cuGm);
+                if (curSeq.numChunks == 0ULL) {
+                    ++curW;
+                    continue;
+                }
+                cPos = 0ULL;
+                seqLoaded = true;
+            }
+            if (cPos < curSeq.numChunks) {
+                const uint64_t rem = curSeq.numChunks - cPos;
+                const uint32_t nb = (rem < 8ULL) ? static_cast<uint32_t>(rem) : 8U;
+                const uint64_t bIdx = gBlk++;
+                const uint64_t cg0 = cPos;
+                cPos += nb;
+                if ((bIdx % blockDim) == coreIdx) {
+                    out.w = curW;
+                    out.seqIdx = static_cast<uint64_t>(curW) / hkNum;
+                    out.hk = static_cast<uint64_t>(curW) % hkNum;
+                    out.cGlobal0 = cg0;
+                    out.nBlk = nb;
+                    out.isLastSegBlk = false;
+                    out.localDstC0 = static_cast<uint32_t>(cg0);
+                    out.segCBegin = 0ULL;
+                    return true;
+                }
+                continue;
+            }
+            ++curW;
+            seqLoaded = false;
+        }
+        return false;
     }
 };
 

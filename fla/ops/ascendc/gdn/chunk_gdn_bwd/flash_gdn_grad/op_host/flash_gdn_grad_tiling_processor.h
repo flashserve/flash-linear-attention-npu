@@ -191,52 +191,146 @@ inline WorkspacePlan ComputeWorkspacePlanBt64(
     const uint64_t budgetForUser =
         (kMaxWorkspaceBytes > sysWorkspaceBytes) ? (kMaxWorkspaceBytes - sysWorkspaceBytes) : 0ULL;
 
-    // Zero-1FA-Replay Batched WinA_4K + CacheMeta4 + Full WinA[seg] + BF16 CkptS for multi-seg G==2
+    // SPRINT V121/V122A/V123: CacheA-Everywhere (ZERO WinA, ZERO LastMeta4, ZERO MiniD in G==2!)
+    // + 20-core Cooperative Pass0+1FA + Analytical Cost-Model 20-Core Asynchronous Helper Save1FB Ring!
     if (canCacheWinA4K && groupSize == 2ULL && effChunks > 80ULL) {
         constexpr uint64_t activeHeads = 2ULL;
         constexpr uint64_t miniSeg = kMiniSegMax;
+        constexpr uint64_t kHelperScratchBytes = 400ULL * 1024ULL;
+        constexpr uint64_t kSyncFlagsBytes = 8192ULL;
+        const uint64_t activeCores = std::min(numAic, workCount);
         const uint64_t sharedB =
             AlignUp(AlignUp(2ULL * miniSeg * chunkMatBf16, 512ULL) + AlignUp(miniSeg * chunkMatBf16, 512ULL), 512ULL);
-        const uint64_t cacheCands[] = {80ULL, 76ULL, 72ULL, 68ULL, 64ULL, 56ULL, 48ULL, 44ULL, 40ULL, 36ULL, 32ULL, 24ULL, 16ULL};
-        for (uint64_t segCand : cacheCands) {
-            const uint64_t seg = std::min(effChunks, segCand);
-            const uint64_t ckpt = (effChunks + seg - 1ULL) / seg;
-            const uint64_t ckptB = AlignUp(activeHeads * ckpt * stateBf16Stride, 512ULL);
-            const uint64_t replayChunks = (effChunks > seg) ? (effChunks - seg) : 0ULL;
-            const uint64_t headSlotB = AlignUp(
-                AlignUp((seg + 1ULL) * stateBf16Stride, 512ULL) +
-                AlignUp(seg * chunkVStride, 512ULL) +
-                AlignUp(seg * chunkMatBf16, 512ULL) +
-                AlignUp(miniSeg * chunkMetaStride, 512ULL) +
-                AlignUp(miniSeg * chunkPSDOSStride, 512ULL) +
-                AlignUp(miniSeg * chunkKStride, 512ULL) +
-                AlignUp(miniSeg * chunkMatBf16, 512ULL) +
-                AlignUp(miniSeg * chunkSdStride, 512ULL) +
-                AlignUp(seg * 1024ULL, 512ULL) +
-                AlignUp(replayChunks * chunkCacheStride, 512ULL),
-                512ULL);
-            const uint64_t allHeadsB = AlignUp(activeHeads * headSlotB, 512ULL);
-            const uint64_t perCoreRaw = AlignUp(ckptB + sharedB + allHeadsB + kScratchBytesBt64, 512ULL);
-            const uint64_t perCore = ((perCoreRaw & 16383ULL) == 0ULL || (perCoreRaw & 4095ULL) == 0ULL)
-                ? (perCoreRaw + 6656ULL)
-                : perCoreRaw;
-            const uint64_t coresTotalBytes = plan.blockDim * perCore;
-            const uint64_t userBytes = AlignUp(coresTotalBytes + redBytes, 512ULL);
-            if (userBytes <= budgetForUser) {
-                plan.segChunks = seg;
-                plan.maxCkpt = ckpt;
-                plan.ckptBytes = ckptB;
-                plan.winSBytes = sharedB;
-                plan.winRBytes = headSlotB;
-                plan.winABytes = allHeadsB;
-                plan.winMetaBytes = activeHeads;
-                plan.coreStrideBytes = perCore;
-                plan.globalRedOffset = coresTotalBytes;
-                plan.userWorkspaceBytes = userBytes;
-                plan.totalWorkspaceBytes = userBytes + sysWorkspaceBytes;
-                plan.cacheWinA4K = true;
-                plan.valid = true;
-                return plan;
+        const uint64_t cacheCands[] = {88ULL, 84ULL, 80ULL, 76ULL, 72ULL, 68ULL, 64ULL, 56ULL, 48ULL, 44ULL, 40ULL, 36ULL, 34ULL, 32ULL, 24ULL, 16ULL};
+        const uint64_t tryBlockDims[2] = {
+            (workCount < numAic) ? numAic : activeCores,
+            activeCores
+        };
+        const uint32_t numBdTries = (workCount < numAic) ? 2U : 1U;
+        for (uint32_t bdIdx = 0; bdIdx < numBdTries; ++bdIdx) {
+            const uint64_t tryBd = tryBlockDims[bdIdx];
+            const uint64_t extraCores = (tryBd > activeCores) ? (tryBd - activeCores) : 0ULL;
+            const uint64_t tryRedBytes = AlignUp(2ULL * tryBd * redRowFloats * sizeof(float), 512ULL);
+            const uint64_t maxK = (extraCores > 0ULL) ? ((activeCores + extraCores - 1ULL) / extraCores) : 0ULL;
+            const uint64_t maxB = (extraCores > 0ULL) ? std::min<uint64_t>(maxK, 4ULL) : 0ULL;
+
+            WorkspacePlan bestPlan{};
+            double bestScore = 1e30;
+
+            for (uint64_t segCand : cacheCands) {
+                const uint64_t seg = std::min(effChunks, segCand);
+                const uint64_t ckpt = (effChunks + seg - 1ULL) / seg;
+                const uint64_t ckptB = AlignUp(activeHeads * ckpt * stateBf16Stride, 512ULL);
+                const uint64_t winSRHeadB = AlignUp((seg + 1ULL) * stateBf16Stride, 512ULL) +
+                                            AlignUp(seg * chunkVStride, 512ULL);
+                const uint64_t winSRBufB = AlignUp(activeHeads * winSRHeadB, 512ULL);
+                const uint64_t headSlotB = AlignUp(
+                    winSRHeadB +
+                    AlignUp(miniSeg * chunkMetaStride, 512ULL) +
+                    AlignUp(miniSeg * chunkPSDOSStride, 512ULL) +
+                    AlignUp(miniSeg * chunkKStride, 512ULL) +
+                    AlignUp(miniSeg * chunkSdStride, 512ULL) +
+                    AlignUp(effChunks * chunkCacheStride, 512ULL),
+                    512ULL);
+                const uint64_t allHeadsB = AlignUp(activeHeads * headSlotB, 512ULL);
+                const uint64_t perCoreRaw = AlignUp(ckptB + sharedB + allHeadsB + kScratchBytesBt64, 512ULL);
+                const uint64_t perCore = ((perCoreRaw & 16383ULL) == 0ULL || (perCoreRaw & 4095ULL) == 0ULL)
+                    ? (perCoreRaw + 6656ULL)
+                    : perCoreRaw;
+
+                const uint64_t bMaxThis = (extraCores > 0ULL && ckpt >= 2ULL && seg >= 16ULL) ? maxB : 0ULL;
+                for (uint64_t B = 0ULL; B <= bMaxThis; ++B) {
+                    const uint64_t helperStride = kHelperScratchBytes + B * winSRBufB;
+                    const uint64_t flagsB = (B > 0ULL) ? kSyncFlagsBytes : 0ULL;
+                    const uint64_t coresTotalBytes = activeCores * perCore + extraCores * helperStride;
+                    const uint64_t userBytes = AlignUp(coresTotalBytes + flagsB + tryRedBytes, 512ULL);
+                    if (userBytes > budgetForUser) {
+                        continue;
+                    }
+                    // SPRINT V127: Exact deterministic event-driven timeline simulation for staggered-stride ring!
+                    // Calibrated on Atlas A2: Fwd1FB ~= 2.6/ch, Save1FB ~= 3.0/ch, Mini1B+P3+P4 ~= 9.2/ch
+                    const uint64_t fwdChunks = (ckpt > 1ULL) ? (effChunks - seg) : 0ULL;
+                    double score = 0.0;
+                    if (B == 0ULL || ckpt <= 1ULL) {
+                        score = static_cast<double>(fwdChunks) * 5.6 + static_cast<double>(effChunks) * 9.2;
+                    } else {
+                        const uint64_t firstSegCh = ((effChunks - 1ULL) % seg) + 1ULL;
+                        const uint64_t stride = (maxK > 1ULL) ? (maxK + 1ULL) : 0ULL;
+                        auto isLoc = [&](uint64_t r, int64_t s) -> bool {
+                            if (stride == 0ULL || s <= 0 || s >= static_cast<int64_t>(ckpt) - 2) return false;
+                            const uint64_t idx = (ckpt - 2ULL) - static_cast<uint64_t>(s);
+                            return (idx % stride) == ((r + 1ULL) % stride);
+                        };
+                        uint64_t ownerT[20];
+                        int64_t curS[20];
+                        for (uint64_t r = 0ULL; r < maxK; ++r) {
+                            ownerT[r] = seg * 122ULL;
+                            curS[r] = static_cast<int64_t>(ckpt) - 2;
+                            while (curS[r] >= 0 && isLoc(r, curS[r])) {
+                                const uint64_t ch = (curS[r] == 0) ? firstSegCh : seg;
+                                ownerT[r] += ch * 122ULL;
+                                --curS[r];
+                            }
+                        }
+                        uint64_t helperT = 0ULL;
+                        uint64_t freeT[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+                        while (true) {
+                            uint64_t bestR = maxK;
+                            uint64_t bestOT = ~0ULL;
+                            for (uint64_t r = 0ULL; r < maxK; ++r) {
+                                if (curS[r] >= 0 && ownerT[r] < bestOT) {
+                                    bestOT = ownerT[r];
+                                    bestR = r;
+                                }
+                            }
+                            if (bestR == maxK) break;
+                            uint64_t bestF = 0ULL;
+                            for (uint64_t f = 1ULL; f < B; ++f) {
+                                if (freeT[f] < freeT[bestF]) bestF = f;
+                            }
+                            const int64_t s = curS[bestR];
+                            const uint64_t ch = (s == 0) ? firstSegCh : seg;
+                            const uint64_t startH = (helperT > freeT[bestF]) ? helperT : freeT[bestF];
+                            helperT = startH + ch * 30ULL;
+                            freeT[bestF] = ownerT[bestR];
+                            const uint64_t startO = (ownerT[bestR] > helperT) ? ownerT[bestR] : helperT;
+                            ownerT[bestR] = startO + ch * 92ULL;
+                            --curS[bestR];
+                            while (curS[bestR] >= 0 && isLoc(bestR, curS[bestR])) {
+                                const uint64_t ch2 = (curS[bestR] == 0) ? firstSegCh : seg;
+                                ownerT[bestR] += ch2 * 122ULL;
+                                --curS[bestR];
+                            }
+                        }
+                        uint64_t maxOT = 0ULL;
+                        for (uint64_t r = 0ULL; r < maxK; ++r) {
+                            if (ownerT[r] > maxOT) maxOT = ownerT[r];
+                        }
+                        score = static_cast<double>(fwdChunks) * 2.6 +
+                                static_cast<double>(maxOT) * 0.1 +
+                                static_cast<double>(ckpt) * 2.5;
+                    }
+                    if (!bestPlan.valid || score < bestScore) {
+                        bestScore = score;
+                        bestPlan.blockDim = tryBd;
+                        bestPlan.segChunks = seg;
+                        bestPlan.maxCkpt = ckpt;
+                        bestPlan.ckptBytes = ckptB;
+                        bestPlan.winSBytes = sharedB;
+                        bestPlan.winRBytes = headSlotB;
+                        bestPlan.winABytes = allHeadsB;
+                        bestPlan.winMetaBytes = activeHeads | (B << 8);
+                        bestPlan.coreStrideBytes = perCore;
+                        bestPlan.globalRedOffset = coresTotalBytes + flagsB;
+                        bestPlan.userWorkspaceBytes = userBytes;
+                        bestPlan.totalWorkspaceBytes = userBytes + sysWorkspaceBytes;
+                        bestPlan.cacheWinA4K = true;
+                        bestPlan.valid = true;
+                    }
+                }
+            }
+            if (bestPlan.valid) {
+                return bestPlan;
             }
         }
     }
