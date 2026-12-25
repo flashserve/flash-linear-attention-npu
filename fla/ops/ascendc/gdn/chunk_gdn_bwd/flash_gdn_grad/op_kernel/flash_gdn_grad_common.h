@@ -430,33 +430,11 @@ struct CoreWorkspaceOffsets64 {
     uint64_t offHeadWM;
     uint64_t offHeadD;
     uint64_t offHeadSD;
-    uint64_t offHeadMiniPRDOR;
     uint64_t offHeadLastMeta4;
     uint64_t offHeadCache;
 
-    // Coop20 bank strides (0 in standard non-coop mode)
-    uint64_t aBankStride;
-    uint64_t metaBankStride;
-    uint64_t psdosBankStride;
-    uint64_t wmBankStride;
-    uint64_t sdBankStride;
-    uint64_t prdorBankStride;
-
-    // Coop5x4 group handoff base and offsets (B_BLK = 24 chunks, 2 heads)
-    static constexpr uint64_t COOP_B_BLK = 24ULL;
-    uint64_t blkBase;
-    uint64_t offBlkPW;     // [2][2][24] x 16 KiB (Fwd: -W;     Bwd: P -> in-place PS)
-    uint64_t offBlkDOBV;   // [2][2][24] x 16 KiB (Fwd: beta*V; Bwd: dO_sg -> in-place dOS)
-    uint64_t offBlkRRK;    // [2][2][24] x 16 KiB (Fwd: r*K;    Bwd: RDH)
-    uint64_t offBlkCqA;    // [2][2][24] x 16 KiB (Bwd 1B: Cq + CqA -> P3_seq)
-    uint64_t offBlkM;      // [2][2][24] x 16 KiB (Bwd 1B: M_c -> P3_seq)
-    uint64_t offBlkD;      // [3][2][24] x  8 KiB (Fwd 1FB: -A_bg in bank 0; Bwd 1B: D -> P3_par)
-    uint64_t offBlkKK;     // [3][24]    x  8 KiB (Bwd 1B: KK -> P3_par)
-    uint64_t offBlkSD;     // [2][2][24] x 0.5KiB (Bwd P3_seq: state_dot -> P4/FinDg)
-
     __aicore__ inline void Init(uint64_t coreIdx, const FlashGdnGradTilingData *__restrict t)
     {
-        const bool isCoop20    = (t->flags & FLAG_COOP_20) != 0ULL;
         const bool cacheWinA4K = (t->flags & FLAG_CACHE_WINA4K) != 0ULL;
         const uint64_t seg = t->segChunks;
         miniSeg = (seg < MINI_SEG_MAX) ? seg : MINI_SEG_MAX;
@@ -474,59 +452,11 @@ struct CoreWorkspaceOffsets64 {
         const uint64_t mDBytes      = AlignUp512(miniSeg * chunkMatBf16Stride);
         const uint64_t mSdBytes     = AlignUp512(miniSeg * chunkSdStride);
 
-        aBankStride     = 0ULL;
-        metaBankStride  = 0ULL;
-        psdosBankStride = 0ULL;
-        wmBankStride    = 0ULL;
-        sdBankStride    = 0ULL;
-        prdorBankStride = 0ULL;
-
-        if (isCoop20) {
-            const uint64_t helperRaw = AlignUp512(t->winSBytes + Slot2Off64::SCRATCH_BT64_BYTES);
-            const uint64_t helperStride = ((helperRaw & 16383ULL) == 0ULL || (helperRaw & 4095ULL) == 0ULL)
-                ? (helperRaw + 6656ULL)
-                : helperRaw;
-            if (coreIdx < 16ULL) {
-                const uint64_t base = coreIdx * t->coreStrideBytes;
-                ckptBase    = base;
-                sharedBase  = ckptBase + t->ckptBytes;
-                headsBase   = sharedBase + t->winSBytes;
-                scratchBase = headsBase + t->winABytes;
-            } else {
-                const uint64_t hIdx = coreIdx - 16ULL;
-                const uint64_t hBase = 16ULL * t->coreStrideBytes + hIdx * helperStride;
-                ckptBase    = 0ULL;
-                sharedBase  = hBase;
-                headsBase   = 0ULL;
-                scratchBase = sharedBase + t->winSBytes;
-            }
-            blkBase = 0;
-            offBlkPW = offBlkDOBV = offBlkRRK = offBlkCqA = offBlkM = offBlkD = offBlkKK = offBlkSD = 0;
-
-            psdosBankStride = mPsdosBytes;
-            wmBankStride    = mWmBytes;
-            sdBankStride    = mSdBytes;
-
-            offHeadS         = 0;
-            offHeadR         = offHeadS + AlignUp512((seg + 1ULL) * stateBf16Stride);
-            offHeadPRDOR     = offHeadR;
-            offHeadA         = offHeadR + AlignUp512(seg * chunkVStride);
-            offHeadMeta      = offHeadA + segABytes;
-            offHeadPSDOS     = offHeadMeta + segMetaBytes;
-            offHeadWM        = offHeadPSDOS + 2ULL * mPsdosBytes;
-            offHeadD         = offHeadWM + 2ULL * mWmBytes;
-            offHeadSD        = offHeadD + mDBytes;
-            offHeadMiniPRDOR = 0;
-            return;
-        }
-
         const uint64_t base = coreIdx * t->coreStrideBytes;
         ckptBase    = base;
         sharedBase  = ckptBase + t->ckptBytes;
         headsBase   = sharedBase + t->winSBytes;
         scratchBase = headsBase + t->winABytes;
-        blkBase     = 0;
-        offBlkPW = offBlkDOBV = offBlkRRK = offBlkCqA = offBlkM = offBlkD = offBlkKK = offBlkSD = 0;
 
         offHeadS         = 0;
         offHeadR         = offHeadS + AlignUp512((seg + 1ULL) * stateBf16Stride);
@@ -537,41 +467,13 @@ struct CoreWorkspaceOffsets64 {
         offHeadWM        = offHeadPSDOS + mPsdosBytes;
         offHeadD         = offHeadWM + mWmBytes;
         offHeadSD        = offHeadD + mDBytes;
-        offHeadMiniPRDOR = offHeadSD + mSdBytes;
         offHeadLastMeta4 = offHeadSD + mSdBytes;
         offHeadCache     = offHeadLastMeta4 + AlignUp512(seg * 1024ULL);
-    }
-
-    __aicore__ inline uint64_t Blk16Off(uint64_t baseOff, uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return blkBase + baseOff + ((static_cast<uint64_t>(b2) * 2ULL + h) * COOP_B_BLK + k) * chunkKStride;
-    }
-    __aicore__ inline uint64_t BlkDOff(uint32_t b3, uint32_t h, uint32_t k) const
-    {
-        return blkBase + offBlkD + ((static_cast<uint64_t>(b3) * 2ULL + h) * COOP_B_BLK + k) * chunkMatBf16Stride;
-    }
-    __aicore__ inline uint64_t BlkKKOff(uint32_t b3, uint32_t k) const
-    {
-        return blkBase + offBlkKK + (static_cast<uint64_t>(b3) * COOP_B_BLK + k) * chunkMatBf16Stride;
-    }
-    __aicore__ inline uint64_t BlkSDOff(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return blkBase + offBlkSD + ((static_cast<uint64_t>(b2) * 2ULL + h) * COOP_B_BLK + k) * chunkSdStride;
     }
 
     __aicore__ inline uint64_t HeadBase(uint32_t h) const
     {
         return headsBase + static_cast<uint64_t>(h) * headSlotBytes;
-    }
-
-    __aicore__ inline uint64_t OwnerHeadsBase(uint64_t ownerIdx, const FlashGdnGradTilingData *__restrict t) const
-    {
-        return ownerIdx * t->coreStrideBytes + t->ckptBytes + t->winSBytes;
-    }
-
-    __aicore__ inline uint64_t OwnerScratchBase(uint64_t ownerIdx, const FlashGdnGradTilingData *__restrict t) const
-    {
-        return ownerIdx * t->coreStrideBytes + t->ckptBytes + t->winSBytes + t->winABytes;
     }
 };
 

@@ -37,9 +37,7 @@ constexpr uint64_t FLAG_OUT_DH0            = 1ULL << 12;
 constexpr uint64_t FLAG_OUT_DA_LOG         = 1ULL << 13;
 constexpr uint64_t FLAG_OUT_DBIAS          = 1ULL << 14;
 constexpr uint64_t FLAG_USE_BT64           = 1ULL << 15;
-constexpr uint64_t FLAG_CACHE_WINKK        = 1ULL << 16;
-constexpr uint64_t FLAG_COOP_20            = 1ULL << 17;
-constexpr uint64_t FLAG_CACHE_WINA4K       = 1ULL << 18;
+constexpr uint64_t FLAG_CACHE_WINA4K       = 1ULL << 16;
 
 constexpr uint64_t LAYOUT_TND  = 0;
 constexpr uint64_t LAYOUT_BSND = 1;

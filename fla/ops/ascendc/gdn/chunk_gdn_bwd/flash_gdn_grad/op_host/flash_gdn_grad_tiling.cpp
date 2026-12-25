@@ -213,9 +213,6 @@ ge::graphStatus Tiling4FlashGdnGrad(gert::TilingContext *context)
             numAic, workCount, HV, HV / HK, maxSeqChunks64, isVarlen, sysWs, canCacheWinA4K);
         if (wsPlan.valid) {
             effFlags |= flash_gdn_grad::kFlagUseBt64;
-            if (wsPlan.coop20) {
-                effFlags |= flash_gdn_grad::kFlagCoop20;
-            }
             if (wsPlan.cacheWinA4K) {
                 effFlags |= flash_gdn_grad::kFlagCacheWinA4K;
             }

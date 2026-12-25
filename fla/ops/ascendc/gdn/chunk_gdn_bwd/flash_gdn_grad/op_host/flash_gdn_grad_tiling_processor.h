@@ -32,9 +32,7 @@ constexpr uint64_t kFlagOutDh0           = 1ULL << 12;
 constexpr uint64_t kFlagOutDALog         = 1ULL << 13;
 constexpr uint64_t kFlagOutDBias         = 1ULL << 14;
 constexpr uint64_t kFlagUseBt64          = 1ULL << 15;
-constexpr uint64_t kFlagCacheWinKK       = 1ULL << 16;
-constexpr uint64_t kFlagCoop20           = 1ULL << 17;
-constexpr uint64_t kFlagCacheWinA4K      = 1ULL << 18;
+constexpr uint64_t kFlagCacheWinA4K      = 1ULL << 16;
 
 constexpr uint64_t kLayoutTND  = 0;
 constexpr uint64_t kLayoutBSND = 1;
@@ -58,8 +56,6 @@ struct WorkspacePlan {
     uint64_t globalRedOffset = 0;
     uint64_t userWorkspaceBytes = 0;
     uint64_t totalWorkspaceBytes = 0;
-    bool cacheWinKK = false;
-    bool coop20 = false;
     bool cacheWinA4K = false;
     bool valid = false;
 };
@@ -195,7 +191,7 @@ inline WorkspacePlan ComputeWorkspacePlanBt64(
     const uint64_t budgetForUser =
         (kMaxWorkspaceBytes > sysWorkspaceBytes) ? (kMaxWorkspaceBytes - sysWorkspaceBytes) : 0ULL;
 
-    // Sprint V46B: Zero-1FA-Replay Batched WinA_4K + CacheMeta4 + Full WinA[seg] + BF16 CkptS for multi-seg G==2.
+    // Zero-1FA-Replay Batched WinA_4K + CacheMeta4 + Full WinA[seg] + BF16 CkptS for multi-seg G==2
     if (canCacheWinA4K && groupSize == 2ULL && effChunks > 80ULL) {
         constexpr uint64_t activeHeads = 2ULL;
         constexpr uint64_t miniSeg = kMiniSegMax;
@@ -238,67 +234,7 @@ inline WorkspacePlan ComputeWorkspacePlanBt64(
                 plan.globalRedOffset = coresTotalBytes;
                 plan.userWorkspaceBytes = userBytes;
                 plan.totalWorkspaceBytes = userBytes + sysWorkspaceBytes;
-                plan.cacheWinKK = false;
-                plan.coop20 = false;
                 plan.cacheWinA4K = true;
-                plan.valid = true;
-                return plan;
-            }
-        }
-    }
-
-    // Disabled: 20-core coop20 increases L2/HBM contention by +28%/op on 192 MiB L2 vs 16-core V43.
-    if (false && !isVarlen && numAic == 20ULL && workCount == 16ULL && groupSize == 2ULL && maxSeqChunks64 >= 64ULL) {
-        constexpr uint64_t coopBlockDim = 20ULL;
-        constexpr uint64_t numOwners = 16ULL;
-        constexpr uint64_t numHelpers = 4ULL;
-        constexpr uint64_t activeHeads = 2ULL;
-        constexpr uint64_t miniSeg = 8ULL;
-        const uint64_t sharedB =
-            AlignUp(AlignUp(2ULL * miniSeg * chunkMatBf16, 512ULL) + AlignUp(miniSeg * chunkMatBf16, 512ULL), 512ULL);
-        const uint64_t helperRaw = AlignUp(sharedB + kScratchBytesBt64, 512ULL);
-        const uint64_t helperStride = ((helperRaw & 16383ULL) == 0ULL || (helperRaw & 4095ULL) == 0ULL)
-            ? (helperRaw + 6656ULL)
-            : helperRaw;
-        const uint64_t coopRedBytes = AlignUp(2ULL * coopBlockDim * redRowFloats * sizeof(float), 512ULL);
-        const uint64_t coopSegCands[] = {64ULL, 56ULL, 48ULL, 40ULL, 32ULL};
-        for (uint64_t segCand : coopSegCands) {
-            const uint64_t seg = std::min(effChunks, segCand);
-            const uint64_t ckpt = (effChunks + seg - 1ULL) / seg;
-            const uint64_t ckptB = (ckpt > 1ULL) ? AlignUp(activeHeads * ckpt * stateFp32Stride, 512ULL) : 0ULL;
-            // Per head slot on Owner: BIG_SEG (WinS, WinR/WinPRDOR, WinA, WinMeta) + 2 banks of (MiniPSDOS, MiniWM, MiniSD) + 1 bank of MiniD!
-            const uint64_t headSlotB = AlignUp(
-                AlignUp((seg + 1ULL) * stateBf16Stride, 512ULL) +
-                AlignUp(seg * chunkVStride, 512ULL) +
-                AlignUp(seg * chunkMatBf16, 512ULL) +
-                AlignUp(seg * chunkMetaStride, 512ULL) +
-                2ULL * AlignUp(miniSeg * chunkPSDOSStride, 512ULL) +
-                2ULL * AlignUp(miniSeg * chunkKStride, 512ULL) +
-                AlignUp(miniSeg * chunkMatBf16, 512ULL) +
-                2ULL * AlignUp(miniSeg * chunkSdStride, 512ULL),
-                512ULL);
-            const uint64_t allHeadsB = AlignUp(activeHeads * headSlotB, 512ULL);
-            const uint64_t ownerRaw = AlignUp(ckptB + sharedB + allHeadsB + kScratchBytesBt64, 512ULL);
-            const uint64_t ownerStride = ((ownerRaw & 16383ULL) == 0ULL || (ownerRaw & 4095ULL) == 0ULL)
-                ? (ownerRaw + 6656ULL)
-                : ownerRaw;
-            const uint64_t coresTotalBytes = numOwners * ownerStride + numHelpers * helperStride;
-            const uint64_t userBytes = AlignUp(coresTotalBytes + coopRedBytes, 512ULL);
-            if (userBytes <= budgetForUser) {
-                plan.blockDim = coopBlockDim;
-                plan.segChunks = seg;
-                plan.maxCkpt = ckpt;
-                plan.ckptBytes = ckptB;
-                plan.winSBytes = sharedB;
-                plan.winRBytes = headSlotB;
-                plan.winABytes = allHeadsB;
-                plan.winMetaBytes = activeHeads;
-                plan.coreStrideBytes = ownerStride;
-                plan.globalRedOffset = coresTotalBytes;
-                plan.userWorkspaceBytes = userBytes;
-                plan.totalWorkspaceBytes = userBytes + sysWorkspaceBytes;
-                plan.cacheWinKK = false;
-                plan.coop20 = true;
                 plan.valid = true;
                 return plan;
             }
@@ -364,8 +300,6 @@ inline WorkspacePlan ComputeWorkspacePlanBt64(
                 plan.globalRedOffset = coresTotalBytes;
                 plan.userWorkspaceBytes = userBytes;
                 plan.totalWorkspaceBytes = userBytes + sysWorkspaceBytes;
-                plan.cacheWinKK = false;
-                plan.coop20 = false;
                 plan.valid = true;
                 return plan;
             }
