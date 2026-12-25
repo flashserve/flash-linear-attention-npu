@@ -191,9 +191,11 @@ struct StateCube {
         Fence<AscendC::HardEvent::MTE1_M>();
 
         Multiply(64 * KB, 16 * KB, 40 * KB, 128, 32, false);
+        // H 在 [64,128) KiB 已完成。后两次乘法只累加 O 的 [0,16) KiB。
+        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(static_cast<event_t>(1));
         Multiply(0, 26 * KB, 40 * KB, 32, 32, false);
         Multiply(0, 30 * KB, 40 * KB, 32, 32, false);
-        Fence<AscendC::HardEvent::M_FIX>();
+        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(static_cast<event_t>(1));
         if (j.last) {
             AscendC::GlobalTensor<float> ht;
             ht.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(j.ht));
@@ -204,6 +206,8 @@ struct StateCube {
             StoreNz(newH, 64 * KB, 128);
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
         }
+        // O 两项都完成才能输出。独立于上面的 H 就绪事件。
+        Fence<AscendC::HardEvent::M_FIX>();
         AscendC::GlobalTensor<bfloat16_t> out;
         out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.o));
         auto p = AscendC::FixpipeParamsV220(128, j.valid, 32,
@@ -219,13 +223,11 @@ struct StateCube {
             Fence<AscendC::HardEvent::M_MTE1>();
             Fence<AscendC::HardEvent::FIX_S>();
         } else {
-            // 上面 X 写回后的 FIX_MTE2 已隔开低位 L1。下一块的 K/Q/V 在
-            // [0,24) KiB，可与 [80,144) KiB 的 H 和 GM 输出写回重叠。
-            // M 读完才允许 MTE1 复用 L0A/B，FIX 取完输出才允许 M 覆盖 L0C。
-            Fence<AscendC::HardEvent::M_MTE1>();
-            // 上一轮 MMAD 释放 L0B，FIX 交出新 H。只在同链内跨块，O 的 FIX 不读 H。
+            // 前一笔 M→FIX→MTE1 已保护 H，O 只读 [40,48) KiB 的 Vnew。
+            // 预装只写 [0,32) KiB。下一块覆盖其余 L0A/B 前仍等 O 读完。
             AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
             Right<128, 128>(0, newH);
+            Fence<AscendC::HardEvent::M_MTE1>();
             Fence<AscendC::HardEvent::FIX_M>();
         }
     }
