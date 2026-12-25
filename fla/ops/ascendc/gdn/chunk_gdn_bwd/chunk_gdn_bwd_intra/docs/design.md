@@ -89,27 +89,31 @@ blockDim = min(AIC_CORE_NUM,Nwork)
 Score，同一 `hk` 对应的连续 `hv` 顺序复用 leader 槽中的同一份结果。
 
 TilingKey 编码输入确定的 `G`：`1/2/3/4` 直接作为编译期模板参数，Kernel 由模板
-参数 `G` 计算 `hk`、leader 和最后消费者。A2/A3 上 `G>4` 时不新增模板取值，而是统一
-落入 `G_KEY=0` 的运行时 G 实例：host tiling 将实际比例写入 `tilingData.groupSize`，
-kernel 的每个使用点经 `ChunkGdnBwdIntraGroup<G>(tiling->groupSize)` 读取——ccec
-禁止 `__aicore__` 函数访问全局可变变量，比例无法以全局变量缓存，只能以参数形式
-贯穿调用链；`G!=0` 时该函数返回编译期常量，除法仍可常量折叠。所有
-`G` 使用同一调度：work 按 chunk 优先、value-head 切片次序编号，
-并按 `work_id=block_idx+n*blockDim` 网格步进。每个 work 始终包含完整的 `valid_r`，
-末轮也保持相同任务粒度；`G` 只影响 `hv -> hk` 映射和 Score/k 的复用次数。
+参数 `G` 计算 `hk`、leader 和最后消费者。各架构在 `G>4` 时均不再新增模板取值，
+统一落入 `G_KEY=0`（`CHUNK_GDN_BWD_INTRA_G_RUNTIME`）的运行时 G 桶：host tiling
+将实际比例写入 `tilingData.groupSize`，kernel 经
+`ChunkGdnBwdIntraGroup<G>(tiling->groupSize)` 读取——ccec 禁止 `__aicore__` 函数
+访问全局可变变量，比例无法以全局变量缓存，只能以参数形式贯穿调用链；`G!=0` 时该
+函数返回编译期常量，除法仍可常量折叠。所有 `G` 使用同一调度：work 按 chunk 优先、
+value-head 切片次序编号，并按 `work_id=block_idx+n*blockDim` 网格步进。每个 work
+始终包含完整的 `valid_r`，末轮也保持相同任务粒度；`G` 只影响 `hv -> hk` 映射和
+Score/k 的复用次数。
 
-模板实例表说明：
+**高 GVA（`G>4`）统一运行时模板编码（`G_KEY=0`）**：
 
-- `G_KEY=0` 的 16 个实例（2 种定长/变长策略 × 2 种主 dtype × 2 种 g dtype ×
-  2 种 beta dtype）保留在全平台共用的实例表中。A5（DAV_3510）的 dispatch 使用
-  `if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME)`，使共享表中的 0 实例
-  可编译而不实例化 A5 Cube/Vector 计算路径。
-- A5 的 G>4 选择 `G_KEY=5`，主 dtype 为 BF16，定长和变长共用 `STRATEGY=0`，
-  实际模式由 `isVarlen` 解码。该 key 在 A5 映射到读取 `tilingData.groupSize` 的运行时
-  模板参数，arch22 不实例化该 key 的计算路径。
+| 架构 | `G_KEY` | 主 dtype | `STRATEGY_KEY` | 可达高 GVA 实例数 |
+| --- | --- | --- | --- | ---: |
+| `arch22`（A2/A3） | `0` | BF16、FP16 | 定长 `0`、变长 `1` | 16 |
+| `arch35`（A5） | `0` | 仅 BF16 | 定长和变长共用 `0`（运行期按 `isVarlen` 区分） | 4 |
+| `arch92`（A6） | `0` | 仅 BF16 | 定长 `0`、变长 `1` | 8 |
 
-A2/A3 和 A5 的 Intra GVA 比例上限均为 16，由
-`op_host/chunk_gdn_bwd_intra_schedule.h` 的 `IntraMaxGvaRatio(arch22)` 提供。
+共享模板表 `ASCENDC_TPL_SEL` 统一为 `G_KEY=0` 声明 16 个组合（不再保留单独的
+`G_KEY=5` 族）：`arch35` 在 `DispatchKernel` 中通过编译期条件
+`MAIN_KEY == MAIN_BF16 && STRATEGY_KEY == FIXED` 仅实例化 4 个高 GVA 实例，
+`arch92` 通过 `MAIN_KEY == MAIN_BF16` 跳过 FP16 计算实例化，`arch22` 全部启用。
+
+各架构 Intra GVA 比例上限均由 `op_host/chunk_gdn_bwd_intra_schedule.h` 的
+`IntraMaxGvaRatio(arch22, arch92)` 统一提供（当前均为 16）。
 
 模型 case 有 `Nwork=1408`、`blockDim=28`：`block_idx=0..7` 各处理 51 个完整 work，
 其余 20 个核各处理 50 个完整 work；每个完整 work 处理 4 个 value head。
