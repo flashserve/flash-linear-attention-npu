@@ -323,6 +323,33 @@ struct PrepareVec {
         SetFlag<HardEvent::V_MTE3>(ready);
     }
 
+    __aicore__ inline void BothKeys(uint32_t valid)
+    {
+        // 独立暂存，不改变输入和两次 FP32 乘。Fp 在临时门控列读完后、V 升型之前空闲。
+        auto neg = Ub<float>(MatrixTmp, 4096);
+        auto res = Ub<float>(Fp, 4096);
+        auto k = Ub<float>(KFloat, 4096);
+        for (uint32_t col = 0; col < 128; col += 64) {
+            Mul(neg[col], k[col], Ub<float>(Columns + 3072, 256), uint64_t{64}, uint8_t{32},
+                {1, 1, 0, 16, 16, 1});
+            Mul(res[col], k[col], Ub<float>(Columns + 4096, 256), uint64_t{64}, uint8_t{32},
+                {1, 1, 0, 16, 16, 1});
+        }
+        PipeBarrier<PIPE_V>();
+        auto n = Ub<bfloat16_t>(FactorOut + NEGK, 4096);
+        auto r = Ub<bfloat16_t>(FactorOut + KRES, 4096);
+        Cast(n, neg, RoundMode::CAST_RINT, 4096);
+        Cast(r, res, RoundMode::CAST_RINT, 4096);
+        PipeBarrier<PIPE_V>();
+        if (valid < 32) {
+            Duplicate(n[valid * 128].template ReinterpretCast<uint32_t>(), uint32_t{0}, (32 - valid) * 64);
+            Duplicate(r[valid * 128].template ReinterpretCast<uint32_t>(), uint32_t{0}, (32 - valid) * 64);
+            PipeBarrier<PIPE_V>();
+        }
+        SetFlag<HardEvent::V_MTE3>(static_cast<event_t>(NEGK / QG));
+        SetFlag<HardEvent::V_MTE3>(static_cast<event_t>(KRES / QG));
+    }
+
     template <uint32_t Offset>
     __aicore__ inline void WriteFactor(GM_ADDR rec)
     {
@@ -501,8 +528,7 @@ struct PrepareVec {
         if (!hit) CastMatrix(Input, KFloat);
         // MTE2 只从用户输入搬入，NEGK 输出与待发布的解分开。
         // 只早发片上计算。各自的 V→MTE3 事件待旧解发布、记录槽可写后才消费。
-        ComputeFactor<NEGK>(Ub<float>(Columns + 3072, 256), valid);
-        ComputeFactor<KRES>(Ub<float>(Columns + 4096, 256), valid);
+        BothKeys(valid);
         CastMatrix(VInput);
         ComputeFactor<VB>(betaRows, valid);
         if (!hit) CastMatrix(QInput, QFloat);
