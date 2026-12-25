@@ -612,14 +612,16 @@ private:
             GlobalTensor<bfloat16_t> biasBf16;
             biasBf16.SetGlobalBuffer((__gm__ bfloat16_t *)dtBiasAddr_);
             DataCopyPad(biasRaw_, biasBf16[off],
-                        DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0});
+                        DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0},
+                        DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             PipeBarrier<PIPE_ALL>();
             Cast(biasLocal_, biasRaw_, RoundMode::CAST_NONE, GDN2_DIM);
         } else {
             GlobalTensor<float> biasF32;
             biasF32.SetGlobalBuffer((__gm__ float *)dtBiasAddr_);
             DataCopyPad(biasLocal_, biasF32[off],
-                        DataCopyExtParams{1, GDN2_DIM * sizeof(float), 0, 0, 0});
+                        DataCopyExtParams{1, GDN2_DIM * sizeof(float), 0, 0, 0},
+                        DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
         }
         PipeBarrier<PIPE_ALL>();
     }
