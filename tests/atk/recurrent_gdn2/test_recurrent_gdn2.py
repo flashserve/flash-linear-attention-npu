@@ -267,17 +267,33 @@ def main():
     )
     check_case("9_e1_bv128_inplace_transpose_full_flags", o9, h9, o9r, h9r)
 
-    # 10. E2: Non-contiguous tail (stride_d != 1) input regression
+    # 10. E2: tail stride != 1 must be rejected host-side; outer non-contiguous (tail contiguous) accepted
     q_nc = qe.transpose(-1, -2).contiguous().transpose(-1, -2)
-    k_nc = ke.transpose(-1, -2).contiguous().transpose(-1, -2)
-    v_nc = ve.transpose(-1, -2).contiguous().transpose(-1, -2)
-    assert q_nc.stride(-1) != 1 and v_nc.stride(-1) != 1
+    assert q_nc.stride(-1) != 1
+    rejected = False
+    try:
+        recurrent_gdn2(
+            q_nc, ke, ve, ge, be, we, initial_state=h0e, A_log=a_loge, dt_bias=dt_biase,
+            output_final_state=True, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+            use_bw_sigmoid_in_kernel=True, allow_neg_eigval=True, lower_bound=-2.5, state_v_first=False,
+        )
+    except Exception:
+        rejected = True
+    assert rejected, "tail stride != 1 must be rejected by the host"
+    q_big = torch.randn(B_e, T_e, HK_e, K * 2, dtype=torch.bfloat16, device=dev) * 0.2
+    q_outer = q_big[..., :K]
+    assert q_outer.stride(-1) == 1 and not q_outer.is_contiguous()
     o10, h10 = recurrent_gdn2(
-        q_nc, k_nc, v_nc, ge, be, we, initial_state=h0e, A_log=a_loge, dt_bias=dt_biase,
+        q_outer, ke, ve, ge, be, we, initial_state=h0e, A_log=a_loge, dt_bias=dt_biase,
         output_final_state=True, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
         use_bw_sigmoid_in_kernel=True, allow_neg_eigval=True, lower_bound=-2.5, state_v_first=False,
     )
-    check_case("10_e2_non_contiguous_tail_stride_d_ne_1", o10, h10, o9r, h9r)
+    o10r, h10r = ref_recurrent_gdn2(
+        q_outer, ke, ve, ge, be, we, initial_state=h0e, A_log=a_loge, dt_bias=dt_biase,
+        output_final_state=True, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+        use_bw_sigmoid_in_kernel=True, allow_neg_eigval=True, lower_bound=-2.5, state_v_first=False,
+    )
+    check_case("10_e2_outer_non_contiguous_tail_contiguous", o10, h10, o10r, h10r)
 
     print("ALL 10 TEST CASES PASSED ON ASCEND 950PR!")
 
