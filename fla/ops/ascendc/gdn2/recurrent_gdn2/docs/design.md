@@ -1,0 +1,96 @@
+# GDN2 Recurrent A5 详细设计
+
+本文档描述 `recurrent_gdn2`（Ascend 950 / `--npu-arch 3510`）的核内设计、分核策略、流水、UB 分区与数学语义。
+实现为 CATLASS TLA Python DSL（`@tla.kernel` + `@tla.extern` RegBase FMA），单融合 Vector Stage（Stage 0），零 GM 中间落盘。
+
+## 1 分核策略、Stage 0 流水机制与 UB 分配
+
+全算子在单一融合 Vector Stage（**`Stage 0`**，纯 AIV 无 Cube，零 GM 中间落盘）内完成；参数校验全部在 Host 侧完成（Kernel 内零校验），`bf16 ↔ fp32` 转换在寄存器内无额外 UB 代价完成。
+
+### 1.1 分核策略
+
+- **按 `(序列, 值头)` 分核（不沿 `V` 切核）**：每个任务完整负责一条序列的一个值头 `(n, hv)`，不沿 `V` 维切分，总任务数 `TotalTasks = N × HV`（核间零通信）。Host 动态获取当前设备真实 AIV 核数 `cores`，按均衡负载计算启动核数：
+  $$\text{grid} = \frac{\text{TotalTasks}}{(\text{TotalTasks} + \text{cores} - 1) / \text{cores}} \le \min(\text{cores},\ \text{TotalTasks})$$
+- **Persistent 领取与坐标反解**：各 AIV 核由 Scalar 按 `for task in range(core_id, TotalTasks, grid)` 交错领取任务，并反解坐标：
+  $$h_v = \text{task} \bmod HV,\qquad n = \text{task} // HV,\qquad h_k = h_v // (HV // HK)$$
+  - 其中：$h_v \in [0, HV)$ 为当前任务负责的值/门控头索引（对应 `v/g/b/w/out/initial_state/final_state/A_log/dt_bias` 的头维）；$n \in [0, N)$ 为序列索引（定长 4D 对应 batch 维，变长 3D 对应 `cu_seqlens` 的第 $n$ 条序列）；$h_k \in [0, HK)$ 为对应的 `q/k` 头索引（GQA 分组映射，每 $HV / HK$ 个值头共享 1 个 `q/k` 头）。
+
+---
+
+### 1.2 单 Stage 流水机制、核内公式与 MTE 调用
+
+Stage 0 采用 **三级硬件管线（`MTE2` / `VEC` / `MTE3`）** 重叠调度，结合 **内层 Token 块双缓冲（`in_*_raw[0/1]`、`o_bf16[0/1]`）** 与 **状态 3-Bank 环形缓冲（`H_ub[b0..b2]`，各 64 KB）**，全程**零转置开销**（`state_v_first=True` 走单遍 `V-first FMA`，`state_v_first=False` 在短序列 `T ≤ 8` 直接走零转置 `K-first Axpy FMA`）：
+
+#### 1. 图 A：常规 / 1D 序列双缓冲流水（T0~T3，序列内原地更新 `H_ub[b0]`）
+
+对 $s \in [0, T_n)$ 按块长 `BT = 4` 切块，末尾写回 1 次终态并跨任务切换 Bank：
+
+| 逻辑拍 | `H_ub[b0..b2]` 角色 | `MTE2`（GM → UB） | `VEC`（预处理 + FMA 递推 + Cast） | `MTE3`（UB → GM） |
+|---|---|---|---|---|
+| **T0** | `b0`: 搬初态 / `b1,b2`: 空 | ① 搬入任务 0 `initial_state, dt_bias, A_log`（及索引元数据 `cu_seqlens/ssm_state_indices` → `ctrl_ub`）与 `blk0` 的 `q/k/v/g/b/w` → `H_ub[b0], in_*_raw[0]` | — | — |
+| **T1** | `b0`: VEC 原地算 / `b1,b2`: 空 | ① 预取任务 0 `blk1`（`6×2D`：`q/k/v/g/b/w → in_*_raw[1]`） | ② 任务 0 `blk0`：读 `in_*_raw[0]` 预处理至 `work_k/v`（完事即释 `in[0]`），原地更新 `H_ub[b0]` 并整块 Cast → `o_bf16[0]` | — |
+| **T2** | `b0`: VEC 原地算 / `b1`: 搬任务 1 | ① 提前搬入任务 1 `initial_state, dt_bias, A_log` 与 `blk0` → `H_ub[b1], in_*_raw[0]` | ② 任务 0 `blk1`：读 `in_*_raw[1]` 预处理 + 递推更新 `H_ub[b0]` + Cast → `o_bf16[1]` | ③ 任务 0 `blk0` 输出：`o_bf16[0] → out` |
+| **T3** | `b0`: MTE3 写出 / `b1`: VEC 算任务 1 | ① 预取任务 1 `blk1`（`q/k/v/g/b/w → in_*_raw[1]`） | ② 无缝切入任务 1 `blk0`：`in_*_raw[0], H_ub[b1] → o_bf16[0]` | ③ 任务 0 `blk1` 与终态写出：`o_bf16[1] → out`，`H_ub[b0] → final_state`（inplace 写回 `initial_state`） |
+
+> **关键重叠**：T2 / T3 连续实现 **读（`MTE2`）∥ 算（`VEC`）∥ 写（`MTE3`）** 三路满载并行；当单任务仅 1 块（如 `TOKEN_PER_BATCH = 1/2/4`）时，跨任务在 T2 即可同时占满 `b0`（写出）∥ `b1`（计算）∥ `b2`（预取下任务）全部 3 个 Bank。
+
+#### 2. 图 B：2D MTP 3-Bank 满载流水（`ssm = 3`，T0~T4，`b0 → b1 → b2 → b0` 环形轮换）
+
+2D `ssm_state_indices`（MTP）模式下每帧 $s$ 均需异步写出终态至 `final_state[slot_out(s)]`；每步按 `nxt_bank = (cur_bank + 1) % 3` 顺时针轮转，T0 一次性搬完索引 `ssm_state_indices[n, 0..2]` → `ctrl_ub`，以 `ssm = 3`（$s = 0, 1, 2$）为例：
+
+| 逻辑拍 | `H_ub[b0..b2]` 角色 | `MTE2`（GM → UB） | `VEC`（读 `cur` → 写 `nxt`） | `MTE3`（UB → GM） |
+|---|---|---|---|---|
+| **T0** | `b0`: 搬任务 0 / `b1,b2`: 空 | ① 一次性搬入任务 0 `initial_state[slot_in] → H_ub[b0]`、`ssm_state_indices(0..2) → ctrl_ub` 与 3 帧 `q/k/v/g/b/w → in_*_raw[0]` | — | — |
+| **T1** | `b0`: 读 / `b1`: 写(`s0`) / `b2`: 空 | — | ② 任务 0 帧 `s=0`：读 `H_ub[b0]` → 写 `H_ub[b1]`，输出 → `o_bf16[0]` | — |
+| **T2** | `b0`: 空 / `b1`: **读 ∥ 写出** / `b2`: 写(`s1`) | — | ② 任务 0 帧 `s=1`：读 `H_ub[b1]` → 写 `H_ub[b2]`，输出 → `o_bf16[1]` | ③ 任务 0 `s=0` 写出：`H_ub[b1] → final_state[slot0]`，`o_bf16[0] → out` |
+| **T3** | `b0`: 写(`s2`) / `b1`: **搬任务 1** / `b2`: **读 ∥ 写出** | ① 提前搬入任务 1 `initial_state → H_ub[b1]`、`ssm_state_indices(0..2) → ctrl_ub` 与 3 帧 `q..w → in_*_raw[1]` | ② 任务 0 帧 `s=2`：读 `H_ub[b2]` → 写 `H_ub[b0]`，输出 → `o_bf16[0]` | ③ 任务 0 `s=1` 写出：`H_ub[b2] → final_state[slot1]`，`o_bf16[1] → out` |
+| **T4** | `b0`: **写出(`s2`)** / `b1`: **读(任务 1)** / `b2`: **写(任务 1 `s0`)** | — | ② 无缝切入任务 1 帧 `s=0`：读 `H_ub[b1]` → 写 `H_ub[b2]`，输出 → `o_bf16[1]` | ③ 任务 0 `s=2` 写出：`H_ub[b0] → final_state[slot2]`，`o_bf16[0] → out` |
+
+> **3-Bank 零冲突本质**：T2 时 `VEC` 与 `MTE3` **同读 `H_ub[b1]` 无冲突**、`VEC` 独占写 `H_ub[b2]`；T3 / T4 连续两拍 **3 个 Bank 同时满载运行**（`VEC` 自 T1 起零气泡无缝切入任务 1），彻底规避 2-Bank 写回撞车问题。
+
+#### 3. 流水线涉及的核内数学公式
+
+1. **预处理 M2（`in_*_raw[cur] → work_k_buf / work_v_buf`）**：
+   - **Q/K 归一化与缩放**（$\epsilon = 10^{-6}$）：
+     $$\hat{k}_t = \begin{cases} \dfrac{\text{k}[t, h_k, :]}{\sqrt{\|\text{k}[t, h_k, :]\|_2^2 + \epsilon}}, & \text{use\_qk\_l2norm\_in\_kernel}=\text{true} \\ \text{k}[t, h_k, :], & \text{use\_qk\_l2norm\_in\_kernel}=\text{false} \end{cases},\qquad \tilde{q}_t = \text{scale}\cdot\begin{cases} \dfrac{\text{q}[t, h_k, :]}{\sqrt{\|\text{q}[t, h_k, :]\|_2^2 + \epsilon}}, & \text{use\_qk\_l2norm\_in\_kernel}=\text{true} \\ \text{q}[t, h_k, :], & \text{use\_qk\_l2norm\_in\_kernel}=\text{false} \end{cases}$$
+   - **对数衰减门控 $\hat{g}_t$ 与衰减系数 $\alpha_t$**（`dt_bias == nullptr` 时偏置项为 $0$；`A_log == nullptr` 时 $\exp(\text{A\_log}[h_v])$ 取 $1.0$）：
+     $$\hat{g}_t = \begin{cases} \text{g}[t, h_v, :], & \text{use\_gate\_in\_kernel}=\text{false} \\ -\exp(\text{A\_log}[h_v]) \cdot \text{softplus}\big(\text{g}[t, h_v, :] + \text{dt\_bias}[h_v, :]\big), & \text{use\_gate\_in\_kernel}=\text{true} \land \text{lower\_bound}=0.0 \\ \text{lower\_bound}\cdot\sigma\!\Big(\exp(\text{A\_log}[h_v])\cdot\big(\text{g}[t, h_v, :] + \text{dt\_bias}[h_v, :]\big)\Big), & \text{use\_gate\_in\_kernel}=\text{true} \land \text{lower\_bound}\in[-5.0,0.0) \end{cases}$$
+     $$\alpha_t = \exp(\hat{g}_t) \in (0, 1]^K$$
+   - **擦除/写入门控与预乘向量**（写入 `work_k_buf` 与 `work_v_buf`）：
+     $$\tilde{b}_t = \begin{cases} 2\,\sigma(\text{b}[t, h_v, :]), & \text{use\_bw\_sigmoid\_in\_kernel}=\text{true} \land \text{allow\_neg\_eigval}=\text{true} \\ \sigma(\text{b}[t, h_v, :]), & \text{use\_bw\_sigmoid\_in\_kernel}=\text{true} \land \text{allow\_neg\_eigval}=\text{false} \\ \text{b}[t, h_v, :], & \text{use\_bw\_sigmoid\_in\_kernel}=\text{false} \end{cases},\qquad \tilde{w}_t = \begin{cases} \sigma(\text{w}[t, h_v, :]), & \text{use\_bw\_sigmoid\_in\_kernel}=\text{true} \\ \text{w}[t, h_v, :], & \text{use\_bw\_sigmoid\_in\_kernel}=\text{false} \end{cases}$$
+     $$e_t = \tilde{b}_t \odot \hat{k}_t \in \mathbb{R}^K,\qquad z_t = \tilde{w}_t \odot \text{v}[t, h_v, :] \in \mathbb{R}^V$$
+2. **状态递推（`@tla.extern` RegBase FMA，无 `ev_v_s` 空档）**：
+   - 标准矩阵形式（`state_v_first=true` 时 $H_t \in \mathbb{R}^{V \times K}$ 为 V-first 视角）：
+     $$H_t = H_{t-1}\operatorname{Diag}(\alpha_t) + \big(z_t - H_{t-1}\operatorname{Diag}(\alpha_t)e_t\big)\hat{k}_t^\top,\qquad o_t = H_t \tilde{q}_t$$
+   - （常规 / 1D 序列中 $H_t$ 原地写回 `H_ub[cur_bank]`；2D `ssm_state_indices` 中 $H_{t-1}$ 读自 `H_ub[cur_bank]`、$H_t$ 写至 `H_ub[(cur_bank + 1) % 3]`。）
+3. **整块舍入与异步写出（`MTE3`）**：
+   $$\text{output\_final\_state}=\text{true}:\quad \begin{cases} \text{initial\_state}[\text{slot\_out}, h_v, :, :] \leftarrow H_t, & \text{inplace\_final\_state}=\text{true} \\ \text{final\_state}[\text{slot\_out}, h_v, :, :] \leftarrow H_t, & \text{inplace\_final\_state}=\text{false} \end{cases}$$
+---
+
+### 1.3 UB 静态物理地址分区（256 KB）与同步事件
+
+Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区按 **512 B（0.5 KB）对齐**静态排布（固定 `K = V = 128, BT = 4`，按 `g/b/w` 全 `fp32` 最坏情况核算；“单槽布局与类型”列仅写单份大小，满足 `单槽大小 × 份数 = 总占用`）：
+
+| 缓冲区 | 单槽布局与类型 | 份数 | 总占用 | 地址区间（KB） | 承载的 §2.1 参数 / 中间量与同步说明 |
+|---|---|---|---|---|---|
+| `H_ub[0..2]` | `[128,128]` fp32 | 3 (Ring) | 192.0 KB | `[0.0, 192.0)` | `initial_state`/`final_state`（bf16 ↔ fp32 寄存器内无额外 UB 代价），独立事件 `STATE_EVT[0..2]` |
+| `dt_bias_ub[0..1]` | `[128]` fp32 | 2 (DB) | 1.0 KB | `[192.0, 193.0)` | `dt_bias[hv, :]` 跨任务双缓冲（bf16 任务首升 fp32） |
+| `ctrl_ub[0..1]` | `2×[64]` int32/fp32 | 2 (DB) | 1.0 KB | `[193.0, 194.0)` | `cu_seqlens`、`ssm_state_indices`、`num_accepted_tokens`、`A_log[hv]` 跨任务双缓冲（`MTE2 → Scalar`） |
+| `in_qk_raw[0..1]` | `2×[4,128]` bf16 (`q,k`) | 2 (DB) | 4.0 KB | `[194.0, 198.0)` | `q`、`k` 双缓冲（`MTE2_V` / `V_MTE2`，预处理完即释放） |
+| `in_gb_raw[0..1]` | `2×[4,128]` fp32 (`g,b`) | 2 (DB) | 8.0 KB | `[198.0, 206.0)` | `g`、`b` 双缓冲（bf16 时占 4.0 KB；`MTE2_V` / `V_MTE2`） |
+| `in_vw_raw[0..1]` | `[4,128]` bf16 + fp32 (`v,w`) | 2 (DB) | 6.0 KB | `[206.0, 212.0)` | `v`（1.0 KB）与 `w`（2.0 KB，bf16 时 1.0 KB）各自 512 B 对齐双缓冲（`MTE2_V` / `V_MTE2`） |
+| `work_k_buf` | `4×[4,128]` fp32 | 1 | 8.0 KB | `[212.0, 220.0)` | 由 `q, k, g, b, A_log, dt_bias, scale, lower_bound` 预处理生成的 $\tilde{q}_t, \hat{k}_t, \alpha_t, e_t$（`PIPE_V` 内顺序复用） |
+| `work_v_buf` | `[4,128]` fp32 | 1 | 2.0 KB | `[220.0, 222.0)` | 由 `w, v` 生成的 $z_t = \tilde{w}_t \odot \text{v}[t, h_v, :]$，递推阶段逐元素原地覆写复用为 `out` 的 FP32 中间值 $o_t$（零读写冲突） |
+| `o_bf16[0..1]` | `[4,128]` bf16 | 2 (DB) | 2.0 KB | `[222.0, 224.0)` | `out` 写回双缓冲（`V_MTE3` / `MTE3_V`） |
+
+- **总占用与余量**：共占 **224.0 KB**（空闲余量 **32.0 KB**，严格 512 B 对齐、零碎片；$r_t, \Delta v_t$, L2Norm 全程在向量寄存器内完成，且 `work_v_buf` 原地复用为 $o_t$，`T = 1/2/4` 单块完成、`T = 8` 均匀拆为 `4 + 4` 双缓冲重叠）。
+
+## 2 实现补充（与当前代码对齐）
+
+- **自适应 BV**：`BV ∈ {16, 32, 64, 128}`，`NV = 128 / BV`，`TotalTasks = N × HV × NV`；选择依据最小化 `grid_waves × (BV + 16)`（`+16` 为每任务固定预处理开销的等效 V 行数）。`state` 为 bf16 或 2D `ssm_state_indices`（MTP）时固定 `BV=128`。
+- **自适应 BT**：`BT = 8`（`BV < 128`）/ `BT = 4`（`BV == 128`），内层按块双缓冲 `in_*_raw[0/1]`、`o_bf16[0/1]`。
+- **FMA 热循环**：`gdn2_recurrence_step_fma` 的 `mode` 0 为 K-first、mode 1 为 V-first、mode 2 为 128×128 原地转置（零额外 UB）、mode 3/4 为 `[128,BV] ↔ [BV,128]` 转置。
+- **布局转换**：`state_v_first=True` 直接走 V-first；`False` 且短序列（avg ≤ 8）走 K-first 热循环（无转置）；`False` 且长序列（avg ≥ 16、`BV=128`、非 2D sidx）先原地转置到 V-first，走单遍 V-first FMA（实测 K-first→V-first 递推约 2.5×）。
+- **单块输入 DMA**：满块时 `q/k/v/g/b/w` 各 1 条 2D strided DMA（6 条）；尾块回退逐 token 搬运。
+- **MTP 2D 模式**：每步 `cur_bank → nxt_bank` 轮转并异步写回 `final_state[slot_out(s)]`；1D/常规模式在任务尾异步写回一次终态。
+- **UB 复核**：按 `BV=128, BT=4`、`g/b/w` 全 fp32 最坏情况静态占 **224.0 KiB**（< 256 KiB，余 32 KiB）；`BV<128` 时 `H_ub` 每 bank 按 BV 缩减。

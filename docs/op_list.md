@@ -47,6 +47,7 @@ Ascend C 使用 `fla_npu.ops.ascendc`，同时提供带 `npu_` 前缀和不带�
 | CP | [`npu_pre_process_fwd_kernel_merged`](../fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/README.md) | `pre_process_fwd_kernel_merged` | 正向状态预处理与仿射摘要 | - |
 | CP | [`npu_pre_process_bwd_kernel_merged`](../fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/README.md) | `pre_process_bwd_kernel_merged` | 反向状态预处理与仿射摘要 | - |
 | CP | [`npu_merge_fwd_bwd_kernel`](../fla/ops/ascendc/cp/merge_fwd_bwd_kernel/README.md) | `merge_fwd_bwd_kernel` | 合并各 rank 状态摘要 | - |
+| GDN2 | [`npu_recurrent_gdn2`](../fla/ops/ascendc/gdn2/recurrent_gdn2/README.md) | `recurrent_gdn2` | GDN-2 recurrent 前向（CATLASS DSL） | - |
 
 备注中的弃用说明同时适用于不带 `npu_` 前缀的 Ascend C 入口。迁移至融合算子时，按其接口调整输入、输出和中间状态。
 
