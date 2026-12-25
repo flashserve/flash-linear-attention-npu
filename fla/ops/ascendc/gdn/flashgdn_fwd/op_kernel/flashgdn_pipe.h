@@ -191,6 +191,37 @@ struct Plan {
     }
 #endif
 #if defined(__DAV_C220_CUBE__)
+    __aicore__ inline void ProduceScorePair(uint32_t rank)
+    {
+        PairedScoreCube kernel{};
+        // 按状态链消费次序产生 KK/QK。每组共享 K 的第一个 V 头触发一次生产。
+        for (uint64_t first = 0; first < chains; first += states) {
+            uint64_t limit = first + states < chains ? first + states : chains;
+            uint64_t beginKey = (first + ratio - 1) / ratio;
+            uint64_t endKey = (limit + ratio - 1) / ratio;
+            if (beginKey == endKey) continue;
+            uint32_t maxLen = 0;
+            for (uint32_t s = beginKey / hk; s <= (endKey - 1) / hk; ++s) {
+                uint32_t len = Length(s);
+                maxLen = len > maxLen ? len : maxLen;
+            }
+            const uint32_t keys = endKey - beginKey;
+            const uint64_t jobs = ((uint64_t(maxLen) + 63) / 64) * keys;
+            for (uint64_t x = rank; x < jobs; x += scores) {
+                uint32_t idx = beginKey + x % keys;
+                uint32_t c = x / keys;
+                uint32_t s = idx / hk;
+                uint32_t length = Length(s);
+                if (64 * c >= length) continue;
+                const uint32_t rows = length - 64 * c;
+                Job j{};
+                Bind(j, s, (idx % hk) * ratio, Begin(s), length, 2 * c);
+                kernel.Run(j, rows < 64 ? rows : 64, hk);
+            }
+        }
+        // 包括单任务、奇数任务和跨序列最后一个有效块。
+        kernel.Finish();
+    }
     __aicore__ inline void ProduceScores(uint32_t rank)
     {
         ScoreCube kernel{};
@@ -222,13 +253,14 @@ struct Plan {
         kernel.Finish();
     }
 #endif
-    // 每六轮完整分配后，供给多一个 Vector 的双流组再取一轮完整链。
+    // 每个周期的完整轮次后，供给多一个 Vector 的双流组再取一轮完整链。
     // 链内没有重分配。与 Vector 游标共用该步进，打分仍按全局链号产生。
     __aicore__ inline uint64_t Advance(uint64_t chain, uint32_t cid) const
     {
         if (scores == (total + 4) / 5) return chain + states;
         const uint32_t bonus = 2 * ((2 * total) % (states / 2));
-        const uint32_t full = 6 * states;
+        // 分配给宽、窄双流组的完整链轮数与各自可用的生产者数量一致。
+        const uint32_t full = ((2 * total) / (states / 2)) * states;
         const uint32_t offset = static_cast<uint32_t>(chain % (full + bonus));
         if (offset >= full) return chain + bonus;
         if (cid >= bonus && offset >= full - states) return chain + states + bonus;
@@ -416,7 +448,8 @@ struct Plan {
         AscendC::SyncAll<false>();
 #if defined(__DAV_C220_CUBE__)
         if (id < scores) {
-            ProduceScores(id);
+            if (ratio == 1 && (packed ? tokens : tokens * static_cast<uint64_t>(seqs)) > 32ULL * seqs && 2ULL * chains > 5ULL * scores * ((chains + states - 1) / states)) ProduceScorePair(id);
+            else ProduceScores(id);
         } else {
             StateCube kernel;
             Process<StateCube, false>(kernel, id - scores, 0, 1);
