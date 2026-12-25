@@ -216,6 +216,8 @@ def _check_determinism(device: torch.device):
         ("bt64_cacheA_t5184_g2", "BSND", 1, 5184, 1, 2, None),
         ("bt64_cacheA_t5213_g2", "BSND", 1, 5213, 1, 2, None),
         ("bt64_varlen_g3_tail", "TND", 1, 1050, 2, 6, [0, 193, 640, 1050]),
+        ("bt64_g1_bsnd_tail", "BSND", 1, 317, 2, 2, None),
+        ("bt64_varlen_g8_tail", "TND", 1, 700, 1, 8, [0, 137, 450, 700]),
     ]:
         torch.manual_seed(20261225)
         if layout == "BSND":
@@ -320,6 +322,21 @@ def main() -> int:
                 l2=False, gate=False, bsig=False, with_h0=True, with_dht=True, k_unit_norm=True)
     _check_case("bt64_cache_a_t5213_g2_tail", device, layout="BSND", B=1, HK=1, HV=2, T=5213, K=128, V=128,
                 l2=False, gate=False, bsig=False, with_h0=True, with_dht=True, k_unit_norm=True)
+    # Expanded generalization tests across G=1,4,5,6, BNSD, BF16 g/beta, switches ON, and boundary varlen lengths
+    _check_case("bt64_g1_bsnd_tail", device, layout="BSND", B=1, HK=2, HV=2, T=317, K=128, V=128,
+                l2=False, gate=False, bsig=False, with_h0=True, with_dht=True, k_unit_norm=True)
+    _check_case("bt64_g4_tnd_varlen_mixed", device, layout="TND", B=1, HK=2, HV=8, T=1235, K=128, V=128,
+                cu=[0, 1, 18, 81, 145, 210, 722, 1235], l2=False, gate=False, bsig=False,
+                with_h0=True, with_dht=True, k_unit_norm=True)
+    _check_case("bt64_g5_bsnd_multi_pair", device, layout="BSND", B=1, HK=1, HV=5, T=193, K=128, V=128,
+                l2=False, gate=False, bsig=False, with_h0=True, with_dht=True, k_unit_norm=True)
+    _check_case("bt64_g6_tnd_varlen_tail", device, layout="TND", B=1, HK=2, HV=12, T=580, K=128, V=128,
+                cu=[0, 65, 257, 580], l2=False, gate=False, bsig=False, with_h0=True, with_dht=True, k_unit_norm=True)
+    _check_case("bt64_bnsd_g2_switches", device, layout="BNSD", B=2, HK=2, HV=4, T=195, K=128, V=128,
+                l2=False, gate=True, bsig=True, with_h0=True, with_dht=True, k_unit_norm=True)
+    _check_case("bt64_bf16_g_beta_g3", device, layout="TND", B=1, HK=2, HV=6, T=256, K=128, V=128,
+                cu=[0, 97, 256], g_dtype=torch.bfloat16, beta_dtype=torch.bfloat16,
+                l2=False, gate=True, bsig=True, with_h0=True, with_dht=True, k_unit_norm=True)
 
     _check_determinism(device)
     _check_negative_errmsg(device)

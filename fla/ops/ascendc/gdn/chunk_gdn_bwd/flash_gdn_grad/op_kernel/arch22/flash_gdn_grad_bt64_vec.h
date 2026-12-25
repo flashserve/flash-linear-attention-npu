@@ -127,8 +127,6 @@ public:
         ws_.Init(coreIdx_, t_);
         targetHeadsBase_ = ws_.headsBase;
         targetScratchBase_ = ws_.scratchBase;
-        aBank_ = 0U;
-        mBank_ = 0U;
         scale_ = BitsToFloat(t_->scaleBits);
         disableL2Stream_ = false;
         disableL2VDO_ = (t_->batchSize * t_->seqLen * t_->hv >= 65536ULL);
@@ -235,17 +233,6 @@ public:
             ZeroGlobalRedRow();
         }
 
-        if ((t_->flags & FLAG_COOP_20) != 0ULL) {
-            ProcessCoop20();
-            if (outDALog || outDBias) {
-                AscendC::SyncAll<false>();
-                if (coreIdx_ == 0 && subIdx_ == 0) {
-                    FinalizeGlobalRed(outDALog, outDBias);
-                }
-            }
-            return;
-        }
-
         VarlenLptScheduler64 sched;
         sched.Init(coreIdx_, t_, cuGm);
         uint64_t seqIdx = 0;
@@ -283,15 +270,13 @@ public:
                     if (pairCount == 2U) {
                         RunFused1FBAndP2Pair2(seq, hk, pairBegin, 0ULL, 0U, winLen, winLen, true, true, hasInitState, true);
                     } else {
-                        for (uint32_t c0 = 0; c0 < winLen; c0 += 8U) {
-                            const uint32_t mLen = (c0 + 8U < winLen) ? 8U : (winLen - c0);
-                            RunMiniPass1FB(seq, hk, pairBegin, pairCount, c0, c0, mLen, (c0 == 0U));
-                            RunMiniPass2(seq, hk, pairCount, c0, c0, c0, winLen, mLen, (c0 == 0U), true, hasInitState);
-                        }
+                        RunFused1FBAndP2General(seq, hk, pairBegin, pairCount, 0ULL, 0U, winLen, winLen, true, true, hasInitState, true);
                     }
 
-                    LoadPairOptionalState(pairCount, dhtRaw_, seqIdx, hk, pairBegin, hasDht);
-                    StorePairMiniDh(pairCount);
+                    if (hasDht) {
+                        LoadPairOptionalState(pairCount, dhtRaw_, seqIdx, hk, pairBegin, true);
+                        StorePairMiniDh(pairCount);
+                    }
                     const uint32_t numMini = (winLen + 7U) >> 3;
                     for (int32_t m = static_cast<int32_t>(numMini) - 1; m >= 0; --m) {
                         const uint32_t cStart = static_cast<uint32_t>(m) << 3;
@@ -319,25 +304,18 @@ public:
                         curSegCBegin_ = cBegin;
                         RunPass1FAkk(seq, hk, pairBegin, pairCount, cBegin, winLen, isLastSeg);
                         const bool doPackCache = cacheWinA4K_ && !isLastSeg;
-                        if (doPackCache && pairCount != 2U) {
-                            WaitCross(FLAG_AIC_TO_AIV_PRPS_0);
-                            PackWinASegToCache(cBegin, winLen);
-                        }
                         LoadPairCkpt(pairCount, s);
                         if (pairCount == 2U) {
                             RunFused1FBAndP2Pair2(seq, hk, pairBegin, cBegin, 0U, winLen, winLen, (s == 0ULL), isLastSeg, hasInitState, true, doPackCache ? 1U : 0U);
                         } else {
-                            for (uint32_t c0 = 0; c0 < winLen; c0 += 8U) {
-                                const uint32_t mLen = (c0 + 8U < winLen) ? 8U : (winLen - c0);
-                                RunMiniPass1FB(seq, hk, pairBegin, pairCount, cBegin + c0, c0, mLen, (c0 == 0U) && !doPackCache);
-                                RunMiniPass2(seq, hk, pairCount, cBegin + c0, c0, c0, winLen, mLen,
-                                             (s == 0ULL && c0 == 0U), isLastSeg, hasInitState);
-                            }
+                            RunFused1FBAndP2General(seq, hk, pairBegin, pairCount, cBegin, 0U, winLen, winLen, (s == 0ULL), isLastSeg, hasInitState, true);
                         }
                         if (!isLastSeg) StorePairCkpt(pairCount, s + 1ULL);
                     }
-                    LoadPairOptionalState(pairCount, dhtRaw_, seqIdx, hk, pairBegin, hasDht);
-                    StorePairMiniDh(pairCount);
+                    if (hasDht) {
+                        LoadPairOptionalState(pairCount, dhtRaw_, seqIdx, hk, pairBegin, true);
+                        StorePairMiniDh(pairCount);
+                    }
                     for (int64_t s = static_cast<int64_t>(numSegs) - 1; s >= 0; --s) {
                         uint64_t cBegin = 0;
                         uint32_t winLen = 0;
@@ -346,23 +324,14 @@ public:
                         curSegIsLast_ = isLastSeg;
                         curSegCBegin_ = cBegin;
                         if (!isLastSeg) {
-                            if (cacheWinA4K_) {
-                                if (pairCount != 2U) {
-                                    UnpackCacheAToWinASeg(seq, cBegin, winLen);
-                                }
-                            } else {
+                            if (!cacheWinA4K_) {
                                 RunPass1FAkk(seq, hk, pairBegin, pairCount, cBegin, winLen, true);
                             }
                             LoadPairCkpt(pairCount, static_cast<uint64_t>(s));
                             if (pairCount == 2U) {
                                 RunFused1FBAndP2Pair2(seq, hk, pairBegin, cBegin, 0U, winLen, winLen, (s == 0), true, hasInitState, !cacheWinA4K_, cacheWinA4K_ ? 2U : 0U);
                             } else {
-                                for (uint32_t c0 = 0; c0 < winLen; c0 += 8U) {
-                                    const uint32_t mLen = (c0 + 8U < winLen) ? 8U : (winLen - c0);
-                                    RunMiniPass1FB(seq, hk, pairBegin, pairCount, cBegin + c0, c0, mLen, (c0 == 0U));
-                                    RunMiniPass2(seq, hk, pairCount, cBegin + c0, c0, c0, winLen, mLen,
-                                                 (s == 0 && c0 == 0U), true, hasInitState);
-                                }
+                                RunFused1FBAndP2General(seq, hk, pairBegin, pairCount, cBegin, 0U, winLen, winLen, (s == 0), true, hasInitState, true);
                             }
                         }
                         const uint32_t numMini = (winLen + 7U) >> 3;
@@ -396,210 +365,6 @@ public:
                 FinalizeGlobalRed(outDALog, outDBias);
             }
         }
-    }
-
-    __aicore__ inline void CoopSyncAll()
-    {
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-        NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-        WaitCross(FLAG_AIC_TO_AIV_0);
-        AscendC::SyncAll<false>();
-    }
-
-    __aicore__ inline SeqMeta MakeFixedSeq(uint64_t ownerIdx, uint64_t numChunks, uint64_t &outSeqIdx, uint64_t &outHk) const
-    {
-        outSeqIdx = ownerIdx / t_->hk;
-        outHk = ownerIdx % t_->hk;
-        SeqMeta sm{};
-        sm.batch = outSeqIdx;
-        sm.seqStart = 0ULL;
-        sm.seqLen = t_->seqLen;
-        sm.numChunks = numChunks;
-        return sm;
-    }
-
-    __aicore__ __attribute__((noinline)) void ProcessCoop20()
-    {
-        const bool hasInitState = (t_->flags & FLAG_HAS_INIT_STATE) != 0;
-        const bool hasDht = (t_->flags & FLAG_HAS_DHT) != 0;
-        const bool outDh0 = (t_->flags & FLAG_OUT_DH0) != 0;
-        const bool outDALog = (t_->flags & FLAG_OUT_DA_LOG) != 0;
-        const bool outDBias = (t_->flags & FLAG_OUT_DBIAS) != 0;
-        const uint64_t seg = t_->segChunks;
-        const uint64_t numChunks = (t_->seqLen + BT - 1ULL) / BT;
-        const uint64_t numSegs = (numChunks + seg - 1ULL) / seg;
-        const bool isOwner = (coreIdx_ < 16ULL);
-        const uint64_t hIdx = isOwner ? 0ULL : (coreIdx_ - 16ULL);
-        const uint64_t oBase = hIdx * 4ULL;
-
-        coopMode_ = 0U;
-        aBank_ = 0U;
-        mBank_ = 0U;
-
-        uint64_t mySeqIdx = 0, myHk = 0;
-        SeqMeta mySeq{};
-        float dALogAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float dBiasAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float hDA[4][4] = {};
-        float hDB[4][4] = {};
-
-        if (isOwner) {
-            mySeq = MakeFixedSeq(coreIdx_, numChunks, mySeqIdx, myHk);
-            targetHeadsBase_ = ws_.headsBase;
-            targetScratchBase_ = ws_.scratchBase;
-            LoadPairOptionalState(2U, initRaw_, mySeqIdx, myHk, 0ULL, hasInitState);
-            if (numSegs > 1ULL) StorePairCkpt(2U, 0ULL);
-        }
-
-        // ---- Phase 1: Forward across all segments ----
-        for (uint64_t s = 0; s < numSegs; ++s) {
-            uint64_t cBegin = 0; uint32_t winLen = 0;
-            GetSegRange64(numChunks, seg, numSegs, s, cBegin, winLen);
-            const bool isLastSeg = (s + 1ULL == numSegs);
-            const uint32_t hChunks = (winLen >= 48U) ? 16U : ((winLen >= 24U) ? 8U : 0U);
-            const uint32_t oChunks = winLen - hChunks;
-
-            if (isOwner) {
-                targetHeadsBase_ = ws_.headsBase;
-                targetScratchBase_ = ws_.scratchBase;
-                RunPass1FAkk(mySeq, myHk, 0ULL, 2U, cBegin, oChunks, isLastSeg, 0U);
-                if (numSegs > 1ULL) LoadPairCkpt(2U, s);
-                else LoadPairOptionalState(2U, initRaw_, mySeqIdx, myHk, 0ULL, hasInitState);
-                RunFused1FBAndP2Pair2(mySeq, myHk, 0ULL, cBegin, 0U, oChunks, winLen, (s == 0ULL), isLastSeg, hasInitState, true);
-            } else if (hChunks > 0U) {
-                for (uint64_t k = 0; k < 4ULL; ++k) {
-                    const uint64_t o = oBase + k;
-                    uint64_t oSeqIdx = 0, oHk = 0;
-                    SeqMeta oSeq = MakeFixedSeq(o, numChunks, oSeqIdx, oHk);
-                    targetHeadsBase_ = ws_.OwnerHeadsBase(o, t_);
-                    targetScratchBase_ = ws_.OwnerScratchBase(o, t_);
-                    RunPass1FAkk(oSeq, oHk, 0ULL, 2U, cBegin + oChunks, hChunks, isLastSeg, oChunks);
-                    WaitCross(FLAG_AIC_TO_AIV_PRPS_1);
-                }
-            }
-            if (hChunks > 0U) {
-                CoopSyncAll();
-                if (isOwner) {
-                    targetHeadsBase_ = ws_.headsBase;
-                    targetScratchBase_ = ws_.scratchBase;
-                    RunFused1FBAndP2Pair2(mySeq, myHk, 0ULL, cBegin, oChunks, hChunks, winLen, false, isLastSeg, hasInitState, false);
-                }
-                if (!isLastSeg) {
-                    CoopSyncAll();
-                }
-            }
-            if (isOwner && !isLastSeg) {
-                StorePairCkpt(2U, s + 1ULL);
-            }
-        }
-
-        // ---- Phase 2: Backward (+ Replay for s < numSegs - 1) ----
-        if (isOwner) {
-            LoadPairOptionalState(2U, dhtRaw_, mySeqIdx, myHk, 0ULL, hasDht);
-            StorePairMiniDh(2U);
-        }
-        for (int64_t si = static_cast<int64_t>(numSegs) - 1; si >= 0; --si) {
-            const uint64_t s = static_cast<uint64_t>(si);
-            uint64_t cBegin = 0; uint32_t winLen = 0;
-            GetSegRange64(numChunks, seg, numSegs, s, cBegin, winLen);
-            const bool isLastSeg = (s + 1ULL == numSegs);
-
-            if (!isLastSeg) {
-                const uint32_t hChunks = (winLen >= 48U) ? 16U : ((winLen >= 24U) ? 8U : 0U);
-                const uint32_t oChunks = winLen - hChunks;
-                if (isOwner) {
-                    targetHeadsBase_ = ws_.headsBase;
-                    targetScratchBase_ = ws_.scratchBase;
-                    RunPass1FAkk(mySeq, myHk, 0ULL, 2U, cBegin, oChunks, true, 0U);
-                    LoadPairCkpt(2U, s);
-                    RunFused1FBAndP2Pair2(mySeq, myHk, 0ULL, cBegin, 0U, oChunks, winLen, (s == 0ULL), true, hasInitState, true);
-                } else if (hChunks > 0U) {
-                    for (uint64_t k = 0; k < 4ULL; ++k) {
-                        const uint64_t o = oBase + k;
-                        uint64_t oSeqIdx = 0, oHk = 0;
-                        SeqMeta oSeq = MakeFixedSeq(o, numChunks, oSeqIdx, oHk);
-                        targetHeadsBase_ = ws_.OwnerHeadsBase(o, t_);
-                        targetScratchBase_ = ws_.OwnerScratchBase(o, t_);
-                        RunPass1FAkk(oSeq, oHk, 0ULL, 2U, cBegin + oChunks, hChunks, true, oChunks);
-                        WaitCross(FLAG_AIC_TO_AIV_PRPS_1);
-                    }
-                }
-                if (hChunks > 0U) {
-                    CoopSyncAll();
-                    if (isOwner) {
-                        targetHeadsBase_ = ws_.headsBase;
-                        targetScratchBase_ = ws_.scratchBase;
-                        RunFused1FBAndP2Pair2(mySeq, myHk, 0ULL, cBegin, oChunks, hChunks, winLen, false, true, hasInitState, false);
-                    }
-                }
-            }
-
-            // Symmetric Pipelined Backward:
-            //   m > 0: Owners do 1B+P3(8)+P4(0..oLen-1) in bank || Helpers do P4(oLen..mLen-1) of (m+1) in prevBank!
-            //   m == 0: Owners do 1B+P3(8)+P4(ALL mLen) in bank || Helpers finish P4 of (m=1) -> ZERO drain stall!
-            const uint32_t numMini = (winLen + 7U) >> 3;
-            for (int32_t m = static_cast<int32_t>(numMini) - 1; m >= 0; --m) {
-                const uint32_t stepIdx = static_cast<uint32_t>(static_cast<int32_t>(numMini) - 1 - m);
-                const uint32_t bank = stepIdx & 1U;
-                const uint32_t cStart = static_cast<uint32_t>(m) << 3;
-                const uint32_t mLen = (cStart + 8U < winLen) ? 8U : (winLen - cStart);
-                const bool isLastMini = isLastSeg && (m + 1 == static_cast<int32_t>(numMini));
-
-                if (isOwner) {
-                    targetHeadsBase_ = ws_.headsBase;
-                    targetScratchBase_ = ws_.scratchBase;
-                    mBank_ = bank;
-                    const uint32_t oLen = (m == 0) ? mLen : ((mLen >= 6U) ? (mLen - 3U) : mLen);
-                    RunMiniPass1B(mySeq, 2U, cBegin, cStart, mLen);
-                    LoadPairMiniDh(2U);
-                    RunPass3(mySeq, myHk, 0ULL, 2U, cBegin, cStart, mLen, isLastMini, hasDht);
-                    if (m > 0 || si > 0) {
-                        StorePairMiniDh(2U);
-                    } else if (outDh0) {
-                        StorePairDh0(2U, mySeqIdx, myHk, 0ULL);
-                    }
-                    RunPass4(mySeq, myHk, 0ULL, 2U, cBegin, cStart, mLen, isLastMini, hasDht, dALogAcc, dBiasAcc, 0U, oLen);
-                } else if (stepIdx > 0U) {
-                    const uint32_t mp = static_cast<uint32_t>(m + 1);
-                    const uint32_t pStart = mp << 3;
-                    const uint32_t pLen = (pStart + 8U < winLen) ? 8U : (winLen - pStart);
-                    const uint32_t oLenP = (pLen >= 6U) ? (pLen - 3U) : pLen;
-                    const uint32_t hLenP = pLen - oLenP;
-                    const bool isLastMiniP = isLastSeg && (mp + 1U == numMini);
-                    if (hLenP > 0U) {
-                        mBank_ = bank ^ 1U;
-                        for (uint64_t k = 0; k < 4ULL; ++k) {
-                            const uint64_t o = oBase + k;
-                            uint64_t oSeqIdx = 0, oHk = 0;
-                            SeqMeta oSeq = MakeFixedSeq(o, numChunks, oSeqIdx, oHk);
-                            targetHeadsBase_ = ws_.OwnerHeadsBase(o, t_);
-                            targetScratchBase_ = ws_.OwnerScratchBase(o, t_);
-                            RunPass4(oSeq, oHk, 0ULL, 2U, cBegin, pStart, pLen, isLastMiniP, hasDht, hDA[k], hDB[k], oLenP, hLenP);
-                        }
-                    }
-                }
-                if (m > 0 || si > 0) {
-                    CoopSyncAll();
-                }
-            }
-        }
-
-        if ((outDALog || outDBias) && subIdx_ == 0U) {
-            if (isOwner) {
-                for (uint32_t h = 0; h < 2U; ++h) {
-                    AccumGlobalRed(myHk * 2ULL + h, dALogAcc[h], dBiasAcc[h], outDALog, outDBias);
-                }
-            } else {
-                for (uint64_t k = 0; k < 4ULL; ++k) {
-                    const uint64_t o = oBase + k;
-                    const uint64_t oHk = o % t_->hk;
-                    for (uint32_t h = 0; h < 2U; ++h) {
-                        AccumGlobalRed(oHk * 2ULL + h, hDA[k][h], hDB[k][h], outDALog, outDBias);
-                    }
-                }
-            }
-        }
-        mBank_ = 0U;
     }
 
 private:
@@ -716,10 +481,8 @@ private:
     }
     __aicore__ inline AscendC::GlobalTensor<float> P4DotBMini(uint32_t h, uint32_t mc) const
     {
-        // 320..324 KiB (mBank 0), 324..328 KiB (mBank 1), 328..332 KiB (mBank 2) for coop20 (h in 0..1);
-        // non-coop pairCount==3 uses mBank 0 only (320..326 KiB <= 336 KiB)!
         return MakeGm(reinterpret_cast<__gm__ float *>(
-            wsRaw_ + targetScratchBase_ + 327680ULL + mBank_ * 4096ULL + (static_cast<uint64_t>(h) * 8ULL + mc) * 256ULL));
+            wsRaw_ + targetScratchBase_ + 327680ULL + (static_cast<uint64_t>(h) * 8ULL + mc) * 256ULL));
     }
     __aicore__ inline AscendC::GlobalTensor<float> P4GvaVecs(uint32_t h, uint32_t mc) const
     {
@@ -738,35 +501,8 @@ private:
         return MakeGm(reinterpret_cast<__gm__ Bf16 *>(
             wsRaw_ + ws_.ckptBase + (static_cast<uint64_t>(h) * ws_.maxCkpt + s) * ws_.stateBf16Stride));
     }
-    __aicore__ inline AscendC::GlobalTensor<Bf16> BlkPW(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.Blk16Off(ws_.offBlkPW, b2, h, k)));
-    }
-    __aicore__ inline AscendC::GlobalTensor<Bf16> BlkDOBV(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.Blk16Off(ws_.offBlkDOBV, b2, h, k)));
-    }
-    __aicore__ inline AscendC::GlobalTensor<Bf16> BlkRRK(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.Blk16Off(ws_.offBlkRRK, b2, h, k)));
-    }
-    __aicore__ inline AscendC::GlobalTensor<Bf16> BlkCqA(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.Blk16Off(ws_.offBlkCqA, b2, h, k)));
-    }
-    __aicore__ inline AscendC::GlobalTensor<Bf16> BlkM(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.Blk16Off(ws_.offBlkM, b2, h, k)));
-    }
-    __aicore__ inline AscendC::GlobalTensor<float> BlkSD(uint32_t b2, uint32_t h, uint32_t k) const
-    {
-        return MakeGm(reinterpret_cast<__gm__ float *>(wsRaw_ + ws_.BlkSDOff(b2, h, k)));
-    }
     __aicore__ inline AscendC::GlobalTensor<Bf16> MiniKK(uint32_t kkSlot, uint32_t mc) const
     {
-        if (coopMode_ >= 2U) {
-            return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.BlkKKOff(coopB3_, coopBlkOff_ + mc)));
-        }
         const uint64_t off = (kkSlot == 0U) ? ws_.offMiniKK0 : ws_.offMiniKK1;
         return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.sharedBase + off + mc * ws_.chunkMatBf16Stride));
     }
@@ -798,13 +534,11 @@ private:
     }
     __aicore__ inline AscendC::GlobalTensor<Bf16> WinA(uint32_t h, uint32_t c) const
     {
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(
-            wsRaw_ + HeadBase(h) + ws_.offHeadA + aBank_ * ws_.aBankStride + c * ws_.chunkMatBf16Stride));
+        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadA + c * ws_.chunkMatBf16Stride));
     }
     __aicore__ inline AscendC::GlobalTensor<float> WinMeta(uint32_t h, uint32_t c) const
     {
-        return MakeGm(reinterpret_cast<__gm__ float *>(
-            wsRaw_ + HeadBase(h) + ws_.offHeadMeta + aBank_ * ws_.metaBankStride + c * ws_.chunkMetaStride));
+        return MakeGm(reinterpret_cast<__gm__ float *>(wsRaw_ + HeadBase(h) + ws_.offHeadMeta + c * ws_.chunkMetaStride));
     }
     __aicore__ inline AscendC::GlobalTensor<Bf16> CacheA(uint32_t h, uint64_t globalC) const
     {
@@ -828,47 +562,24 @@ private:
     }
     __aicore__ inline AscendC::GlobalTensor<Bf16> MiniUP(uint32_t h, uint32_t mc) const
     {
-        if (coopMode_ != 0U) {
-            if (coopMode_ == 1U) return BlkRRK(coopB2_, h, coopBlkOff_ + mc);
-            if (coopMode_ == 2U) return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.scratchBase + (static_cast<uint64_t>(h) * 8ULL + mc) * 8192ULL));
-            return BlkPW(coopB2_, h, coopBlkOff_ + mc);
-        }
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(
-            wsRaw_ + HeadBase(h) + ws_.offHeadPSDOS + mBank_ * ws_.psdosBankStride + mc * ws_.chunkPSDOSStride));
+        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadPSDOS + mc * ws_.chunkPSDOSStride));
     }
     __aicore__ inline AscendC::GlobalTensor<Bf16> MiniM(uint32_t h, uint32_t mc) const
     {
-        if (coopMode_ != 0U) {
-            if (coopMode_ == 2U) return BlkM(coopB2_, h, coopBlkOff_ + mc);
-            return BlkDOBV(coopB2_, h, coopBlkOff_ + mc);
-        }
         return MakeGm(reinterpret_cast<__gm__ Bf16 *>(
-            wsRaw_ + HeadBase(h) + ws_.offHeadPSDOS + mBank_ * ws_.psdosBankStride + mc * ws_.chunkPSDOSStride + ws_.chunkVStride));
+            wsRaw_ + HeadBase(h) + ws_.offHeadPSDOS + mc * ws_.chunkPSDOSStride + ws_.chunkVStride));
     }
     __aicore__ inline AscendC::GlobalTensor<Bf16> MiniWM(uint32_t h, uint32_t mc) const
     {
-        if (coopMode_ != 0U) {
-            if (coopMode_ == 2U) return BlkCqA(coopB2_, h, coopBlkOff_ + mc);
-            return BlkRRK(coopB2_, h, coopBlkOff_ + mc);
-        }
-        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(
-            wsRaw_ + HeadBase(h) + ws_.offHeadWM + mBank_ * ws_.wmBankStride + mc * ws_.chunkKStride));
+        return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadWM + mc * ws_.chunkKStride));
     }
     __aicore__ inline AscendC::GlobalTensor<Bf16> MiniD(uint32_t h, uint32_t mc) const
     {
-        if (coopMode_ != 0U) {
-            const uint32_t b3 = (coopMode_ == 1U) ? 0U : coopB3_;
-            return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + ws_.BlkDOff(b3, h, coopBlkOff_ + mc)));
-        }
         return MakeGm(reinterpret_cast<__gm__ Bf16 *>(wsRaw_ + HeadBase(h) + ws_.offHeadD + mc * ws_.chunkMatBf16Stride));
     }
     __aicore__ inline AscendC::GlobalTensor<float> MiniSD(uint32_t h, uint32_t mc) const
     {
-        if (coopMode_ == 3U) {
-            return BlkSD(coopB2_, h, coopBlkOff_ + mc);
-        }
-        return MakeGm(reinterpret_cast<__gm__ float *>(
-            wsRaw_ + HeadBase(h) + ws_.offHeadSD + mBank_ * ws_.sdBankStride + mc * ws_.chunkSdStride));
+        return MakeGm(reinterpret_cast<__gm__ float *>(wsRaw_ + HeadBase(h) + ws_.offHeadSD + mc * ws_.chunkSdStride));
     }
 
     __aicore__ inline void SyncBeforeMte2()
@@ -1675,7 +1386,8 @@ private:
         uint64_t cBegin, uint32_t metaBaseC, uint32_t winLen, bool fullMeta, bool pairLoadM)
     {
         if constexpr (std::is_same_v<GateT, BetaT>) {
-            const uint32_t metaCopyFloats = fullMeta ? (8U * BT) : (4U * BT);
+            const bool needFullMeta = fullMeta && ((t_->flags & FLAG_OUT_DA_LOG) != 0ULL);
+            const uint32_t metaCopyFloats = needFullMeta ? (8U * BT) : (4U * BT);
             auto scanOffs = UbSlice<uint32_t>(UB_MAT64_0);
             auto scanBuf  = UbSlice<float>(UB_MAT64_0 + 2048);
             auto scanTmp  = UbSlice<float>(UB_MAT64_0 + 3584);
@@ -1690,13 +1402,13 @@ private:
             const uint32_t hv0_32 = static_cast<uint32_t>(hv0);
             constexpr uint32_t elemB = static_cast<uint32_t>(sizeof(GateT));
             const uint32_t chunkRowBytes = pairLoadM ? (BT * DMA_BLOCK_BYTES) : (BT * hv32 * elemB);
-            const bool useBatched4 = std::is_same_v<GateT, float> && !fullMeta && (winLen == 8U) &&
-                                     (chunkRowBytes <= 4096U) && (seq.seqLen >= (cBegin + 8U) * BT);
+            const bool useBatched4 = std::is_same_v<GateT, float> && !needFullMeta && (winLen >= 1U) && (winLen <= 8U) &&
+                                     (chunkRowBytes <= 4096U) && (seq.seqLen >= (cBegin + winLen) * BT);
             if (!useBatched4) {
                 VecDupF32(scanBuf[64],  0.0f, 64);
                 VecDupF32(scanBuf[192], 0.0f, 64);
                 VecDupF32(scanBuf[320], 0.0f, 64);
-                if (fullMeta) {
+                if (needFullMeta) {
                     for (uint32_t sl = 0; sl < 2U; ++sl) {
                         for (uint32_t h = 0; h < pairCount; ++h) {
                             auto mH = metaPing[(sl * 3U + h) * 512U];
@@ -1724,81 +1436,84 @@ private:
             Fence<AscendC::HardEvent::S_V>();
             Fence<AscendC::HardEvent::MTE2_V>();
 
-            // SPRINT V54/V61: Batched 4-chunk x pairCount single-pass PrepareWindowMeta with multi-repeat vector ops!
+            // SPRINT V54/V61/V77: Batched 1..8-chunk x pairCount single-pass PrepareWindowMeta for ALL !outDALog cases!
             if constexpr (std::is_same_v<GateT, float>) {
                 if (useBatched4) {
-                    const uint32_t nVec = 4U * pairCount; // 8 or 12 vectors of 64 floats
-                    auto sbAll = UbSlice<float>(UB_MAT64_0 + 2048U);  // 12 x 128 f32 = 6144 B
-                    auto stAll = UbSlice<float>(UB_MAT64_0 + 8192U);  // 12 x 64 f32 = 3072 B
-                    auto metaAll = UbSlice<float>(UB_MAT64_4);        // 12 x 256 f32 = 12288 B <= 16576 B!
-                    SyncBeforeMte2();
-                    for (uint32_t stp = 0; stp < 4U; ++stp) {
-                        const uint64_t tok = (cBegin + subIdx_ + stp * 2U) * BT;
-                        const uint64_t baseOff = (seq.batch * t_->seqLen + seq.seqStart + tok) * t_->hv;
-                        auto gDst = UbSlice<float>(UB_MAT64_1 + stp * chunkRowBytes);
-                        auto bDst = UbSlice<float>(UB_MAT64_3 + stp * chunkRowBytes);
-                        if (pairLoadM) {
-                            AscendC::DataCopyExtParams cpP{
-                                static_cast<uint16_t>(BT), static_cast<uint32_t>(pairCount * sizeof(float)),
-                                static_cast<uint32_t>((t_->hv - pairCount) * sizeof(float)), 0, 0};
-                            AscendC::DataCopyPadExtParams<float> pad0{false, 0, 0, 0.0f};
-                            AscendC::DataCopyPad(gDst, MakeGm(reinterpret_cast<__gm__ float *>(gRaw_))[baseOff + hv0], cpP, pad0);
-                            AscendC::DataCopyPad(bDst, MakeGm(reinterpret_cast<__gm__ float *>(betaRaw_))[baseOff + hv0], cpP, pad0);
-                        } else {
-                            AscendC::DataCopy(gDst, MakeGm(reinterpret_cast<__gm__ float *>(gRaw_))[baseOff], BT * hv32);
-                            AscendC::DataCopy(bDst, MakeGm(reinterpret_cast<__gm__ float *>(betaRaw_))[baseOff], BT * hv32);
+                    const uint32_t nSteps = (winLen > subIdx_) ? (((winLen - 1U - subIdx_) >> 1) + 1U) : 0U;
+                    const uint32_t nVec = nSteps * pairCount;
+                    if (nVec > 0U) {
+                        auto sbAll = UbSlice<float>(UB_MAT64_0 + 2048U);  // up to 12 x 128 f32 = 6144 B
+                        auto stAll = UbSlice<float>(UB_MAT64_0 + 8192U);  // up to 12 x 64 f32 = 3072 B
+                        auto metaAll = UbSlice<float>(UB_MAT64_4);        // up to 12 x 256 f32 = 12288 B
+                        SyncBeforeMte2();
+                        for (uint32_t stp = 0; stp < nSteps; ++stp) {
+                            const uint64_t tok = (cBegin + subIdx_ + stp * 2U) * BT;
+                            const uint64_t baseOff = (seq.batch * t_->seqLen + seq.seqStart + tok) * t_->hv;
+                            auto gDst = UbSlice<float>(UB_MAT64_1 + stp * chunkRowBytes);
+                            auto bDst = UbSlice<float>(UB_MAT64_3 + stp * chunkRowBytes);
+                            if (pairLoadM) {
+                                AscendC::DataCopyExtParams cpP{
+                                    static_cast<uint16_t>(BT), static_cast<uint32_t>(pairCount * sizeof(float)),
+                                    static_cast<uint32_t>((t_->hv - pairCount) * sizeof(float)), 0, 0};
+                                AscendC::DataCopyPadExtParams<float> pad0{false, 0, 0, 0.0f};
+                                AscendC::DataCopyPad(gDst, MakeGm(reinterpret_cast<__gm__ float *>(gRaw_))[baseOff + hv0], cpP, pad0);
+                                AscendC::DataCopyPad(bDst, MakeGm(reinterpret_cast<__gm__ float *>(betaRaw_))[baseOff + hv0], cpP, pad0);
+                            } else {
+                                AscendC::DataCopy(gDst, MakeGm(reinterpret_cast<__gm__ float *>(gRaw_))[baseOff], BT * hv32);
+                                AscendC::DataCopy(bDst, MakeGm(reinterpret_cast<__gm__ float *>(betaRaw_))[baseOff], BT * hv32);
+                            }
                         }
-                    }
-                    VecDupF32(sbAll, 0.0f, nVec * 128U);
-                    Fence<AscendC::HardEvent::MTE2_V>();
-                    AscendC::PipeBarrier<PIPE_V>();
+                        VecDupF32(sbAll, 0.0f, nVec * 128U);
+                        Fence<AscendC::HardEvent::MTE2_V>();
+                        AscendC::PipeBarrier<PIPE_V>();
 
-                    for (uint32_t stp = 0; stp < 4U; ++stp) {
-                        auto gCur = UbSlice<float>(UB_MAT64_1 + stp * chunkRowBytes);
-                        auto bCur = UbSlice<float>(UB_MAT64_3 + stp * chunkRowBytes);
-                        for (uint32_t h = 0; h < pairCount; ++h) {
-                            const uint32_t v = stp * pairCount + h;
-                            auto offH = (h == 0U) ? gOffUb : ((h == 1U) ? bOffUb : cOffUb);
-                            auto mH = metaAll[v * 256U];
-                            AscendC::Gather(sbAll[v * 128U], gCur, offH, 0U, BT);
-                            AscendC::Gather(mH[MetaRow::BETA_EFF * BT], bCur, offH, 0U, BT);
+                        for (uint32_t stp = 0; stp < nSteps; ++stp) {
+                            auto gCur = UbSlice<float>(UB_MAT64_1 + stp * chunkRowBytes);
+                            auto bCur = UbSlice<float>(UB_MAT64_3 + stp * chunkRowBytes);
+                            for (uint32_t h = 0; h < pairCount; ++h) {
+                                const uint32_t v = stp * pairCount + h;
+                                auto offH = (h == 0U) ? gOffUb : ((h == 1U) ? bOffUb : cOffUb);
+                                auto mH = metaAll[v * 256U];
+                                AscendC::Gather(sbAll[v * 128U], gCur, offH, 0U, BT);
+                                AscendC::Gather(mH[MetaRow::BETA_EFF * BT], bCur, offH, 0U, BT);
+                            }
                         }
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-                    for (uint32_t st = 0; st < 6U; ++st) {
-                        auto offSt = scanOffs[st * 64U];
+                        AscendC::PipeBarrier<PIPE_V>();
+                        for (uint32_t st = 0; st < 6U; ++st) {
+                            auto offSt = scanOffs[st * 64U];
+                            for (uint32_t v = 0; v < nVec; ++v) {
+                                AscendC::Gather(stAll[v * 64U], sbAll[v * 128U], offSt, 0U, BT);
+                            }
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::Add(sbAll, sbAll, stAll, 64, static_cast<uint8_t>(nVec), {1, 1, 1, 16, 16, 8});
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
+                        Fence<AscendC::HardEvent::V_S>();
+                        float gLast[12];
                         for (uint32_t v = 0; v < nVec; ++v) {
-                            AscendC::Gather(stAll[v * 64U], sbAll[v * 128U], offSt, 0U, BT);
+                            gLast[v] = sbAll[v * 128U].GetValue(BT - 1U);
+                        }
+                        AscendC::Copy(metaAll[MetaRow::G_CUMSUM * BT], sbAll, 64, static_cast<uint8_t>(nVec), {1, 1, 32, 16});
+                        AscendC::Exp(metaAll[MetaRow::GAMMA * BT],     sbAll, 64, static_cast<uint8_t>(nVec), {1, 1, 32, 16});
+                        AscendC::Muls(metaAll[MetaRow::R_DECAY * BT],  sbAll, -1.0f, 64, static_cast<uint8_t>(nVec), {1, 1, 32, 16});
+                        AscendC::PipeBarrier<PIPE_V>();
+                        for (uint32_t v = 0; v < nVec; ++v) {
+                            auto mH = metaAll[v * 256U];
+                            VecAddsF32(mH[MetaRow::R_DECAY * BT], mH[MetaRow::R_DECAY * BT], gLast[v], BT);
                         }
                         AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Add(sbAll, sbAll, stAll, 64, static_cast<uint8_t>(nVec), {1, 1, 1, 16, 16, 8});
-                        AscendC::PipeBarrier<PIPE_V>();
-                    }
-                    Fence<AscendC::HardEvent::V_S>();
-                    float gLast[12];
-                    for (uint32_t v = 0; v < nVec; ++v) {
-                        gLast[v] = sbAll[v * 128U].GetValue(BT - 1U);
-                    }
-                    AscendC::Copy(metaAll[MetaRow::G_CUMSUM * BT], sbAll, 64, static_cast<uint8_t>(nVec), {1, 1, 32, 16});
-                    AscendC::Exp(metaAll[MetaRow::GAMMA * BT],     sbAll, 64, static_cast<uint8_t>(nVec), {1, 1, 32, 16});
-                    AscendC::Muls(metaAll[MetaRow::R_DECAY * BT],  sbAll, -1.0f, 64, static_cast<uint8_t>(nVec), {1, 1, 32, 16});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    for (uint32_t v = 0; v < nVec; ++v) {
-                        auto mH = metaAll[v * 256U];
-                        VecAddsF32(mH[MetaRow::R_DECAY * BT], mH[MetaRow::R_DECAY * BT], gLast[v], BT);
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Exp(metaAll[MetaRow::R_DECAY * BT], metaAll[MetaRow::R_DECAY * BT], 64, static_cast<uint8_t>(nVec), {1, 1, 32, 32});
-                    Fence<AscendC::HardEvent::V_MTE3>();
-                    for (uint32_t stp = 0; stp < 4U; ++stp) {
-                        const uint32_t c = subIdx_ + stp * 2U;
-                        for (uint32_t h = 0; h < pairCount; ++h) {
-                            const uint32_t v = stp * pairCount + h;
-                            AscendC::DataCopy(WinMeta1FA(h, metaBaseC + c), metaAll[v * 256U], 4U * BT);
+                        AscendC::Exp(metaAll[MetaRow::R_DECAY * BT], metaAll[MetaRow::R_DECAY * BT], 64, static_cast<uint8_t>(nVec), {1, 1, 32, 32});
+                        Fence<AscendC::HardEvent::V_MTE3>();
+                        for (uint32_t stp = 0; stp < nSteps; ++stp) {
+                            const uint32_t c = subIdx_ + stp * 2U;
+                            for (uint32_t h = 0; h < pairCount; ++h) {
+                                const uint32_t v = stp * pairCount + h;
+                                AscendC::DataCopy(WinMeta1FA(h, metaBaseC + c), metaAll[v * 256U], 4U * BT);
+                            }
                         }
+                        Fence<AscendC::HardEvent::MTE3_V>();
+                        Fence<AscendC::HardEvent::MTE3_MTE2>();
                     }
-                    Fence<AscendC::HardEvent::MTE3_V>();
-                    Fence<AscendC::HardEvent::MTE3_MTE2>();
                     SyncAivSubBlocks();
                     return;
                 }
@@ -1854,7 +1569,7 @@ private:
                         }
                         AscendC::PipeBarrier<PIPE_V>();
                     }
-                    if (fullMeta) {
+                    if (needFullMeta) {
                         for (uint32_t h = 0; h < pairCount; ++h) {
                             AscendC::DataCopy(metaPing[(ps * 3U + h) * 512U + MetaRow::G_STEP * BT], scanBuf[h * 128U], BT);
                         }
@@ -2252,12 +1967,12 @@ private:
         SyncAivSubBlocks();
     }
 
-    // ---- PASS 1F-A: Isolated noinline Full-8-Chunk Head Kernel (ZERO tail-path stack spills!) ----
-    // SPRINT V55: Reuses MiniKK BF16 cached in UB_FREE_BASE+140416 across h=0..pairCount-1 (halves DataCopyPad!)
-    __aicore__ __attribute__((noinline)) void RunPass1FAkkFull8Head(
+    // ---- PASS 1F-A: Unified 1..8-Chunk Batched 32x32 GJ + Lbot (handles ALL full & tail varlen blocks!) ----
+    // SPRINT V55/V56/V77: Reuses MiniKK_diag & MiniKK_bot across h=0..pairCount-1 AND eliminates 10x slower scalar tail loop!
+    __aicore__ __attribute__((noinline)) void RunPass1FAkkBlockHead(
+        const SeqMeta &seq, uint64_t cBegin, uint32_t c0, uint32_t nBlk,
         uint32_t kkSlot, uint32_t h, uint32_t metaBase, uint32_t winABase, bool reuseKk = false)
     {
-        // SPRINT V56: Reuse BOTH MiniKK_diag (kkCacheBf) AND MiniKK_bot (brc1) across h=0..pairCount-1!
         auto kk32      = UbSlice<float>(UB_FREE_BASE);           // 32 KiB (0 mod 512, reused as topBase!)
         auto lT32      = UbSlice<float>(UB_FREE_BASE + 32960);   // 32 KiB (192 mod 512; upper 16K = lBotOutBf!)
         auto a32       = UbSlice<float>(UB_FREE_BASE + 65920);   // 32 KiB (384 mod 512)
@@ -2268,10 +1983,12 @@ private:
         auto kkCacheBf = UbSlice<Bf16>(UB_FREE_BASE + 140416);   // 16 KiB (140416..156800 <= 163840!)
         auto strictU32 = UbSlice<float>(UB_FREE_BASE + 167936);  //  4 KiB
         auto topBase   = UbSlice<Bf16>(UB_FREE_BASE);            // 32 KiB aliases kk32 AFTER GJ!
-        auto lBotOutBf = UbSlice<Bf16>(UB_FREE_BASE + 32960 + 16384); // 8 KiB upper half of lT32 (disjoint from lT32[0..4095]!)
+        auto lBotOutBf = UbSlice<Bf16>(UB_FREE_BASE + 32960 + 16384); // 8 KiB upper half of lT32
 
         const uint32_t blkOff = subIdx_ * HBT;
         const uint32_t l10RowOff = subIdx_ * 16U;
+        const uint8_t kkReps = static_cast<uint8_t>(nBlk << 4);  // nBlk * 16 reps (1024 floats/chunk)
+        const uint8_t botReps = static_cast<uint8_t>(nBlk << 3); // nBlk * 8 reps (512 floats/chunk)
         AscendC::DataCopyExtParams cpKK32{
             static_cast<uint16_t>(HBT), static_cast<uint32_t>(HBT * sizeof(Bf16)),
             static_cast<uint32_t>(HBT * sizeof(Bf16)), 0, 0};
@@ -2284,7 +2001,7 @@ private:
             0, static_cast<uint32_t>(HBT * sizeof(Bf16)), 0};
 
         SyncBeforeMte2();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             const uint32_t mc = metaBase + j;
             if (!reuseKk) {
                 AscendC::DataCopyPad(kkCacheBf[j * 1024U], MiniKK(kkSlot, j)[blkOff * BT + blkOff], cpKK32, padB);
@@ -2293,35 +2010,37 @@ private:
             AscendC::DataCopy(meta8[512U + j * 64U], WinMeta1FA(h, mc)[MetaRow::BETA_EFF * BT], BT);
         }
         Fence<AscendC::HardEvent::MTE2_V>();
-        VecCastBf16ToF32R(kk32, kkCacheBf, 128);
-        VecMulsF32R(meta8[1024U], meta8, -1.0f, 8);
-        VecMulsF32R(meta8[1536U], meta8[512U], -1.0f, 8);
+        VecCastBf16ToF32R(kk32, kkCacheBf, kkReps);
+        VecMulsF32R(meta8[1024U], meta8, -1.0f, static_cast<uint8_t>(nBlk));
+        VecMulsF32R(meta8[1536U], meta8[512U], -1.0f, static_cast<uint8_t>(nBlk));
+        if (nBlk < 8U) {
+            VecDupF32(lT32[nBlk * 1024U], 0.0f, (8U - nBlk) * 1024U);
+        }
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Brcb(brc0[j * 256U], meta8[1024U + j * 64U + blkOff], 4, {1, 8});
         }
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Add(lT32[j * 1024U], meta8[j * 64U + blkOff], brc0[j * 256U], HBT, HBT, {1, 1, 0, 4, 0, 1});
         }
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mins(lT32, lT32, 80.0f, 64ULL, 128, {1, 1, 8, 8});
+        AscendC::Mins(lT32, lT32, 80.0f, 64ULL, kkReps, {1, 1, 8, 8});
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Exp(lT32, lT32, 64ULL, 128, {1, 1, 8, 8});
+        AscendC::Exp(lT32, lT32, 64ULL, kkReps, {1, 1, 8, 8});
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             VecMulF32R(lT32[j * 1024U], lT32[j * 1024U], strictU32, 16);
         }
         AscendC::PipeBarrier<PIPE_V>();
-        VecMulF32R(lT32, lT32, kk32, 128);
+        VecMulF32R(lT32, lT32, kk32, kkReps);
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Mul(lT32[j * 1024U], lT32[j * 1024U], meta8[1536U + j * 64U + blkOff], HBT, HBT, {1, 1, 1, 4, 4, 0});
         }
         AscendC::Duplicate(a32, 0.0f, 64ULL, 128, 1, 8);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Reuse ONE pair of 16-element address tables for pack + unpack (halves stack frame!)
         const uint64_t lTAddr = lT32.GetPhyAddr();
         const uint64_t kkAddr = kk32.GetPhyAddr();
         const uint64_t aAddr  = a32.GetPhyAddr();
@@ -2362,375 +2081,96 @@ private:
         }
         AscendC::TransDataTo5HD<float>(tDst, tSrc, {false, false, 64, 2, 16});
         AscendC::PipeBarrier<PIPE_V>();
-        VecCastF32ToBf16R(aBfBase, lT32, 128);
+        VecCastF32ToBf16R(aBfBase, lT32, kkReps);
+
+        const uint64_t lastTok = (cBegin + c0 + nBlk - 1U) * BT;
+        const uint32_t lastVt = (seq.seqLen - lastTok < BT) ? static_cast<uint32_t>(seq.seqLen - lastTok) : BT;
+        if (lastVt < BT) {
+            const uint32_t lastHalf =
+                (lastVt > blkOff) ? ((lastVt - blkOff < HBT) ? (lastVt - blkOff) : HBT) : 0U;
+            if (lastHalf < HBT) {
+                AscendC::PipeBarrier<PIPE_V>();
+                VecDupBf16(aBfBase[(nBlk - 1U) * 1024U + lastHalf * HBT], Bf16(0), (HBT - lastHalf) * HBT);
+            }
+        }
 
         if (subIdx_ == 0U) {
-            AscendC::Duplicate(topBase, Bf16(0), 128ULL, 128, 1, 8);
+            AscendC::Duplicate(topBase, Bf16(0), 128ULL, static_cast<uint8_t>(nBlk << 4), 1, 8);
             AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < 8U; ++j) {
+            for (uint32_t j = 0; j < nBlk; ++j) {
                 AscendC::Copy(topBase[j * 2048U], aBfBase[j * 1024U], HBT, HBT, {1, 1, 4, 2});
             }
             Fence<AscendC::HardEvent::V_MTE3>();
-            for (uint32_t j = 0; j < 8U; ++j) {
+            for (uint32_t j = 0; j < nBlk; ++j) {
                 AscendC::DataCopy(WinA(h, winABase + j), topBase[j * 2048U], HBT * BT);
             }
         } else {
             Fence<AscendC::HardEvent::V_MTE3>();
-            for (uint32_t j = 0; j < 8U; ++j) {
+            for (uint32_t j = 0; j < nBlk; ++j) {
                 AscendC::DataCopyPad(WinA(h, winABase + j)[HBT * BT + HBT], aBfBase[j * 1024U], cpA11);
             }
         }
 
         // Batched -L_bot overlapped 100% with WinA MTE3 DMA (MiniKK_bot cached across h=0..pairCount-1!)
         if (!reuseKk) {
-            for (uint32_t j = 0; j < 8U; ++j) {
+            for (uint32_t j = 0; j < nBlk; ++j) {
                 AscendC::DataCopyPad(kkBotBf[j * 512U], MiniKK(kkSlot, j)[(HBT + l10RowOff) * BT], cpKK16, padB);
             }
             Fence<AscendC::HardEvent::MTE2_V>();
         }
-        VecCastBf16ToF32R(a32, kkBotBf, 64);
-        for (uint32_t j = 0; j < 8U; ++j) {
+        VecCastBf16ToF32R(a32, kkBotBf, botReps);
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Brcb(brc0[j * 128U], meta8[j * 64U + HBT + l10RowOff], 2, {1, 8});
         }
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Add(lT32[j * 512U], meta8[1024U + j * 64U], brc0[j * 128U], HBT, 16, {1, 1, 0, 4, 0, 1});
         }
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mins(lT32, lT32, 80.0f, 64ULL, 64, {1, 1, 8, 8});
+        AscendC::Mins(lT32, lT32, 80.0f, 64ULL, botReps, {1, 1, 8, 8});
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Exp(lT32, lT32, 64ULL, 64, {1, 1, 8, 8});
+        AscendC::Exp(lT32, lT32, 64ULL, botReps, {1, 1, 8, 8});
         AscendC::PipeBarrier<PIPE_V>();
-        VecMulF32R(lT32, lT32, a32, 64);
-        for (uint32_t j = 0; j < 8U; ++j) {
+        VecMulF32R(lT32, lT32, a32, botReps);
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Brcb(brc0[j * 128U], meta8[1536U + j * 64U + HBT + l10RowOff], 2, {1, 8});
         }
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::Mul(lT32[j * 512U], lT32[j * 512U], brc0[j * 128U], HBT, 16, {1, 1, 0, 4, 4, 1});
         }
         AscendC::PipeBarrier<PIPE_V>();
-        VecCastF32ToBf16R(lBotOutBf, lT32, 64);
+        VecCastF32ToBf16R(lBotOutBf, lT32, botReps);
+        if (lastVt < BT) {
+            const uint32_t validLbot =
+                (lastVt > HBT + l10RowOff)
+                    ? ((lastVt - (HBT + l10RowOff) < 16U) ? (lastVt - (HBT + l10RowOff)) : 16U)
+                    : 0U;
+            if (validLbot < 16U) {
+                AscendC::PipeBarrier<PIPE_V>();
+                VecDupBf16(lBotOutBf[(nBlk - 1U) * 512U + validLbot * HBT], Bf16(0), (16U - validLbot) * HBT);
+            }
+        }
         Fence<AscendC::HardEvent::V_MTE3>();
-        for (uint32_t j = 0; j < 8U; ++j) {
+        for (uint32_t j = 0; j < nBlk; ++j) {
             AscendC::DataCopy(LbotBf16(h, kkSlot, j)[l10RowOff * HBT], lBotOutBf[j * 512U], 512U);
         }
         Fence<AscendC::HardEvent::MTE3_V>();
         Fence<AscendC::HardEvent::MTE3_MTE2>();
     }
 
-    __aicore__ __attribute__((noinline)) void RunPass1FAkkTailHead(
-        const SeqMeta &seq, uint64_t cBegin, uint32_t c0, uint32_t cEnd,
-        uint32_t metaBase, uint32_t winABase, uint32_t kkSlot, uint32_t h)
-    {
-        auto kk0       = UbSlice<float>(UB_FREE_BASE);
-        auto lT0       = UbSlice<float>(UB_FREE_BASE + 32960);
-        auto a0        = UbSlice<float>(UB_FREE_BASE + 65920);
-        auto aBf0      = UbSlice<Bf16>(UB_FREE_BASE + 98880);
-        auto brcS      = UbSlice<float>(UB_FREE_BASE + 115456);
-        auto gAll0     = UbSlice<float>(UB_FREE_BASE + 132224);
-        auto bAll0     = gAll0[64];
-        auto negG0     = gAll0[128];
-        auto eye32     = UbSlice<float>(UB_FREE_BASE + 163840);
-        auto strictU32 = UbSlice<float>(UB_FREE_BASE + 167936);
-        auto topRow    = UbSlice<Bf16>(UB_FREE_BASE);
-
-        const uint32_t blkOff = subIdx_ * HBT;
-        const uint32_t l10RowOff = subIdx_ * 16U;
-        AscendC::DataCopyExtParams cpKK32{
-            static_cast<uint16_t>(HBT), static_cast<uint32_t>(HBT * sizeof(Bf16)),
-            static_cast<uint32_t>(HBT * sizeof(Bf16)), 0, 0};
-        AscendC::DataCopyExtParams cpKK16{
-            static_cast<uint16_t>(16), static_cast<uint32_t>(HBT * sizeof(Bf16)),
-            static_cast<uint32_t>(HBT * sizeof(Bf16)), 0, 0};
-        AscendC::DataCopyPadExtParams<Bf16> padB{false, 0, 0, 0};
-        AscendC::DataCopyExtParams cpA11{
-            static_cast<uint16_t>(HBT), static_cast<uint32_t>(HBT * sizeof(Bf16)),
-            0, static_cast<uint32_t>(HBT * sizeof(Bf16)), 0};
-
-        for (uint32_t c = c0; c < cEnd; ++c) {
-            const uint32_t j = c - c0;
-            const uint32_t mc = metaBase + j;
-            const uint32_t ac = winABase + j;
-            auto kkSrc = MiniKK(kkSlot, j);
-            const uint64_t tok = (cBegin + c) * BT;
-            const uint32_t validTokens = (seq.seqLen - tok < BT) ? static_cast<uint32_t>(seq.seqLen - tok) : BT;
-            const uint32_t validHalf =
-                (validTokens > blkOff)
-                    ? ((validTokens - blkOff) < HBT ? (validTokens - blkOff) : HBT)
-                    : 0U;
-
-            SyncBeforeMte2();
-            AscendC::DataCopy(gAll0, WinMeta1FA(h, mc)[MetaRow::G_CUMSUM * BT], BT);
-            AscendC::DataCopy(bAll0, WinMeta1FA(h, mc)[MetaRow::BETA_EFF * BT], BT);
-            if (validHalf > 0) {
-                AscendC::DataCopyPad(aBf0, kkSrc[blkOff * BT + blkOff], cpKK32, padB);
-                AscendC::DataCopy(a0, eye32, HBT * HBT);
-            }
-            Fence<AscendC::HardEvent::MTE2_V>();
-
-            if (validHalf > 0) {
-                VecCastBf16ToF32R(kk0, aBf0, 16);
-                auto gH0 = gAll0[blkOff]; auto bH0 = bAll0[blkOff];
-                VecMulsF32(negG0, gH0, -1.0f, HBT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Brcb(brcS, negG0, 4, {1, 8});
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(lT0, gH0, brcS, HBT, HBT, {1, 1, 0, 4, 0, 1});
-                AscendC::PipeBarrier<PIPE_V>();
-                VecMulF32R(lT0, lT0, strictU32, 16); AscendC::PipeBarrier<PIPE_V>();
-                VecMinsF32(lT0, lT0, 80.0f, HBT * HBT); AscendC::PipeBarrier<PIPE_V>();
-                VecExpF32(lT0, lT0, HBT * HBT); AscendC::PipeBarrier<PIPE_V>();
-                VecMulF32R(lT0, lT0, strictU32, 16); AscendC::PipeBarrier<PIPE_V>();
-                VecMulF32R(lT0, lT0, kk0, 16); AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(lT0, lT0, bH0, HBT, HBT, {1, 1, 1, 4, 4, 0}); AscendC::PipeBarrier<PIPE_V>();
-                if (validHalf < HBT) {
-                    VecDupF32(a0[validHalf * HBT], 0.0f, (HBT - validHalf) * HBT);
-                    AscendC::PipeBarrier<PIPE_V>();
-                }
-                for (uint32_t k = 0; k + 1U < validHalf; ++k) {
-                    const uint32_t rStart = k + 1U;
-                    const uint32_t remRows = validHalf - rStart;
-                    AscendC::Brcb(brcS, lT0[k * HBT], 4, {1, 8}); AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(kk0, a0[k * HBT], brcS[rStart * 8U], HBT, remRows, {1, 1, 0, 4, 0, 1}); AscendC::PipeBarrier<PIPE_V>();
-                    VecSubF32(a0[rStart * HBT], a0[rStart * HBT], kk0, remRows * HBT); AscendC::PipeBarrier<PIPE_V>();
-                }
-                VecCastF32ToBf16R(aBf0, a0, 16);
-                AscendC::PipeBarrier<PIPE_V>();
-            } else {
-                VecDupBf16(aBf0, Bf16(0), HBT * HBT);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-
-            if (subIdx_ == 0) {
-                VecDupBf16(topRow, Bf16(0), HBT * BT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Copy(topRow, aBf0, HBT, HBT, {1, 1, 4, 2});
-                Fence<AscendC::HardEvent::V_MTE3>();
-                AscendC::DataCopy(WinA(h, ac), topRow, HBT * BT);
-                Fence<AscendC::HardEvent::MTE3_V>();
-            } else {
-                Fence<AscendC::HardEvent::V_MTE3>();
-                AscendC::DataCopyPad(WinA(h, ac)[HBT * BT + HBT], aBf0, cpA11);
-                Fence<AscendC::HardEvent::MTE3_V>();
-            }
-
-            if (validTokens > HBT + l10RowOff) {
-                SyncBeforeMte2();
-                AscendC::DataCopyPad(aBf0, kkSrc[(HBT + l10RowOff) * BT], cpKK16, padB);
-                VecMulsF32(negG0, gAll0, -1.0f, HBT);
-                AscendC::Brcb(brcS, gAll0[HBT + l10RowOff], 2, {1, 8});
-                Fence<AscendC::HardEvent::MTE2_V>();
-                VecCastBf16ToF32R(kk0, aBf0, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(lT0, negG0, brcS, HBT, 16, {1, 1, 0, 4, 0, 1}); AscendC::PipeBarrier<PIPE_V>();
-                VecMinsF32(lT0, lT0, 80.0f, 512); AscendC::PipeBarrier<PIPE_V>();
-                VecExpF32(lT0, lT0, 512); AscendC::PipeBarrier<PIPE_V>();
-                VecMulF32R(lT0, lT0, kk0, 8);
-                VecMulsF32(negG0, bAll0[HBT + l10RowOff], -1.0f, 16);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Brcb(brcS, negG0, 2, {1, 8}); AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(lT0, lT0, brcS, HBT, 16, {1, 1, 0, 4, 4, 1}); AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(aBf0, lT0, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-            } else {
-                VecDupBf16(aBf0, Bf16(0), 512);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-            Fence<AscendC::HardEvent::V_MTE3>();
-            AscendC::DataCopy(LbotBf16(h, kkSlot, j)[l10RowOff * HBT], aBf0, 512);
-            Fence<AscendC::HardEvent::MTE3_V>();
-        }
-    }
-
-    // ---- SPRINT V46B/V47: 4-Chunk Double-Buffered Vectorized Pack WinA[0..winLen-1] -> CacheA ----
-    __aicore__ __attribute__((noinline)) void PackWinASegToCache(uint64_t cBegin, uint32_t winLen)
-    {
-        const uint32_t h = subIdx_;
-        auto flipOff = UbSlice<uint32_t>(UB_FREE_BASE);
-        auto maskSL  = UbSlice<uint16_t>(UB_FREE_BASE + 4096U);
-        auto maskSU  = UbSlice<uint16_t>(UB_FREE_BASE + 6144U);
-        auto a00     = UbSlice<uint16_t>(UB_FREE_BASE + 8192U);   // 4 * 2 KiB = 8 KiB
-        auto a11     = UbSlice<uint16_t>(UB_FREE_BASE + 16384U);  // 4 * 2 KiB = 8 KiB
-        auto rot11   = UbSlice<uint16_t>(UB_FREE_BASE + 24576U);  // 4 * 2 KiB = 8 KiB
-        AscendC::LocalTensor<Bf16> inBuf[2]  = {UbSlice<Bf16>(UB_FREE_BASE + 32768U), UbSlice<Bf16>(UB_FREE_BASE + 65536U)};
-        AscendC::LocalTensor<Bf16> outBuf[2] = {UbSlice<Bf16>(UB_FREE_BASE + 98304U), UbSlice<Bf16>(UB_FREE_BASE + 114688U)};
-
-        SyncBeforeMte2();
-        AscendC::DataCopy(flipOff, ConstU32(Slot2Off64::CONST_FLIP32_OFFS), HBT * HBT);
-        AscendC::DataCopy(maskSL,  ConstU16(Slot2Off64::CONST_MASKSL32_U16), HBT * HBT);
-        AscendC::DataCopy(maskSU,  ConstU16(Slot2Off64::CONST_MASKSU32_U16), HBT * HBT);
-        const uint32_t n0 = (winLen < 4U) ? winLen : 4U;
-        AscendC::DataCopy(inBuf[0], WinA(h, 0U), n0 * BT * BT);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0U);
-
-        for (uint32_t b = 0; b < winLen; b += 4U) {
-            const uint32_t step = b >> 2;
-            const uint32_t ps   = step & 1U;
-            const uint32_t nps  = ps ^ 1U;
-            const uint32_t n    = (b + 4U < winLen) ? 4U : (winLen - b);
-
-            if (b + 4U < winLen) {
-                if (step >= 1U) AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(nps);
-                const uint32_t nN = (b + 8U < winLen) ? 4U : (winLen - (b + 4U));
-                AscendC::DataCopy(inBuf[nps], WinA(h, b + 4U), nN * BT * BT);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nps);
-            }
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ps);
-            if (step >= 2U) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ps);
-            auto outU16 = outBuf[ps].template ReinterpretCast<uint16_t>();
-            auto a00Bf  = a00.template ReinterpretCast<Bf16>();
-            auto a11Bf  = a11.template ReinterpretCast<Bf16>();
-            for (uint32_t j = 0; j < n; ++j) {
-                AscendC::Copy(a00Bf[j * 1024U], inBuf[ps][j * BT * BT], HBT, HBT, {1, 1, 2, 4});
-                AscendC::Copy(a11Bf[j * 1024U], inBuf[ps][j * BT * BT + HBT * BT + HBT], HBT, HBT, {1, 1, 2, 4});
-                AscendC::Copy(outBuf[ps][j * 2048U + 1024U], inBuf[ps][j * BT * BT + HBT * BT], HBT, HBT, {1, 1, 2, 4});
-            }
-            if (b + 8U < winLen) AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ps);
-            AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < n; ++j) {
-                AscendC::Gather(rot11[j * 1024U], a11[j * 1024U], flipOff, 0U, HBT * HBT);
-                AscendC::And(a00[j * 1024U], a00[j * 1024U], maskSL, 128ULL, 8, {1, 1, 1, 8, 8, 8});
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < n; ++j) {
-                AscendC::And(rot11[j * 1024U], rot11[j * 1024U], maskSU, 128ULL, 8, {1, 1, 1, 8, 8, 8});
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < n; ++j) {
-                AscendC::Or(outU16[j * 2048U], a00[j * 1024U], rot11[j * 1024U], 128ULL, 8, {1, 1, 1, 8, 8, 8});
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ps);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ps);
-            for (uint32_t j = 0; j < n; ++j) {
-                AscendC::DataCopy(CacheA(h, cBegin + b + j), outBuf[ps][j * 2048U], 2U * HBT * HBT);
-            }
-            if (b + 8U < winLen) AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ps);
-        }
-        Fence<AscendC::HardEvent::MTE3_V>();
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-    }
-
-    // ---- SPRINT V46B/V47: 4-Chunk Double-Buffered Vectorized Unpack CacheA -> WinA[0..winLen-1] ----
-    __aicore__ __attribute__((noinline)) void UnpackCacheAToWinASeg(
-        const SeqMeta &seq, uint64_t cBegin, uint32_t winLen)
-    {
-        const uint32_t h = subIdx_;
-        auto flipOff = UbSlice<uint32_t>(UB_FREE_BASE);
-        auto maskSL  = UbSlice<uint16_t>(UB_FREE_BASE + 4096U);
-        auto eyeU16  = UbSlice<uint16_t>(UB_FREE_BASE + 6144U);
-        auto a00U16  = UbSlice<uint16_t>(UB_FREE_BASE + 8192U);   // 4 * 2 KiB = 8 KiB
-        auto a11U16  = UbSlice<uint16_t>(UB_FREE_BASE + 16384U);  // 4 * 2 KiB = 8 KiB
-        AscendC::LocalTensor<Bf16> inBuf[2]  = {UbSlice<Bf16>(UB_FREE_BASE + 24576U), UbSlice<Bf16>(UB_FREE_BASE + 40960U)};
-        AscendC::LocalTensor<Bf16> outBuf[2] = {UbSlice<Bf16>(UB_FREE_BASE + 57344U), UbSlice<Bf16>(UB_FREE_BASE + 90112U)};
-
-        SyncBeforeMte2();
-        AscendC::DataCopy(flipOff, ConstU32(Slot2Off64::CONST_FLIP32_OFFS), HBT * HBT);
-        AscendC::DataCopy(maskSL,  ConstU16(Slot2Off64::CONST_MASKSL32_U16), HBT * HBT);
-        AscendC::DataCopy(eyeU16,  ConstU16(Slot2Off64::CONST_EYE32_U16),    HBT * HBT);
-        const uint32_t n0 = (winLen < 4U) ? winLen : 4U;
-        for (uint32_t j = 0; j < n0; ++j) {
-            AscendC::DataCopy(inBuf[0][j * 2048U], CacheA(h, cBegin + j), 2U * HBT * HBT);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0U);
-
-        for (uint32_t b = 0; b < winLen; b += 4U) {
-            const uint32_t step = b >> 2;
-            const uint32_t ps   = step & 1U;
-            const uint32_t nps  = ps ^ 1U;
-            const uint32_t n    = (b + 4U < winLen) ? 4U : (winLen - b);
-
-            if (b + 4U < winLen) {
-                if (step >= 1U) AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(nps);
-                const uint32_t nN = (b + 8U < winLen) ? 4U : (winLen - (b + 4U));
-                for (uint32_t j = 0; j < nN; ++j) {
-                    AscendC::DataCopy(inBuf[nps][j * 2048U], CacheA(h, cBegin + b + 4U + j), 2U * HBT * HBT);
-                }
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nps);
-            }
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ps);
-            if (step >= 2U) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ps);
-            auto inU16 = inBuf[ps].template ReinterpretCast<uint16_t>();
-            auto a00Bf = a00U16.template ReinterpretCast<Bf16>();
-            auto a11Bf = a11U16.template ReinterpretCast<Bf16>();
-            for (uint32_t j = 0; j < n; ++j) {
-                auto pU16 = inU16[j * 2048U];
-                AscendC::Gather(a11U16[j * 1024U], pU16, flipOff, 0U, HBT * HBT);
-                AscendC::And(a00U16[j * 1024U], pU16, maskSL, 128ULL, 8, {1, 1, 1, 8, 8, 8});
-                VecDupBf16(outBuf[ps][j * BT * BT], Bf16(0), HBT * BT);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < n; ++j) {
-                AscendC::And(a11U16[j * 1024U], a11U16[j * 1024U], maskSL, 128ULL, 8, {1, 1, 1, 8, 8, 8});
-                AscendC::Or(a00U16[j * 1024U], a00U16[j * 1024U], eyeU16, 128ULL, 8, {1, 1, 1, 8, 8, 8});
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < n; ++j) {
-                auto dstJ = outBuf[ps][j * BT * BT];
-                AscendC::Or(a11U16[j * 1024U], a11U16[j * 1024U], eyeU16, 128ULL, 8, {1, 1, 1, 8, 8, 8});
-                AscendC::Copy(dstJ[0U], a00Bf[j * 1024U], HBT, HBT, {1, 1, 4, 2});
-                AscendC::Copy(dstJ[HBT * BT], inBuf[ps][j * 2048U + 1024U], HBT, HBT, {1, 1, 4, 2});
-            }
-            if (b + 8U < winLen) AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ps);
-            AscendC::PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < n; ++j) {
-                auto dstJ = outBuf[ps][j * BT * BT];
-                AscendC::Copy(dstJ[HBT * BT + HBT], a11Bf[j * 1024U], HBT, HBT, {1, 1, 4, 2});
-            }
-            const uint64_t lastTok = (cBegin + b + n - 1U) * BT;
-            if (seq.seqLen - lastTok < BT) {
-                AscendC::PipeBarrier<PIPE_V>();
-                for (uint32_t j = 0; j < n; ++j) {
-                    const uint64_t chunkTok = (cBegin + b + j) * BT;
-                    if (seq.seqLen - chunkTok < BT) {
-                        const uint32_t vt = static_cast<uint32_t>(seq.seqLen - chunkTok);
-                        VecDupBf16(outBuf[ps][j * BT * BT + vt * BT], Bf16(0), (BT - vt) * BT);
-                    }
-                }
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ps);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ps);
-            AscendC::DataCopy(WinA(h, b), outBuf[ps], n * BT * BT);
-            if (b + 8U < winLen) AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ps);
-        }
-        Fence<AscendC::HardEvent::MTE3_V>();
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-    }
-
-    // ---- SPRINT V46B: Fast 8-Chunk Meta4 Copy into WinMeta[0..mLen-1] (100% hidden behind Cube 1B!) ----
-    __aicore__ __attribute__((noinline)) void CopyMiniMeta4ToWinMeta(uint32_t cStart, uint32_t mLen)
-    {
-        const uint32_t h = subIdx_;
-        auto buf = UbSlice<float>(UB_MAT64_0);
-        SyncBeforeMte2();
-        for (uint32_t mc = 0; mc < mLen; ++mc) {
-            AscendC::DataCopy(buf[mc * 256U], WinMeta1FA(h, cStart + mc), 4U * BT);
-        }
-        Fence<AscendC::HardEvent::MTE2_MTE3>();
-        for (uint32_t mc = 0; mc < mLen; ++mc) {
-            AscendC::DataCopy(WinMeta(h, mc), buf[mc * 256U], 4U * BT);
-        }
-        Fence<AscendC::HardEvent::MTE3_V>();
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-        SyncAivSubBlocks();
-    }
-
-    // ---- PASS 1F-A: Block-Overlapped PrepareWindowMeta + Bank-Free 8-Chunk 32x32 GJ ----
+    // ---- PASS 1F-A: Block-Overlapped PrepareWindowMeta + Unified Batched 1..8-Chunk 32x32 GJ ----
     __aicore__ __attribute__((noinline)) void RunPass1FAkk(
         const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint32_t pairCount,
         uint64_t cBegin, uint32_t winLen, bool fullMeta, uint32_t dstBaseC = 0U)
     {
         auto aBfBase   = UbSlice<Bf16>(UB_FREE_BASE + 98880);
-        auto eye32     = UbSlice<float>(UB_FREE_BASE + 163840);
         auto strictU32 = UbSlice<float>(UB_FREE_BASE + 167936);
 
         SyncBeforeMte2();
-        AscendC::DataCopy(aBfBase, ConstBf16(Slot2Off64::CONST_EYE64_BF16), 2 * HBT * HBT);
+        AscendC::DataCopy(aBfBase, ConstBf16(Slot2Off64::CONST_EYE64_BF16)[HBT * HBT], HBT * HBT);
         Fence<AscendC::HardEvent::MTE2_V>();
-        VecCastBf16ToF32R(eye32,     aBfBase, 16);
-        VecCastBf16ToF32R(strictU32, aBfBase[HBT * HBT], 16);
+        VecCastBf16ToF32R(strictU32, aBfBase, 16);
         AscendC::PipeBarrier<PIPE_V>();
 
         uint32_t step = 0U;
@@ -2741,15 +2181,9 @@ private:
             const uint32_t gc0 = dstBaseC + c0;
             PrepareWindowMeta(seq, hk, pairBegin, pairCount, cBegin + c0, gc0, nBlk, fullMeta && !cacheWinA4K_);
             WaitCross(kkSlot == 0U ? FLAG_AIC_TO_AIV_0 : FLAG_AIC_TO_AIV_1);
-            const uint64_t lastTok = (cBegin + cEnd - 1U) * BT;
-            const bool allFull8 = (nBlk == 8U) && (seq.seqLen - lastTok >= BT);
 
             for (uint32_t h = 0; h < pairCount; ++h) {
-                if (allFull8) {
-                    RunPass1FAkkFull8Head(kkSlot, h, gc0, gc0, (h > 0U));
-                } else {
-                    RunPass1FAkkTailHead(seq, cBegin, c0, cEnd, gc0, gc0, kkSlot, h);
-                }
+                RunPass1FAkkBlockHead(seq, cBegin, c0, nBlk, kkSlot, h, gc0, gc0, (h > 0U));
                 NotifyCross<PIPE_MTE3>(FlagAivToAic(step & 1U));
                 ++step;
             }
@@ -2757,306 +2191,13 @@ private:
         SyncAivSubBlocks();
     }
 
-    // ---- MINI-PASS 1F-B (pairCount==2): FULL 64-Row workF (32 KiB!) + Single aBf Slot Overlapped w/ rK! ----
-    __aicore__ __attribute__((noinline)) void RunMiniPass1FBPair2(
-        const SeqMeta &seq, uint64_t hk, uint64_t pairBegin,
-        uint64_t cBlkBegin, uint32_t baseC, uint32_t mLen)
-    {
-        if (mLen == 0U) return;
-        const uint32_t h = subIdx_;
-        const uint32_t hOther = h ^ 1U;
-        const uint64_t hv = hk * t_->groupSize + pairBegin + h;
-        // 32.2 + 4*16.2 + 8.2 = 105.1 KiB <= 107.5 KiB (UB_ST_WORK..184 KiB)!
-        // metaB[0..1] live in UB_META (2 KiB); gmOther[0..1] live in UB_AUX_1/2!
-        auto workF = UbSlice<float>(UB_ST_WORK);                     // 32960 B (64x128 f32 IN ONE SHOT!)
-        AscendC::LocalTensor<Bf16>  vBuf[2]    = {UbSlice<Bf16>(UB_ST_WORK + 32960U), UbSlice<Bf16>(UB_ST_WORK + 49536U)};
-        AscendC::LocalTensor<Bf16>  kBuf[2]    = {UbSlice<Bf16>(UB_ST_WORK + 66112U), UbSlice<Bf16>(UB_ST_WORK + 82688U)};
-        auto aBf   = UbSlice<Bf16>(UB_ST_WORK + 99264U);             //  8384 B (single slot, overlapped w/ rK!)
-        AscendC::LocalTensor<float> metaB[2]   = {UbSlice<float>(UB_META), UbSlice<float>(UB_META + 1024U)};
-        AscendC::LocalTensor<float> gmOther[2] = {UbSlice<float>(UB_AUX_1), UbSlice<float>(UB_AUX_2)};
-
-        {
-            const uint64_t chunkTok = cBlkBegin * BT;
-            const uint32_t vt = (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
-            if (vt < BT) {
-                VecDupBf16(vBuf[0], Bf16(0), BT * VD);
-                VecDupBf16(kBuf[0], Bf16(0), BT * KD);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-            SyncBeforeMte2();
-            AscendC::DataCopy(metaB[0], WinMeta(h, baseC), 4 * BT);
-            if (coopMode_ == 0U) AscendC::DataCopy(gmOther[0], WinMeta(hOther, baseC)[MetaRow::GAMMA * BT], BT);
-            AscendC::DataCopy(aBf, WinA(h, baseC), BT * BT);
-            if (vt > 0) {
-                IssueStridedBf16Rows(vBuf[0], vRaw_, disableL2VDO_, t_->vOffset, t_->vBatchStride,
-                                     t_->vTokenStride, t_->vHeadStride,
-                                     seq.batch, seq.seqStart + chunkTok, hv, vt);
-                IssueStridedBf16Rows(kBuf[0], kRaw_, disableL2Stream_, t_->kOffset, t_->kBatchStride,
-                                     t_->kTokenStride, t_->kHeadStride,
-                                     seq.batch, seq.seqStart + chunkTok, hk, vt);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
-        }
-
-        auto brc   = UbSlice<float>(UB_BRCB);
-        auto bgVec = UbSlice<float>(UB_AUX_0);
-
-        for (uint32_t j = 0; j < mLen; ++j) {
-            const uint32_t s = j & 1U;
-            const uint32_t ns = s ^ 1U;
-            if (j + 1U < mLen) {
-                const uint64_t tokN = (cBlkBegin + j + 1U) * BT;
-                const uint32_t vtN = (seq.seqLen - tokN < BT) ? static_cast<uint32_t>(seq.seqLen - tokN) : BT;
-                if (j >= 1U) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ns);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ns);
-                }
-                if (vtN < BT) {
-                    VecDupBf16(vBuf[ns], Bf16(0), BT * VD);
-                    VecDupBf16(kBuf[ns], Bf16(0), BT * KD);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
-                }
-                AscendC::DataCopy(metaB[ns], WinMeta(h, baseC + j + 1U), 4 * BT);
-                if (coopMode_ == 0U) AscendC::DataCopy(gmOther[ns], WinMeta(hOther, baseC + j + 1U)[MetaRow::GAMMA * BT], BT);
-                if (vtN > 0) {
-                    IssueStridedBf16Rows(vBuf[ns], vRaw_, disableL2VDO_, t_->vOffset, t_->vBatchStride,
-                                         t_->vTokenStride, t_->vHeadStride,
-                                         seq.batch, seq.seqStart + tokN, hv, vtN);
-                    IssueStridedBf16Rows(kBuf[ns], kRaw_, disableL2Stream_, t_->kOffset, t_->kBatchStride,
-                                         t_->kTokenStride, t_->kHeadStride,
-                                         seq.batch, seq.seqStart + tokN, hk, vtN);
-                }
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(ns);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ns);
-            }
-
-            const uint64_t chunkTok = (cBlkBegin + j) * BT;
-            const uint32_t validTokens =
-                (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
-            const uint8_t brcReps = static_cast<uint8_t>((validTokens + 7U) / 8U);
-            const uint8_t rowReps = static_cast<uint8_t>(validTokens << 1);
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(s);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(s);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
-            if (coopMode_ == 0U) {
-                SetLam(h,      baseC + j, (validTokens > 0) ? metaB[s][MetaRow::GAMMA * BT].GetValue(validTokens - 1) : 1.0f);
-                SetLam(hOther, baseC + j, (validTokens > 0) ? gmOther[s].GetValue(validTokens - 1) : 1.0f);
-            }
-
-            VecMulF32R(bgVec, metaB[s][MetaRow::BETA_EFF * BT], metaB[s][MetaRow::GAMMA * BT], 1);
-            VecCastBf16ToF32R(workF, aBf, 64);
-            if (validTokens > 0U) {
-                AscendC::Brcb(brc, metaB[s][MetaRow::BETA_EFF * BT], brcReps, {1, 8});
-                AscendC::Brcb(brc[512U], metaB[s][MetaRow::R_DECAY * BT], brcReps, {1, 8});
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            VecMulsF32R(bgVec, bgVec, -1.0f, 1);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(workF, workF, bgVec, BT, BT, {1, 1, 1, 8, 8, 0});
-            AscendC::PipeBarrier<PIPE_V>();
-            VecCastF32ToBf16R(aBf, workF, 64);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2);
-            AscendC::DataCopy(MiniD(h, j), aBf, BT * BT);
-            if (j + 1U < mLen) AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(2);
-
-            // FULL 64-row betaV in ONE shot (2 PipeBarriers instead of 6!) overlapped with MiniD MTE3!
-            if (validTokens > 0U) {
-                VecCastBf16ToF32R(workF, vBuf[s], rowReps);
-                AscendC::PipeBarrier<PIPE_V>();
-                RowScaleFromBrc128(workF, workF, brc, validTokens);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(vBuf[s], workF, rowReps);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(s);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(s);
-            AscendC::DataCopy(MiniM(h, j), vBuf[s], BT * VD);
-            NotifyCross<PIPE_MTE3>(FlagAivToAic(2U + (j & 1U)));
-
-            // Prefetch next WinA into aBf (L2-hot 8 KiB) overlapped 100% with rK compute + MiniUP MTE3!
-            if (j + 1U < mLen) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2);
-                AscendC::DataCopy(aBf, WinA(h, baseC + j + 1U), BT * BT);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
-            }
-
-            // FULL 64-row rK in ONE shot (2 PipeBarriers instead of 6!) overlapped with Cube -W matmul!
-            if (validTokens > 0U) {
-                VecCastBf16ToF32R(workF, kBuf[s], rowReps);
-                AscendC::PipeBarrier<PIPE_V>();
-                RowScaleFromBrc128(workF, workF, brc[512U], validTokens);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(kBuf[s], workF, rowReps);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(s);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(s);
-            AscendC::DataCopy(MiniUP(h, j), kBuf[s], BT * KD);
-            if (j + 2U < mLen) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(s);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(s);
-            }
-        }
-        Fence<AscendC::HardEvent::MTE3_V>();
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-    }
-
-    __aicore__ __attribute__((noinline)) void RunMiniPass1FBGeneral(
-        const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint32_t pairCount,
-        uint64_t cBlkBegin, uint32_t baseC, uint32_t mLen)
-    {
-        const uint32_t rowBegin = subIdx_ * HBT;
-        const uint32_t baseWork = (pairCount <= 2U) ? UB_ST_WORK : UB_ST_WORK3;
-        auto aF   = UbSlice<float>(baseWork);                     //  8 KiB (32x64 f32, reused as rkOut Bf16!)
-        auto vF   = UbSlice<float>(baseWork + 8384U);             // 16 KiB (32x128 f32)
-        AscendC::LocalTensor<Bf16> aBf[2]    = {UbSlice<Bf16>(baseWork + 24960U), UbSlice<Bf16>(baseWork + 45824U)};
-        AscendC::LocalTensor<Bf16> vIn[2]    = {UbSlice<Bf16>(baseWork + 29184U), UbSlice<Bf16>(baseWork + 50048U)};
-        AscendC::LocalTensor<Bf16> bvBf[2]   = {UbSlice<Bf16>(baseWork + 37504U), UbSlice<Bf16>(baseWork + 58368U)};
-        AscendC::LocalTensor<float> metaB[2] = {UbSlice<float>(UB_META), UbSlice<float>(baseWork + 66688U)};
-        auto kIn  = UbSlice<Bf16>(baseWork + 67712U);             //  8 KiB (32x128 bf16, shared across h!)
-
-        const uint32_t totalIt = mLen * pairCount;
-        if (totalIt > 0U) {
-            const uint64_t hv = hk * t_->groupSize + pairBegin;
-            const uint64_t chunkTok = cBlkBegin * BT;
-            const uint32_t vt = (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
-            const uint32_t vr = (vt > rowBegin) ? ((vt - rowBegin < HBT) ? (vt - rowBegin) : HBT) : 0U;
-            if (vr < HBT) { VecDupBf16(bvBf[0], Bf16(0), HBT * VD); AscendC::PipeBarrier<PIPE_V>(); }
-            SyncBeforeMte2();
-            AscendC::DataCopy(metaB[0], WinMeta(0, baseC), 4 * BT);
-            AscendC::DataCopy(aBf[0], WinA(0, baseC)[rowBegin * BT], HBT * BT);
-            if (vr > 0) {
-                IssueStridedBf16Rows(vIn[0], vRaw_, disableL2VDO_, t_->vOffset, t_->vBatchStride,
-                                     t_->vTokenStride, t_->vHeadStride,
-                                     seq.batch, seq.seqStart + chunkTok + rowBegin, hv, vr);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
-        }
-
-        uint32_t j = 0U;
-        uint32_t h = 0U;
-        for (uint32_t it = 0; it < totalIt; ++it) {
-            const uint32_t s = it & 1U;
-            const uint32_t ns = s ^ 1U;
-            if (it + 1U < totalIt) {
-                const uint32_t hN = (h + 1U < pairCount) ? (h + 1U) : 0U;
-                const uint32_t jN = (h + 1U < pairCount) ? j : (j + 1U);
-                const uint64_t hvN = hk * t_->groupSize + pairBegin + hN;
-                const uint64_t tokN = (cBlkBegin + jN) * BT;
-                const uint32_t vtN = (seq.seqLen - tokN < BT) ? static_cast<uint32_t>(seq.seqLen - tokN) : BT;
-                const uint32_t vrN = (vtN > rowBegin) ? ((vtN - rowBegin < HBT) ? (vtN - rowBegin) : HBT) : 0U;
-                if (it >= 1U) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ns);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ns);
-                }
-                if (vrN < HBT) {
-                    VecDupBf16(bvBf[ns], Bf16(0), HBT * VD);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(3U);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(3U);
-                }
-                AscendC::DataCopy(metaB[ns], WinMeta(hN, baseC + jN), 4 * BT);
-                AscendC::DataCopy(aBf[ns], WinA(hN, baseC + jN)[rowBegin * BT], HBT * BT);
-                if (vrN > 0) {
-                    IssueStridedBf16Rows(vIn[ns], vRaw_, disableL2VDO_, t_->vOffset, t_->vBatchStride,
-                                         t_->vTokenStride, t_->vHeadStride,
-                                         seq.batch, seq.seqStart + tokN + rowBegin, hvN, vrN);
-                }
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(ns);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ns);
-            }
-
-            const uint64_t chunkTok = (cBlkBegin + j) * BT;
-            const uint32_t validTokens =
-                (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
-            const uint32_t validRows =
-                (validTokens > rowBegin)
-                    ? ((validTokens - rowBegin) < HBT ? (validTokens - rowBegin) : HBT)
-                    : 0U;
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(s);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(s);
-            SetLam(h, baseC + j, (validTokens > 0) ? metaB[s][MetaRow::GAMMA * BT].GetValue(validTokens - 1) : 1.0f);
-
-            auto brc = UbSlice<float>(UB_BRCB);
-            auto bgVec = UbSlice<float>(UB_AUX_0);
-            const uint8_t brcReps = static_cast<uint8_t>((validRows + 7U) / 8U);
-            const uint8_t rowReps = static_cast<uint8_t>(validRows << 1);
-            if (it >= 1U) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
-
-            VecMulF32R(bgVec, metaB[s][MetaRow::BETA_EFF * BT], metaB[s][MetaRow::GAMMA * BT], 1);
-            VecCastBf16ToF32R(aF, aBf[s], 32);
-            if (validRows > 0) {
-                VecCastBf16ToF32R(vF, vIn[s], rowReps);
-                AscendC::Brcb(brc,       metaB[s][MetaRow::BETA_EFF * BT + rowBegin], brcReps, {1, 8});
-                AscendC::Brcb(brc[512U], metaB[s][MetaRow::R_DECAY * BT + rowBegin],  brcReps, {1, 8});
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            VecMulsF32R(bgVec, bgVec, -1.0f, 1);
-            if (validRows > 0) RowScaleFromBrc128(vF, vF, brc, validRows);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(aF, aF, bgVec, BT, HBT, {1, 1, 1, 8, 8, 0});
-            if (validRows > 0) VecCastF32ToBf16R(bvBf[s], vF, rowReps);
-            AscendC::PipeBarrier<PIPE_V>();
-            VecCastF32ToBf16R(aBf[s], aF, 32);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(s);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(s);
-            AscendC::DataCopy(MiniD(h, j)[rowBegin * BT], aBf[s], HBT * BT);
-            AscendC::DataCopy(MiniM(h, j)[rowBegin * VD], bvBf[s], HBT * VD);
-            if (h + 1U == pairCount) {
-                NotifyCross<PIPE_MTE3>(FlagAivToAic(2U + (j & 1U)));
-            }
-            if (it + 2U < totalIt) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(s);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(s);
-            }
-
-            // Hoisted rK -> MiniUP(h, j)[rowBegin * KD] (K loaded ONCE per chunk j when h == 0!)
-            auto rkOut = aF.template ReinterpretCast<Bf16>();
-            if (h == 0U && validRows > 0U) {
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
-                IssueStridedBf16Rows(kIn, kRaw_, disableL2Stream_, t_->kOffset, t_->kBatchStride,
-                                     t_->kTokenStride, t_->kHeadStride,
-                                     seq.batch, seq.seqStart + chunkTok + rowBegin, hk, validRows);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2U);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2U);
-            }
-            if (validRows < HBT) {
-                VecDupBf16(rkOut, Bf16(0), HBT * KD);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-            if (validRows > 0U) {
-                VecCastBf16ToF32R(vF, kIn, rowReps);
-                AscendC::PipeBarrier<PIPE_V>();
-                RowScaleFromBrc128(vF, vF, brc[512U], validRows);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(rkOut, vF, rowReps);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2U);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2U);
-            AscendC::DataCopy(MiniUP(h, j)[rowBegin * KD], rkOut, HBT * KD);
-            if (it + 1U < totalIt) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2U);
-            }
-            if (++h == pairCount) { h = 0U; ++j; }
-        }
-        Fence<AscendC::HardEvent::MTE3_V>();
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-    }
-
-    // ---- SPRINT V43/V45/V46B/V51/V56: Continuous Fused 1FB + P2 + Full-32K Inline CacheA Pack/Unpack ----
-    // cacheMode: 0 = direct WinA; 1 = pack WinA -> CacheA inline (packOut at +16576 disjoint from A_bg workF[0..16384]!);
-    //            2 = unpack CacheA -> WinA inline (full 32 KiB single-shot workF for vBuf/kBuf/dsF!).
-    // SPRINT V66/V68: workF from 3-bank-staggered Axpy rotation + cacheMode=2 WinA overlap (ZERO WaitCross bubbles!)
-    __aicore__ inline void Compute1FBChunkPair2(
+    // ---- SPRINT V43/V45/V46B/V51/V56/V76: Continuous Fused 1FB + P2 + Full-32K Inline CacheA Pack/Unpack ----
+    // cacheMode: 0 = direct WinA; 1 = pack WinA -> CacheA inline; 2 = unpack CacheA -> WinA inline.
+    // Marked noinline to eliminate 3x code duplication inside RunFused1FBAndP2Pair2 (slashing AIV icache misses!).
+    __aicore__ __attribute__((noinline)) void Compute1FBChunkPair2(
         const SeqMeta &seq, uint64_t hk, uint64_t pairBegin,
         uint64_t cBegin, uint32_t c, uint32_t sp, bool skipAbg, bool waitPrevMte3, bool noL2V,
-        const AscendC::LocalTensor<float> &workF, uint32_t cacheMode = 0U)
+        const AscendC::LocalTensor<float> &workF, uint32_t cacheMode = 0U, bool preloaded = false)
     {
         const uint32_t h = subIdx_;
         const uint32_t hOther = h ^ 1U;
@@ -3075,40 +2216,55 @@ private:
         auto bgVec  = UbSlice<float>(UB_AUX_0);
         auto brc    = UbSlice<float>(UB_BRCB);
 
-        if (waitPrevMte3) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
-        }
-        if (validTokens < BT) {
-            VecDupBf16(vBuf, Bf16(0), BT * VD);
-            VecDupBf16(kBuf, Bf16(0), BT * KD);
-            AscendC::PipeBarrier<PIPE_V>();
-        }
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
-        AscendC::DataCopy(metaB, WinMeta1FA(h, c), 4 * BT);
-        AscendC::DataCopy(gmOth, WinMeta1FA(hOther, c)[MetaRow::GAMMA * BT], BT);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(2U);
-        if (cacheMode == 2U) {
-            AscendC::DataCopy(workF.template ReinterpretCast<Bf16>()[2112U], CacheA(h, cBegin + c), 2U * HBT * HBT);
-        } else if (!skipAbg || cacheMode == 1U) {
-            AscendC::DataCopy(aBf, WinA(h, c), BT * BT);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2U);
-        if (validTokens > 0U) {
-            IssueStridedBf16Rows(vBuf, vRaw_, noL2V, t_->vOffset, t_->vBatchStride,
-                                 t_->vTokenStride, t_->vHeadStride,
-                                 seq.batch, seq.seqStart + chunkTok, hv, validTokens);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(3U);
-            IssueStridedBf16Rows(kBuf, kRaw_, disableL2Stream_, t_->kOffset, t_->kBatchStride,
-                                 t_->kTokenStride, t_->kHeadStride,
-                                 seq.batch, seq.seqStart + chunkTok, hk, validTokens);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
+        if (preloaded) {
+            if (waitPrevMte3) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
+            }
+            if (cacheMode == 2U) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
+                AscendC::DataCopy(workF.template ReinterpretCast<Bf16>()[2112U], CacheA(h, cBegin + c), 2U * HBT * HBT);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(5U);
+            }
+        } else {
+            if (waitPrevMte3) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
+            }
+            if (validTokens < BT) {
+                VecDupBf16(vBuf, Bf16(0), BT * VD);
+                VecDupBf16(kBuf, Bf16(0), BT * KD);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
+            AscendC::DataCopy(metaB, WinMeta1FA(h, c), 4 * BT);
+            AscendC::DataCopy(gmOth, WinMeta1FA(hOther, c)[MetaRow::GAMMA * BT], BT);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(2U);
+            if (cacheMode == 2U) {
+                AscendC::DataCopy(workF.template ReinterpretCast<Bf16>()[2112U], CacheA(h, cBegin + c), 2U * HBT * HBT);
+            } else if (!skipAbg || cacheMode == 1U) {
+                AscendC::DataCopy(aBf, WinA(h, c), BT * BT);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2U);
+            if (validTokens > 0U) {
+                IssueStridedBf16Rows(vBuf, vRaw_, noL2V, t_->vOffset, t_->vBatchStride,
+                                     t_->vTokenStride, t_->vHeadStride,
+                                     seq.batch, seq.seqStart + chunkTok, hv, validTokens);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(3U);
+                IssueStridedBf16Rows(kBuf, kRaw_, disableL2Stream_, t_->kOffset, t_->kBatchStride,
+                                     t_->kTokenStride, t_->kHeadStride,
+                                     seq.batch, seq.seqStart + chunkTok, hk, validTokens);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
+            }
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(2U);
         SetLam(h,      c, (validTokens > 0U) ? metaB[MetaRow::GAMMA * BT].GetValue(validTokens - 1U) : 1.0f);
         SetLam(hOther, c, (validTokens > 0U) ? gmOth.GetValue(validTokens - 1U) : 1.0f);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2U);
+        if (preloaded && cacheMode == 2U) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(5U);
+        }
 
         if (cacheMode == 1U) {
             // SPRINT V59/V66: Resident 190K-UB consts + full 32K workF + packOut(+16576) disjoint from A_bg workF[0..16384]!
@@ -3292,13 +2448,18 @@ private:
             }
             NotifyCross<PIPE_MTE3>(FlagAivToAic(h));
         }
+        // SPRINT V75: 2-Chunk-Ahead Pipeline! Precompute chunk 1 (sp=1) overlapped with Cube chunk 0 (sp=0),
+        // so inside the loop AIV immediately updates S_0/S_1 -> WinS upon dS_0/dS_1 arrival (ZERO Cube WaitCross bubble!),
+        // then computes chunk j+2 (sp=j&1, already consumed by Cube before dS_1(j)) overlapped with Cube chunk j+1!
+        if (mLen > 1U) {
+            Compute1FBChunkPair2(seq, hk, pairBegin, cBegin, cStart + 1U, 1U, false, true, noL2V, stBuf[tmpIdx], cacheMode);
+        }
 
         for (uint32_t j = 0; j < mLen; ++j) {
             const uint32_t c = cStart + j;
-            if (j + 1U < mLen) {
-                Compute1FBChunkPair2(seq, hk, pairBegin, cBegin, c + 1U, (j + 1U) & 1U, false, true, noL2V, stBuf[tmpIdx], cacheMode);
-            }
             const bool storeNextS = (c + 1U < winLen || saveAllWinS);
+            const bool canPreloadNext =
+                (j + 2U < mLen) && ((seq.seqLen - (cBegin + c + 2U) * BT) >= BT);
             for (uint32_t h = 0; h < 2U; ++h) {
                 auto dsBf = (h == 0U) ? dsBf0 : dsBf1;
                 if (mte3Pending[h]) {
@@ -3309,6 +2470,30 @@ private:
                 WaitCross(FlagAicToAiv(h));
                 AscendC::DataCopy(dsBf, P12DsBf16(h)[stOff], stElems);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(h);
+                // SPRINT V79: Prefetch chunk j+2 AFTER h==1 P12DsBf16(1) so urgent dS_1 is NEVER queued behind cold HBM!
+                if (h == 1U && canPreloadNext) {
+                    const uint32_t hMe = subIdx_;
+                    const uint32_t hOth = hMe ^ 1U;
+                    const uint64_t hvMe = hk * t_->groupSize + pairBegin + hMe;
+                    const uint32_t cN = c + 2U;
+                    const uint64_t tokN = (cBegin + cN) * BT;
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
+                    AscendC::DataCopy(UbSlice<float>(UB_META),  WinMeta1FA(hMe,  cN), 4U * BT);
+                    AscendC::DataCopy(UbSlice<float>(UB_AUX_1), WinMeta1FA(hOth, cN)[MetaRow::GAMMA * BT], BT);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(2U);
+                    if (cacheMode != 2U) {
+                        AscendC::DataCopy(UbSlice<Bf16>(UB_ST_WORK + 65856U), WinA(hMe, cN), BT * BT);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2U);
+                    IssueStridedBf16Rows(UbSlice<Bf16>(UB_ST_WORK + 33088U), vRaw_, noL2V, t_->vOffset,
+                                         t_->vBatchStride, t_->vTokenStride, t_->vHeadStride,
+                                         seq.batch, seq.seqStart + tokN, hvMe, BT);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(3U);
+                    IssueStridedBf16Rows(UbSlice<Bf16>(UB_ST_WORK + 49472U), kRaw_, disableL2Stream_, t_->kOffset,
+                                         t_->kBatchStride, t_->kTokenStride, t_->kHeadStride,
+                                         seq.batch, seq.seqStart + tokN, hk, BT);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
+                }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(h);
                 VecCastBf16ToF32(stBuf[tmpIdx], dsBf, stElems);
                 AscendC::PipeBarrier<PIPE_V>();
@@ -3332,6 +2517,9 @@ private:
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(h);
                     mte3Pending[h] = true;
                 }
+            }
+            if (j + 2U < mLen) {
+                Compute1FBChunkPair2(seq, hk, pairBegin, cBegin, c + 2U, (j + 2U) & 1U, false, true, noL2V, stBuf[tmpIdx], cacheMode, canPreloadNext);
             }
         }
         // Restore canonical UB_STATE_0 / UB_STATE_1 layout ONCE per segment!
@@ -3375,38 +2563,160 @@ private:
         SyncAivSubBlocks();
     }
 
-    // ---- MINI-PASS 1F-B Dispatch ----
-    __aicore__ inline void RunMiniPass1FB(
+    // ---- SPRINT V76: Continuous Fused 1FB + P2 General (pairCount == 1 or 3; ZERO MiniD/MiniM/MiniUP GM round-trips!) ----
+    // Row-split (HBT=32 rows/AIV) shares K ONCE across all pairCount heads + 4-buffer Axpy rotation eliminates VecMulsF32!
+    __aicore__ __attribute__((noinline)) void Compute1FBChunkGen(
         const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint32_t pairCount,
-        uint64_t cBlkBegin, uint32_t baseC, uint32_t mLen, bool waitWinA)
+        uint64_t cBegin, uint32_t c, uint32_t sp, bool skipAbg, bool waitPrevMte3, bool noL2V,
+        const AscendC::LocalTensor<float> &workF)
     {
-        if (waitWinA) WaitCross(FLAG_AIC_TO_AIV_PRPS_0);
-        if (pairCount == 2U) {
-            RunMiniPass1FBPair2(seq, hk, pairBegin, cBlkBegin, baseC, mLen);
-        } else {
-            RunMiniPass1FBGeneral(seq, hk, pairBegin, pairCount, cBlkBegin, baseC, mLen);
+        const uint32_t rowBegin = subIdx_ * HBT;
+        const uint64_t chunkTok = (cBegin + c) * BT;
+        const uint32_t validTokens =
+            (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
+        const uint32_t validRows =
+            (validTokens > rowBegin)
+                ? ((validTokens - rowBegin) < HBT ? (validTokens - rowBegin) : HBT)
+                : 0U;
+        const uint8_t brcReps = static_cast<uint8_t>((validRows + 7U) / 8U);
+        const uint8_t rowReps = static_cast<uint8_t>(validRows << 1);
+
+        auto kBuf  = UbSlice<Bf16>(177536U);                   // 8 KiB (384 mod 512, shared across h=0..pairCount-1!)
+        auto vBuf  = UbSlice<Bf16>(185920U);                   // 8 KiB ( 64 mod 512 <= 194560!)
+        auto aBf   = workF.template ReinterpretCast<Bf16>()[8288U];  // 4 KiB (+16576..+20672 inside 32 KiB workF!)
+        auto rkOut = workF.template ReinterpretCast<Bf16>()[12288U]; // 8 KiB (+24576..+32768 inside 32 KiB workF!)
+        auto metaB = UbSlice<float>(UB_META);
+        auto bgVec = UbSlice<float>(UB_AUX_0);
+        auto brc   = UbSlice<float>(UB_BRCB);
+
+        if (waitPrevMte3) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
+        }
+        if (validRows < HBT) {
+            VecDupBf16(kBuf, Bf16(0), HBT * KD);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        if (validRows > 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
+            IssueStridedBf16Rows(kBuf, kRaw_, disableL2Stream_, t_->kOffset, t_->kBatchStride,
+                                 t_->kTokenStride, t_->kHeadStride,
+                                 seq.batch, seq.seqStart + chunkTok + rowBegin, hk, validRows);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
+        }
+
+        for (uint32_t h = 0; h < pairCount; ++h) {
+            const uint64_t hv = hk * t_->groupSize + pairBegin + h;
+            if (h > 0U) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
+            }
+            if (validRows < HBT) {
+                VecDupBf16(vBuf, Bf16(0), HBT * VD);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2U);
+            AscendC::DataCopy(metaB, WinMeta1FA(h, c), 4U * BT);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(2U);
+            if (!skipAbg && validRows > 0U) {
+                AscendC::DataCopy(aBf, WinA(h, c)[rowBegin * BT], HBT * BT);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2U);
+            if (validRows > 0U) {
+                IssueStridedBf16Rows(vBuf, vRaw_, noL2V, t_->vOffset, t_->vBatchStride,
+                                     t_->vTokenStride, t_->vHeadStride,
+                                     seq.batch, seq.seqStart + chunkTok + rowBegin, hv, validRows);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(3U);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(2U);
+            SetLam(h, c, (validTokens > 0U) ? metaB[MetaRow::GAMMA * BT].GetValue(validTokens - 1U) : 1.0f);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2U);
+
+            if (!skipAbg) {
+                if (validRows > 0U) {
+                    VecMulF32R(bgVec, metaB[MetaRow::BETA_EFF * BT], metaB[MetaRow::GAMMA * BT], 1);
+                    VecCastBf16ToF32R(workF, aBf, 32);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    VecMulsF32R(bgVec, bgVec, -1.0f, 1);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(workF, workF, bgVec, BT, HBT, {1, 1, 1, 8, 8, 0});
+                    AscendC::PipeBarrier<PIPE_V>();
+                    VecCastF32ToBf16R(aBf, workF, 32);
+                } else {
+                    VecDupBf16(aBf, Bf16(0), HBT * BT);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2U);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2U);
+                AscendC::DataCopy(P12AbgBf16(sp, h)[rowBegin * BT], aBf, HBT * BT);
+            }
+
+            if (validRows > 0U) {
+                AscendC::Brcb(brc,       metaB[MetaRow::BETA_EFF * BT + rowBegin], brcReps, {1, 8});
+                AscendC::Brcb(brc[512U], metaB[MetaRow::R_DECAY * BT + rowBegin],  brcReps, {1, 8});
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(3U);
+                VecCastBf16ToF32R(workF, vBuf, rowReps);
+                AscendC::PipeBarrier<PIPE_V>();
+                RowScaleFromBrc128(workF, workF, brc, validRows);
+                AscendC::PipeBarrier<PIPE_V>();
+                VecCastF32ToBf16R(vBuf, workF, rowReps);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2U);
+            AscendC::DataCopy(P12BvBf16(sp, h)[rowBegin * VD], vBuf, HBT * VD);
+
+            if (validRows < HBT) {
+                VecDupBf16(rkOut, Bf16(0), HBT * KD);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (validRows > 0U) {
+                if (h == 0U) AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4U);
+                VecCastBf16ToF32R(workF, kBuf, rowReps);
+                AscendC::PipeBarrier<PIPE_V>();
+                RowScaleFromBrc128(workF, workF, brc[512U], validRows);
+                AscendC::PipeBarrier<PIPE_V>();
+                VecCastF32ToBf16R(rkOut, workF, rowReps);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2U);
+            AscendC::DataCopy(P12RkBf16(sp, h)[rowBegin * KD], rkOut, HBT * KD);
+            if (h + 1U == pairCount) {
+                NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_3);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2U);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
         }
     }
 
-    // ---- MINI-PASS 2 (<= 8 chunks): Zero-rK-Load Per-Head Pipelined State Recurrence! ----
-    __aicore__ __attribute__((noinline)) void RunMiniPass2(
-        const SeqMeta &seq, uint64_t hk, uint32_t pairCount,
-        uint64_t cBlkBegin, uint32_t baseC, uint32_t c0, uint32_t winLen, uint32_t mLen,
-        bool isFirstBlockOfFirstSeg, bool saveAllWinS, bool hasInitState)
+    __aicore__ __attribute__((noinline)) void RunFused1FBAndP2General(
+        const SeqMeta &seq, uint64_t hk, uint64_t pairBegin, uint32_t pairCount,
+        uint64_t cBegin, uint32_t cStart, uint32_t mLen, uint32_t winLen,
+        bool isFirstSeg, bool saveAllWinS, bool hasInitState, bool waitWinA)
     {
-        (void)seq; (void)hk; (void)cBlkBegin;
+        if (mLen == 0U) return;
         constexpr uint32_t stElems = 64U * VD;
         const uint32_t stOff = subIdx_ * stElems;
-        if (mLen == 0U) return;
+        const bool noL2V = (!saveAllWinS) && disableL2VDO_;
 
-        const uint32_t baseWork = (pairCount <= 2U) ? UB_ST_WORK : UB_ST_WORK3;
-        auto dsF   = UbSlice<float>(baseWork);
-        auto dsBf0 = UbSlice<Bf16>(baseWork + STATE_F32_BYTES + 192U);
-        auto dsBf1 = UbSlice<Bf16>(baseWork + STATE_F32_BYTES + STATE_BF16_BYTES + 384U);
+        AscendC::LocalTensor<float> stBuf[4] = {
+            UbSlice<float>(UB_STATE_0),
+            UbSlice<float>(UB_STATE_1),
+            UbSlice<float>(UB_STATE_2),
+            UbSlice<float>(UB_ST_WORK3 + 192U)
+        };
+        uint32_t sIdx[3] = {0U, 1U, 2U};
+        uint32_t tmpIdx  = (pairCount == 1U) ? 1U : 3U;
+        auto dsBf0 = UbSlice<Bf16>(144384U); // 16 KiB (  0 mod 512)
+        auto dsBf1 = UbSlice<Bf16>(160960U); // 16 KiB (192 mod 512)
+
+        if (waitWinA) WaitCross(FLAG_AIC_TO_AIV_PRPS_0);
+        const bool skipWS0 = (isFirstSeg && cStart == 0U && !hasInitState);
+        Compute1FBChunkGen(seq, hk, pairBegin, pairCount, cBegin, cStart, 0U, skipWS0, false, noL2V, stBuf[tmpIdx]);
+        bool c1fbPending = true;
 
         bool mte3Pending[2] = {false, false};
-        const bool skipWS0 = isFirstBlockOfFirstSeg && !hasInitState;
-        const bool storeS0 = (c0 == 0U && (!skipWS0 || saveAllWinS));
+        const bool storeS0 = (cStart == 0U) && (!skipWS0 || saveAllWinS);
         for (uint32_t h = 0; h < pairCount; ++h) {
             const uint32_t p = h & 1U;
             auto dsBf = (p == 0U) ? dsBf0 : dsBf1;
@@ -3416,10 +2726,10 @@ private:
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(p);
                     mte3Pending[p] = false;
                 }
-                VecCastF32ToBf16(dsBf, StateUb(h), stElems);
+                VecCastF32ToBf16(dsBf, stBuf[sIdx[h]], stElems);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(p);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(p);
-                AscendC::DataCopy(WinS(h, 0)[stOff], dsBf, stElems);
+                AscendC::DataCopy(WinS(h, 0U)[stOff], dsBf, stElems);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(p);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(p);
                 mte3Pending[p] = true;
@@ -3427,14 +2737,17 @@ private:
             NotifyCross<PIPE_MTE3>(FlagAivToAic(h));
         }
 
+        if (mLen > 1U) {
+            Compute1FBChunkGen(seq, hk, pairBegin, pairCount, cBegin, cStart + 1U, 1U, false, c1fbPending, noL2V, stBuf[tmpIdx]);
+            c1fbPending = true;
+        }
+
         for (uint32_t j = 0; j < mLen; ++j) {
-            const uint32_t c = c0 + j;
+            const uint32_t c = cStart + j;
             const bool storeNextS = (c + 1U < winLen || saveAllWinS);
             for (uint32_t h = 0; h < pairCount; ++h) {
                 const uint32_t p = h & 1U;
                 auto dsBf = (p == 0U) ? dsBf0 : dsBf1;
-                auto sUb = StateUb(h);
-                VecMulsF32(sUb, sUb, GetLam(h, baseC + j), stElems);
                 if (mte3Pending[p]) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(p);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(p);
@@ -3443,14 +2756,24 @@ private:
                 WaitCross(FlagAicToAiv(h));
                 AscendC::DataCopy(dsBf, P12DsBf16(h)[stOff], stElems);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p);
+                if (c1fbPending) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
+                    c1fbPending = false;
+                }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(p);
-                VecCastBf16ToF32(dsF, dsBf, stElems);
+                VecCastBf16ToF32(stBuf[tmpIdx], dsBf, stElems);
                 AscendC::PipeBarrier<PIPE_V>();
-                VecAddF32(sUb, sUb, dsF, stElems);
-                AscendC::PipeBarrier<PIPE_V>();
+                if (!(j == 0U && skipWS0)) {
+                    AscendC::Axpy<float, float>(stBuf[tmpIdx], stBuf[sIdx[h]], GetLam(h, c), stElems);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                const uint32_t newS = tmpIdx;
+                tmpIdx = sIdx[h];
+                sIdx[h] = newS;
 
                 if (storeNextS) {
-                    VecCastF32ToBf16(dsBf, sUb, stElems);
+                    VecCastF32ToBf16(dsBf, stBuf[newS], stElems);
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(p);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(p);
                     AscendC::DataCopy(WinS(h, saveAllWinS ? (c + 1U) : 0U)[stOff], dsBf, stElems);
@@ -3462,8 +2785,36 @@ private:
                     mte3Pending[p] = true;
                 }
             }
+            if (j + 2U < mLen) {
+                Compute1FBChunkGen(seq, hk, pairBegin, pairCount, cBegin, c + 2U, (j + 2U) & 1U, false, c1fbPending, noL2V, stBuf[tmpIdx]);
+                c1fbPending = true;
+            }
         }
-        for (uint32_t p = 0; p < 2U; ++p) {
+
+        if (c1fbPending) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2U);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2U);
+        }
+        // Restore canonical StateUb(0..pairCount-1) layout ONCE per segment!
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t target = 0U; target < pairCount; ++target) {
+            if (sIdx[target] == target) continue;
+            for (uint32_t k = target + 1U; k < pairCount; ++k) {
+                if (sIdx[k] == target) {
+                    AscendC::DataCopy(stBuf[tmpIdx], stBuf[target], stElems);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    sIdx[k] = tmpIdx;
+                    tmpIdx = target;
+                    break;
+                }
+            }
+            const uint32_t src = sIdx[target];
+            AscendC::DataCopy(stBuf[target], stBuf[src], stElems);
+            AscendC::PipeBarrier<PIPE_V>();
+            sIdx[target] = target;
+            tmpIdx = src;
+        }
+        for (uint32_t p = 0U; p < 2U; ++p) {
             if (mte3Pending[p]) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(p);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(p);
@@ -3471,6 +2822,7 @@ private:
         }
         Fence<AscendC::HardEvent::MTE3_V>();
         Fence<AscendC::HardEvent::MTE3_MTE2>();
+        SyncAivSubBlocks();
     }
 
     // ---- MINI-PASS 1B (<= 8 chunks, 100% L2-hot!): Overlapped A_r (BEFORE WaitCross!) + MiniD & Cq! ----
@@ -3763,8 +3115,6 @@ private:
             }
             Fence<AscendC::HardEvent::MTE3_V>();
             Fence<AscendC::HardEvent::MTE3_MTE2>();
-        } else if (loadMiniDh) {
-            LoadPairMiniDh(pairCount);
         }
 
         for (int32_t mci = static_cast<int32_t>(mLen) - 1; mci >= 0; --mci) {
@@ -3860,7 +3210,9 @@ private:
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
                     VecCastBf16ToF32R(pF, pBf[s], rowReps);
-                    VecCastBf16ToF32R(vF, vBf[s], rowReps);
+                    if (pairCount <= 2U) {
+                        VecCastBf16ToF32R(vF, vBf[s], rowReps);
+                    }
                     if (h + 1U < pairCount) {
                         const uint64_t hvN = hk * t_->groupSize + pairBegin + h + 1U;
                         if (h >= 1U) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ns);
@@ -3898,28 +3250,31 @@ private:
                         AscendC::DataCopy(WinMeta(h, metaC)[MetaRow::DB_WRITE * BT + rowBegin], dbwUb, HBT);
                         if (h + 1U == pairCount) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2);
                     } else {
-                        VecMulF32R(vF, vF, pF, rowReps);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Add(vF, vF, vF[64], 64, validRows, {1, 1, 1, 16, 16, 16});
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::BlockReduceSum(brc[768], vF, static_cast<int32_t>(validRows), 64, 1, 1, 16);
-                        AscendC::PipeBarrier<PIPE_V>();
+                        // SPRINT V78: Emit P_bg -> TMP_64V -> NotifyCross(h) IMMEDIATELY before v*P reduction for pairCount==3!
                         if (h >= 2U) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(s);
                         RowScaleFromBrc128(vF, pF, brc[256], validRows); // vF = P_bg
                         AscendC::PipeBarrier<PIPE_V>();
-                        VecCastF32ToBf16R(vBf[s], vF, rowReps);
+                        VecCastF32ToBf16R(pBf[s], vF, rowReps);
                         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(s);
                         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(s);
-                        AscendC::DataCopy(Slot2Bf16(h, Slot2Off64::TMP_64V)[rowBegin * VD], vBf[s], HBT * VD);
+                        AscendC::DataCopy(Slot2Bf16(h, Slot2Off64::TMP_64V)[rowBegin * VD], pBf[s], HBT * VD);
                         NotifyCross<PIPE_MTE3>(FlagAivToAic(h));
 
-                        RowScaleFromBrc128(pF, pF, brc[0], validRows); // pF = dv
-                        AscendC::BlockReduceSum(dbwUb, brc[768], static_cast<int32_t>((validRows + 7U) / 8U), 64, 1, 1, 8);
+                        // Compute & store dv + dbw hidden 100% behind Cube dH_delta(h)!
+                        VecCastBf16ToF32R(vF, vBf[s], rowReps);
                         AscendC::PipeBarrier<PIPE_V>();
-                        VecCastF32ToBf16R(pBf[s], pF, rowReps);
+                        VecMulF32R(vF, vF, pF, rowReps);
+                        RowScaleFromBrc128(pF, pF, brc[0], validRows); // pF = dv
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Add(vF, vF, vF[64], 64, validRows, {1, 1, 1, 16, 16, 16});
+                        VecCastF32ToBf16R(vBf[s], pF, rowReps);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::BlockReduceSum(brc[768], vF, static_cast<int32_t>(validRows), 64, 1, 1, 16);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::BlockReduceSum(dbwUb, brc[768], static_cast<int32_t>((validRows + 7U) / 8U), 64, 1, 1, 8);
                         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(3U);
                         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(3U);
-                        IssueStoreContigFeatRows(dvRaw_, pBf[s], seq, chunkTok + rowBegin, hv, t_->hv, validRows, disableL2Out_);
+                        IssueStoreContigFeatRows(dvRaw_, vBf[s], seq, chunkTok + rowBegin, hv, t_->hv, validRows, disableL2Out_);
                         AscendC::DataCopy(WinMeta(h, metaC)[MetaRow::DB_WRITE * BT + rowBegin], dbwUb, HBT);
                         if (h + 1U == pairCount) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2);
                         if (h + 2U < pairCount) {
@@ -4162,7 +3517,8 @@ private:
 
         if (validRows == 0) {
             WaitCross(FlagAicToAiv(s));
-            if (pairCount == 2U) WaitCross(FlagAicToAiv(2U + s));
+            if (pairCount >= 2U) WaitCross(FlagAicToAiv(2U + s));
+            if (pairCount >= 3U) WaitCross((s == 0U) ? FLAG_AIC_TO_AIV_PRPS_0 : FLAG_AIC_TO_AIV_PRPS_1);
             auto glocalUb = UbSlice<float>(UB_AUX_2);
             VecDupF32(glocalUb, 0.0f, HBT);
             Fence<AscendC::HardEvent::V_MTE3>();
@@ -4185,15 +3541,15 @@ private:
         auto curAcc  = P4SlotF32(4);
         auto curF    = P4SlotF32(5);
         auto prodTmp = P4SlotF32(6);
+        auto dqCur   = UbSlice<float>(171456U); // 16 KiB (448 mod 512, ends 187840 <= 188416! Disjoint from slot 0..4!)
         auto qBf     = UbSlice<Bf16>(UB_P4_F32_BASE + 2 * SLOT_F32_BYTES);
         auto kBf     = UbSlice<Bf16>(UB_P4_F32_BASE + 2 * SLOT_F32_BYTES + 8192);
         auto psBf    = P4SlotBf16(0);
         auto rdhBf   = P4SlotBf16(2);
-        auto dosBf   = P4SlotBf16(3);
-        auto bqkBf   = P4SlotBf16(4);
-        auto aqBf    = P4SlotBf16(5);
+        auto bqkBf   = P4SlotBf16(3); // 154304..162688
+        auto aqBf    = P4SlotBf16(4); // 162688..171072 (reused as dkRaw_ load buffer at very end for !isFirstPair!)
 
-        // Issue Q, K, Meta, dotB BEFORE WaitCross(s); wait Cube before reading MiniUP/MiniM on mc==0!
+        // Issue Q, K, Meta, dotB BEFORE WaitCross(s); wait Cube before reading MiniUP on mc==0!
         Fence<AscendC::HardEvent::V_MTE2>();
         IssueStridedBf16Rows(qBf, qRaw_, disableL2Stream_, t_->qOffset, t_->qBatchStride, t_->qTokenStride,
                              t_->qHeadStride, seq.batch, seq.seqStart + chunkTok + rowBegin, hk, validRows);
@@ -4202,18 +3558,18 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
 
         const uint32_t metaC = cacheWinA4K_ ? mc : c;
-        if (cacheWinA4K_) {
+        const bool needFullMetaP4 = (t_->flags & FLAG_USE_BETA_SIGMOID) != 0ULL;
+        if (cacheWinA4K_ || !needFullMetaP4) {
             auto m0 = UbSlice<float>(UB_META);
             AscendC::DataCopy(m0, WinMeta1FA(0, c), 4 * BT);
-            AscendC::DataCopy(m0[MetaRow::DB_WRITE * BT + rowBegin], WinMeta(0, mc)[MetaRow::DB_WRITE * BT + rowBegin], HBT);
+            AscendC::DataCopy(m0[MetaRow::DB_WRITE * BT + rowBegin], WinMeta(0, metaC)[MetaRow::DB_WRITE * BT + rowBegin], HBT);
         } else {
             AscendC::DataCopy(UbSlice<float>(UB_META), WinMeta(0, metaC), 8 * BT);
         }
         AscendC::DataCopy(UbSlice<float>(UB_P4_BF_BASE + 1 * SLOT_BF16_BYTES + 2048), P4DotBMini(0, mc)[rowBegin], HBT);
         const bool doPreload = (mc > 0U) || preloadMini;
         if (doPreload) {
-            AscendC::DataCopy(psBf,  MiniUP(0, mc)[rowBegin * KD], HBT * KD);
-            AscendC::DataCopy(dosBf, MiniM(0, mc)[rowBegin * KD],  HBT * KD);
+            AscendC::DataCopy(psBf, MiniUP(0, mc)[rowBegin * KD], HBT * KD);
             if (hasDhIn) {
                 AscendC::DataCopy(rdhBf, MiniWM(0, mc)[rowBegin * KD], HBT * KD);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(5);
@@ -4224,11 +3580,13 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         VecCastBf16ToF32R(qF, qBf, rowReps);
         VecCastBf16ToF32R(kF, kBf, rowReps);
+        AscendC::PipeBarrier<PIPE_V>();
+        // SPRINT V79: Pre-negate qF = -Q ONCE per chunk so MulAddDst fuses (dk*K - dq*Q) into ONE FastRowSum64!
+        VecMulsF32R(qF, qF, -1.0f, rowReps);
 
         WaitCross(FlagAicToAiv(s));
         if (!doPreload) {
-            AscendC::DataCopy(psBf,  MiniUP(0, mc)[rowBegin * KD], HBT * KD);
-            AscendC::DataCopy(dosBf, MiniM(0, mc)[rowBegin * KD],  HBT * KD);
+            AscendC::DataCopy(psBf, MiniUP(0, mc)[rowBegin * KD], HBT * KD);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(1);
             if (hasDhIn) {
                 AscendC::DataCopy(rdhBf, MiniWM(0, mc)[rowBegin * KD], HBT * KD);
@@ -4244,7 +3602,7 @@ private:
             const uint64_t hv = hk * G + pairBegin + h;
             const uint32_t mb = h & 1U;
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
-            if (h == 0U || pairCount == 2U) AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(6);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(6);
             if (h == 1U && prevStorePending) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3U);
                 prevStorePending = false;
@@ -4258,86 +3616,67 @@ private:
             auto dbwUb   = metaCur[MetaRow::DB_WRITE * BT + rowBegin];
             auto dbActH  = metaCur[MetaRow::DB_ACT * BT + rowBegin];
             auto dotA    = UbSlice<float>(UB_AUX_0);
-            auto dotD    = UbSlice<float>(UB_AUX_1);
-            auto dotC    = UbSlice<float>(UB_AUX_2);
+            auto dotDmc  = UbSlice<float>(UB_AUX_1); // dotD - dotC = rowsum(dk*K - dq*Q)
             auto negBg   = UbSlice<float>(UB_AUX_5);
             auto brc     = UbSlice<float>(UB_BRCB);
 
-            auto dqTgt = (h == 0U) ? dqAcc : curAcc;
+            auto dqTgt = (h == 0U) ? dqAcc : dqCur;
+            auto dkTgt = (h == 0U) ? dkAcc : curAcc;
 
+            // SPRINT V77/V79: P4_D_AQ ALREADY holds Cube-fused dq_h = Gamma_q@K + dO_sg@S^T!
             VecMulF32(negBg, bHalf, gmHalf, HBT);
             if (hasDhIn) AscendC::Brcb(brc[512], rHalf, brcReps, {1, 8});
-            VecCastBf16ToF32R(dqTgt,   dosBf, rowReps);
-            VecCastBf16ToF32R(prodTmp, aqBf,  rowReps);
-            VecCastBf16ToF32R(curF,    psBf,  rowReps);
+            VecCastBf16ToF32R(dqTgt, aqBf, rowReps);
+            VecCastBf16ToF32R(curF,  psBf, rowReps);
             if (h + 1U < pairCount) {
                 const uint32_t nmb = mb ^ 1U;
                 auto metaNxt = (nmb == 0U) ? UbSlice<float>(UB_META) : UbSlice<float>(UB_P4_BF_BASE + 1 * SLOT_BF16_BYTES);
                 auto dotNxt  = UbSlice<float>(UB_P4_BF_BASE + 1 * SLOT_BF16_BYTES + 2048 + nmb * 1024U);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1U);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1U);
-                if (cacheWinA4K_) {
+                if (cacheWinA4K_ || !needFullMetaP4) {
                     AscendC::DataCopy(metaNxt, WinMeta1FA(h + 1U, c), 4 * BT);
-                    AscendC::DataCopy(metaNxt[MetaRow::DB_WRITE * BT + rowBegin], WinMeta(h + 1U, mc)[MetaRow::DB_WRITE * BT + rowBegin], HBT);
+                    AscendC::DataCopy(metaNxt[MetaRow::DB_WRITE * BT + rowBegin], WinMeta(h + 1U, metaC)[MetaRow::DB_WRITE * BT + rowBegin], HBT);
                 } else {
                     AscendC::DataCopy(metaNxt, WinMeta(h + 1U, metaC), 8 * BT);
                 }
-                AscendC::DataCopy(dotNxt,  P4DotBMini(h + 1U, mc)[rowBegin], HBT);
-                AscendC::DataCopy(psBf,    MiniUP(h + 1U, mc)[rowBegin * KD], HBT * KD);
-                AscendC::DataCopy(dosBf,   MiniM(h + 1U, mc)[rowBegin * KD],  HBT * KD);
-                if (pairCount != 2U) {
-                    AscendC::DataCopy(aqBf, P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_AQ)[rowBegin * KD], HBT * KD);
-                }
+                AscendC::DataCopy(dotNxt, P4DotBMini(h + 1U, mc)[rowBegin], HBT);
+                AscendC::DataCopy(psBf,   MiniUP(h + 1U, mc)[rowBegin * KD], HBT * KD);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(1U);
             }
             AscendC::PipeBarrier<PIPE_V>();
 
-            VecAddF32R(dqTgt, dqTgt, prodTmp, rowReps);
             VecMulsF32(negBg, negBg, -1.0f, HBT);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            VecMulF32R(prodTmp, dqTgt, qF, rowReps);
-            if (h > 0U) VecAddF32R(dqAcc, dqAcc, curAcc, rowReps);
+            if (h > 0U) VecAddF32R(dqAcc, dqAcc, dqCur, rowReps);
             AscendC::PipeBarrier<PIPE_V>();
 
             AscendC::Brcb(brc[256], negBg, brcReps, {1, 8});
-            AscendC::Add(prodTmp, prodTmp, prodTmp[64], 64, validRows, {1, 1, 1, 16, 16, 16});
             AscendC::PipeBarrier<PIPE_V>();
 
-            auto dkTgt = (h == 0U) ? dkAcc : curAcc;
             RowScaleFromBrc128(dkTgt, curF, brc[256], validRows);
-            AscendC::BlockReduceSum(brc[768], prodTmp, static_cast<int32_t>(validRows), 64, 1, 1, 16);
             VecMulF32R(curF, kF, curF, rowReps);
             AscendC::PipeBarrier<PIPE_V>();
 
-            AscendC::BlockReduceSum(dotC, brc[768], static_cast<int32_t>((validRows + 7U) / 8U), 64, 1, 1, 8);
             AscendC::Add(curF, curF, curF[64], 64, validRows, {1, 1, 1, 16, 16, 16});
             if (hasDhIn) {
-                if (h == 0U) AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(5);
-                else         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(5);
                 VecCastBf16ToF32R(prodTmp, rdhBf, rowReps);
                 AscendC::PipeBarrier<PIPE_V>();
                 RowScaleAddFromBrc128(dkTgt, prodTmp, brc[512], validRows);
                 AscendC::BlockReduceSum(brc[768], curF, static_cast<int32_t>(validRows), 64, 1, 1, 16);
-                if (h == 0U) AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4);
                 AscendC::PipeBarrier<PIPE_V>();
                 VecCastBf16ToF32R(prodTmp, bqkBf, rowReps);
                 if (h + 1U < pairCount) {
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(4U);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(4U);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(5U);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(5U);
                     AscendC::DataCopy(rdhBf, MiniWM(h + 1U, mc)[rowBegin * KD], HBT * KD);
-                    if (pairCount == 2U) {
-                        WaitCross(FlagAicToAiv(2U + s));
-                        AscendC::DataCopy(aqBf, P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_AQ)[rowBegin * KD], HBT * KD);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(6U);
-                    }
-                    AscendC::DataCopy(bqkBf, P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_BQK)[rowBegin * KD], HBT * KD);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(5U);
                 } else if (!isFirstPair) {
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
                     IssueContigFeatRows(rdhBf, dqRaw_, false, seq, chunkTok + rowBegin, hk, t_->hk, validRows);
-                    IssueContigFeatRows(dosBf, dkRaw_, false, seq, chunkTok + rowBegin, hk, t_->hk, validRows);
+                    IssueContigFeatRows(aqBf,  dkRaw_, false, seq, chunkTok + rowBegin, hk, t_->hk, validRows);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
@@ -4347,21 +3686,11 @@ private:
             } else {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(4);
                 VecCastBf16ToF32R(prodTmp, bqkBf, rowReps);
-                if (h + 1U < pairCount) {
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(4U);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(4U);
-                    if (pairCount == 2U) {
-                        WaitCross(FlagAicToAiv(2U + s));
-                        AscendC::DataCopy(aqBf, P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_AQ)[rowBegin * KD], HBT * KD);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(6U);
-                    }
-                    AscendC::DataCopy(bqkBf, P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_BQK)[rowBegin * KD], HBT * KD);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
-                } else if (!isFirstPair) {
+                if (h + 1U == pairCount && !isFirstPair) {
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
                     IssueContigFeatRows(rdhBf, dqRaw_, false, seq, chunkTok + rowBegin, hk, t_->hk, validRows);
-                    IssueContigFeatRows(dosBf, dkRaw_, false, seq, chunkTok + rowBegin, hk, t_->hk, validRows);
+                    IssueContigFeatRows(aqBf,  dkRaw_, false, seq, chunkTok + rowBegin, hk, t_->hk, validRows);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
@@ -4372,13 +3701,30 @@ private:
                 AscendC::PipeBarrier<PIPE_V>();
             }
 
+            // SPRINT V79: Fused MulAddDst prodTmp = dk_h * K + dq_h * (-Q) -> SINGLE FastRowSum64 saves 68 reps/head!
             VecMulF32R(prodTmp, dkTgt, kF, rowReps);
             if (h > 0U) VecAddF32R(dkAcc, dkAcc, curAcc, rowReps);
             AscendC::PipeBarrier<PIPE_V>();
+            AscendC::MulAddDst<float, float, false>(prodTmp, dqTgt, qF, 64ULL, rowReps, {1, 1, 1, 8, 8, 8});
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Add(prodTmp, prodTmp, prodTmp[64], 64, validRows, {1, 1, 1, 16, 16, 16});
             AscendC::PipeBarrier<PIPE_V>();
-            FastRowSum64(dotD, prodTmp, brc[768], validRows, 16);
+            FastRowSum64(dotDmc, prodTmp, brc[768], validRows, 16);
             AscendC::PipeBarrier<PIPE_V>();
+
+            // SPRINT V80: Wait next head's Cube flag AFTER h's heavy vector math so Cube has +150 extra cycles of overlap!
+            if (h + 1U < pairCount) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(4U);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(4U);
+                const uint16_t nxtFlag = (h == 0U)
+                    ? FlagAicToAiv(2U + s)
+                    : ((s == 0U) ? FLAG_AIC_TO_AIV_PRPS_0 : FLAG_AIC_TO_AIV_PRPS_1);
+                WaitCross(nxtFlag);
+                AscendC::DataCopy(aqBf,  P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_AQ)[rowBegin * KD],  HBT * KD);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(6U);
+                AscendC::DataCopy(bqkBf, P4DirectBf16(s, h + 1U, Slot2Off64::P4_D_BQK)[rowBegin * KD], HBT * KD);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(4U);
+            }
 
             auto glOut = UbSlice<float>(UB_AUX_SCAT + 1024U + (mc & 1U) * 512U + h * 128U);
             auto tmp32 = prodTmp[64];
@@ -4386,16 +3732,15 @@ private:
             auto dbetaV = prodTmp;
             const bool useBetaSig = (t_->flags & FLAG_USE_BETA_SIGMOID) != 0;
             VecMulF32(tmp32, gmHalf, dotA, HBT);
-            VecSubF32(glOut, dotC, dotD, HBT);
+            VecMulsF32(prodTmp[192], bHalf, 2.0f, HBT);
             AscendC::PipeBarrier<PIPE_V>();
             VecSubF32(bErase, dotB, tmp32, HBT);
-            VecMulsF32(prodTmp[192], bHalf, 2.0f, HBT);
             AscendC::PipeBarrier<PIPE_V>();
             VecAddF32(dbetaV, dbwUb, bErase, HBT);
             VecMulF32(tmp32, prodTmp[192], bErase, HBT);
             AscendC::PipeBarrier<PIPE_V>();
             if (useBetaSig) VecMulF32(dbetaV, dbetaV, dbActH, HBT);
-            VecAddF32(glOut, glOut, tmp32, HBT);
+            VecSubF32(glOut, tmp32, dotDmc, HBT);
             if (validRows < HBT) {
                 AscendC::PipeBarrier<PIPE_V>();
                 Fence<AscendC::HardEvent::V_S>();
@@ -4461,7 +3806,7 @@ private:
         if (!isFirstPair) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
             VecCastBf16ToF32R(prodTmp, rdhBf, rowReps);
-            VecCastBf16ToF32R(curF,    dosBf, rowReps);
+            VecCastBf16ToF32R(curF,    aqBf,  rowReps);
             AscendC::PipeBarrier<PIPE_V>();
             VecAddF32R(dqAcc, dqAcc, prodTmp, rowReps);
             VecAddF32R(dkAcc, dkAcc, curF,    rowReps);
@@ -4946,282 +4291,6 @@ private:
         FinalizeWindowDg(seq, hk, pairBegin, pairCount, cBegin, cStart, mLen, isLastMini, hasDht, dALogAcc, dBiasAcc, mcOff, subLen);
     }
 
-    // ---- COOP5x4 HEAD-OWNER: Single-Head Pass 2 (StateUb(0) stays in UB across all blocks!) ----
-    __aicore__ __attribute__((noinline)) void RunP2SingleHead(
-        const SeqMeta &seq, uint32_t h, uint64_t cBegin, uint32_t blkStart, uint32_t blkLen, uint32_t winLen,
-        bool isFirstBlockOfSeg, bool isFirstBlockOfFirstSeg, bool saveAllWinS, bool hasInitState)
-    {
-        if (blkLen == 0U) return;
-        constexpr uint32_t stElems = 64U * VD;
-        const uint32_t stOff = subIdx_ * stElems;
-        auto sUb   = StateUb(0U);
-        auto dsF   = UbSlice<float>(UB_ST_WORK);
-        auto dsBf0 = UbSlice<Bf16>(UB_ST_WORK + STATE_F32_BYTES + 192U);
-        auto dsBf1 = UbSlice<Bf16>(UB_ST_WORK + STATE_F32_BYTES + STATE_BF16_BYTES + 384U);
-        auto gmUb  = UbSlice<float>(UB_AUX_0);
-
-        bool mte3Pending[2] = {false, false};
-        const bool skipWS0 = isFirstBlockOfFirstSeg && !hasInitState;
-        if (isFirstBlockOfSeg && (!skipWS0 || saveAllWinS)) {
-            VecCastF32ToBf16(dsBf0, sUb, stElems);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0U);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0U);
-            AscendC::DataCopy(WinS(h, 0U)[stOff], dsBf0, stElems);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0U);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0U);
-            mte3Pending[0] = true;
-        }
-        NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-
-        for (uint32_t k = 0; k < blkLen; ++k) {
-            const uint32_t c = blkStart + k;
-            const uint32_t p = k & 1U;
-            auto dsBf = (p == 0U) ? dsBf0 : dsBf1;
-            const uint64_t chunkTok = (cBegin + c) * BT;
-            const uint32_t validTokens =
-                (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
-            const bool storeNextS = (c + 1U < winLen || saveAllWinS);
-
-            SyncBeforeMte2();
-            AscendC::DataCopy(gmUb, WinMeta(h, c)[MetaRow::GAMMA * BT], BT);
-            Fence<AscendC::HardEvent::MTE2_S>();
-            const float lam = (validTokens > 0U) ? gmUb.GetValue(validTokens - 1U) : 1.0f;
-            VecMulsF32(sUb, sUb, lam, stElems);
-
-            if (mte3Pending[p]) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(p);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(p);
-                mte3Pending[p] = false;
-            }
-            WaitCross(FLAG_AIC_TO_AIV_0);
-            AscendC::DataCopy(dsBf, P12DsBf16(0U)[stOff], stElems);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(p);
-            VecCastBf16ToF32(dsF, dsBf, stElems);
-            AscendC::PipeBarrier<PIPE_V>();
-            VecAddF32(sUb, sUb, dsF, stElems);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            if (storeNextS) {
-                VecCastF32ToBf16(dsBf, sUb, stElems);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(p);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(p);
-                AscendC::DataCopy(WinS(h, saveAllWinS ? (c + 1U) : 0U)[stOff], dsBf, stElems);
-                if (k + 1U < blkLen) {
-                    NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-                }
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(p);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(p);
-                mte3Pending[p] = true;
-            }
-        }
-        for (uint32_t p = 0; p < 2U; ++p) {
-            if (mte3Pending[p]) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(p);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(p);
-            }
-        }
-        Fence<AscendC::HardEvent::MTE3_V>();
-        Fence<AscendC::HardEvent::MTE3_MTE2>();
-    }
-
-    // ---- COOP5x4 HEAD-OWNER: Single-Head Sequential Pass 3 (Step 3A + Step 3B ONLY — NO Prep4B!) ----
-    __aicore__ __attribute__((noinline)) void RunP3SeqSingleHead(
-        const SeqMeta &seq, uint64_t hk, uint32_t h, uint64_t cBegin,
-        uint32_t blkStart, uint32_t blkLen, uint32_t b2, uint32_t winLen,
-        bool isLastSeg, bool hasDht)
-    {
-        if (blkLen == 0U) return;
-        const uint32_t rowBegin = subIdx_ * HBT;
-        constexpr uint32_t stElems = 64U * VD;
-        const uint32_t stOff = subIdx_ * stElems;
-        const uint64_t hv = hk * 2ULL + h;
-        auto dhUb = StateUb(0U);
-
-        // Initial dH_bf16 for top chunk of block (if hasDhIn)!
-        const bool hasDhInTop = !(isLastSeg && (blkStart + blkLen == winLen)) || hasDht;
-        if (hasDhInTop) {
-            auto bBf = UbSlice<Bf16>(UB_ST_WORK);
-            VecCastF32ToBf16(bBf, dhUb, stElems);
-            Fence<AscendC::HardEvent::V_MTE3>();
-            AscendC::DataCopy(Slot2Bf16(0U, Slot2Off64::DH_BF16)[stOff], bBf, stElems);
-            NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-            Fence<AscendC::HardEvent::MTE3_V>();
-            Fence<AscendC::HardEvent::MTE3_MTE2>();
-        }
-
-        auto pF      = UbSlice<float>(UB_ST_WORK);
-        auto vF      = UbSlice<float>(UB_ST_WORK + SLOT_F32_BYTES);
-        auto bf3     = UB_ST_WORK + 2 * SLOT_F32_BYTES;
-        auto pBf     = UbSlice<Bf16>(bf3);
-        auto vBf     = UbSlice<Bf16>(bf3 + SLOT_BF16_BYTES);
-        auto doBf    = UbSlice<Bf16>(bf3 + 2 * SLOT_BF16_BYTES);
-        auto sFUb    = UbSlice<float>(UB_ST_WORK + 192);
-        auto sBf     = UbSlice<Bf16>(UB_ST_WORK + STATE_F32_BYTES + 384);
-        auto gmAll   = UbSlice<float>(UB_AUX_0);
-        auto bArr    = UbSlice<float>(UB_AUX_1);
-        auto dbwUb   = UbSlice<float>(UB_AUX_2);
-        auto negBg   = UbSlice<float>(UB_AUX_4);
-        auto sgSc    = UbSlice<float>(UB_AUX_5);
-        auto brc     = UbSlice<float>(UB_BRCB);
-
-        for (int32_t ki = static_cast<int32_t>(blkLen) - 1; ki >= 0; --ki) {
-            const uint32_t k = static_cast<uint32_t>(ki);
-            const uint32_t c = blkStart + k;
-            const bool hasDhIn = !(isLastSeg && (c + 1U == winLen)) || hasDht;
-            const uint64_t chunkTok = (cBegin + c) * BT;
-            const uint32_t validTokens =
-                (seq.seqLen - chunkTok < BT) ? static_cast<uint32_t>(seq.seqLen - chunkTok) : BT;
-            const uint32_t validRows =
-                (validTokens > rowBegin)
-                    ? ((validTokens - rowBegin) < HBT ? (validTokens - rowBegin) : HBT)
-                    : 0U;
-
-            float lam = 1.0f;
-            if (validRows == 0U) {
-                SyncBeforeMte2();
-                AscendC::DataCopy(gmAll, WinMeta(h, c)[MetaRow::GAMMA * BT], BT);
-                Fence<AscendC::HardEvent::MTE2_S>();
-                lam = (validTokens > 0U) ? gmAll.GetValue(validTokens - 1U) : 1.0f;
-                VecDupF32(dbwUb, 0.0f, HBT);
-                VecDupBf16(doBf, Bf16(0), HBT * VD);
-                Fence<AscendC::HardEvent::V_MTE3>();
-                AscendC::DataCopy(BlkDOBV(b2, h, k)[rowBegin * VD], doBf, HBT * VD);
-                WaitCross(FLAG_AIC_TO_AIV_0);
-                AscendC::DataCopy(WinMeta(h, c)[MetaRow::DB_WRITE * BT + rowBegin], dbwUb, HBT);
-                AscendC::DataCopy(Slot2Bf16(0U, Slot2Off64::TMP_64V)[rowBegin * VD], doBf, HBT * VD);
-                NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-                Fence<AscendC::HardEvent::MTE3_V>();
-            } else {
-                const uint8_t brcReps = static_cast<uint8_t>((validRows + 7U) / 8U);
-                const uint8_t rowReps = static_cast<uint8_t>(validRows << 1);
-                if (validRows < HBT) {
-                    VecDupF32(dbwUb, 0.0f, HBT);
-                    VecDupBf16(doBf, Bf16(0), HBT * VD);
-                    VecDupBf16(vBf,  Bf16(0), HBT * VD);
-                    AscendC::PipeBarrier<PIPE_V>();
-                }
-                SyncBeforeMte2();
-                AscendC::DataCopy(gmAll, WinMeta(h, c)[MetaRow::GAMMA * BT], BT);
-                AscendC::DataCopy(bArr,  WinMeta(h, c)[MetaRow::BETA_EFF * BT + rowBegin], HBT);
-                IssueStridedBf16Rows(vBf, vRaw_, disableL2VDO_, t_->vOffset, t_->vBatchStride,
-                                     t_->vTokenStride, t_->vHeadStride,
-                                     seq.batch, seq.seqStart + chunkTok + rowBegin, hv, validRows);
-                IssueContigFeatRows(doBf, dORaw_, disableL2VDO_, seq, chunkTok + rowBegin, hv, t_->hv, validRows);
-                Fence<AscendC::HardEvent::MTE2_S>();
-                Fence<AscendC::HardEvent::MTE2_V>();
-                lam = (validTokens > 0U) ? gmAll.GetValue(validTokens - 1U) : 1.0f;
-
-                // Step 3A-1: Compute & store dO_sg -> BlkDOBV IMMEDIATELY (disjoint from BlkM -> before WaitCross!)
-                auto gmHalf = gmAll[rowBegin];
-                VecCastBf16ToF32R(vF, doBf, rowReps);
-                VecMulF32(negBg, bArr, gmHalf, HBT);
-                VecMulsF32(sgSc, gmHalf, scale_, HBT);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecMulsF32(negBg, negBg, -1.0f, HBT);
-                AscendC::Brcb(brc[512], sgSc, brcReps, {1, 8});
-                AscendC::PipeBarrier<PIPE_V>();
-                RowScaleFromBrc128(vF, vF, brc[512], validRows);
-                AscendC::Brcb(brc[256], negBg, brcReps, {1, 8});
-                AscendC::Brcb(brc[0],   bArr,  brcReps, {1, 8});
-                AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(doBf, vF, rowReps);
-                Fence<AscendC::HardEvent::V_MTE3>();
-                AscendC::DataCopy(BlkDOBV(b2, h, k)[rowBegin * VD], doBf, HBT * VD);
-
-                // Step 3A-2: Wait for P -> BlkPW(b2, h, k), compute P_bg (NotifyCross first!), dv, dbw!
-                WaitCross(FLAG_AIC_TO_AIV_0);
-                AscendC::DataCopy(pBf, BlkPW(b2, h, k)[rowBegin * VD], HBT * VD);
-                Fence<AscendC::HardEvent::MTE2_V>();
-                VecCastBf16ToF32R(pF, pBf, rowReps);
-                VecCastBf16ToF32R(vF, vBf, rowReps);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecMulF32R(vF, vF, pF, rowReps);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(vF, vF, vF[64], 64, validRows, {1, 1, 1, 16, 16, 16});
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::BlockReduceSum(brc[768], vF, static_cast<int32_t>(validRows), 64, 1, 1, 16);
-                AscendC::PipeBarrier<PIPE_V>();
-                RowScaleFromBrc128(vF, pF, brc[256], validRows); // P_bg
-                AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(vBf, vF, rowReps);
-                Fence<AscendC::HardEvent::V_MTE3>();
-                AscendC::DataCopy(Slot2Bf16(0U, Slot2Off64::TMP_64V)[rowBegin * VD], vBf, HBT * VD);
-                NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-
-                RowScaleFromBrc128(pF, pF, brc[0], validRows); // dv
-                AscendC::BlockReduceSum(dbwUb, brc[768], static_cast<int32_t>((validRows + 7U) / 8U), 64, 1, 1, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecCastF32ToBf16R(pBf, pF, rowReps);
-                Fence<AscendC::HardEvent::V_MTE3>();
-                IssueStoreContigFeatRows(dvRaw_, pBf, seq, chunkTok + rowBegin, hv, t_->hv, validRows, disableL2Out_);
-                AscendC::DataCopy(WinMeta(h, c)[MetaRow::DB_WRITE * BT + rowBegin], dbwUb, HBT);
-                Fence<AscendC::HardEvent::MTE3_V>();
-                Fence<AscendC::HardEvent::MTE3_MTE2>();
-            }
-
-            // Step 3B: Single-head S*dH -> BlkSD, WaitCross(dH_delta) -> dH update -> DH_BF16 (if k > 0)!
-            auto sdH = UbSlice<float>(UB_AUX_SCAT);
-            if (hasDhIn) {
-                SyncBeforeMte2();
-                AscendC::DataCopy(sBf, WinS(h, c + 1U)[stOff], stElems);
-                Fence<AscendC::HardEvent::MTE2_V>();
-                VecCastBf16ToF32(sFUb, sBf, stElems);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecMulF32(sFUb, sFUb, dhUb, stElems);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecMulsF32(dhUb, dhUb, lam, stElems);
-                AscendC::BlockReduceSum(brc, sFUb, 128, 64, 1, 1, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::BlockReduceSum(sFUb, brc, 16, 64, 1, 1, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::BlockReduceSum(brc, sFUb, 2, 64, 1, 1, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::WholeReduceSum(sdH, brc, 16, 1, 1, 1, 1);
-                AscendC::PipeBarrier<PIPE_V>();
-            } else {
-                VecDupF32(sdH, 0.0f, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-
-            WaitCross(FLAG_AIC_TO_AIV_0);
-            SyncBeforeMte2();
-            AscendC::DataCopy(sBf, Slot2Bf16(0U, Slot2Off64::DH_DELTA)[stOff], stElems);
-            Fence<AscendC::HardEvent::MTE2_V>();
-            if (hasDhIn) {
-                VecCastBf16ToF32(sFUb, sBf, stElems);
-                AscendC::PipeBarrier<PIPE_V>();
-                VecAddF32(dhUb, dhUb, sFUb, stElems);
-                AscendC::PipeBarrier<PIPE_V>();
-            } else {
-                VecCastBf16ToF32(dhUb, sBf, stElems);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-            if (k > 0U) VecCastF32ToBf16(sBf, dhUb, stElems);
-            Fence<AscendC::HardEvent::V_MTE3>();
-            AscendC::DataCopy(BlkSD(b2, h, k)[WinSdOff::STATE_DOT_0 + subIdx_ * 16U], sdH, 8);
-            if (k > 0U) {
-                AscendC::DataCopy(Slot2Bf16(0U, Slot2Off64::DH_BF16)[stOff], sBf, stElems);
-                NotifyCross<PIPE_MTE3>(FLAG_AIV_TO_AIC_0);
-            }
-            Fence<AscendC::HardEvent::MTE3_V>();
-            Fence<AscendC::HardEvent::MTE3_MTE2>();
-        }
-    }
-
-    // ---- COOP5x4 WORKER: Prep4BInPlace (overlapped w/ Cube PS+dOS!) -> WaitCross -> existing RunPass4! ----
-    __aicore__ __attribute__((noinline)) void RunP3ParAndP4Vec(
-        const SeqMeta &seq, uint64_t hk, uint64_t cBegin, uint32_t cStart, uint32_t mLen,
-        bool isLastMini, bool hasDht, float dALogAcc[4], float dBiasAcc[4])
-    {
-        if (mLen == 0U) return;
-        for (uint32_t mc = 0; mc < mLen; ++mc) {
-            Prep4BInPlace(cStart + mc, mc, 2U, UB_ST_WORK);
-        }
-        WaitCross(FLAG_AIC_TO_AIV_0);
-        RunPass4(seq, hk, 0ULL, 2U, cBegin, cStart, mLen, isLastMini, hasDht, dALogAcc, dBiasAcc);
-    }
-
     // ---- Deterministic dA_log / dBias reduction across cores ----
     __aicore__ inline uint64_t RedRowFloats() const { return ((t_->hv + 127ULL) / 128ULL) * 128ULL; }
     __aicore__ inline AscendC::GlobalTensor<float> GlobalRedGm() const
@@ -5332,12 +4401,6 @@ private:
     CoreWorkspaceOffsets64 ws_{};
     uint64_t targetHeadsBase_ = 0;
     uint64_t targetScratchBase_ = 0;
-    uint32_t aBank_ = 0;
-    uint32_t mBank_ = 0;
-    uint32_t coopMode_ = 0;
-    uint32_t coopB2_ = 0;
-    uint32_t coopB3_ = 0;
-    uint32_t coopBlkOff_ = 0;
     float scale_ = 1.0f;
     bool disableL2Stream_ = false;
     bool disableL2VDO_ = false;
