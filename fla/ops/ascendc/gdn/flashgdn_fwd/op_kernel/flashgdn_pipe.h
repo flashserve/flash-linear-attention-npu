@@ -8,7 +8,9 @@ namespace FlashGdn::Stream32 {
 constexpr uint32_t NEGK = 0, QG = 8192, VB = 16384, KRES = 24576;
 constexpr uint32_t GAMMA = 32768, SOL = 36864, ATT = 38912;
 // A2 的 WriteGmBypassDCache 仅支持每 128 B 中的前 32 B；不同代数使用独立对齐行。
-constexpr uint32_t RECORD = 40960, DEPTH = 8, LINE = 128;
+constexpr uint32_t QG_LOW = ATT + 2048;
+constexpr uint32_t RECORD = QG_LOW + 8192, DEPTH = 8, LINE = 128;
+static_assert(RECORD == 49152);
 using DeviceAddress = __gm__ uint8_t *;
 struct Job {
     DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;

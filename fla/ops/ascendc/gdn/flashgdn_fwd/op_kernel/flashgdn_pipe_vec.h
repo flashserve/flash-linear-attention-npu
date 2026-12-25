@@ -289,7 +289,23 @@ struct PrepareVec {
                       uint32_t{0}, (32 - valid) * 64);
             PipeBarrier<PIPE_V>();
         }
-        // 同块五次写回使用独立事件，避免前一次等待尚未消费时再次置位。
+        if constexpr (Offset == QG) {
+            // tmp 保留原 FP32 加权 Q。VB 已生成，Fp 和 VInput 到下一次输入前均可复用。
+            auto rounded = Ub<float>(Fp, 4096);
+            auto lo = Ub<bfloat16_t>(VInput, 4096);
+            Cast(rounded, output, RoundMode::CAST_NONE, 4096);
+            PipeBarrier<PIPE_V>();
+            Sub(tmp, tmp, rounded, 4096);
+            PipeBarrier<PIPE_V>();
+            Cast(lo, tmp, RoundMode::CAST_RINT, 4096);
+            PipeBarrier<PIPE_V>();
+            if (valid < 32) {
+                Duplicate(lo[valid * 128].template ReinterpretCast<uint32_t>(),
+                          uint32_t{0}, (32 - valid) * 64);
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        // QG 高低位共用同一次就绪通知。
         constexpr event_t ready = static_cast<event_t>(Offset / QG);
         SetFlag<HardEvent::V_MTE3>(ready);
     }
@@ -474,6 +490,7 @@ struct PrepareVec {
         WriteFactor<NEGK>(j.rec);
         WriteFactor<VB>(j.rec);
         WriteFactor<QG>(j.rec);
+        DataCopy(Gm<bfloat16_t>(j.rec + QG_LOW), Ub<bfloat16_t>(VInput, 4096), 4096);
         Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
             uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
         PipeBarrier<PIPE_V>();
@@ -491,7 +508,7 @@ struct PrepareVec {
         SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
         DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 512);
-        // 前四笔完成才发布首批。后续注意力写出前的 MTE3_V 也先于下一块复用。
+        // 含低位的首批五笔完成后发布。后续注意力写出前的 MTE3_V 先于下一块复用。
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         // 预先标记旧打分缓冲可写，未命中才配对。MTE2 不依赖下面的门控计算。
         if (!hit) SetFlag<HardEvent::V_MTE2>(EVENT_ID0);

@@ -210,7 +210,7 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     const uint64_t rings = states * 8ULL;
     if (!StandaloneMul(t.batch * t.tokens / 32 + t.sequenceCount, t.keyHeads, scoresBytes) ||
         !StandaloneMul(scoresBytes, 8192 + 128, scoresBytes) ||
-        !StandaloneAdd(scoresBytes, rings * (40960 + 3 * 128) + 32768 + 2048, streamBytes) ||
+        !StandaloneAdd(scoresBytes, rings * (49152 + 3 * 128) + 32768 + 2048, streamBytes) ||
         !StandaloneAdd(streamBytes, hasInitial ? headTasks * 32768 : 0, streamBytes)) return false;
     // 与 Run 选择同一路径。多核完整流水不访问串行三阶段的全域缓冲。
     if (t.stageLimit == 0 && t.cubeCores > 1) end = streamBytes;

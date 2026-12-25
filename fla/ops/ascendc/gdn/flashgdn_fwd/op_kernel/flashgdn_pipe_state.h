@@ -8,7 +8,7 @@ namespace FlashGdn::Stream32 {
 
 struct StateCube {
     // L1（KiB）：K-/Q/V 合用 [0,24)，A/Attn 合用 [24,28)，I 28，Kres 52，
-    // Corr/Vnew 32/40，Gamma 48，H 双槽 80/112，最高 144。
+    // Corr/Vnew 32/40，Gamma 48，H 双槽 80/112，QG 低位 144，最高 152。
     // L0A 最高 64 KiB，L0B 最高 49 KiB；L0C 的 H 为 [64,128) KiB。
     static constexpr uint32_t KB = 1024;
     static constexpr AscendC::FixpipeConfig NZ{AscendC::CO2Layout::NZ, false};
@@ -89,7 +89,7 @@ struct StateCube {
 
     __aicore__ inline void Init()
     {
-        l1 = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 144 * KB / 2);
+        l1 = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 152 * KB / 2);
         a = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A2, 0, 64 * KB / 2);
         b = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 48 * KB / 2 + 512);
         c = AscendC::LocalTensor<float>(AscendC::TPosition::CO1, 0, 128 * KB / 4);
@@ -107,6 +107,7 @@ struct StateCube {
         if (j.first) ReadNd<128, 128>(oldH, j.seed);
         // 三份 32×128 在 GM 连续，视为一个 96×128，NZ 每列六个块。
         ReadNd<96, 128>(0, j.rec);
+        ReadNd<32, 128>(144 * KB, j.rec + QG_LOW);
         Fence<AscendC::HardEvent::MTE2_MTE1>();
         if (!constantsLoaded) {
             Left<32, 32>(28 * KB, 28 * KB);
@@ -114,6 +115,7 @@ struct StateCube {
         }
         Left<32, 128, 96>(0, 0);
         Left<32, 128, 96>(8 * KB, 1 * KB);
+        Left<32, 128>(16 * KB, 144 * KB);
         // 链首由本块加载种子。链内的 H 已由前一块发起装载，与本批其余 L0 操作数共同交接。
         if (j.first) Right<128, 128>(0, oldH);
         Right<32, 128, 96>(32 * KB, 2 * KB);
@@ -136,7 +138,10 @@ struct StateCube {
         AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(static_cast<event_t>(0));
 
         // Qplus·H 与 Gamma·H 独立于三角求解，先发给 Cube。
+        // 两份 QG 使用同一个 L0B H，依次累加到同一个 FP32 L0C。
         Multiply(0, 8 * KB, 0, 32, 128, true);
+        Multiply(0, 16 * KB, 0, 32, 128, false);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(static_cast<event_t>(0));
         AscendC::GlobalTensor<bfloat16_t> gamma;
         gamma.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.rec + 32768));
         AscendC::DataCopy(l1[48*KB/2],gamma,512);
@@ -162,6 +167,8 @@ struct StateCube {
         transpose.srcStride = 1;
         transpose.dstGap = 0;
         transpose.ifTranspose = true;
+        // Kres 覆盖同一块 L0A 前，确认低位投影已读完。
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(static_cast<event_t>(0));
         AscendC::LoadData(a[16 * KB / 2], l1[52 * KB / 2], transpose);
         Left<64, 32>(24 * KB, 24 * KB);
         Right<32, 128>(32 * KB, 32 * KB);
