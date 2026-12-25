@@ -141,7 +141,6 @@ struct StateCube {
         // 两份 QG 使用同一个 L0B H，依次累加到同一个 FP32 L0C。
         Multiply(0, 8 * KB, 0, 32, 128, true);
         Multiply(0, 16 * KB, 0, 32, 128, false);
-        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(static_cast<event_t>(0));
         AscendC::GlobalTensor<bfloat16_t> gamma;
         gamma.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.rec + 32768));
         AscendC::DataCopy(l1[48*KB/2],gamma,512);
@@ -167,8 +166,8 @@ struct StateCube {
         transpose.srcStride = 1;
         transpose.dstGap = 0;
         transpose.ifTranspose = true;
-        // Kres 覆盖同一块 L0A 前，确认低位投影已读完。
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(static_cast<event_t>(0));
+        // 同地址切换为转置装载。首版仅 M_MTE1 时两卡均报 0x4000000800。
+        AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::LoadData(a[16 * KB / 2], l1[52 * KB / 2], transpose);
         Left<64, 32>(24 * KB, 24 * KB);
         Right<32, 128>(32 * KB, 32 * KB);
