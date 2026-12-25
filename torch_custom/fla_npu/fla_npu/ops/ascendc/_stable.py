@@ -775,7 +775,20 @@ def npu_recurrent_gdn2(
     ``max(ssm_state_indices)+1`` when indices are supplied). The state tensor is
     mutated in place only when ``inplace_final_state`` is true.
     """
+    import math as _math
+
     import torch
+
+    if scale is not None and not _math.isfinite(float(scale)):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+    if use_gate_in_kernel:
+        if lower_bound is not None:
+            _lb = float(lower_bound)
+            if _math.isnan(_lb) or not (-5.0 <= _lb < 0.0):
+                raise ValueError(f"lower_bound must be in [-5.0, 0.0), got {lower_bound}")
+        elif A_log is None:
+            raise ValueError(
+                "A_log is required when use_gate_in_kernel=True and lower_bound is None")
 
     if initial_state is None:
         if inplace_final_state:

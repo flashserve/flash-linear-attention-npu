@@ -692,7 +692,7 @@ private:
         (void)inplace;
         if constexpr (!std::is_same<StateType, float>::value) {
             Cast(ioState, computeState, RoundMode::CAST_RINT, GDN2_STATE_ELEMS);
-            PipeBarrier<PIPE_V>();
+            PipeBarrier<PIPE_ALL>();
         }
         if (inplaceFinal_) {
             const uint64_t off = StateOffset(stateOutStrides_, slot, hv);
