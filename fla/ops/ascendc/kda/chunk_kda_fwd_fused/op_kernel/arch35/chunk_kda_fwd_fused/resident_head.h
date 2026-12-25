@@ -1526,6 +1526,7 @@ public:
             __VEC_SCOPE__
             {
                 MaskReg preg_all = CreateMask<uint8_t, MaskPattern::ALL>();
+                #pragma unroll 1
                 for (uint16_t i = 0; i < 2; i++) {
                     for (uint16_t j = 0; j < 4; j++) {
                         RegTensor<float> vreg_g1, vreg_g2;
@@ -1582,6 +1583,7 @@ public:
                                  vreg_s2, preg_all);
                     }
                 }
+                #pragma unroll 1
                 for (uint16_t i = 0; i < 2; i++) {
                     for (uint16_t j = 0; j < 4; j++) {
                         RegTensor<float> vreg_g1, vreg_g2;

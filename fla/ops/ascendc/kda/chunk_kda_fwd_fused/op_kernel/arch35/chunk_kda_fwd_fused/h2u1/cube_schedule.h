@@ -1,4 +1,5 @@
 #pragma once
+#include "c_api/asc_cube.h"
 
 namespace KdaForward::Chunk32::H2U1
 {
@@ -21,6 +22,16 @@ public:
         AscendC::CrossCoreWaitFlag<cv_sync_mode, pipe>(flag);
         AscendC::CrossCoreWaitFlag<cv_sync_mode, pipe>(flag + peer_vector_flag_offset);
     }
+    template <int M>
+    __aicore__ inline void CopyNzPair(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src)
+    {
+        // Independent NZ tiles split along M. Keep the original per-tile completion events.
+        asc_copy_l0c2ub((__ubuf__ float *)dst.GetPhyAddr(), (__cc__ float *)src.GetPhyAddr(),
+                         32, M, M * 8, M, 1, false, 0, 0, static_cast<uint64_t>(QuantMode_t::NoQuant),
+                         0, false, false, static_cast<uint64_t>(QuantMode_post::NoConv),
+                         0, false, 0, false, false, false, false);
+    }
+
     __aicore__ inline void matmul_mm2_h0(int loop_id, uint32_t mm2_c_h0, uint32_t mm2_a_h0, uint32_t mm2_b_h0)
     {
         matmul_mm1_h0(loop_id, mm2_c_h0, mm2_a_h0, mm2_b_h0);
@@ -582,7 +593,7 @@ public:
     {
         auto s_delta_l0c_addr1 = L0c<float>(addrL0C[s1_delta_c1_h0] * 1024);
         auto s_delta_ub_addr1 = Ub<float>(addrUB[s1_delta_ub1_h0] * 512);
-        copy_l0c_to_ub_f32<false, 128, 32>(s_delta_ub_addr1, s_delta_l0c_addr1);
+        CopyNzPair<128>(s_delta_ub_addr1, s_delta_l0c_addr1);
     }
     __aicore__ inline void l0c_to_ub_2_iter1_h0(int loop_id, uint32_t s1_delta_ub2_h0, uint32_t s1_delta_c2_h0)
     {
@@ -608,7 +619,7 @@ public:
     {
         auto kdki_l0c_addr = L0c<float>(addrL0C[kdki_c_h0] * 1024);
         auto kdki_ub_addr = Ub<float>(addrUB[kdki_ub_h0] * 512);
-        copy_l0c_to_ub_f32<false, 64, 32>(kdki_ub_addr, kdki_l0c_addr);
+        CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
     __aicore__ inline void l0c_to_ub_kds_qds2_h0(int loop_id, uint32_t kds2_ub_h0, uint32_t kds2_c_h0)
     {
@@ -674,7 +685,7 @@ public:
     {
         auto s_delta_l0c_addr1 = L0c<float>(addrL0C[s1_delta_c1_h1] * 1024);
         auto s_delta_ub_addr1 = Ub<float>(addrUB[s1_delta_ub1_h1] * 512);
-        copy_l0c_to_ub_f32<false, 128, 32>(s_delta_ub_addr1, s_delta_l0c_addr1);
+        CopyNzPair<128>(s_delta_ub_addr1, s_delta_l0c_addr1);
     }
     __aicore__ inline void l0c_to_ub_2_iter1_h1(int loop_id, uint32_t s1_delta_ub2_h1, uint32_t s1_delta_c2_h1)
     {
@@ -700,7 +711,7 @@ public:
     {
         auto kdki_l0c_addr = L0c<float>(addrL0C[kdki_c_h1] * 1024);
         auto kdki_ub_addr = Ub<float>(addrUB[kdki_ub_h1] * 512);
-        copy_l0c_to_ub_f32<false, 64, 32>(kdki_ub_addr, kdki_l0c_addr);
+        CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
     __aicore__ inline void l0c_to_ub_kds_qds2_h1(int loop_id, uint32_t kds2_ub_h1, uint32_t kds2_c_h1)
     {

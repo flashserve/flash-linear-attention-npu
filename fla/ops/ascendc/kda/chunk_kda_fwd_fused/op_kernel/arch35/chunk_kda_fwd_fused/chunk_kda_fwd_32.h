@@ -1053,24 +1053,6 @@ __aicore__ inline void Run(
         start = cu[seq];
         length = cu[seq + 1] - start;
     }
-    if (heads == 1) {
-        const int steps = static_cast<int>((length + 127) / 128);
-#if defined(__DAV_C310_CUBE__)
-        if (steps) {
-            H1U2::CubeSchedule schedule;
-            schedule.Init();
-            schedule.RunPairs(steps);
-        }
-#elif defined(__DAV_C310_VEC__)
-        H1U2::VectorSchedule schedule;
-        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, start, length);
-        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, start, length);
-        schedule.RunPairs(steps);
-#endif
-        return;
-    }
     if (heads == 2) {
         const int steps = static_cast<int>((length + 63) / 64);
 #if defined(__DAV_C310_CUBE__)
@@ -1085,6 +1067,24 @@ __aicore__ inline void Run(
                                task, start, length);
         schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
                                task + 1, start, length);
+        schedule.RunPairs(steps);
+#endif
+        return;
+    }
+    if (heads == 1) {
+        const int steps = static_cast<int>((length + 127) / 128);
+#if defined(__DAV_C310_CUBE__)
+        if (steps) {
+            H1U2::CubeSchedule schedule;
+            schedule.Init();
+            schedule.RunPairs(steps);
+        }
+#elif defined(__DAV_C310_VEC__)
+        H1U2::VectorSchedule schedule;
+        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                               task, start, length);
+        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                               task, start, length);
         schedule.RunPairs(steps);
 #endif
         return;
