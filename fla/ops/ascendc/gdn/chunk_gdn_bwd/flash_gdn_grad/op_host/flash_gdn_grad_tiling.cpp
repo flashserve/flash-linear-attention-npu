@@ -25,11 +25,11 @@ constexpr size_t kInG = 3;
 constexpr size_t kInBeta = 4;
 constexpr size_t kInDO = 5;
 constexpr size_t kInCuSeqlens = 20;
-constexpr size_t kInQkvStrides = 21;
 
 constexpr size_t kAttrScale = 0;
 constexpr size_t kAttrFlags = 1;
 constexpr size_t kAttrLayoutCode = 2;
+constexpr size_t kAttrQkvStrides = 3;
 
 uint64_t FloatToBits(float v)
 {
@@ -58,9 +58,8 @@ ge::graphStatus Tiling4FlashGdnGrad(gert::TilingContext *context)
     const auto gDesc = context->GetInputDesc(kInG);
     const auto betaDesc = context->GetInputDesc(kInBeta);
     const auto attrs = context->GetAttrs();
-    const auto stridesTensor = context->GetOptionalInputTensor(kInQkvStrides);
     if (qDesc == nullptr || gDesc == nullptr || betaDesc == nullptr ||
-        attrs == nullptr || stridesTensor == nullptr) {
+        attrs == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "required inputs/attrs");
         return ge::GRAPH_FAILED;
     }
@@ -177,8 +176,9 @@ ge::graphStatus Tiling4FlashGdnGrad(gert::TilingContext *context)
         }
     }
 
-    const int64_t *stData = stridesTensor->GetData<int64_t>();
-    if (stData == nullptr || stridesTensor->GetOriginShape().GetShapeSize() < 15) {
+    const auto *qkvStridesList = attrs->GetListInt(kAttrQkvStrides);
+    const int64_t *stData = (qkvStridesList != nullptr) ? qkvStridesList->GetData() : nullptr;
+    if (stData == nullptr || qkvStridesList->GetSize() < 15) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             context->GetNodeName(), "qkv_strides",
             "missing 15-element qkv stride metadata");

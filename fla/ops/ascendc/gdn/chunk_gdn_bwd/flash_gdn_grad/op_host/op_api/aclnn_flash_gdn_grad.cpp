@@ -579,13 +579,10 @@ extern "C" aclnnStatus aclnnFlashGdnGradGetWorkspaceSize(
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclIntArray *strideArr = execPtr->AllocIntArray(qkvStrideVals, 15);
-    const aclTensor *qkvStridesTensor =
-        strideArr ? execPtr->ConvertToTensor(strideArr, DataType::DT_INT64) : nullptr;
-    if (qkvStridesTensor == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "qkv_strides", "failed to build stride tensor");
+    if (strideArr == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "qkv_strides", "failed to build stride attr");
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    SetNdFormat(qkvStridesTensor);
 
     // Ensure non-qkv tensors are contiguous and normalized to L0 dtypes
     const aclTensor *gIn = g;
@@ -652,8 +649,12 @@ extern "C" aclnnStatus aclnnFlashGdnGradGetWorkspaceSize(
     const aclTensor *dh0L0 = dh0OutOptional;
     const aclTensor *dALogL0 = dALogOutOptional;
     const aclTensor *dBiasL0 = dBiasOutOptional;
+    const aclTensor *dummyFp32 = nullptr;
     auto allocDummyFp32 = [&]() -> const aclTensor * {
-        return execPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
+        if (dummyFp32 == nullptr) {
+            dummyFp32 = execPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
+        }
+        return dummyFp32;
     };
     if (initIn != nullptr && dh0L0 != nullptr) {
         flags |= fgg::kFlagOutDh0;
@@ -679,9 +680,9 @@ extern "C" aclnnStatus aclnnFlashGdnGradGetWorkspaceSize(
         q, k, v, gIn, betaIn, dOIn,
         dhtIn, aqkIn, akkIn, initIn, csIn, vNewIn, qgIn, kgIn,
         gCsIn, qRstdIn, kRstdIn, bSigIn, aLogIn, dtBiasIn,
-        cuTensor, qkvStridesTensor,
+        cuTensor,
         static_cast<float>(effScale), static_cast<int64_t>(flags),
-        static_cast<int64_t>(layoutCode),
+        static_cast<int64_t>(layoutCode), strideArr,
         dqOut, dkOut, dvOut, dh0L0, dgOut, dbetaOut, dALogL0, dBiasL0,
         execPtr);
     if (launchRet != ACLNN_SUCCESS) {

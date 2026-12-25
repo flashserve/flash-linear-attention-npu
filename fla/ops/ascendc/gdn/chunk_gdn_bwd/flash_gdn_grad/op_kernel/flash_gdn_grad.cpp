@@ -32,19 +32,18 @@ __aicore__ inline void DispatchFlashGdnGrad(
     GM_ADDR dht, GM_ADDR aqk, GM_ADDR akk, GM_ADDR initialState,
     GM_ADDR chunkStates, GM_ADDR vNew, GM_ADDR qg, GM_ADDR kg,
     GM_ADDR gCumsum, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR betaSigmoid,
-    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cuSeqlens, GM_ADDR qkvStrides,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cuSeqlens,
     GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR dh0, GM_ADDR dg,
     GM_ADDR dbeta, GM_ADDR dALog, GM_ADDR dBias,
     GM_ADDR workspace, const FlashGdnGradTilingData *__restrict tiling)
 {
-    (void)qkvStrides;
     using GateT = typename AuxScalarType<GATE_KEY>::type;
     using BetaT = typename AuxScalarType<BETA_KEY>::type;
 
     if ASCEND_IS_AIC {
         if constexpr (BT_KEY == FLASH_GDN_GRAD_BT64) {
             Arch22::FlashGdnGradBt64Cube cube64;
-            cube64.Init(q, k, dO, cuSeqlens, workspace, tiling);
+            cube64.Init(q, k, v, dO, dh0, cuSeqlens, workspace, tiling);
             cube64.Process();
         } else {
             Arch22::FlashGdnGradCube cube;
@@ -79,7 +78,7 @@ __global__ __aicore__ void flash_gdn_grad(
     GM_ADDR dht, GM_ADDR aqk, GM_ADDR akk, GM_ADDR initialState,
     GM_ADDR chunkStates, GM_ADDR vNew, GM_ADDR qg, GM_ADDR kg,
     GM_ADDR gCumsum, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR betaSigmoid,
-    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cuSeqlens, GM_ADDR qkvStrides,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cuSeqlens,
     GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR dh0, GM_ADDR dg,
     GM_ADDR dbeta, GM_ADDR dALog, GM_ADDR dBias,
     GM_ADDR workspace, GM_ADDR tiling)
@@ -96,7 +95,7 @@ __global__ __aicore__ void flash_gdn_grad(
     GDN::FlashBwd::DispatchFlashGdnGrad<GATE_KEY, BETA_KEY, BT_KEY>(
         q, k, v, g, beta, dO, dht, aqk, akk, initialState,
         chunkStates, vNew, qg, kg, gCumsum, qRstd, kRstd, betaSigmoid,
-        aLog, dtBias, cuSeqlens, qkvStrides,
+        aLog, dtBias, cuSeqlens,
         dq, dk, dv, dh0, dg, dbeta, dALog, dBias, userWs, &tilingData);
 }
 #endif

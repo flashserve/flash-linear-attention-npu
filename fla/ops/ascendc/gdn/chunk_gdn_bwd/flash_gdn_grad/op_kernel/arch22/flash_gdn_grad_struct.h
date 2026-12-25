@@ -143,7 +143,9 @@ constexpr uint64_t P12_BV_0        = P12_ABG_1 + 8192;  //  16 KiB [64, 128] bf1
 constexpr uint64_t P12_BV_1        = P12_BV_0 + 16384;  //  16 KiB [64, 128] bf16 (betaV slot 1)
 constexpr uint64_t P12_RK_0        = P12_BV_1 + 16384;  //  16 KiB [64, 128] bf16 (rK slot 0)
 constexpr uint64_t P12_RK_1        = P12_RK_0 + 16384;  //  16 KiB [64, 128] bf16 (rK slot 1)
-constexpr uint64_t P12_DS          = P12_RK_1 + 16384;  //  32 KiB [128, 128] bf16 (dS)
+constexpr uint64_t P12_DS          = P12_RK_1 + 16384;  //  32 KiB [128, 128] bf16 (dS for General)
+constexpr uint64_t P12_LAM16_0     = P12_DS + 0;        // 512 B   [16, 16] bf16 (lam * I_16 slot 0)
+constexpr uint64_t P12_LAM16_1     = P12_DS + 512;      // 512 B   [16, 16] bf16 (lam * I_16 slot 1)
 constexpr uint64_t P12_END         = P12_DS + 32768;    // 112 KiB exact!
 static_assert(P12_END <= P12_HEAD_STRIDE, "BT64 P12 per-head overflow");
 static_assert(3 * P12_HEAD_STRIDE <= 344064, "BT64 P12 3-head exceeds 336 KiB");
@@ -194,9 +196,17 @@ static_assert(AIV_RED_TMP + 512 <= P4_SLOT_STRIDE, "BT64 P4 slot exceeds 168 KiB
 static_assert(2 * P4_SLOT_STRIDE <= 344064, "BT64 P4 2-slot exceeds 336 KiB");
 
 // Mini-window dH handoff buffer (3 heads x 64 KiB FP32 = 192 KiB at +336 KiB .. +528 KiB!)
+// For pairCount <= 2 (V85 Cube-L1 resident dH):
+//   +0 .. +64 KiB  : MiniDhBf16(0..1) (2 x 32 KiB)
+//   +96 .. +112 KiB: P3StateDotMat(0..1, 0..7) (2 x 8 x 1 KiB FP32 16x16 trace mats)
+//   +112 .. +120 KiB: P3Lam16(0..1, 0..7) (2 x 8 x 512 B BF16 lam*I_16)
 constexpr uint64_t MINI_DH_BASE        = 344064;                    // 336 KiB (512B aligned)
-constexpr uint64_t MINI_DH_STRIDE      = 65536;                     //  64 KiB per head
+constexpr uint64_t MINI_DH_STRIDE      = 65536;                     //  64 KiB per head (FP32, pairCount==3)
+constexpr uint64_t MINI_DH_BF16_STRIDE = 32768;                     //  32 KiB per head (BF16, pairCount<=2)
+constexpr uint64_t P3_SDOT_BASE        = MINI_DH_BASE + 98304;      // 432 KiB (2 x 8 x 1024 B = 16 KiB)
+constexpr uint64_t P3_LAM16_BASE       = P3_SDOT_BASE + 16384;      // 448 KiB (2 x 8 x 512 B = 8 KiB)
 constexpr uint64_t MINI_DH_END         = MINI_DH_BASE + 3 * MINI_DH_STRIDE; // 540,672 B (528 KiB)
+static_assert(P3_LAM16_BASE + 8192 <= MINI_DH_END, "BT64 P3_LAM16 overflows MINI_DH_END");
 
 // Hoisted per-core constant tables (initialized ONCE per kernel launch at +528 KiB .. +556 KiB!)
 constexpr uint64_t CONST_BASE          = MINI_DH_END;               // 540,672 B (528 KiB)

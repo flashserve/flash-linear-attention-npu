@@ -40,7 +40,7 @@ public:
         this->Input("beta").ParamType(REQUIRED).DataType(betaTypes).Format(nd).UnknownShapeFormat(nd);
         this->Input("d_o").ParamType(REQUIRED).DataType(bf16Types).Format(nd).UnknownShapeFormat(nd);
 
-        // Optional inputs (6..21)
+        // Optional inputs (6..20)
         this->Input("dht").ParamType(OPTIONAL).DataType(fp32Types).Format(nd).UnknownShapeFormat(nd);
         this->Input("aqk").ParamType(OPTIONAL).DataType(bf16Types).Format(nd).UnknownShapeFormat(nd);
         this->Input("akk").ParamType(OPTIONAL).DataType(bf16Types).Format(nd).UnknownShapeFormat(nd);
@@ -57,9 +57,6 @@ public:
         this->Input("dt_bias").ParamType(OPTIONAL).DataType(fp32Types).Format(nd).UnknownShapeFormat(nd);
         this->Input("cu_seqlens").ParamType(OPTIONAL).ValueDepend(OPTIONAL)
             .DataType(int64Types).Format(nd).UnknownShapeFormat(nd);
-        // Stride & view-offset metadata for q/k/v: 15 int64 values (5 each for q,k,v)
-        this->Input("qkv_strides").ParamType(REQUIRED).ValueDepend(REQUIRED)
-            .DataType(int64Types).Format(nd).UnknownShapeFormat(nd);
 
         // All L0 outputs are REQUIRED per engineering-structure.md §3.2; L2 supplies 1-elem placeholders when omitted.
         this->Output("dq").ParamType(REQUIRED).DataType(bf16Types).Format(nd).UnknownShapeFormat(nd);
@@ -74,6 +71,9 @@ public:
         this->Attr("scale").AttrType(REQUIRED).Float(1.0);
         this->Attr("flags").AttrType(REQUIRED).Int(0);
         this->Attr("layout_code").AttrType(REQUIRED).Int(0);
+        // Stride & view-offset metadata for q/k/v: 15 int64 values (5 each for q,k,v) passed as host ListInt attr
+        // to avoid ConvertToTensor H2D staging overhead on every launch.
+        this->Attr("qkv_strides").AttrType(OPTIONAL).ListInt({});
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
