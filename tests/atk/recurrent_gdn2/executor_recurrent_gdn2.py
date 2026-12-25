@@ -40,6 +40,10 @@ def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: boo
     B, T, H, HV, K, V = (int(spec[x]) for x in ("B", "T", "H", "HV", "K", "V"))
     state_v_first = bool(spec.get("state_v_first", False))
     state_shape = (B, HV, V, K) if state_v_first else (B, HV, K, V)
+    varlen = bool(spec.get("varlen", False))
+    cu_seqlens = None
+    if varlen:
+        cu_seqlens = _int_tensor([i * T for i in range(B + 1)], device, torch.int64)
     return {
         "q": _randn((B, T, H, K), "bf16", calc_dtype, device, seed + 1),
         "k": _randn((B, T, H, K), "bf16", calc_dtype, device, seed + 2),
@@ -48,7 +52,7 @@ def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: boo
         "b": _rand((B, T, HV, K), "fp32", gate_dtype, device, seed + 5, 0.1, 0.9),
         "w": _rand((B, T, HV, V), "fp32", gate_dtype, device, seed + 6, 0.1, 0.9),
         "initial_state": _zeros(state_shape, "fp32", state_dtype, device),
-        "cu_seqlens": _int_tensor([i * T for i in range(B + 1)], device, torch.int64),
+        "cu_seqlens": cu_seqlens,
         "scale": float(spec.get("scale", 1.0 / math.sqrt(K))),
         "state_v_first": state_v_first,
     }
