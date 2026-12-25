@@ -19,6 +19,7 @@
 #include "platform/platform_infos_def.h"
 #include "err/ops_err.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "../op_kernel/recurrent_gdn2_tiling_key.h"
 
 #include <cmath>
 #include <limits>
@@ -262,7 +263,7 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
         OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "query", std::to_string(rank), "3 or 4");
         return ge::GRAPH_FAILED;
     }
-    const auto *ranks[] = {&k, &v, &g, &b, &w};
+    const gert::Shape *ranks[] = {&k, &v, &g, &b, &w};
     for (const auto *s : ranks) {
         if (s->GetDimNum() != rank) {
             OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "query/key/value/g/b/w",
@@ -341,7 +342,7 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
                                                     std::to_string(hk) + ", HV=" + std::to_string(hv));
         return ge::GRAPH_FAILED;
     }
-    const auto *fullShapes[] = {&k, &v, &g, &b, &w};
+    const gert::Shape *fullShapes[] = {&k, &v, &g, &b, &w};
     const int64_t expectedLast[] = {dk, dv, dk, dk, dv};
     const int64_t expectedHead[] = {hk, hv, hv, hv, hv};
     const char *names[] = {"key", "value", "g", "b", "w"};
@@ -358,11 +359,8 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
             return ge::GRAPH_FAILED;
         }
     }
-    const uint32_t stateVFirst = (tilingData_.flags & GDN2_FLAG_STATE_V_FIRST) != 0u ? 1u : 0u;
-    const int64_t stateDim2 = stateVFirst ? GDN2_DIM : GDN2_DIM;
-    const int64_t stateDim3 = GDN2_DIM;
-    if (state.GetDim(0) < 1 || state.GetDim(1) != hv || state.GetDim(2) != stateDim2 ||
-        state.GetDim(3) != stateDim3) {
+    if (state.GetDim(0) < 1 || state.GetDim(1) != hv || state.GetDim(2) != GDN2_DIM ||
+        state.GetDim(3) != GDN2_DIM) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             context_->GetNodeName(), "initial_state",
             "expected [S, HV, V, K] (state_v_first) or [S, HV, K, V], got " + ShapeText(state));

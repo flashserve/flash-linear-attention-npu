@@ -20,6 +20,7 @@
 namespace RecurrentGdn2 {
 
 constexpr uint32_t GDN2_DIM = 128;
+constexpr uint32_t GDN2_STATE_ELEMS = GDN2_DIM * GDN2_DIM;
 constexpr uint32_t GDN2_STRIDE_DIMS = 3;
 
 // Bit flags carried by RecurrentGdn2TilingData::flags.

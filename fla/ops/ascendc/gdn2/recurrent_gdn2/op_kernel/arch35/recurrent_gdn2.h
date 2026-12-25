@@ -23,7 +23,6 @@ using namespace AscendC::MicroAPI;
 
 constexpr uint16_t GDN2_FP32_LANES = 64;
 constexpr uint16_t GDN2_DIM_U16 = 128;
-constexpr uint32_t GDN2_STATE_ELEMS = GDN2_DIM * GDN2_DIM;
 
 constexpr CastTrait GDN2_B16_TO_FP32_ZERO = {RegLayout::ZERO, SatMode::SAT, MaskMergeMode::ZEROING,
                                              RoundMode::CAST_NONE};
