@@ -149,11 +149,7 @@ struct StateCube {
         Right<16,16>(48*KB,48*KB);
         Right<16,16>(48*KB+512,48*KB+512);
         Fence<AscendC::HardEvent::MTE1_M>();
-        // γ 和 QG 低位共用上方的 MTE1→M，沿用同一 H 和 FP32 累加次序。
-        Multiply(0, 0, 0, 32, 128, false);
-        // ①③ 顺序累加到同一份 FP32 L0C，预测和 O 保持高位快照。
-        Multiply(64*KB,32*KB,48*KB,1024,16,true,16);
-        Multiply(64*KB,32*KB,48*KB+512,1024,16,false,16);
+        // QG 低位和 γ 已装入，和解更新相互独立。保留各自累加先后。
 
         WaitSolve(j);
         // KRES、注意力两份及解均在 WaitSolve 后读。
@@ -185,6 +181,11 @@ struct StateCube {
 
         Fence<AscendC::HardEvent::M_FIX>();
         StoreNz(40 * KB, 32 * KB, 32);
+        // 这里只读旧 H 和已交接的独立操作数。Fixpipe 读取 Corr 的 [32,48) KiB，
+        // 计算仅访问 O 的 [0,16) 或状态的 [64,128)，Vnew 就绪前 M 流可继续工作。
+        Multiply(0, 0, 0, 32, 128, false);
+        Multiply(64*KB,32*KB,48*KB,1024,16,true,16);
+        Multiply(64*KB,32*KB,48*KB+512,1024,16,false,16);
         Fence<AscendC::HardEvent::FIX_MTE1>();
         Fence<AscendC::HardEvent::FIX_MTE2>();
         Right<32, 128>(40 * KB, 40 * KB);

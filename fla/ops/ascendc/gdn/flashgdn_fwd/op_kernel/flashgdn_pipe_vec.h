@@ -403,6 +403,19 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
     }
 
+    // ReadGmBypassDCache 命中后，保留原先 Wait 的可见性语义。
+    __aicore__ inline void QueuePublished(const Job &j)
+    {
+        auto scores = Gm<float>(j.score);
+        DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
+        DataSyncBarrier<MemDsbT::DDR>();
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        static_assert(Kk + 4096 == Qk && Qk + 4096 == Delta);
+        DataCopy(Ub<float>(Kk, 1024), scores, 1024);
+        DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+    }
+
     // 只保留已经发出 GM 写入的那份解的标志地址和代次，游标推进不影响它。
     GM_ADDR pendingFlag = nullptr;
     uint32_t pendingEpoch = 0;
@@ -493,6 +506,16 @@ struct PrepareVec {
         CastMatrix(VInput);
         ComputeFactor<VB>(betaRows, valid);
         if (!hit) CastMatrix(QInput, QFloat);
+        bool issued = false;
+        if (!hit) {
+            // 与 QKV 搬入事件 0 分开。只试一次，未就绪则在因子发布后再等待。
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            issued = ReadGmBypassDCache<int32_t>(reinterpret_cast<__gm__ int32_t *>(j.scoreFlag)) >= 1;
+            if (issued) {
+                DataSyncBarrier<MemDsbT::DDR>();
+                QueuePublished(j);
+            }
+        }
         ComputeFactor<QG>(Ub<float>(Columns + 5120, 256), valid);
         if constexpr (Pair) {
             // 上面的本块工作只用输入和独立 UB。先发布旧解，再等槽和写入新记录。
@@ -507,8 +530,6 @@ struct PrepareVec {
         DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), Ub<bfloat16_t>(QInput + 2048, 512), 512);
         // 含低位的首批五笔完成后发布。后续注意力写出前的 MTE3_V 先于下一块复用。
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        // 预先标记旧打分缓冲可写，未命中才配对。MTE2 不依赖下面的门控计算。
-        if (!hit) SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         // 只用本块 G，Delta / Work / Broadcast 与异步写回的 FactorOut 无交叠。
         auto delta = Ub<float>(Delta, 1024);
         auto work = Ub<float>(Work, 1024);
@@ -525,15 +546,10 @@ struct PrepareVec {
         PublishFactor(j);
         // KRES 仅在 WaitSolve 后使用。复用本块注意力前的 MTE3→V 与解写完的确认。
         WriteFactor<KRES>(j.rec);
-        if (!hit) {
+        if (!hit && !issued) {
+            // 不让未发布的分数阻塞上一代解或本代因子。
             WaitScore(j);
-
-            auto scores = Gm<float>(j.score);
-            DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
-            DataSyncBarrier<MemDsbT::DDR>();
-            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            DataCopy(Ub<float>(Kk, 1024), scores, 1024);
-            DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
+            QueuePublished(j);
         }
         // 只读本头门控，在原分数读完成事件前排入三角系数计算。
         Maxs(delta, delta, -50.0f, 1024);
@@ -544,7 +560,7 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Mul(delta, delta, betaRows, uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
         PipeBarrier<PIPE_V>();
-        if (!hit) Fence<HardEvent::MTE2_V>();
+        if (!hit) WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
         PipeBarrier<PIPE_V>();
         Muls(work, work, j.scale, 1024);
