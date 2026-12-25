@@ -279,10 +279,18 @@ struct PrepareVec {
         for (uint32_t col = 0; col < 128; col += 64)
             Mul(tmp[col], Ub<float>(source, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
                 {1, 1, 0, 16, 16, 1});
+        // 仅 QG 使用 QInput 的 [0,3072) 字节，FP32 Q 缓存已就绪。
+        if constexpr (Offset == QG) {
+            const uint32_t last = valid == 0 ? 0 : valid - 1;
+            Mul(Ub<float>(QInput, 256), Ub<float>(GammaEye, 256), Ub<float>(Columns + 2048, 256)[last * 8],
+                uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
+        }
         PipeBarrier<PIPE_V>();
         static_assert(Offset == NEGK || Offset == KRES || Offset == VB || Offset == QG);
         auto output = Ub<bfloat16_t>(FactorOut + Offset, 4096);
         Cast(output, tmp, RoundMode::CAST_RINT, 4096);
+        if constexpr (Offset == QG)
+            Cast(Ub<bfloat16_t>(QInput + 2048, 512), Ub<float>(QInput, 256), RoundMode::CAST_RINT, 256);
         PipeBarrier<PIPE_V>();
         if (valid < 32) {
             Duplicate(output[valid * 128].template ReinterpretCast<uint32_t>(),
@@ -294,10 +302,15 @@ struct PrepareVec {
             auto rounded = Ub<float>(Fp, 4096);
             auto lo = Ub<bfloat16_t>(VInput, 4096);
             Cast(rounded, output, RoundMode::CAST_NONE, 4096);
+            auto gamma = Ub<bfloat16_t>(QInput + 2048, 512);
+            auto roundGamma = Ub<float>(QInput + 1024, 256);
+            Cast(roundGamma, gamma, RoundMode::CAST_NONE, 256);
             PipeBarrier<PIPE_V>();
             Sub(tmp, tmp, rounded, 4096);
+            Sub(roundGamma, Ub<float>(QInput, 256), roundGamma, 256);
             PipeBarrier<PIPE_V>();
             Cast(lo, tmp, RoundMode::CAST_RINT, 4096);
+            Cast(gamma[256], roundGamma, RoundMode::CAST_RINT, 256);
             PipeBarrier<PIPE_V>();
             if (valid < 32) {
                 Duplicate(lo[valid * 128].template ReinterpretCast<uint32_t>(),
@@ -455,7 +468,6 @@ struct PrepareVec {
         const uint32_t last = valid == 0 ? 0 : valid - 1;
         auto gRows = Ub<float>(Columns, 256);
         auto betaRows = Ub<float>(Columns + 1024, 256);
-        auto expRows = Ub<float>(Columns + 2048, 256);
         Brcb(Ub<float>(Columns, 768), Ub<float>(G, 96), 12, {1, 8});
         Muls(Ub<float>(QFactor, 32), Ub<float>(ExpG, 32), j.scale, 32);
         PipeBarrier<PIPE_V>();
@@ -491,23 +503,8 @@ struct PrepareVec {
         WriteFactor<VB>(j.rec);
         WriteFactor<QG>(j.rec);
         DataCopy(Gm<bfloat16_t>(j.rec + QG_LOW), Ub<bfloat16_t>(VInput, 4096), 4096);
-        Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
-            uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
-        PipeBarrier<PIPE_V>();
-        // 复用 MatrixTmp，前四笔 MTE3 完成后才复用该区域。
-        auto gamma = Ub<bfloat16_t>(MatrixTmp+2048,512);
-        auto value = Ub<float>(MatrixTmp,256);
-        auto tmpGamma = Ub<float>(MatrixTmp+1024,256);
-        Cast(gamma,value,RoundMode::CAST_RINT,256);
-        PipeBarrier<PIPE_V>();
-        Cast(tmpGamma,gamma,RoundMode::CAST_NONE,256);
-        PipeBarrier<PIPE_V>();
-        Sub(tmpGamma,value,tmpGamma,256);
-        PipeBarrier<PIPE_V>();
-        Cast(gamma[256],tmpGamma,RoundMode::CAST_RINT,256);
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
-        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 512);
+        // QG 的 V→MTE3 已覆盖同批生成的 γ 高低位。这里写出后原有 MTE3→V 在下次预取前回收 QInput。
+        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), Ub<bfloat16_t>(QInput + 2048, 512), 512);
         // 含低位的首批五笔完成后发布。后续注意力写出前的 MTE3_V 先于下一块复用。
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         // 预先标记旧打分缓冲可写，未命中才配对。MTE2 不依赖下面的门控计算。
@@ -566,28 +563,22 @@ struct PrepareVec {
         auto attRound = Ub<float>(Fp, 1024);
         auto attLo = Ub<bfloat16_t>(MatrixTmp + 4096, 1024);
         static_assert(MatrixTmp + 4096 + 2048 <= VInput);
+        // 注意力残差和严格下三角独立，后者只在最后一步写回 Work。
+        auto triBits = delta.template ReinterpretCast<uint16_t>();
         Cast(attHi, work, RoundMode::CAST_RINT, 1024);
+        Mul(delta, delta, Ub<float>(Kk, 1024), 1024);
         PipeBarrier<PIPE_V>();
         Cast(attRound, attHi, RoundMode::CAST_NONE, 1024);
+        And(triBits, triBits, Ub<uint16_t>(Strict, 2048), 2048);
         PipeBarrier<PIPE_V>();
         Sub(work, work, attRound, 1024);
+        if (valid < 32) Duplicate(delta[valid * 32], 0.0f, (32 - valid) * 32);
         PipeBarrier<PIPE_V>();
         Cast(attLo, work, RoundMode::CAST_RINT, 1024);
+        Cast(Ub<bfloat16_t>(Input, 1024), delta, RoundMode::CAST_RINT, 1024);
         Fence<HardEvent::V_MTE3>();
         DataCopy(Gm<bfloat16_t>(j.rec + ATT), attHi, 1024);
         DataCopy(Gm<bfloat16_t>(j.rec + ATT_LOW), attLo, 1024);
-        PipeBarrier<PIPE_V>();
-
-        Mul(work, delta, Ub<float>(Kk, 1024), 1024);
-        PipeBarrier<PIPE_V>();
-        And(bits, bits, Ub<uint16_t>(Strict, 2048), 2048);
-        if (valid < 32) {
-            PipeBarrier<PIPE_V>();
-            Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
-        }
-        PipeBarrier<PIPE_V>();
-        // L 的 BF16 边界与原私有 Prepare 一致。
-        Cast(Ub<bfloat16_t>(Input, 1024), work, RoundMode::CAST_RINT, 1024);
         PipeBarrier<PIPE_V>();
         Cast(work, Ub<bfloat16_t>(Input, 1024), RoundMode::CAST_NONE, 1024);
         PipeBarrier<PIPE_V>();
