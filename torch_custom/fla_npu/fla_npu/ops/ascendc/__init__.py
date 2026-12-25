@@ -68,6 +68,7 @@ _ASCENDC_OPS = (
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
     "npu_kda_recoverssm_commit_compact_fused",
+    "npu_recurrent_gdn2",
 )
 
 BACKWARD_OPS = {
