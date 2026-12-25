@@ -7,9 +7,8 @@ import torch.nn.functional as F
 import torch_npu  # noqa: F401
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..",
-                                                "fla", "ops", "ascendc", "gdn2",
-                                                "recurrent_gdn2", "op_kernel")))
-from recurrent_gdn2 import recurrent_gdn2
+                                                "torch_custom", "fla_npu")))
+from fla_npu.ops.ascendc import npu_recurrent_gdn2 as recurrent_gdn2
 
 
 def ref_recurrent_gdn2(

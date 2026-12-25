@@ -124,7 +124,7 @@ def recurrent_gdn2(q, k, v, g, b, w,
 ## 3 调用示例
 
 ```python
-from fla_npu.ops.ascendc import npu_recurrent_gdn2  # 接入 #1498 后
+from fla_npu.ops.ascendc import npu_recurrent_gdn2
 
 o, ht = npu_recurrent_gdn2(
     q, k, v, g, b, w, initial_state=h0,

@@ -1,6 +1,6 @@
 # recurrent_gdn2 精度与接口用例
 
-单算子用例直接调用 [recurrent_gdn2.py](../../../fla/ops/ascendc/gdn2/recurrent_gdn2/op_kernel/recurrent_gdn2.py) 的公开 Python 入口，与同文件的 FP32 PyTorch 标杆逐项比对。
+单算子用例直接调用 [recurrent_gdn2.py](../../../torch_custom/fla_npu/fla_npu/ops/catlass_dsl/recurrent_gdn2.py) 的公开 Python 入口，与同文件的 FP32 PyTorch 标杆逐项比对。
 
 ## 覆盖
 
