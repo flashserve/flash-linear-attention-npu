@@ -19,22 +19,37 @@ class RecurrentGdn2 : public OpDef {
 public:
     explicit RecurrentGdn2(const char *name) : OpDef(name)
     {
-        const std::initializer_list<ge::DataType> bf16 = {ge::DT_BF16};
-        const std::initializer_list<ge::DataType> bf16OrFp32 = {ge::DT_BF16, ge::DT_FLOAT};
-        const std::initializer_list<ge::DataType> fp32 = {ge::DT_FLOAT};
+        // Combination order == KERNEL_MODE: (stateFp32 << 2) | (gFp32 << 1) | (bwFp32 << 0).
+        // Every Input/Output of the fused arithmetic lists one entry per combination.
+        const std::initializer_list<ge::DataType> bf16 = {
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16};
+        const std::initializer_list<ge::DataType> gateTypes = {
+            ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT,
+            ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT};
+        const std::initializer_list<ge::DataType> bwTypes = {
+            ge::DT_BF16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT,
+            ge::DT_BF16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT};
+        const std::initializer_list<ge::DataType> stateTypes = {
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> indexTypes = {ge::DT_INT32, ge::DT_INT64};
-        const std::initializer_list<ge::Format> formats = {ge::FORMAT_ND};
+        const std::initializer_list<ge::DataType> fp32 = {ge::DT_FLOAT};
+        const std::initializer_list<ge::DataType> bf16OrFp32 = {ge::DT_BF16, ge::DT_FLOAT};
+        const std::initializer_list<ge::Format> formats = {
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
 
-        this->Input("query").ParamType(REQUIRED).DataType(bf16).FormatList(formats).IgnoreContiguous();
-        this->Input("key").ParamType(REQUIRED).DataType(bf16).FormatList(formats).IgnoreContiguous();
-        this->Input("value").ParamType(REQUIRED).DataType(bf16).FormatList(formats).IgnoreContiguous();
-        this->Input("g").ParamType(REQUIRED).DataType(bf16OrFp32).FormatList(formats).IgnoreContiguous();
-        this->Input("b").ParamType(REQUIRED).DataType(bf16OrFp32).FormatList(formats).IgnoreContiguous();
-        this->Input("w").ParamType(REQUIRED).DataType(bf16OrFp32).FormatList(formats).IgnoreContiguous();
+        this->Input("query").ParamType(REQUIRED).DataType(bf16).Format(formats).IgnoreContiguous();
+        this->Input("key").ParamType(REQUIRED).DataType(bf16).Format(formats).IgnoreContiguous();
+        this->Input("value").ParamType(REQUIRED).DataType(bf16).Format(formats).IgnoreContiguous();
+        this->Input("g").ParamType(REQUIRED).DataType(gateTypes).Format(formats).IgnoreContiguous();
+        this->Input("b").ParamType(REQUIRED).DataType(bwTypes).Format(formats).IgnoreContiguous();
+        this->Input("w").ParamType(REQUIRED).DataType(bwTypes).Format(formats).IgnoreContiguous();
         this->Input("initial_state")
             .ParamType(REQUIRED)
-            .DataType(bf16OrFp32)
-            .FormatList(formats)
+            .DataType(stateTypes)
+            .Format(formats)
             .IgnoreContiguous();
         this->Input("cu_seqlens")
             .ParamType(OPTIONAL)
@@ -50,16 +65,16 @@ public:
             .ParamType(OPTIONAL)
             .DataTypeList(indexTypes)
             .FormatList(formats);
-        this->Output("attn_out").ParamType(REQUIRED).DataType(bf16).FormatList(formats);
-        this->Output("initial_state")
+        this->Output("attn_out").ParamType(REQUIRED).DataType(bf16).Format(formats);
+        this->Output("initial_state_out")
             .ParamType(REQUIRED)
-            .DataType(bf16OrFp32)
-            .FormatList(formats)
+            .DataType(stateTypes)
+            .Format(formats)
             .IgnoreContiguous();
         this->Output("final_state")
             .ParamType(REQUIRED)
-            .DataType(bf16OrFp32)
-            .FormatList(formats)
+            .DataType(stateTypes)
+            .Format(formats)
             .IgnoreContiguous();
 
         this->Attr("scale").AttrType(OPTIONAL).Float(1.0);
