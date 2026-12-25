@@ -20,7 +20,6 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-from pathlib import Path
 import sys
 import types
 import warnings
@@ -71,8 +70,6 @@ _ASCENDC_OPS = (
     "npu_kda_recoverssm_commit_compact_fused",
 )
 
-_CATLASS_DSL_OPS = ("npu_recurrent_gdn2",)
-
 BACKWARD_OPS = {
     "fast_gelu_custom": "fast_gelu_custom_backward",
     "npu_fast_gelu_custom": "npu_fast_gelu_custom_backward",
@@ -92,6 +89,7 @@ MUTATED_ARGUMENTS = {
     "npu_causal_conv1d_fn": ("conv_states",),
     "npu_causal_conv1d_update": ("conv_state",),
     "npu_recurrent_kda": ("initial_state",),
+    "npu_recurrent_gdn2": ("initial_state",),
     "npu_kda_recoverssm_commit_compact_fused": ("conv", "state"),
     "kda_recoverssm_commit_compact_fused": ("conv", "state"),
     "recurrent_gated_delta_rule": ("state",),
@@ -110,6 +108,7 @@ MUTATION_FLAGS = {
     # Ascend950/910b: `inplace_final_state=False` makes the operator write into
     # a scratch state and return it, leaving the caller's tensor untouched.
     "npu_recurrent_kda": ("inplace_final_state", True),
+    "npu_recurrent_gdn2": ("inplace_final_state", False),
 }
 
 # Escape hatch for mutation conditions that need more than one argument.
@@ -590,21 +589,6 @@ FALLBACKS: dict[str, int] = {}
 for _name in _ASCENDC_OPS:
     globals()[_name] = _make_raw_wrapper(_name)
     globals().setdefault(_strip_npu_prefix(_name), globals()[_name])
-
-# CATLASS TLA Python DSL operators are package-local and only present when
-# selected by the wheel builder. Delay torch and CATLASS imports.
-_dsl_sources = Path(__file__).resolve().parents[1] / "catlass_dsl"
-if (_dsl_sources / "recurrent_gdn2.py").is_file():
-    def npu_recurrent_gdn2(*args, **kwargs):
-        """GDN-2 recurrent forward (CATLASS TLA Python DSL, Ascend 950)."""
-        from ..catlass_dsl.recurrent_gdn2 import recurrent_gdn2 as impl
-
-        result = impl(*args, **kwargs)
-        BACKENDS["npu_recurrent_gdn2"] = "catlass_dsl"
-        return result
-
-    recurrent_gdn2 = npu_recurrent_gdn2
-    _ASCENDC_OPS += ("npu_recurrent_gdn2",)
 
 validate_backend_environment()
 _prepare_direct_runtime(raise_on_error=False)

@@ -743,6 +743,97 @@ def npu_kda_recoverssm_commit_compact_fused(
     _increment_version()(conv + state)
 
 
+
+
+def npu_recurrent_gdn2(
+    query,
+    key,
+    value,
+    g,
+    b,
+    w,
+    initial_state=None,
+    *,
+    cu_seqlens=None,
+    ssm_state_indices=None,
+    A_log=None,
+    dt_bias=None,
+    num_accepted_tokens=None,
+    scale=None,
+    output_final_state=False,
+    inplace_final_state=False,
+    use_qk_l2norm_in_kernel=False,
+    use_gate_in_kernel=False,
+    use_bw_sigmoid_in_kernel=False,
+    allow_neg_eigval=False,
+    lower_bound=None,
+    state_v_first=False,
+):
+    """GDN-2 recurrent forward via the Stable-ABI launcher (Ascend 950).
+
+    ``initial_state=None`` allocates a zero state pool (N slots, or
+    ``max(ssm_state_indices)+1`` when indices are supplied). The state tensor is
+    mutated in place only when ``inplace_final_state`` is true.
+    """
+    import torch
+
+    if initial_state is None:
+        if inplace_final_state:
+            raise ValueError("initial_state cannot be None when inplace_final_state=True")
+        hv = int(value.shape[-2])
+        if ssm_state_indices is not None:
+            n_state = int(ssm_state_indices.max().item()) + 1
+        elif query.ndim == 4:
+            n_state = int(query.shape[0])
+        else:
+            n_state = int(cu_seqlens.numel()) - 1
+        if state_v_first:
+            state_shape = (n_state, hv, 128, 128)
+        else:
+            state_shape = (n_state, hv, 128, 128)
+        initial_state = torch.zeros(state_shape, dtype=torch.float32, device=query.device)
+
+    scale_value = (128.0 ** -0.5) if scale is None else float(scale)
+    lower = 0.0 if lower_bound is None else float(lower_bound)
+
+    stream = _current_stream_ptr()
+    op = _OP_CACHE.get("npu_recurrent_gdn2")
+    if op is None:
+        op = _op("npu_recurrent_gdn2")
+    out, final_state = op(
+        query,
+        key,
+        value,
+        g,
+        b,
+        w,
+        initial_state,
+        cu_seqlens,
+        ssm_state_indices,
+        A_log,
+        dt_bias,
+        num_accepted_tokens,
+        scale_value,
+        bool(output_final_state),
+        bool(inplace_final_state),
+        bool(use_qk_l2norm_in_kernel),
+        bool(use_gate_in_kernel),
+        bool(use_bw_sigmoid_in_kernel),
+        bool(allow_neg_eigval),
+        lower,
+        bool(state_v_first),
+        stream,
+    )
+    if inplace_final_state and initial_state is not None:
+        bump = _INC_VERSION
+        if bump is None:
+            bump = _increment_version()
+        bump((initial_state,))
+    if inplace_final_state and output_final_state:
+        final_state = initial_state
+    return out, final_state
+
+
 # ---------------------------------------------------------------------------
 # Generic plumbing for the generated wrappers.
 # ---------------------------------------------------------------------------
@@ -2426,7 +2517,8 @@ for _contract_op in (
         "npu_causal_conv1d_fn",
         "npu_causal_conv1d_update",
         "npu_recurrent_gated_delta_rule",
-        "npu_recurrent_kda"):
+        "npu_recurrent_kda",
+        "npu_recurrent_gdn2"):
     globals()[_contract_op]._fla_npu_inplace_contract = True
 del _contract_op
 

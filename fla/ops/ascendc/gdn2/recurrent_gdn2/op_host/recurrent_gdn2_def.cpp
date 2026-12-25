@@ -32,7 +32,7 @@ public:
         this->Input("b").ParamType(REQUIRED).DataType(bf16OrFp32).FormatList(formats).IgnoreContiguous();
         this->Input("w").ParamType(REQUIRED).DataType(bf16OrFp32).FormatList(formats).IgnoreContiguous();
         this->Input("initial_state")
-            .ParamType(OPTIONAL)
+            .ParamType(REQUIRED)
             .DataType(bf16OrFp32)
             .FormatList(formats)
             .IgnoreContiguous();
@@ -51,6 +51,11 @@ public:
             .DataTypeList(indexTypes)
             .FormatList(formats);
         this->Output("attn_out").ParamType(REQUIRED).DataType(bf16).FormatList(formats);
+        this->Output("initial_state")
+            .ParamType(REQUIRED)
+            .DataType(bf16OrFp32)
+            .FormatList(formats)
+            .IgnoreContiguous();
         this->Output("final_state")
             .ParamType(REQUIRED)
             .DataType(bf16OrFp32)

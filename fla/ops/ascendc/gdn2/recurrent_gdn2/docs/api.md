@@ -1,11 +1,10 @@
 # GDN2 Recurrent Python 与 ACLNN 接口设计
 
-GDN-2 recurrent 前向（Ascend 950，CATLASS DSL 实现）。给定 `q/k/v/g/b/w` 与初始状态，逐 token 递推，输出 `out` 与终态。
-本算子不涉及 `chunk_size`，纯 Vector（无 Cube）。
+GDN-2 recurrent 前向（Ascend 950，Ascend C 实现）。给定 `q/k/v/g/b/w` 与初始状态，逐 token 递推，输出 `out` 与终态。本算子不涉及 `chunk_size`，纯 Vector（无 Cube）。
 
 ## 1 接口分层
 
-### 1.1 aclnn 接口
+### 1.1 aclnn 接口（设计）
 
 ```c
 ACLNN_API aclnnStatus aclnnRecurrentGdn2GetWorkspaceSize(
@@ -111,17 +110,24 @@ def recurrent_gdn2(q, k, v, g, b, w,
 
 ---
 
-## 2 边界行为
+## 2 实现口径补充
 
-- 空序列：变长模式 `cu_seqlens[i] == cu_seqlens[i+1]` 表示空序列；该任务不写 `out`、不访问 `ssm_state_indices[i]`/`num_accepted_tokens[i]`；若 `output_final_state=True && inplace_final_state=False`，将初态透传（无初态则置零）到 `final_state[i]`。
-- 4D 输入 + `cu_seqlens`：要求 `B == 1`（按变长处理）；`B > 1` 时传非空 `cu_seqlens` 报 `ACLNN_ERR_PARAM_INVALID`。
-- 状态池：`initial_state.shape[0]` 为池容量（传 `ssm_state_indices` 时可为容量 > 序列数）；不传索引时容量须等于 `N`。`ssm_state_indices` 为 1D `[N]` 或 2D `[N, max_seqlen]`（MTP）。
-- 连续性：`q/k/v/g/b/w` 支持外层（b/t/h）非连续，且默认要求尾轴连续（`stride_d == 1`）；`out`/`final_state` 须连续；`initial_state`/`final_state` 内部 2D 矩阵须 dense（可外层 slot/head 非连续）。
-- dtype：`q/k/v/o` 为 bf16；`g/b/w` 为 bf16/fp32；`state`/`final_state` 为 fp32/bf16；`A_log`/`dt_bias` 为 fp32（`dt_bias` 可 bf16）。
-- `lower_bound`：`None` 走 softplus 分支，取值须在 `[-5.0, 0.0)` 内走 lower-bound sigmoid 分支；其他值报错。
-- `allow_neg_eigval`：仅在 `use_bw_sigmoid_in_kernel=True` 且对 `b` 生效（`2σ(b)`）；`w` 始终为 `σ(w)`。
+- 本算子通过 OpDef 注册，ACLNN 接口由 CANN 按 OpDef 自动生成 Inner 两阶段签名：`aclnnInnerRecurrentGdn2GetWorkspaceSize` / `aclnnInnerRecurrentGdn2`；参数顺序为 **输入（query,key,value,g,b,w,initial_state,cu_seqlens,ssm_state_indices,A_log,dt_bias,num_accepted_tokens）→ 属性（scale,output_final_state,inplace_final_state,use_qk_l2norm_in_kernel,use_gate_in_kernel,use_bw_sigmoid_in_kernel,allow_neg_eigval,lower_bound,state_v_first）→ 输出（attn_out,initial_state_out,final_state）**。`initial_state_out` 与输入 `initial_state` 为同一存储（in-place 约定），调用方必须传入同一张量。
+- Python 公开入口：`fla_npu.ops.ascendc.npu_recurrent_gdn2`（以及无前缀短名 `recurrent_gdn2`），经 Stable-ABI 适配层调用。
+- 当前 `b` 与 `w` 必须同 dtype（BF16 或 FP32）；`g` 可独立为 BF16/FP32。
 
-## 3 调用示例
+## 3 边界行为
+
+- 空序列：变长模式 `cu_seqlens[i] == cu_seqlens[i+1]` 表示空序列；该任务不写 `out`、不访问状态。
+- 4D 输入 + `cu_seqlens`：要求 `B == 1`（按变长处理）；`B > 1` 时传非空 `cu_seqlens` 报参数错误。
+- 3D 输入必须提供 `cu_seqlens`（`[N+1]`，int32/int64）。
+- 状态池：无 `ssm_state_indices` 时 `initial_state.shape[0]` 必须等于 `N`；有索引时池容量需覆盖索引取值（内层 2D 矩阵必须 dense）。
+- 连续性：`q/k/v/g/b/w` 支持外层非连续，最后一个维度必须连续（`stride[-1] == 1`）；`attn_out` 需连续。
+- dtype：`q/k/v/attn_out` 为 BF16；`g/b/w` 为 BF16/FP32；`initial_state`/`final_state` 为 FP32/BF16；`A_log` 为 FP32；`dt_bias` 为 FP32/BF16。
+- `lower_bound`：`0.0`（未设置）走 softplus；取值须在 `[-5.0, 0.0)` 内走 lower-bound sigmoid。
+- `allow_neg_eigval`：仅在 `use_bw_sigmoid_in_kernel=True` 且只对 `b` 生效（`2σ(b)`）。
+
+## 4 调用示例
 
 ```python
 from fla_npu.ops.ascendc import npu_recurrent_gdn2
