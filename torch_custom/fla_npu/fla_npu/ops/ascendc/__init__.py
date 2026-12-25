@@ -397,6 +397,8 @@ def _make_raw_wrapper(name: str) -> Callable:
             # measured in probes/wrapper_mystery.py (M8 vs M9), on a decode
             # path that walks these operators some thirty times a step.
             resolved = bound[0]
+            if getattr(wrapper, "supports_chunk64_bht", False):
+                resolved.supports_chunk64_bht = True
             globals()[name] = resolved
             public_name = _strip_npu_prefix(name)
             if globals().get(public_name) is wrapper:
@@ -409,6 +411,8 @@ def _make_raw_wrapper(name: str) -> Callable:
     # Stable wrappers own the published parameter/default/annotation contract.
     # Reading their signatures is safe before torch or the launcher is loaded.
     wrapper.__signature__ = inspect.signature(getattr(_stable, name))
+    if name == "npu_chunk_gated_delta_rule_fwd":
+        wrapper.supports_chunk64_bht = True
     return wrapper
 
 
