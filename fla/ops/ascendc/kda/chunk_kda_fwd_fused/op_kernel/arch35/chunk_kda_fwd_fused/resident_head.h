@@ -2,13 +2,13 @@
 
 namespace KdaForward::Chunk32
 {
-template <uint32_t Heads> class ResidentHead
+template <class Layout> class ResidentHead
 {
 public:
     // Each AIV owns 64 x 128 FP32 elements per head. State conversion scratch
     // overlaps transient slots only before fill and after drain.
-    static constexpr uint32_t Scratch = Heads == 3 ? 342 : Heads == 1 ? 0 : 160;
-    static constexpr uint32_t Unroll = Heads == 1 ? 2 : 1;
+    static constexpr uint32_t Scratch = Layout::Scratch;
+    static constexpr uint32_t Unroll = Layout::Unroll;
     __gm__ void *g_gm, *q_gm, *k_gm, *v_gm, *b_gm, *dt_gm, *o_gm;
     __gm__ void *a_gm;
     float a;
@@ -150,11 +150,7 @@ public:
         const uint64_t stateOffset = (uint64_t(task) * 128 + subid * 64) * 128;
         initial = td->hasInitialState ? (__gm__ float *)initialState + stateOffset : nullptr;
         final = td->outputFinalState ? (__gm__ float *)finalState + stateOffset : nullptr;
-        const uint32_t stateSlot = Heads == 1   ? 191
-                                   : Heads == 2 ? (head_slot ? 96 : 32)
-                                                : (head_slot == 0   ? 278
-                                                   : head_slot == 1 ? 62
-                                                                    : 186);
+        const uint32_t stateSlot = Layout::StateSlot(head_slot);
         state32 = (__ubuf__ float *)Ub(stateSlot * 512).GetPhyAddr();
         if (!tokens)
             return;
@@ -182,8 +178,8 @@ public:
         a = a == 0.0F ? -1.17549435e-38F : -a;
         // H3 shares one input slot and overlaps the masks with unused scratch.
         // H1 and H2 prefetch into two slots. V always uses two 16-row slots.
-        constexpr uint32_t slots = Heads == 3 ? 1 : 2;
-        uint32_t addr = (Heads == 3 ? 420 : 354) * 512;
+        constexpr uint32_t slots = Layout::InputSlots;
+        uint32_t addr = Layout::InputBase * 512;
         for (uint32_t i = 0; i < slots; ++i) {
             q_ub[i] = (__ubuf__ void *)Ub(addr + i * 16 * 512).GetPhyAddr();
             g_ub[i] = (__ubuf__ void *)Ub(addr + (slots * 16 + i * 32) * 512).GetPhyAddr();
@@ -197,10 +193,10 @@ public:
             b_ub[i] = (__ubuf__ void *)Ub(addr + i * 512).GetPhyAddr();
         addr += slots * 512;
         dt_ub = (__ubuf__ void *)Ub(addr + head_slot * 512).GetPhyAddr();
-        addr += (Heads == 3 ? 3 : 2) * 512;
+        addr += Layout::DtSlots * 512;
         tmp_ub[0] = (__ubuf__ void *)Ub(addr).GetPhyAddr();
-        addr += 5 * 512;
-        tmp_ub[1] = (__ubuf__ void *)Ub(Heads == 3 ? addr - 1024 : addr).GetPhyAddr();
+        addr += Layout::TempStride * 512;
+        tmp_ub[1] = (__ubuf__ void *)Ub(addr).GetPhyAddr();
         strict_tril_mask = (__ubuf__ void *)((__ubuf__ uint8_t *)tmp_ub[0] + 3 * 512);
         identity = (__ubuf__ void *)((__ubuf__ uint8_t *)tmp_ub[1] + 2 * 512);
         for (int i = 0; i < 16; i++) {
@@ -264,7 +260,7 @@ public:
     // H1U2 indexes consecutive steps by slot. Multi-head schedules advance one step per head.
     template <uint32_t id> __aicore__ inline void Prefetch(uint32_t step)
     {
-        const uint64_t row = 64ULL * (Unroll * step + (Heads == 1 ? id : 0)) + 32 * subid;
+        const uint64_t row = 64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid;
         const uint32_t rows = ValidRows(row, 32);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(id);
         if (gateFlags & 1)
@@ -326,7 +322,7 @@ public:
     __aicore__ inline void vec_prepare_g3(uint32_t step, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub,
                                           __ubuf__ void *qq2_ub, __ubuf__ void *kk2_ub)
     {
-        const auto rows = ValidRows(64ULL * (Unroll * step + (Heads == 1 ? id : 0)) + 32 * subid, 32);
+        const auto rows = ValidRows(64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid, 32);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(id);
         PrepareInputs<id>(rows);
         __ubuf__ float *q_sq_sum = (__ubuf__ float *)tmp_ub[id];

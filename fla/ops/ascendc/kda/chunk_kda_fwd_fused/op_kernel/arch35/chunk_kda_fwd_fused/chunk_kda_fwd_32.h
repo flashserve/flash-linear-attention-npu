@@ -1013,12 +1013,15 @@ public:
 #include "h1u2/layout.h"
 #include "h2u1/layout.h"
 #include "h3u1/layout.h"
+#include "schedule_sync.h"
 #if defined(__DAV_C310_CUBE__)
+#include "cube_ops.h"
 #include "h1u2/cube_schedule.h"
 #include "h2u1/cube_schedule.h"
 #include "h3u1/cube_schedule.h"
 #elif defined(__DAV_C310_VEC__)
 #include "resident_head.h"
+#include "vector_ops.h"
 #include "h1u2/vector_schedule.h"
 #include "h2u1/vector_schedule.h"
 #include "h3u1/vector_schedule.h"

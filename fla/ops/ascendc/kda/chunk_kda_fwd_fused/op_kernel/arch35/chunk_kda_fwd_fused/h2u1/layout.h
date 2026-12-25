@@ -4,6 +4,19 @@ namespace KdaForward::Chunk32::H2U1
 {
 // Shared solver layout. UB offsets are per AIV in 512 B units; L1 and L0 use KiB.
 struct Slots {
+    // Resident state, input staging and scratch use the same 512-byte unit as addrUB.
+    static constexpr uint32_t Unroll = 1;
+    static constexpr uint32_t Scratch = 160;
+    static constexpr uint32_t InputBase = 354;
+    static constexpr uint32_t InputSlots = 2;
+    static constexpr uint32_t DtSlots = 2;
+    static constexpr uint32_t TempStride = 5;
+    __aicore__ static inline uint32_t StateSlot(uint32_t slot)
+    {
+        return slot ? 96 : 32;
+    }
+
+
     static constexpr uint32_t addrUB[31] = {0,   32,  96,  160, 192, 193, 209, 226, 228, 244,
                                             246, 262, 263, 263, 264, 265, 267, 267, 276, 276,
                                             277, 294, 294, 311, 311, 311, 312, 328, 328, 345};

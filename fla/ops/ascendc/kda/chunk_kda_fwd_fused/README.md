@@ -26,6 +26,22 @@ H2U1 和 H3U1 交错处理相邻 head。每头在 UB 常驻独立的 FP32 state�
 支持 dense、变长、尾块、GVA、BF16/FP32 门控和可选的 FP32 状态读写。
 详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
 
+### 调度代码组织
+
+在 [chunk32 目录](op_kernel/arch35/chunk_kda_fwd_fused/) 中，`chunk_kda_fwd_32.h` 按每个 block 分到的 head 数选择调度。
+三种调度共用以下子任务，编译时通过 `Slots` 绑定各自的地址表。
+
+| 文件 | 职责 |
+| --- | --- |
+| `cube_ops.h` | Cube 矩阵乘、L1 到 L0 搬运和 Fixpipe 写回 |
+| `vector_ops.h`、`resident_head.h` | Vector 子任务、FP32 常驻状态与输入输出处理 |
+| `data_move.h` | Vector 侧 UB 到 L1 和 GM 的搬运 |
+| `schedule_sync.h` | 跨核等待和事件相位切换 |
+
+`h1u2/`、`h2u1/`、`h3u1/` 各自维护三份文件。`layout.h` 定义 UB、L1 和 L0 槽位，
+`cube_schedule.h` 和 `vector_schedule.h` 中的 `Step()` 决定子任务、预取和同步的顺序。
+例如 H1U2 可将 QD、KD 提前搬到 L0A，等 state 就绪后再搬到 L0B。
+
 ## 输出
 
 | 输出 | dtype | 说明 |
