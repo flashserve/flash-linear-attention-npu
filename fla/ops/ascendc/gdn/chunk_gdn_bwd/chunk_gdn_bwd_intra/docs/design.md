@@ -89,27 +89,37 @@ blockDim = min(AIC_CORE_NUM,Nwork)
 Score，同一 `hk` 对应的连续 `hv` 顺序复用 leader 槽中的同一份结果。
 
 TilingKey 编码输入确定的 `G`：`1/2/3/4` 直接作为编译期模板参数，Kernel 由模板
-参数 `G` 计算 `hk`、leader 和最后消费者。A2/A3 上 `G>4` 时不新增模板取值，而是统一
-落入 `G_KEY=0` 的运行时 G 实例：host tiling 将实际比例写入 `tilingData.groupSize`，
-kernel 的每个使用点经 `ChunkGdnBwdIntraGroup<G>(tiling->groupSize)` 读取——ccec
+参数 `G` 计算 `hk`、leader 和最后消费者。`G>4` 时，host tiling 将实际比例写入
+`tilingData.groupSize`，各架构均使用模板参数 `G=0` 的计算实现。
+Kernel 经 `ChunkGdnBwdIntraGroup<G>(tiling->groupSize)` 读取比例。ccec
 禁止 `__aicore__` 函数访问全局可变变量，比例无法以全局变量缓存，只能以参数形式
 贯穿调用链；`G!=0` 时该函数返回编译期常量，除法仍可常量折叠。所有
 `G` 使用同一调度：work 按 chunk 优先、value-head 切片次序编号，
 并按 `work_id=block_idx+n*blockDim` 网格步进。每个 work 始终包含完整的 `valid_r`，
 末轮也保持相同任务粒度；`G` 只影响 `hv -> hk` 映射和 Score/k 的复用次数。
 
-模板实例表说明：
+**高 GVA 的模板编码**
 
-- `G_KEY=0` 的 16 个实例（2 种定长/变长策略 × 2 种主 dtype × 2 种 g dtype ×
-  2 种 beta dtype）保留在全平台共用的实例表中。A5（DAV_3510）的 dispatch 使用
-  `if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME)`，使共享表中的 0 实例
-  可编译而不实例化 A5 Cube/Vector 计算路径。
-- A5 的 G>4 选择 `G_KEY=5`，主 dtype 为 BF16，定长和变长共用 `STRATEGY=0`，
-  实际模式由 `isVarlen` 解码。该 key 在 A5 映射到读取 `tilingData.groupSize` 的运行时
-  模板参数，arch22 不实例化该 key 的计算路径。
+| 架构 | `G_KEY` | 主 dtype | `STRATEGY_KEY` | 可达的高 GVA 入口组合数 |
+| --- | --- | --- | --- | ---: |
+| arch22（A2/A3） | `0` | BF16、FP16 | 定长 `0`、变长 `1` | 16 |
+| arch35（A5） | `5` | BF16 | 定长和变长共用 `0` | 4 |
+| arch92（A6） | `0` | BF16 | 定长 `0`、变长 `1` | 8 |
 
-A2/A3 和 A5 的 Intra GVA 比例上限均为 16，由
-`op_host/chunk_gdn_bwd_intra_schedule.h` 的 `IntraMaxGvaRatio(arch22)` 提供。
+每组主 dtype 和策略覆盖 `g`、`beta` 各自取 BF16 或 FP32 的 4 种组合。共享的
+`ASCENDC_TPL_SEL` 为 `G_KEY=0` 声明了 16 个组合。arch35 通过 `if constexpr` 跳过这组
+入口的 Cube/Vector 实例化，arch92 通过主 dtype 条件跳过其中的 FP16 计算实现。
+共享表为 `G_KEY=5` 单独声明 4 个 arch35 高 GVA 入口，arch22 和 arch92 的 dispatch
+均跳过该组计算实现。`5` 标识这组入口，arch35 dispatch 将它映射为模板参数 `G=0`。
+arch35 的两种长度模式共用入口，工作映射器按 `tilingData.isVarlen` 选择定长或变长路径。
+
+当前保留 `G_KEY=5` 以维持 arch35 的 4 个高 GVA 入口组合及现有 host 和 kernel 的编码约定。
+统一为 `0` 在计算上可行，因为 arch35 已使用 `G=0` 读取真实比例。迁移需同步调整 host 选 key、
+共享模板表和 kernel dispatch。仅修改 host 会命中当前跳过计算的入口。若复用共享表中的 `0`，
+arch35 需按主 dtype 和策略在编译期只启用 BF16、`STRATEGY_KEY=0` 的组合，或采用等效的
+按架构模板枚举。放开当前的 `0` 分支会让 FP16 和额外的策略入口参与编译。迁移时需配套重建和发布
+host tiling 与 kernel/OPP，并核对各架构的可达 key、定长和变长路径，以及设备精度、性能、
+workspace 和确定性。
 
 模型 case 有 `Nwork=1408`、`blockDim=28`：`block_idx=0..7` 各处理 51 个完整 work，
 其余 20 个核各处理 50 个完整 work；每个完整 work 处理 4 个 value head。
@@ -457,9 +467,9 @@ Schedule<G>(block_idx):
   map work_id -> (chunk_id=floor(work_id/ceil(HV/CG)),hv_slice=work_id mod ceil(HV/CG))
   yield work_id in [block_idx,Nwork) step blockDim       # 所有 G 依次处理 chunk 内的 head 切片。
 
-上述伪代码的 `G` 表示实际比例。模板参数 `G_KEY=1/2/3/4` 时，AIC/AIV 通过
-`ChunkGdnBwdIntraGroup<G_KEY>(tiling->groupSize)` 取得编译期常量，`G_KEY=2` 时除法
-可化简为移位；`G_KEY=0` 时同一 helper 返回 host 写入的 `tiling->groupSize`。
+上述伪代码的 `G` 表示实际比例。计算模板参数为 `1/2/3/4` 时，AIC/AIV 通过
+`ChunkGdnBwdIntraGroup` 取得编译期常量，比例为 `2` 时除法可化简为移位。
+计算模板参数为 `0` 时，同一函数返回 host 写入的 `tiling->groupSize`。
 两条路径均按绝对 `hv` 计算 `hk`、leader 和最后消费者，不以切片内 `r` 的整除代替。
 
 template Process<G>:

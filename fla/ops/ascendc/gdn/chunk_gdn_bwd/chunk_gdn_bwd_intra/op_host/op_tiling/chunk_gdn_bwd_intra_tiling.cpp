@@ -289,8 +289,8 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     tiling->scale = static_cast<float>(*scale);
     tiling->reserved = arch22 ? 2201 : 0;
     tiling->groupSize = headRatio;
-    const bool isA5RuntimeGroup = arch35 && headRatio > static_cast<int64_t>(kGTemplateMax);
-    const uint64_t strategyKey = isVarlen && !isA5RuntimeGroup ?
+    const bool arch35HighGva = arch35 && headRatio > static_cast<int64_t>(kGTemplateMax);
+    const uint64_t strategyKey = isVarlen && !arch35HighGva ?
         CHUNK_GDN_BWD_INTRA_VARLEN : CHUNK_GDN_BWD_INTRA_FIXED;
     const uint64_t gKey = headRatio <= static_cast<int64_t>(kGTemplateMax) ? static_cast<uint64_t>(headRatio) :
         ((arch22 || arch92) ? CHUNK_GDN_BWD_INTRA_G_RUNTIME : G_KEY_GT4);
