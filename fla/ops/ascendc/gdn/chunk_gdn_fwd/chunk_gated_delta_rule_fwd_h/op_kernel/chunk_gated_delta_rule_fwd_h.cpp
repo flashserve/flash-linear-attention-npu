@@ -37,6 +37,14 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHKernelImpl(GM_ADDR k, GM_ADDR w, G
         InputT, GT, StateT, WorkspaceT, TileShapes, kGated, scalarGated, useExp2>;
     GDNFwdHKernel gdnFwdH;
     gdnFwdH.Init(k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    if constexpr (std::is_same<StateT, float>::value) {
+        if (gdnFwdH.storeFinalState && gdnFwdH.kHeadDim <= 128 && gdnFwdH.chunkSize <= 128) {
+            gdnFwdH.ProcessFp32();
+            return;
+        }
+    }
+#endif
     gdnFwdH.Process();
 }
 
@@ -71,7 +79,15 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHLaunchTyped(
                 k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
         }
     } else {
-        if (V_DIM == 128) {
+        bool usePreload = V_DIM == 128;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        // Preload carries only the rounded H. Use the FP32 recurrence when exporting FP32 state.
+        if constexpr (std::is_same<StateT, float>::value) {
+            auto *data = reinterpret_cast<__gm__ ChunkGatedDeltaRuleFwdHTilingData *>(tiling);
+            usePreload = usePreload && !data->storeFinalState;
+        }
+#endif
+        if (usePreload) {
             ChunkGatedDeltaRuleFwdHKernelPreloadImpl<DataT, GateT, StateT, WorkspaceT, TileShapes, false, true, useExp2>(
                 k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
         } else {

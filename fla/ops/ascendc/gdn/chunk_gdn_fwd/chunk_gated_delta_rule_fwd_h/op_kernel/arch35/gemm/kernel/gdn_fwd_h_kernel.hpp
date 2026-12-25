@@ -56,6 +56,130 @@ using namespace tla;
 
 namespace Catlass::Gemm::Kernel {
 
+// One VF register owns 64 independent value columns. Keeping the recurrent
+// state and decayed updates in UB avoids feeding the rounded public h/v_new
+// tensors back into the scan.
+static __simd_vf__ inline void FwdHResidual(__ubuf__ float *v, __ubuf__ float *w, __ubuf__ float *h,
+                                           uint16_t rows, uint16_t keys)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> acc, coeff, value, product;
+    for (uint16_t t = 0; t < rows; ++t) {
+        Duplicate(acc, 0.0f, mask);
+        for (uint16_t i = 0; i < keys; ++i) {
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, w + t * keys + i);
+            LoadAlign(value, h + i * 64);
+            Mul(product, coeff, value, mask);
+            Add(acc, acc, product, mask);
+        }
+        LoadAlign(value, v + t * 64);
+        Sub(value, value, acc, mask);
+        StoreAlign(v + t * 64, value, mask);
+    }
+}
+
+static __simd_vf__ inline void FwdHScale(__ubuf__ float *v, __ubuf__ float *gate, uint16_t rows)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> last, coeff, value;
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(last, gate + rows - 1);
+    for (uint16_t t = 0; t < rows; ++t) {
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, gate + t);
+        Sub(coeff, last, coeff, mask);
+        Exp(coeff, coeff, mask);
+        LoadAlign(value, v + t * 64);
+        Mul(value, value, coeff, mask);
+        StoreAlign(v + t * 64, value, mask);
+    }
+}
+
+static __simd_vf__ inline void FwdHAccumulate(__ubuf__ float *h, __ubuf__ float *k, __ubuf__ float *v,
+                                             __ubuf__ float *gate, __ubuf__ float *keyGate,
+                                             uint16_t rows, uint16_t keys)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> acc, coeff, value, product, last;
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(last, gate + rows - 1);
+    for (uint16_t i = 0; i < keys; ++i) {
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, keyGate + i);
+        Add(coeff, coeff, last, mask);
+        Exp(coeff, coeff, mask);
+        LoadAlign(acc, h + i * 64);
+        Mul(acc, acc, coeff, mask);
+        for (uint16_t t = 0; t < rows; ++t) {
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, k + t * keys + i);
+            LoadAlign(value, v + t * 64);
+            Mul(product, coeff, value, mask);
+            Add(acc, acc, product, mask);
+        }
+        StoreAlign(h + i * 64, acc, mask);
+    }
+}
+
+// AIV prepares the two NZ planes directly in UB. A 64-column strip
+// occupies four 16-column NZ blocks. The Cube reads them as a single tile.
+namespace StateStrip {
+using namespace AscendC::MicroAPI;
+constexpr CastTrait DOWN = {
+    RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+constexpr CastTrait UP = {
+    RegLayout::ZERO, SatMode::UNKNOWN, MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+
+template <typename T, bool SaveState>
+static __simd_vf__ inline void Pack(__ubuf__ float *src, __ubuf__ T *high, __ubuf__ T *low,
+                                    __ubuf__ T *rounded, uint16_t rows)
+{
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    MaskReg indexMask = CreateMask<half, MaskPattern::ALL>();
+    uint32_t count = 64;
+    MaskReg strip = UpdateMask<T>(count);
+    RegTensor<uint16_t> column, block, offset;
+    Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
+    ShiftRights(block, column, int16_t(4), indexMask);
+    Muls(block, block, static_cast<uint16_t>((rows - 1) * 16), indexMask);
+    Add(offset, column, block, indexMask);
+    RegTensor<float> x, reconstructed, residual;
+    RegTensor<T> hi, lo, packed, unused;
+    for (uint16_t i = 0; i < rows; ++i) {
+        LoadAlign(x, src + i * 64);
+        Cast<T, float, DOWN>(hi, x, full);
+        Cast<float, T, UP>(reconstructed, hi, full);
+        Sub(residual, x, reconstructed, full);
+        Cast<T, float, DOWN>(lo, residual, full);
+        if constexpr (SaveState) {
+            StoreAlign<T, StoreDist::DIST_PACK_B32>(rounded + i * 64, hi, full);
+        }
+        DeInterleave(packed, unused, hi, hi);
+        Scatter(high + i * 16, packed, offset, strip);
+        DeInterleave(packed, unused, lo, lo);
+        Scatter(low + i * 16, packed, offset, strip);
+    }
+}
+} // namespace StateStrip
+
+static __simd_vf__ inline void FwdHCarry(__ubuf__ float *h, __ubuf__ float *k,
+                                             __ubuf__ float *gate, __ubuf__ float *keyGate,
+                                             uint16_t rows, uint16_t keys)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> acc, coeff, value, last;
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(last, gate + rows - 1);
+    for (uint16_t i = 0; i < keys; ++i) {
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, keyGate + i);
+        Add(coeff, coeff, last, mask);
+        Exp(coeff, coeff, mask);
+        LoadAlign(acc, h + i * 64);
+        Mul(acc, acc, coeff, mask);
+        LoadAlign(value, k + i * 64);
+        Add(acc, acc, value, mask);
+        StoreAlign(h + i * 64, acc, mask);
+    }
+}
+
 struct GDNFwdHTileShapes128 {
     using L1TileShape = tla::Shape<_128, _128, _128>;
     using L0TileShape = L1TileShape;
@@ -502,6 +626,294 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(tailEventId);
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(tailEventId);
+    }
+
+    template <AscendC::HardEvent Event>
+    __aicore__ inline void SyncStrip(AscendC::TPipe &pipe)
+    {
+        auto id = pipe.FetchEventID<Event>();
+        AscendC::SetFlag<Event>(id);
+        AscendC::WaitFlag<Event>(id);
+    }
+
+    template <typename T>
+    __aicore__ inline void LoadFloat(AscendC::TPipe &pipe, AscendC::LocalTensor<float> dst,
+                                     AscendC::GlobalTensor<T> src, uint32_t count)
+    {
+        // A short gate must not overwrite the split operand at 128 KiB
+        // while MTE3 is still reading it. Larger weights only use the VF path.
+        // The last gate row need not end at a 32-byte boundary.
+        auto raw = resource.ubBuf.template GetBufferByByte<T>(count <= 128 ? 112 * 1024 : 128 * 1024);
+        SyncStrip<AscendC::HardEvent::V_MTE2>(pipe);
+        AscendC::DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<T> pad{false, 0, 0, 0};
+        if constexpr (std::is_same<T, float>::value) {
+            AscendC::DataCopyPad(dst, src, params, pad);
+            SyncStrip<AscendC::HardEvent::MTE2_V>(pipe);
+        } else {
+            AscendC::DataCopyPad(raw, src, params, pad);
+            SyncStrip<AscendC::HardEvent::MTE2_V>(pipe);
+            AscendC::Cast(dst, raw, AscendC::RoundMode::CAST_NONE, count);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+    }
+
+    template <typename T>
+    __aicore__ inline AscendC::DataCopyParams StripCopy(uint32_t rows, bool load)
+    {
+        uint16_t gap = static_cast<uint16_t>((vHeadDim - 64) * sizeof(T) / 32);
+        return AscendC::DataCopyParams{static_cast<uint16_t>(rows), static_cast<uint16_t>(64 * sizeof(T) / 32),
+                                       static_cast<uint16_t>(load ? gap : 0), static_cast<uint16_t>(load ? 0 : gap)};
+    }
+
+    __aicore__ inline void ExportStrip(AscendC::TPipe &pipe, AscendC::GlobalTensor<ElementV> dst,
+                                       AscendC::LocalTensor<float> src, uint32_t rows)
+    {
+        auto rounded = resource.ubBuf.template GetBufferByByte<ElementV>(160 * 1024);
+        AscendC::Cast(rounded, src, AscendC::RoundMode::CAST_RINT, rows * 64);
+        SyncStrip<AscendC::HardEvent::V_MTE3>(pipe);
+        AscendC::DataCopy(dst, rounded, StripCopy<ElementV>(rows, false));
+        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
+    }
+
+    // A pair of AIVs owns the two 64-column strips of one Cube tile.
+    // L1 holds disjoint high and residual operands, followed by W or K.
+    // UB (KiB): state 0, value 32, Cube result 64, U 96, gate staging 112,
+    // NZ high/low 128/144, rounded export 160, scalar/key gates 176/177.
+    // The VF fallback reuses 64..128 for weights without an in-flight Cube.
+    static constexpr uint32_t PAGE = 32 * 1024;
+    static constexpr AscendC::FixpipeConfig STATE_FIX_UB = {AscendC::CO2Layout::ROW_MAJOR, true};
+    using DT = INPUT_TYPE;
+
+    template <bool SaveState>
+    __aicore__ inline void SendOperand(AscendC::TPipe &pipe, AscendC::LocalTensor<float> x,
+                                       uint32_t rows, uint32_t aligned, AscendC::GlobalTensor<DT> output)
+    {
+        auto hi = resource.ubBuf.template GetBufferByByte<DT>(4 * PAGE);
+        auto lo = hi[128 * 64];
+        auto rounded = resource.ubBuf.template GetBufferByByte<DT>(5 * PAGE);
+        auto l1 = resource.l1Buf.template GetBufferByByte<DT>(0);
+        if (aligned > rows) {
+            AscendC::Duplicate(x[rows * 64], 0.0f, (aligned - rows) * 64);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        StateStrip::Pack<DT, SaveState>((__ubuf__ float *)x.GetPhyAddr(), (__ubuf__ DT *)hi.GetPhyAddr(),
+            (__ubuf__ DT *)lo.GetPhyAddr(), (__ubuf__ DT *)rounded.GetPhyAddr(), aligned);
+        SyncStrip<AscendC::HardEvent::V_MTE3>(pipe);
+        const uint32_t off = AscendC::GetSubBlockIdx() * aligned * 64;
+        AscendC::DataCopy(l1[off], hi, aligned * 64);
+        AscendC::DataCopy(l1[128 * 128 + off], lo, aligned * 64);
+        Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec1Done[0]);
+        // Both exports use the original rounded values, never the residual.
+        AscendC::DataCopy(output, rounded, StripCopy<DT>(rows, false));
+    }
+
+    template <typename GmLayout>
+    __aicore__ inline void StateProduct(AscendC::TPipe &pipe, AscendC::GlobalTensor<DT> gm,
+                                        uint32_t m, uint32_t k, uint32_t validM, uint32_t validK)
+    {
+        using TileCopy = Catlass::Gemm::Tile::PackedTileCopyTla<
+            ArchTag, DT, GmLayout, DT, layout::RowMajor, float, layout::RowMajor>;
+        constexpr uint32_t n = 128;
+        auto l1A = resource.l1Buf.template GetBufferByByte<DT>(2 * PAGE);
+        auto l1B = resource.l1Buf.template GetBufferByByte<DT>(0);
+        if (validM != m || validK != k) {
+            AscendC::InitConstValue(l1A, AscendC::InitConstValueParams<DT>(
+                1, static_cast<uint16_t>(m * k * sizeof(DT) / 32), 0, static_cast<DT>(0)));
+            AscendC::PipeBarrier<PIPE_MTE2>();
+        }
+        auto tensorGm = tla::MakeTensor(
+            gm, tla::MakeLayout<DT, GmLayout>(m, k), Arch::PositionGM{});
+        auto block = tla::GetTile(tensorGm, tla::MakeCoord(0, 0), tla::MakeShape(validM, validK));
+        auto tensorL1A = tla::MakeTensor(
+            l1A, tla::MakeLayout<DT, typename TileCopy::LayoutTagL1A>(m, k), Arch::PositionL1{});
+        typename TileCopy::template CopyGmToL1A<decltype(block)>{}(tensorL1A, block);
+        auto l0A = resource.l0ABuf.template GetBufferByByte<DT>(0);
+        auto l0C = resource.l0CBuf.template GetBufferByByte<float>(0);
+        auto tensorL0A = tla::MakeTensor(
+            l0A, tla::MakeLayout<DT, typename TileCopy::LayoutTagL0A>(m, k), Arch::PositionL0A{});
+        auto tensorL0C = tla::MakeTensor(l0C, tla::MakeLayoutL0C(m, n), Arch::PositionL0C{});
+        auto tileA = tla::GetTile(tensorL1A, tla::MakeCoord(0, 0), tla::MakeShape(m, k));
+        auto tileC = tla::GetTile(tensorL0C, tla::MakeCoord(0, 0), tla::MakeShape(m, n));
+        SyncStrip<AscendC::HardEvent::MTE2_MTE1>(pipe);
+        typename TileCopy::CopyL1ToL0A{}(tensorL0A, tileA);
+        SyncStrip<AscendC::HardEvent::MTE1_MTE2>(pipe);
+        Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[0]);
+        // One FP32 accumulator and one Fixpipe copy for both terms.
+        for (uint32_t part = 0; part < 2; ++part) {
+            auto tensorL1B = tla::MakeTensor(l1B[part * 128 * 128],
+                tla::MakeLayout<DT, typename TileCopy::LayoutTagL1B>(k, n), Arch::PositionL1{});
+            auto l0B = resource.l0BBuf.template GetBufferByByte<DT>(part * PAGE);
+            auto tensorL0B = tla::MakeTensor(l0B,
+                tla::MakeLayout<DT, typename TileCopy::LayoutTagL0B>(k, n), Arch::PositionL0B{});
+            auto tileB = tla::GetTile(tensorL1B, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+            typename TileCopy::CopyL1ToL0B{}(tensorL0B, tileB);
+            SyncStrip<AscendC::HardEvent::MTE1_M>(pipe);
+            Catlass::Gemm::Tile::TileMmadTla<ArchTag, DT, typename TileCopy::LayoutTagL1A>{}(
+                tileC, tensorL0A, tensorL0B, part == 0, 0);
+        }
+        SyncStrip<AscendC::HardEvent::M_MTE1>(pipe);
+        SyncStrip<AscendC::HardEvent::M_FIX>(pipe);
+        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> params;
+        params.mSize = m;
+        params.nSize = n;
+        params.srcStride = m;
+        params.dstStride = 64;
+        params.dualDstCtl = 2;
+        params.unitFlag = 0;
+        params.quantPre = QuantMode_t::NoQuant;
+        auto dst = resource.ubBuf.template GetBufferByByte<float>(2 * PAGE);
+        AscendC::Fixpipe<float, float, STATE_FIX_UB>(dst, l0C, params);
+        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[0]);
+        SyncStrip<AscendC::HardEvent::FIX_M>(pipe);
+    }
+
+    __aicore__ inline void ProcessStateCube()
+    {
+        AscendC::TPipe pipe;
+        AscendC::SetMMLayoutTransform(true);
+        AscendC::SetHF32Mode(false);
+        const uint32_t tiles = vHeadDim / 128;
+        const uint32_t sequences = isVariedLen ? cubeBlockScheduler.tokenBatch : shapeBatch;
+        const uint32_t tokens = cubeBlockScheduler.totalTokens;
+        for (uint32_t task = AscendC::GetBlockIdx(); task < sequences * vNumHead * tiles;
+             task += AscendC::GetBlockNum()) {
+            // Match the two AIV task indices 2*task and 2*task+1, including
+            // empty sequences. Packed sequences share the same GM batch.
+            const uint32_t seq = task / tiles / vNumHead;
+            const uint64_t head = isVariedLen ? task / tiles % vNumHead : task / tiles;
+            const uint64_t keyHead = head / (vNumHead / kNumHead);
+            const uint32_t start = isVariedLen ? gmSeqlen.GetValue(seq) : 0;
+            const uint32_t end = isVariedLen ? gmSeqlen.GetValue(seq + 1) : tokens;
+            for (uint32_t pos = start; pos < end; pos += chunkSize) {
+                const uint32_t rows = Min(chunkSize, end - pos);
+                if (rows >= 16) {
+                    const uint32_t padded = (rows + 15) / 16 * 16;
+                    StateProduct<layout::RowMajor>(pipe, gmW[(head * tokens + pos) * 128],
+                                                   padded, 128, rows, 128);
+                    StateProduct<layout::ColumnMajor>(pipe, gmK[(keyHead * tokens + pos) * 128],
+                                                      128, padded, 128, rows);
+                }
+            }
+        }
+        AscendC::SetMMLayoutTransform(false);
+    }
+
+    __aicore__ inline void ProcessFp32()
+    {
+        const bool paired = kHeadDim == 128 && vHeadDim % 128 == 0;
+        if ASCEND_IS_AIC {
+            if (paired) {
+                ProcessStateCube();
+            }
+        }
+        if ASCEND_IS_AIV {
+            AscendC::TPipe pipe;
+            // K and chunk size are at most 128. Each AIV owns a disjoint
+            // 64-column strip for the complete sequence, including empty ones.
+            auto state = resource.ubBuf.template GetBufferByByte<float>(0);
+            auto value = resource.ubBuf.template GetBufferByByte<float>(32 * 1024);
+            auto weights = resource.ubBuf.template GetBufferByByte<float>(64 * 1024);
+            auto raw = resource.ubBuf.template GetBufferByByte<ElementU>(96 * 1024);
+            auto gate = resource.ubBuf.template GetBufferByByte<float>(176 * 1024);
+            auto keyGate = resource.ubBuf.template GetBufferByByte<float>(177 * 1024);
+            auto hPtr = (__ubuf__ float *)reinterpret_cast<uint64_t>(state.GetPhyAddr());
+            auto vPtr = (__ubuf__ float *)reinterpret_cast<uint64_t>(value.GetPhyAddr());
+            auto wPtr = (__ubuf__ float *)reinterpret_cast<uint64_t>(weights.GetPhyAddr());
+            auto gPtr = (__ubuf__ float *)reinterpret_cast<uint64_t>(gate.GetPhyAddr());
+            auto gkPtr = (__ubuf__ float *)reinterpret_cast<uint64_t>(keyGate.GetPhyAddr());
+            const uint32_t strips = vHeadDim / 64;
+            const uint32_t tasks = (isVariedLen ? vecBlockScheduler.tokenBatch : shapeBatch) * vNumHead * strips;
+            const uint32_t tokens = vecBlockScheduler.totalTokens;
+            for (uint32_t task = AscendC::GetBlockIdx(); task < tasks;
+                 task += AscendC::GetBlockNum() * AscendC::GetSubBlockNum()) {
+                const uint32_t col = task % strips * 64;
+                const uint32_t head = task / strips % vNumHead;
+                const uint32_t seq = task / strips / vNumHead;
+                const uint32_t start = isVariedLen ? gmSeqlen.GetValue(seq) : 0;
+                const uint32_t end = isVariedLen ? gmSeqlen.GetValue(seq + 1) : tokens;
+                const uint32_t batchIdx = isVariedLen ? 0 : seq;
+                const uint32_t chunkBase = isVariedLen ? vecBlockScheduler.GetVarlenChunkOffset(seq) :
+                    seq * ((tokens + chunkSize - 1) / chunkSize);
+                const uint64_t stateOffset = static_cast<uint64_t>(task / strips) * kHeadDim * vHeadDim + col;
+                if (useInitialState) {
+                    AscendC::DataCopy(state, gmInitialState[stateOffset], StripCopy<float>(kHeadDim, true));
+                    SyncStrip<AscendC::HardEvent::MTE2_V>(pipe);
+                } else {
+                    AscendC::Duplicate(state, 0.0f, kHeadDim * 64);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                for (uint32_t pos = start, chunk = chunkBase; pos < end; pos += chunkSize, ++chunk) {
+                    const uint32_t rows = Min(chunkSize, end - pos);
+                    const uint64_t idx = (static_cast<uint64_t>(batchIdx) * vNumHead + head) * tokens + pos;
+                    const uint64_t keyIdx = (static_cast<uint64_t>(batchIdx) * kNumHead +
+                                             head / (vNumHead / kNumHead)) * tokens + pos;
+                    const uint64_t hIdx = (static_cast<uint64_t>(chunk) * vNumHead + head) * kHeadDim * vHeadDim;
+                    const bool useCube = paired && rows >= 16;
+                    if (useCube) {
+                        SendOperand<true>(pipe, state, kHeadDim, kHeadDim, gmH[hIdx + col]);
+                    } else {
+                        ExportStrip(pipe, gmH[hIdx + col], state, kHeadDim);
+                    }
+                    SyncStrip<AscendC::HardEvent::V_MTE2>(pipe);
+                    AscendC::DataCopy(raw, gmU[idx * vHeadDim + col], StripCopy<ElementU>(rows, true));
+                    SyncStrip<AscendC::HardEvent::MTE2_V>(pipe);
+                    AscendC::Cast(value, raw, AscendC::RoundMode::CAST_NONE, rows * 64);
+                    if constexpr (scalarGated) {
+                        LoadFloat(pipe, gate, gmG[idx], rows);
+                    } else {
+                        AscendC::Duplicate(gate, 0.0f, rows);
+                    }
+                    if constexpr (kGated) {
+                        LoadFloat(pipe, keyGate, gmGk[(idx + rows - 1) * kHeadDim], kHeadDim);
+                    } else {
+                        AscendC::Duplicate(keyGate, 0.0f, kHeadDim);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    // Public gk is always log2, independent of the scalar gate.
+                    constexpr float LN2 = 0.6931471805599453f;
+                    if constexpr (useExp2) {
+                        AscendC::Muls(gate, gate, LN2, rows);
+                    }
+                    AscendC::Muls(keyGate, keyGate, LN2, kHeadDim);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if (useCube) {
+                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[0]);
+                        AscendC::Sub(value, value, weights, rows * 64);
+                    } else {
+                        LoadFloat(pipe, weights, gmW[idx * kHeadDim], rows * kHeadDim);
+                        FwdHResidual(vPtr, wPtr, hPtr, rows, kHeadDim);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if (useCube) {
+                        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
+                        auto rounded = resource.ubBuf.template GetBufferByByte<DT>(5 * PAGE);
+                        AscendC::Cast(rounded, value, AscendC::RoundMode::CAST_RINT, rows * 64);
+                        AscendC::PipeBarrier<PIPE_V>();
+                    } else {
+                        ExportStrip(pipe, gmV[idx * vHeadDim + col], value, rows);
+                    }
+                    if constexpr (scalarGated) {
+                        FwdHScale(vPtr, gPtr, rows);
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    if (useCube) {
+                        SendOperand<false>(pipe, value, rows, (rows + 15) / 16 * 16, gmV[idx * vHeadDim + col]);
+                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[0]);
+                        FwdHCarry(hPtr, wPtr, gPtr, gkPtr, rows, kHeadDim);
+                        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
+                    } else {
+                        LoadFloat(pipe, weights, gmK[keyIdx * kHeadDim], rows * kHeadDim);
+                        FwdHAccumulate(hPtr, wPtr, vPtr, gPtr, gkPtr, rows, kHeadDim);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                SyncStrip<AscendC::HardEvent::V_MTE3>(pipe);
+                AscendC::DataCopy(gmFinalState[stateOffset], state, StripCopy<float>(kHeadDim, false));
+                SyncStrip<AscendC::HardEvent::MTE3_MTE2>(pipe);
+                SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
+            }
+        }
     }
 
     __aicore__ inline void Process() {
