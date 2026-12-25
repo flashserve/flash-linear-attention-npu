@@ -186,13 +186,14 @@ kernel 常量 `chunk_size=32`、`tokens_per_group=4*chunk_size=128`：一个流�
 - v 修正和 o 写回按每个 chunk 的 16 行半块分给两个 subcore。
 - state 按 K 维分成两个 64 行半幅，每个 subcore 独立持有和更新 `64x128`。
 
-host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 为 `B*HV` 个，varlen 为
-`nSeq*HV` 个。通用路径每个 block 处理一个任务，`blockDim=taskCount`。GVA 中 q/k head 由
-value-head 任务号除以 `qkGroup=HV/H` 映射，`A_log/dt_bias` 按真实 HV 寻址。
+每个 value head 对应一个任务，dense 共 `B × HV` 个任务，varlen 共 `nSeq × HV` 个任务。
+每条序列分配相同数量的 block。若一波能处理完，每条序列使用最多可分配的核数，
+上限为 HV。否则每条序列分配 `ceil(HV / 2)` 个 block，奇数时留一个单头组。
 
-每个 block 处理同一序列内连续的 n 个任务，blockDim = taskCount / n。
-HV 能被 3 整除时，若 HV 为奇数或三头可将双头所需的多波任务缩至一波，采用 H3U1。
-其余偶数 HV 使用 H2U1，剩余场景使用 H1U2。分流按核数和任务数估算，整卡收益待真机验证。
+将任务按序列排好，第 i 个 block 的起点为 `floor(i × taskCount / blockNum)`，
+终点为下一 block 的起点。每组包含同一序列的 1～3 个相邻 head。
+例如单序列、32 核时，HV=40 使用 24 组 H1 和 8 组 H2，HV=80 使用 16 组 H2 和 16 组 H3。
+组内编号选择 UB 槽，全局任务号用于定位输入输出和 state。
 
 | 调度 | 每轮处理 | 每个 AIV 的 FP32 state | Q/K/G/beta 槽数 |
 | --- | --- | --- | --- |

@@ -71,3 +71,6 @@ if __name__ == "__main__":
     check("BNSD", [129], torch.float32, heads=3, initial=True, final=True)
     check("TND", [1, 0, 37], torch.bfloat16, heads=3, shared_qk=True, initial=True, final=True)
     check("NTD", [33, 17], torch.float32, heads=5, initial=True, final=True)
+    # On 32 AICs these exercise H1 + H2 and H2 + H3 in a single launch.
+    check("BSND", [65], torch.float32, heads=40, initial=True, final=True)
+    check("BNSD", [65], torch.bfloat16, heads=80, shared_qk=True, initial=True, final=True)

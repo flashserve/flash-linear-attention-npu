@@ -1043,8 +1043,10 @@ __aicore__ inline void Run(
 #if defined(__DAV_C310_VEC__)
     block /= AscendC::GetSubBlockNum();
 #endif
-    const uint32_t heads = td->taskCount / td->blockNum;
-    const uint32_t task = block * heads;
+    // Equal block counts per sequence keep both boundaries within the same sequence.
+    const uint32_t task = block * td->taskCount / td->blockNum;
+    const uint32_t end = (block + 1ULL) * td->taskCount / td->blockNum;
+    const uint32_t heads = end - task;
     uint64_t start = 0;
     uint64_t length = td->seqLen;
     if (td->varlenMode) {
@@ -1064,9 +1066,9 @@ __aicore__ inline void Run(
 #elif defined(__DAV_C310_VEC__)
         H2U1::VectorSchedule schedule;
         schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, start, length);
+                               task, 0, start, length);
         schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task + 1, start, length);
+                               task, 1, start, length);
         schedule.RunPairs(steps);
 #endif
         return;
@@ -1082,9 +1084,9 @@ __aicore__ inline void Run(
 #elif defined(__DAV_C310_VEC__)
         H1U2::VectorSchedule schedule;
         schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, start, length);
+                               task, 0, start, length);
         schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, start, length);
+                               task, 0, start, length);
         schedule.RunPairs(steps);
 #endif
         return;
@@ -1100,11 +1102,11 @@ __aicore__ inline void Run(
 #elif defined(__DAV_C310_VEC__)
         H3U1::VectorSchedule schedule;
         schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, start, length);
+                               task, 0, start, length);
         schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task + 1, start, length);
+                               task, 1, start, length);
         schedule.kdaImp2.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task + 2, start, length);
+                               task, 2, start, length);
         schedule.RunPairs(steps);
 #endif
         return;

@@ -135,10 +135,10 @@ public:
 
     __aicore__ inline void Init(const __gm__ KdaFd32TilingData *td, GM_ADDR a_gm_, GM_ADDR g_gm_, GM_ADDR q_gm_,
                                 GM_ADDR k_gm_, GM_ADDR v_gm_, GM_ADDR b_gm_, GM_ADDR dt_gm_, GM_ADDR o_gm_,
-                                GM_ADDR initialState, GM_ADDR finalState, uint32_t task, uint64_t start,
-                                uint64_t tokens)
+                                GM_ADDR initialState, GM_ADDR finalState, uint32_t firstTask, uint32_t head_slot,
+                                uint64_t start, uint64_t tokens)
     {
-        const uint32_t head_slot = task % Heads;
+        const uint32_t task = firstTask + head_slot;
         const uint32_t head = task % td->hvNumReal;
         const uint32_t hv = td->hvNumReal;
         const uint32_t flat = td->varlenMode ? head : task;
