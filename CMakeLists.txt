@@ -136,6 +136,17 @@ if (ENABLE_TEST)
 endif()
 include(${OPS_ADV_CMAKE_DIR}/ut.cmake)
 
+# A5 (Ascend 950): disable DCCI-before-kernel-end globally across all operators
+# so every A5 kernel exits with DSB+DCI instead of DCCI, preventing stale L1D
+# cache lines on odd AIV1 cores across 2 MiB stm pool mem ring-buffer wraps.
+if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_ops_compile_options(
+        OP_NAME "ALL"
+        COMPUTE_UNIT ascend950
+        OPTIONS -mllvm -cce-aicore-dcci-before-kernel-end=false
+    )
+endif()
+
 if (BUILD_OPEN_PROJECT)
     include(cmake/intf.cmake)
     add_definitions(-DBUILD_OPEN_PROJECT)
