@@ -561,11 +561,11 @@ struct PrepareVec {
         }
         PipeBarrier<PIPE_V>();
         Fence<HardEvent::MTE3_V>();
-        // work 已缩放、掩码并清零尾行。Fp 在 QG 完成后可用，下一轮输入前已有 MTE3→V 交接。
+        // work 已缩放、掩码并清零尾行。Fp 仅作 V 临时区，低位写回源避开下次 β 的异步搬入。
         auto attHi = Ub<bfloat16_t>(Output, 1024);
         auto attRound = Ub<float>(Fp, 1024);
-        auto attLo = Ub<bfloat16_t>(Fp + 4096, 1024);
-        static_assert(Fp + 4096 + 2048 <= Output);
+        auto attLo = Ub<bfloat16_t>(MatrixTmp + 4096, 1024);
+        static_assert(MatrixTmp + 4096 + 2048 <= VInput);
         Cast(attHi, work, RoundMode::CAST_RINT, 1024);
         PipeBarrier<PIPE_V>();
         Cast(attRound, attHi, RoundMode::CAST_NONE, 1024);
