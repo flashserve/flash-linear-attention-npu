@@ -107,8 +107,12 @@ struct StateCube {
         if (j.first) ReadNd<128, 128>(oldH, j.seed);
         // 三份 32×128 在 GM 连续，视为一个 96×128，NZ 每列六个块。
         ReadNd<96, 128>(0, j.rec);
-        ReadNd<32, 128>(144 * KB, j.rec + QG_LOW);
+        // 首批仅等 NEGK、QG 高位、VB 和必要的初态。低位与 γ 在同一因子通知后已可读。
         Fence<AscendC::HardEvent::MTE2_MTE1>();
+        ReadNd<32, 128>(144 * KB, j.rec + QG_LOW);
+        AscendC::GlobalTensor<bfloat16_t> gamma;
+        gamma.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.rec + 32768));
+        AscendC::DataCopy(l1[48*KB/2],gamma,512);
         if (!constantsLoaded) {
             Left<32, 32>(28 * KB, 28 * KB);
             constantsLoaded = true;
@@ -140,11 +144,8 @@ struct StateCube {
         // 两份 QG 使用同一个 L0B H，依次累加到同一个 FP32 L0C。
         Multiply(0, 8 * KB, 0, 32, 128, true);
         // Corr 已通过 M→FIX→MTE1 交出 NEGK，低位与 QG 高位乘法并行装入。
-        Left<32, 128>(0, 144 * KB);
-        AscendC::GlobalTensor<bfloat16_t> gamma;
-        gamma.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.rec + 32768));
-        AscendC::DataCopy(l1[48*KB/2],gamma,512);
         Fence<AscendC::HardEvent::MTE2_MTE1>();
+        Left<32, 128>(0, 144 * KB);
         Right<16,16>(48*KB,48*KB);
         Right<16,16>(48*KB+512,48*KB+512);
         Fence<AscendC::HardEvent::MTE1_M>();
