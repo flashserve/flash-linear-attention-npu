@@ -115,7 +115,6 @@ struct StateCube {
         }
         Left<32, 128, 96>(0, 0);
         Left<32, 128, 96>(8 * KB, 1 * KB);
-        Left<32, 128>(16 * KB, 144 * KB);
         // 链首由本块加载种子。链内的 H 已由前一块发起装载，与本批其余 L0 操作数共同交接。
         if (j.first) Right<128, 128>(0, oldH);
         Right<32, 128, 96>(32 * KB, 2 * KB);
@@ -140,7 +139,8 @@ struct StateCube {
         // Qplus·H 与 Gamma·H 独立于三角求解，先发给 Cube。
         // 两份 QG 使用同一个 L0B H，依次累加到同一个 FP32 L0C。
         Multiply(0, 8 * KB, 0, 32, 128, true);
-        Multiply(0, 16 * KB, 0, 32, 128, false);
+        // Corr 已通过 M→FIX→MTE1 交出 NEGK，低位与 QG 高位乘法并行装入。
+        Left<32, 128>(0, 144 * KB);
         AscendC::GlobalTensor<bfloat16_t> gamma;
         gamma.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.rec + 32768));
         AscendC::DataCopy(l1[48*KB/2],gamma,512);
@@ -148,6 +148,8 @@ struct StateCube {
         Right<16,16>(48*KB,48*KB);
         Right<16,16>(48*KB+512,48*KB+512);
         Fence<AscendC::HardEvent::MTE1_M>();
+        // γ 和 QG 低位共用上方的 MTE1→M，沿用同一 H 和 FP32 累加次序。
+        Multiply(0, 0, 0, 32, 128, false);
         // ①③ 顺序累加到同一份 FP32 L0C，预测和 O 保持高位快照。
         Multiply(64*KB,32*KB,48*KB,1024,16,true,16);
         Multiply(64*KB,32*KB,48*KB+512,1024,16,false,16);
@@ -166,8 +168,7 @@ struct StateCube {
         transpose.srcStride = 1;
         transpose.dstGap = 0;
         transpose.ifTranspose = true;
-        // 同地址切换为转置装载。首版仅 M_MTE1 时两卡均报 0x4000000800。
-        AscendC::PipeBarrier<PIPE_ALL>();
+        // Kres 独占 [16,24) KiB，跨块复用由块末 M→MTE1 保护。
         AscendC::LoadData(a[16 * KB / 2], l1[52 * KB / 2], transpose);
         // NZ 每列 6 个 16×16 块。解和高位沿用原 L0A，低位放在常量 I 与旧 H 之间。
         Left<64, 32, 96>(24 * KB, 61 * KB);
