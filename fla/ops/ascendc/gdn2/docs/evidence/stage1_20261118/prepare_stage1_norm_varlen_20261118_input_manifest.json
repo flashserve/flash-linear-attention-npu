@@ -1,0 +1,20 @@
+{
+  "implementation_role": "ascendc_prepare_stage1",
+  "input_sha256": "a222735246529fe8d5686d9a6ec824c5a49b762624cd272924ea936382f1fb0e",
+  "arguments": {
+    "action": "generate",
+    "directory": "tests/atk/chunk_gdn2_fwd/runs/prepare_stage0_norm_varlen_20261118",
+    "batch": 1,
+    "heads": 4,
+    "qk_heads": 2,
+    "lengths": [
+      1,
+      64,
+      65
+    ],
+    "norm": true,
+    "gate": false,
+    "safe": false,
+    "exp2": true
+  }
+}

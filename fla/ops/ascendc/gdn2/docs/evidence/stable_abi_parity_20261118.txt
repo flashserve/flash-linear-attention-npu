@@ -1,0 +1,2 @@
+37 adapter(s) checked, 13 stack slot(s) consumed, 0 mismatch(es)
+ABI MATCH: every schema describes the arguments its adapter takes

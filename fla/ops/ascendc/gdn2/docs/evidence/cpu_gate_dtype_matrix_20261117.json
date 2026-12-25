@@ -1,0 +1,52 @@
+{
+  "seed": 20261117,
+  "cases": 768,
+  "gate_dtype_matrix": true,
+  "invalid_inputs_rejected": 5,
+  "device": "cpu",
+  "qkv_dtypes": [
+    "bfloat16",
+    "float16"
+  ],
+  "K_equals_V": [
+    64,
+    128
+  ],
+  "layouts": [
+    "BSND",
+    "BNSD",
+    "TND",
+    "NTD"
+  ],
+  "lengths": [
+    1,
+    64,
+    65
+  ],
+  "raw_gate_modes": [
+    "preactivated",
+    "softplus",
+    "safe_sigmoid"
+  ],
+  "fla_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "fla_naive_sha256": "6a65805401eb300df85b6297611a0dd158dd183423cf2bcd5e0f0ecdde3e9e7a",
+  "fla_source": "https://github.com/fla-org/flash-linear-attention/blob/b0de6fc886300ef99b019591cd67abca3f77527b/fla/ops/gdn2/naive.py",
+  "cpu_chunk_vs_recurrent_max_abs_o_state": [
+    2.7755575615628914e-17,
+    3.2959746043559335e-16
+  ],
+  "cpu_chunk_vs_fla_naive_fp32_max_abs_o_state": [
+    6.2472436113125696e-09,
+    7.498209231293629e-08
+  ],
+  "algebra_tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-11
+  },
+  "fla_naive_tolerance_candidate": {
+    "rtol": 0.0002,
+    "atol": 2e-06
+  },
+  "unused_raw_gate_options_ignored": true,
+  "scope": "CPU algebra and original FLA naive only; no FLA Triton/NPU/L1/performance acceptance"
+}

@@ -1,0 +1,106 @@
+{
+  "success": true,
+  "output_checks": 60,
+  "cases": {
+    "identity": {
+      "success": true,
+      "source": "tests/atk/chunk_gdn2_fwd/runs/prepare_bf16_d64_stage8_identity_20261118_tracefix",
+      "input_sha256": "f1fdd424f31101f2805322f4c05c10e8ecae076442616e3fc1763cf73a34d85c",
+      "checks": {
+        "gk": true,
+        "aqk": true,
+        "akk": true,
+        "w": true,
+        "u": true,
+        "qg": true,
+        "kg": true,
+        "qg_scaled": true,
+        "q_hat": true,
+        "k_hat": true,
+        "q_rstd": true,
+        "k_rstd": true
+      },
+      "scope": "normal/trace consistency; not independent precision acceptance"
+    },
+    "norm_varlen": {
+      "success": true,
+      "source": "tests/atk/chunk_gdn2_fwd/runs/prepare_bf16_d64_stage8_norm_varlen_20261118_tracefix",
+      "input_sha256": "23e73cad1698e48063b31f3f62a46c18b4f1d98936a3a33558ddf76c48e0b70b",
+      "checks": {
+        "gk": true,
+        "aqk": true,
+        "akk": true,
+        "w": true,
+        "u": true,
+        "qg": true,
+        "kg": true,
+        "qg_scaled": true,
+        "q_hat": true,
+        "k_hat": true,
+        "q_rstd": true,
+        "k_rstd": true
+      },
+      "scope": "normal/trace consistency; not independent precision acceptance"
+    },
+    "softplus": {
+      "success": true,
+      "source": "tests/atk/chunk_gdn2_fwd/runs/prepare_bf16_d64_stage8_softplus_20261118_tracefix",
+      "input_sha256": "b6a8e5c65506cbc73c0f94946f987841c8070912da708e58d2999bd5d8a997c7",
+      "checks": {
+        "gk": true,
+        "aqk": true,
+        "akk": true,
+        "w": true,
+        "u": true,
+        "qg": true,
+        "kg": true,
+        "qg_scaled": true,
+        "q_hat": true,
+        "k_hat": true,
+        "q_rstd": true,
+        "k_rstd": true
+      },
+      "scope": "normal/trace consistency; not independent precision acceptance"
+    },
+    "safe": {
+      "success": true,
+      "source": "tests/atk/chunk_gdn2_fwd/runs/prepare_bf16_d64_stage8_safe_20261118_tracefix",
+      "input_sha256": "b6a8e5c65506cbc73c0f94946f987841c8070912da708e58d2999bd5d8a997c7",
+      "checks": {
+        "gk": true,
+        "aqk": true,
+        "akk": true,
+        "w": true,
+        "u": true,
+        "qg": true,
+        "kg": true,
+        "qg_scaled": true,
+        "q_hat": true,
+        "k_hat": true,
+        "q_rstd": true,
+        "k_rstd": true
+      },
+      "scope": "normal/trace consistency; not independent precision acceptance"
+    },
+    "reuse": {
+      "success": true,
+      "source": "tests/atk/chunk_gdn2_fwd/runs/prepare_bf16_d64_stage8_reuse_20261118_tracefix",
+      "input_sha256": "38471e3a575f7e637e78473cabf1dbe448034b171bb40717cef87176635b399b",
+      "checks": {
+        "gk": true,
+        "aqk": true,
+        "akk": true,
+        "w": true,
+        "u": true,
+        "qg": true,
+        "kg": true,
+        "qg_scaled": true,
+        "q_hat": true,
+        "k_hat": true,
+        "q_rstd": true,
+        "k_rstd": true
+      },
+      "scope": "normal/trace consistency; not independent precision acceptance"
+    }
+  }
+}

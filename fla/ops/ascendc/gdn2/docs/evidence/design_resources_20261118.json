@@ -1,0 +1,78 @@
+{
+  "date": "2026-11-18",
+  "kind": "static_design_self_review",
+  "r01_exception": "explicitly authorized by user",
+  "performance": "deferred by user; correctness first",
+  "checks": {
+    "arch22": {
+      "capacity": 188416,
+      "regions": [
+        [
+          0,
+          73728
+        ],
+        [
+          73728,
+          106496
+        ],
+        [
+          106496,
+          114688
+        ],
+        [
+          114688,
+          147456
+        ],
+        [
+          147456,
+          180224
+        ]
+      ],
+      "highest_used_address": 180224,
+      "disjoint": true
+    },
+    "arch35": {
+      "capacity": 253952,
+      "regions": [
+        [
+          0,
+          114688
+        ],
+        [
+          114688,
+          147456
+        ],
+        [
+          147456,
+          180224
+        ],
+        [
+          229376,
+          241664
+        ]
+      ],
+      "highest_used_address": 241664,
+      "disjoint": true
+    },
+    "fused_arch22_d64": {
+      "rows": 16,
+      "ub_bytes": 163328,
+      "capacity": 196608
+    },
+    "fused_arch22_d128": {
+      "rows": 16,
+      "ub_bytes": 194048,
+      "capacity": 196608
+    },
+    "fused_arch35_direct": {
+      "rows": 16,
+      "ub_bytes": 214528,
+      "capacity": 253952
+    },
+    "l1": {
+      "highest_used_address": 507904,
+      "capacity": 524288
+    }
+  },
+  "scope": "capacity and address ownership; device correctness remains unverified"
+}

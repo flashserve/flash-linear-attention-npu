@@ -1,0 +1,46 @@
+{
+  "success": true,
+  "block_dim": 2,
+  "total_work": 2,
+  "trace_records": 4,
+  "trace_base_bytes": 17616896,
+  "max_same_core_slot_uses": 1,
+  "records": [
+    {
+      "core": 0,
+      "aiv": 0,
+      "task": 0,
+      "chunk": 0,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 7
+    },
+    {
+      "core": 0,
+      "aiv": 1,
+      "task": 0,
+      "chunk": 0,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 7
+    },
+    {
+      "core": 1,
+      "aiv": 0,
+      "task": 1,
+      "chunk": 1,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 7
+    },
+    {
+      "core": 1,
+      "aiv": 1,
+      "task": 1,
+      "chunk": 1,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 7
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "status": "reference_timeout",
+  "ascendc_dut": false,
+  "shape_b_s_h_k_v": [
+    1,
+    130,
+    2,
+    128,
+    128
+  ],
+  "lengths": [
+    1,
+    64,
+    65
+  ],
+  "cu_seqlens": [
+    0,
+    1,
+    65,
+    130
+  ],
+  "qkv_dtype": "bfloat16",
+  "state_v_first": true,
+  "reference_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "outer_timeout_seconds": 180,
+  "exit_code": 137,
+  "last_marker": "STAGE_BEGIN _launch_core_grid inside FwdH",
+  "termination": "timeout --kill-after=5 180; SIGKILL delivered; checking device cleanup",
+  "input_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+  "log_sha256": "597c41a0fe581379b81895897e1480b4044ea425606ad3ad7a7e115d98e5585e",
+  "precision_or_performance_acceptance": false,
+  "limitation": "First incomplete FLA stage not yet isolated; no root cause asserted",
+  "completed_stages": [
+    "chunk_local_cumsum",
+    "chunk_gdn2_fwd_intra",
+    "_prepare_fwd_g_gates",
+    "_prepare_fwd_gk_last_exp",
+    "_select_fwd_h_tiles"
+  ]
+}
