@@ -95,6 +95,7 @@ _ENUM = {
     # accepts, so this op's table is the (BSND, TND) subset.
     "npu_recurrent_kda": {"layout": {"BSND": 0, "TND": 1}},
     "npu_chunk_gated_delta_rule_bwd": {"layout": _LAYOUT_CODES},
+    "npu_flash_gdn_grad": {"layout": {"TND": 0, "BSND": 1, "BNSD": 2, "INVALID": 3}},
     "npu_chunk_local_cumsum": {"output_dtype": {"float32": 0,
                                                 "bfloat16": 1}},
     "npu_solve_tri": {"layout": {"bsnd": 0, "bnsd": 1, "tnd": 2, "ntd": 3}},
@@ -2091,6 +2092,40 @@ def npu_chunk_gated_delta_rule_bwd(
         float(scale), chunk_size, bool(use_exp2), bool(use_gate_in_kernel),
         bool(use_qk_l2norm_in_kernel), bool(use_beta_sigmoid_in_kernel),
         bool(state_v_first),
+        _current_stream_ptr(),
+    )
+
+
+def npu_flash_gdn_grad(
+        q, k, v, g, beta, do, dht=None, Aqk=None, Akk=None, metadata=None, *,
+        initial_state=None, chunk_states=None, w=None, u=None, v_new=None,
+        qg=None, kg=None, g_cumsum=None, q_rstd=None, k_rstd=None,
+        beta_sigmoid=None, A_log=None, dt_bias=None, cu_seqlens=None,
+        cu_seqlens_cpu=None, seqused=None, scale=None,
+        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True, allow_neg_eigval=False,
+        disable_recompute=False, layout="TND"):
+    """Fused chunk_size=32 FlashGDN backward (ReWY + Gram-Free, Head-sliced).
+
+    Returns `(dq, dk, dv, dh0, dg, dbeta, dA_log, dBias)`.
+    No parameter validation is performed in Python; unsupported combinations are
+    reported by Host aclnnFlashGdnGrad with structured errmsg.
+    """
+
+    layout_map = _ENUM["npu_flash_gdn_grad"]["layout"]
+    layout_code = layout_map.get(layout, 3) if isinstance(layout, str) else 3
+    use_scale_default = scale is None
+    scale_val = 0.0 if use_scale_default else float(scale)
+    cu_cpu_host = _host_ints(cu_seqlens_cpu) if cu_seqlens_cpu is not None else None
+    return _op("npu_flash_gdn_grad")(
+        q, k, v, g, beta, do, dht, Aqk, Akk, metadata,
+        initial_state, chunk_states, w, u, v_new, qg, kg,
+        g_cumsum, q_rstd, k_rstd, beta_sigmoid, A_log, dt_bias,
+        cu_seqlens, cu_cpu_host, seqused,
+        scale_val, bool(use_scale_default),
+        bool(use_qk_l2norm_in_kernel), bool(use_gate_in_kernel),
+        bool(use_beta_sigmoid_in_kernel), bool(allow_neg_eigval),
+        bool(disable_recompute), int(layout_code),
         _current_stream_ptr(),
     )
 
