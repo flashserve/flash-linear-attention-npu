@@ -1,5 +1,4 @@
 #pragma once
-#include "c_api/asc_cube.h"
 
 namespace KdaForward::Chunk32::H2U1
 {
@@ -22,16 +21,6 @@ public:
         AscendC::CrossCoreWaitFlag<cv_sync_mode, pipe>(flag);
         AscendC::CrossCoreWaitFlag<cv_sync_mode, pipe>(flag + peer_vector_flag_offset);
     }
-    template <int M>
-    __aicore__ inline void CopyNzPair(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src)
-    {
-        // Independent NZ tiles split along M. Keep the original per-tile completion events.
-        asc_copy_l0c2ub((__ubuf__ float *)dst.GetPhyAddr(), (__cc__ float *)src.GetPhyAddr(),
-                         32, M, M * 8, M, 1, false, 0, 0, static_cast<uint64_t>(QuantMode_t::NoQuant),
-                         0, false, false, static_cast<uint64_t>(QuantMode_post::NoConv),
-                         0, false, 0, false, false, false, false);
-    }
-
     __aicore__ inline void matmul_mm2_h0(int loop_id, uint32_t mm2_c_h0, uint32_t mm2_a_h0, uint32_t mm2_b_h0)
     {
         matmul_mm1_h0(loop_id, mm2_c_h0, mm2_a_h0, mm2_b_h0);

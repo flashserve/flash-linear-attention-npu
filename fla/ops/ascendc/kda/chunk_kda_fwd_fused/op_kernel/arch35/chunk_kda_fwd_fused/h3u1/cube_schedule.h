@@ -807,7 +807,7 @@ public:
     {
         auto s_delta_l0c_addr1 = L0c<float>(addrL0C[s1_delta_c1_h0] * 1024);
         auto s_delta_ub_addr1 = Ub<float>(addrUB[s1_delta_ub1_h0] * 512);
-        copy_l0c_to_ub_f32<false, 128, 32>(s_delta_ub_addr1, s_delta_l0c_addr1);
+        CopyNzPair<128>(s_delta_ub_addr1, s_delta_l0c_addr1);
     }
     __aicore__ inline void l0c_to_ub_2_iter1_h0(int loop_id, uint32_t s1_delta_ub2_h0, uint32_t s1_delta_c2_h0)
     {
@@ -833,7 +833,7 @@ public:
     {
         auto kdki_l0c_addr = L0c<float>(addrL0C[kdki_c_h0] * 1024);
         auto kdki_ub_addr = Ub<float>(addrUB[kdki_ub_h0] * 512);
-        copy_l0c_to_ub_f32<false, 64, 32>(kdki_ub_addr, kdki_l0c_addr);
+        CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
     __aicore__ inline void l0c_to_ub_kds_qds2_h0(int loop_id, uint32_t kds2_ub_h0, uint32_t kds2_c_h0)
     {
@@ -866,10 +866,8 @@ public:
     __aicore__ inline void l0c_to_ub_kds1_h0(int loop_id, uint32_t kds1_ub_h0, uint32_t kds1_c_h0)
     {
         auto kds_l0c_addr1 = L0c<float>(addrL0C[kds1_c_h0] * 1024);
-        auto kds_l0c_addr2 = L0c<float>(addrL0C[kds1_c_h0] * 1024 + 16 * 16 * 4);
         auto kds_ub_addr = Ub<bfloat16_t>(addrUB[kds1_ub_h0] * 512);
-        copy_l0c_to_ub_bf16<true, 0, 32, 128>(kds_ub_addr, kds_l0c_addr1);
-        copy_l0c_to_ub_bf16<true, 1, 32, 128>(kds_ub_addr, kds_l0c_addr2);
+        CopyBf16Pair(kds_ub_addr, kds_l0c_addr1);
     }
     __aicore__ inline void l0c_to_l1_mm1_h0(int loop_id, uint32_t mm1_h0, uint32_t mm1_c_h0)
     {
@@ -899,7 +897,7 @@ public:
     {
         auto s_delta_l0c_addr1 = L0c<float>(addrL0C[s1_delta_c1_h1] * 1024);
         auto s_delta_ub_addr1 = Ub<float>(addrUB[s1_delta_ub1_h1] * 512);
-        copy_l0c_to_ub_f32<false, 128, 32>(s_delta_ub_addr1, s_delta_l0c_addr1);
+        CopyNzPair<128>(s_delta_ub_addr1, s_delta_l0c_addr1);
     }
     __aicore__ inline void l0c_to_ub_2_iter1_h1(int loop_id, uint32_t s1_delta_ub2_h1, uint32_t s1_delta_c2_h1)
     {
@@ -925,7 +923,7 @@ public:
     {
         auto kdki_l0c_addr = L0c<float>(addrL0C[kdki_c_h1] * 1024);
         auto kdki_ub_addr = Ub<float>(addrUB[kdki_ub_h1] * 512);
-        copy_l0c_to_ub_f32<false, 64, 32>(kdki_ub_addr, kdki_l0c_addr);
+        CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
     __aicore__ inline void l0c_to_ub_kds_qds2_h1(int loop_id, uint32_t kds2_ub_h1, uint32_t kds2_c_h1)
     {
@@ -958,10 +956,8 @@ public:
     __aicore__ inline void l0c_to_ub_kds1_h1(int loop_id, uint32_t kds1_ub_h1, uint32_t kds1_c_h1)
     {
         auto kds_l0c_addr1 = L0c<float>(addrL0C[kds1_c_h1] * 1024);
-        auto kds_l0c_addr2 = L0c<float>(addrL0C[kds1_c_h1] * 1024 + 16 * 16 * 4);
         auto kds_ub_addr = Ub<bfloat16_t>(addrUB[kds1_ub_h1] * 512);
-        copy_l0c_to_ub_bf16<true, 0, 32, 128>(kds_ub_addr, kds_l0c_addr1);
-        copy_l0c_to_ub_bf16<true, 1, 32, 128>(kds_ub_addr, kds_l0c_addr2);
+        CopyBf16Pair(kds_ub_addr, kds_l0c_addr1);
     }
     __aicore__ inline void l0c_to_l1_mm1_h1(int loop_id, uint32_t mm1_h1, uint32_t mm1_c_h1)
     {
@@ -1262,7 +1258,7 @@ public:
     {
         auto s_delta_l0c_addr1 = L0c<float>(addrL0C[s1_delta_c1_h2] * 1024);
         auto s_delta_ub_addr1 = Ub<float>(addrUB[s1_delta_ub1_h2] * 512);
-        copy_l0c_to_ub_f32<false, 128, 32>(s_delta_ub_addr1, s_delta_l0c_addr1);
+        CopyNzPair<128>(s_delta_ub_addr1, s_delta_l0c_addr1);
     }
     __aicore__ inline void l0c_to_ub_2_iter1_h2(int loop_id, uint32_t s1_delta_ub2_h2, uint32_t s1_delta_c2_h2)
     {
@@ -1288,7 +1284,7 @@ public:
     {
         auto kdki_l0c_addr = L0c<float>(addrL0C[kdki_c_h2] * 1024);
         auto kdki_ub_addr = Ub<float>(addrUB[kdki_ub_h2] * 512);
-        copy_l0c_to_ub_f32<false, 64, 32>(kdki_ub_addr, kdki_l0c_addr);
+        CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
     __aicore__ inline void l0c_to_ub_kds_qds2_h2(int loop_id, uint32_t kds2_ub_h2, uint32_t kds2_c_h2)
     {
@@ -1321,10 +1317,8 @@ public:
     __aicore__ inline void l0c_to_ub_kds1_h2(int loop_id, uint32_t kds1_ub_h2, uint32_t kds1_c_h2)
     {
         auto kds_l0c_addr1 = L0c<float>(addrL0C[kds1_c_h2] * 1024);
-        auto kds_l0c_addr2 = L0c<float>(addrL0C[kds1_c_h2] * 1024 + 16 * 16 * 4);
         auto kds_ub_addr = Ub<bfloat16_t>(addrUB[kds1_ub_h2] * 512);
-        copy_l0c_to_ub_bf16<true, 0, 32, 128>(kds_ub_addr, kds_l0c_addr1);
-        copy_l0c_to_ub_bf16<true, 1, 32, 128>(kds_ub_addr, kds_l0c_addr2);
+        CopyBf16Pair(kds_ub_addr, kds_l0c_addr1);
     }
     __aicore__ inline void l0c_to_l1_mm1_h2(int loop_id, uint32_t mm1_h2, uint32_t mm1_c_h2)
     {
