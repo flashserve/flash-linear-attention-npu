@@ -561,9 +561,22 @@ struct PrepareVec {
         }
         PipeBarrier<PIPE_V>();
         Fence<HardEvent::MTE3_V>();
-        Cast(Ub<bfloat16_t>(Output, 1024), work, RoundMode::CAST_RINT, 1024);
+        // work 已缩放、掩码并清零尾行。Fp 在 QG 完成后可用，下一轮输入前已有 MTE3→V 交接。
+        auto attHi = Ub<bfloat16_t>(Output, 1024);
+        auto attRound = Ub<float>(Fp, 1024);
+        auto attLo = Ub<bfloat16_t>(Fp + 4096, 1024);
+        static_assert(Fp + 4096 + 2048 <= Output);
+        Cast(attHi, work, RoundMode::CAST_RINT, 1024);
+        PipeBarrier<PIPE_V>();
+        Cast(attRound, attHi, RoundMode::CAST_NONE, 1024);
+        PipeBarrier<PIPE_V>();
+        Sub(work, work, attRound, 1024);
+        PipeBarrier<PIPE_V>();
+        Cast(attLo, work, RoundMode::CAST_RINT, 1024);
         Fence<HardEvent::V_MTE3>();
-        DataCopy(Gm<bfloat16_t>(j.rec + 38912), Ub<bfloat16_t>(Output, 1024), 1024);
+        DataCopy(Gm<bfloat16_t>(j.rec + ATT), attHi, 1024);
+        DataCopy(Gm<bfloat16_t>(j.rec + ATT_LOW), attLo, 1024);
+        PipeBarrier<PIPE_V>();
 
         Mul(work, delta, Ub<float>(Kk, 1024), 1024);
         PipeBarrier<PIPE_V>();

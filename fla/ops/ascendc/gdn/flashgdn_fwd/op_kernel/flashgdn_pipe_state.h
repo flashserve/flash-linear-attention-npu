@@ -7,7 +7,7 @@ namespace FlashGdn::Stream32 {
 #if defined(__DAV_C220_CUBE__)
 
 struct StateCube {
-    // L1（KiB）：K-/Q/V 合用 [0,24)，A/Attn 合用 [24,28)，I 28，Kres 52，
+    // L1（KiB）：K-/Q/V 合用 [0,24)，I 28，Kres [52,60)，注意力低位/解/高位 [60,66)，
     // Corr/Vnew 32/40，Gamma 48，H 双槽 80/112，QG 低位 144，最高 152。
     // L0A 最高 64 KiB，L0B 最高 49 KiB；L0C 的 H 为 [64,128) KiB。
     static constexpr uint32_t KB = 1024;
@@ -153,9 +153,9 @@ struct StateCube {
         Multiply(64*KB,32*KB,48*KB+512,1024,16,false,16);
 
         WaitSolve(j);
-        // KRES 不能在首批读取。解和注意力仍按原顺序连续存放。
+        // KRES、注意力两份及解均在 WaitSolve 后读。
         ReadNd<32, 128>(52 * KB, j.rec + 24576);
-        ReadNd<64, 32>(24 * KB, j.rec + 36864);
+        ReadNd<96, 32>(60 * KB, j.rec + ATT_LOW);
         // 本代槽内最后一次读取已下发，确认只在两笔读取都完成后生效。
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
         Fence<AscendC::HardEvent::MTE2_MTE1>();
@@ -169,7 +169,9 @@ struct StateCube {
         // 同地址切换为转置装载。首版仅 M_MTE1 时两卡均报 0x4000000800。
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::LoadData(a[16 * KB / 2], l1[52 * KB / 2], transpose);
-        Left<64, 32>(24 * KB, 24 * KB);
+        // NZ 每列 6 个 16×16 块。解和高位沿用原 L0A，低位放在常量 I 与旧 H 之间。
+        Left<64, 32, 96>(24 * KB, 61 * KB);
+        Left<32, 32, 96>(30 * KB, 60 * KB);
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
         Fence<AscendC::HardEvent::FIX_M>();
@@ -188,6 +190,7 @@ struct StateCube {
 
         Multiply(64 * KB, 16 * KB, 40 * KB, 128, 32, false);
         Multiply(0, 26 * KB, 40 * KB, 32, 32, false);
+        Multiply(0, 30 * KB, 40 * KB, 32, 32, false);
         Fence<AscendC::HardEvent::M_FIX>();
         if (j.last) {
             AscendC::GlobalTensor<float> ht;
