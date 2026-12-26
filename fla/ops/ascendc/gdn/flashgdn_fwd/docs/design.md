@@ -14,7 +14,7 @@
 
 g/beta 原样传入；普通连续门控的 mask 为 24。基线 `BuildPlan` 为 rawG/beta 分配搬运区域，`FlashGdn::Run` 内的 `MaterializeFullInputs` 将门控转为 BHT 后调用 Prepare。O 保持 token-major 直写。
 
-适配不执行 `contiguous`、clone 或设备计算。非连续 head-major 输入仍保留原始 offset/stride，由既有后端选择所需连续化。显式 layout 的 rank/cu 冲突在 wrapper 拦截，原默认调用保持原转发方式。
+适配不执行 `contiguous`、clone 或设备计算。非连续 head-major 输入仍保留原始 offset/stride，由既有后端选择所需连续化。显式 layout 作为属性继续传入 ACLNN/L2，rank/cu 冲突由后端统一报告。
 
 离线验证覆盖四种 layout、共享存储和数值次序、offset/尾轴 stride、非法布局和默认调用。硬件验证覆盖真实连续 BNSD/NTD、同值 token-major 对照、两个输出逐位比较及单次原始设备任务表。
 

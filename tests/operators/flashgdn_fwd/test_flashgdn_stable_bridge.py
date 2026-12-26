@@ -16,7 +16,7 @@ except ImportError:
     torch = None
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 CSRC = ROOT / "torch_custom/fla_npu/csrc"
 
 
@@ -44,7 +44,7 @@ class FlashGdnWrapperTest(unittest.TestCase):
                 if expected_scale is None:
                     expected_scale = 128 ** -0.5
                 resolve.return_value.assert_called_once_with(
-                    *inputs, host_metadata, initial, expected_scale, 123)
+                    *inputs, host_metadata, initial, expected_scale, -1, 123)
         self.assertIsNone(inspect.signature(self.stable.npu_flashgdn_fwd).parameters["scale"].default)
 
     def test_invalid_metadata_still_reaches_backend(self):
@@ -109,18 +109,31 @@ class FlashGdnWrapperTest(unittest.TestCase):
         self.assertEqual(forwarded.storage_offset(), 1)
         self.assertEqual(forwarded.untyped_storage().data_ptr(), backing.untyped_storage().data_ptr())
 
-    def test_explicit_layout_errors_are_reported_before_dispatch(self):
+    def test_invalid_layout_reaches_backend_for_structured_error(self):
         tensor = mock.Mock()
         tensor.dim.return_value = 4
-        cases = (("BNDS", None), ("NTD", None), ("TND", None),
-                 ("BSND", [0, 5]), ("BNSD", [0, 5]), ("NTD", [0, 5]))
-        for layout, metadata in cases:
-            with self.subTest(layout=layout, metadata=metadata), \
-                    mock.patch.object(self.stable, "_op") as resolve:
-                with self.assertRaisesRegex(ValueError, "npu_flashgdn_fwd"):
-                    self.stable.npu_flashgdn_fwd(tensor, tensor, tensor, None, None,
-                                                cu_seqlens=metadata, layout=layout)
-                resolve.assert_not_called()
+        with mock.patch.object(self.stable, "_op") as resolve, \
+                mock.patch.object(self.stable, "_current_stream_ptr", return_value=0):
+            backend_error = RuntimeError("aclnnFlashGdnFwd: layout invalid")
+            resolve.return_value.side_effect = backend_error
+            with self.assertRaises(RuntimeError) as caught:
+                self.stable.npu_flashgdn_fwd(tensor, tensor, tensor, None, None,
+                                            layout="BNDS")
+            self.assertIs(caught.exception, backend_error)
+            self.assertEqual(resolve.return_value.call_args.args[-2], -2)
+
+    def test_layout_rank_mismatch_reaches_backend_for_structured_error(self):
+        tensor = mock.Mock()
+        tensor.dim.return_value = 4
+        with mock.patch.object(self.stable, "_op") as resolve, \
+                mock.patch.object(self.stable, "_current_stream_ptr", return_value=0):
+            backend_error = RuntimeError("aclnnFlashGdnFwd: layout rank invalid")
+            resolve.return_value.side_effect = backend_error
+            with self.assertRaises(RuntimeError) as caught:
+                self.stable.npu_flashgdn_fwd(tensor, tensor, tensor, None, None,
+                                            layout="TND")
+            self.assertIs(caught.exception, backend_error)
+            self.assertEqual(resolve.return_value.call_args.args[-2], 2)
 
 
 class FlashGdnOutputShapeTest(unittest.TestCase):

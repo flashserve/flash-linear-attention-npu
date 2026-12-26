@@ -22,11 +22,12 @@ namespace l0op {
 OP_TYPE_REGISTER(FlashGdnFwd);
 static aclnnStatus Launch(const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
                           const aclTensor *beta, const aclTensor *cu, const aclTensor *h0, const aclTensor *indices,
-                          float scale, const aclIntArray *counts, int64_t tokenMajorMask, const aclTensor *o, const aclTensor *ht,
+                          float scale, const aclIntArray *counts, int64_t tokenMajorMask, int64_t layout,
+                          const aclTensor *o, const aclTensor *ht,
                           aclOpExecutor *executor)
 {
     return ADD_TO_LAUNCHER_LIST_AICORE(FlashGdnFwd, OP_INPUT(q,k,v,g,beta,cu,h0,indices),
-                                        OP_OUTPUT(o,ht), OP_ATTR(scale,counts,tokenMajorMask));
+                                        OP_OUTPUT(o,ht), OP_ATTR(scale,counts,tokenMajorMask,layout));
 }
 }
 namespace {
@@ -151,15 +152,22 @@ const aclTensor *ChunkIndices(const aclIntArray *cu, std::vector<int64_t> &count
 }
 aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g, const aclTensor *beta,
-    const aclIntArray *cu, const aclTensor *h0, double scale, aclTensor *o, aclTensor *ht,
+    const aclIntArray *cu, const aclTensor *h0, double scale, int64_t layout, aclTensor *o, aclTensor *ht,
     uint64_t *workspaceSize, aclOpExecutor **executor)
 {
     if (!q || !k || !v || !g || !beta || !o || !ht || !workspaceSize || !executor)
         return Invalid("inputs/outputs", "missing required tensor or executor output");
     if (GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201)
         return Invalid("platform", "requires arch22");
+    if (layout < -1 || layout > 3)
+        return Invalid("layout", "must be -1, BSND=0, BNSD=1, TND=2 or NTD=3");
     const auto &qs=q->GetViewShape(), &vs=v->GetViewShape(), &gs=g->GetViewShape();
     const auto rank=qs.GetDimNum();
+    const bool packedLayout = layout == 2 || layout == 3;
+    if (layout >= 0 && packedLayout != (cu != nullptr))
+        return Invalid("layout/cu_seqlens", "TND/NTD require cu_seqlens and BSND/BNSD require dense input");
+    if (layout >= 0 && rank != (packedLayout ? 3U : 4U))
+        return Invalid("layout/rank", "layout rank does not match q/k/v");
     if (rank != (cu ? 3U : 4U) || k->GetViewShape()!=qs || vs.GetDimNum()!=rank ||
         gs.GetDimNum()!=rank-1 || beta->GetViewShape()!=gs)
         return Invalid("shapes", "expected BSND or packed TND tensors with matching q/k and gates");
@@ -211,7 +219,7 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     const auto *oBatch = BatchView(oView, cu != nullptr, ex);
     if (!oBatch) return ACLNN_ERR_INNER_NULLPTR;
     auto rc=l0op::Launch(inputs[0],inputs[1],inputs[2],inputs[3],inputs[4],c,inputs[5],indices,
-                         static_cast<float>(scale),countsAttr,mask,oBatch,htView,ex);
+                         static_cast<float>(scale),countsAttr,mask,layout,oBatch,htView,ex);
     if (rc!=ACLNN_SUCCESS) return rc;
     *workspaceSize=ex->GetWorkspaceSize();
     owner.ReleaseTo(executor);

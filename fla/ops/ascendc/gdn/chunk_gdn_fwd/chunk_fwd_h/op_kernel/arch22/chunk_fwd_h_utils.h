@@ -2248,7 +2248,7 @@ public:
             auto hworkLayout = STATE_V_FIRST_
                 ? tla::MakeLayout<ElementHWork, Catlass::layout::RowMajor>(vHeadDim, kHeadDim)
                 : tla::MakeLayout<ElementHWork, Catlass::layout::RowMajor>(kHeadDim, vHeadDim);
-            AscendC::SyncAll<false>();    
+            AscendC::SyncAll<false>();
             uint32_t currStage = 0; // 0: C1, 1: C2
             blockMmadWH.preSetFlags();
             if constexpr (VDECAY_RESIDUAL_) {

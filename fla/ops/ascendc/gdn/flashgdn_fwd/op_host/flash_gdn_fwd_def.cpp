@@ -42,6 +42,7 @@ public:
         // ACLNN 由真实 host cu_seqlens 构造；与 chunk_indices 的 NT 交叉核验。
         this->Attr("seq_chunk_counts").AttrType(OPTIONAL).ListInt({});
         this->Attr("token_major_mask").AttrType(OPTIONAL).Int(0);
+        this->Attr("layout").AttrType(OPTIONAL).Int(-1);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

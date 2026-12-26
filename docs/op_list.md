@@ -19,6 +19,7 @@ Ascend C 使用 `fla_npu.ops.ascendc`，同时提供带 `npu_` 前缀和不带�
 | GDN | [`npu_chunk_gdn_bwd_intra`](../fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/README.md) | `chunk_gdn_bwd_intra` | chunk 内反向计算 | - |
 | GDN | [`npu_chunk_fwd_h`](../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/README.md) | `chunk_fwd_h` | 独立 chunk 状态前向 | - |
 | GDN | [`npu_chunk_fwd_o`](../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_o/README.md) | `chunk_fwd_o` | chunk 输出计算 | - |
+| GDN | [`npu_flashgdn_fwd`](../fla/ops/ascendc/gdn/flashgdn_fwd/README.md) | `flashgdn_fwd` | 融合前向 | - |
 | GDN | [`npu_solve_tri`](../fla/ops/ascendc/gdn/chunk_gdn_fwd/solve_tri/README.md) | `solve_tri` | 三角矩阵求解 | - |
 | GDN | [`npu_recurrent_gated_delta_rule`](../fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/README.md) | `recurrent_gated_delta_rule` | 递推推理 | - |
 | GDN | [`npu_chunk_bwd_dqkwg`](../fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_bwd_dqkwg/README.md) | `chunk_bwd_dqkwg` | chunk 反向梯度计算 | 已弃用（日落）；2027年1月15日（v26.12.0）移除；替代：`npu_chunk_gated_delta_rule_bwd` |

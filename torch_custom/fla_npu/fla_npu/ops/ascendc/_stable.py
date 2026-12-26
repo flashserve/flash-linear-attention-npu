@@ -1104,17 +1104,13 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
     中仅交换 view 的 token/head 轴，共用原存储后进入 BSND/TND ACLNN ABI。
     g/beta 始终使用 [B,T,Hv] 或 [T,Hv]，O 始终使用 BSND 或 TND。
     """
-    if layout is not None:
-        if layout not in ("BSND", "BNSD", "TND", "NTD"):
-            raise ValueError("npu_flashgdn_fwd: layout 须为 BSND、BNSD、TND 或 NTD")
-        packed = layout in ("TND", "NTD")
-        if packed != (cu_seqlens is not None):
-            raise ValueError("npu_flashgdn_fwd: TND/NTD 须提供 cu_seqlens，BSND/BNSD 须省略")
+    layout_codes = {"BSND": 0, "BNSD": 1, "TND": 2, "NTD": 3}
+    layout_code = -1 if layout is None else layout_codes.get(layout, -2) \
+        if isinstance(layout, str) else -2
+    if layout in ("BNSD", "NTD"):
+        packed = layout == "NTD"
         rank = 3 if packed else 4
-        for name, tensor in (("q", q), ("k", k), ("v", v)):
-            if tensor is None or tensor.dim() != rank:
-                raise ValueError(f"npu_flashgdn_fwd: layout={layout} 的 {name} 须为 {rank} 维")
-        if layout in ("BNSD", "NTD"):
+        if all(tensor is not None and tensor.dim() == rank for tensor in (q, k, v)):
             token_axis = 0 if packed else 1
             q = q.transpose(token_axis, token_axis + 1)
             k = k.transpose(token_axis, token_axis + 1)
@@ -1122,7 +1118,8 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
     if scale is None:
         scale = 128 ** -0.5
     return _op("npu_flashgdn_fwd")(
-        q, k, v, g, beta, _host_ints(cu_seqlens), initial_state, scale, _current_stream_ptr(),
+        q, k, v, g, beta, _host_ints(cu_seqlens), initial_state, scale, layout_code,
+        _current_stream_ptr(),
     )
 
 

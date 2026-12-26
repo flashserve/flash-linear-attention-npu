@@ -9,6 +9,7 @@ extern "C" {
 __attribute__((visibility("default"))) aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g, const aclTensor *beta,
     const aclIntArray *cuSeqlensOptional, const aclTensor *initialStateOptional, double scale,
+    int64_t layout,
     aclTensor *o, aclTensor *ht, uint64_t *workspaceSize, aclOpExecutor **executor);
 __attribute__((visibility("default"))) aclnnStatus aclnnFlashGdnFwd(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream);

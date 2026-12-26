@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <initializer_list>
+#include "err/ops_err.h"
 #include "flash_gdn_fwd_plan.h"
 #include "opdev/platform.h"
 namespace optiling {
@@ -33,15 +34,19 @@ ge::graphStatus Parse(gert::TilingParseContext *ctx)
 
 ge::graphStatus Tile(gert::TilingContext *ctx)
 {
-    if (!ctx) return ge::GRAPH_FAILED;
+    if (!ctx) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("FlashGdnFwd", "context", "must not be nullptr");
+        return ge::GRAPH_FAILED;
+    }
     if (!ctx->GetPlatformInfo() || !ctx->GetAttrs()) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd missing platform=%p or attrs=%p",
-                ctx->GetPlatformInfo(), ctx->GetAttrs());
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "platform/attrs",
+                "platform and attrs must both be available");
         return ge::GRAPH_FAILED;
     }
     const auto *qs = ctx->GetInputShape(0), *vs = ctx->GetInputShape(2);
     if (!qs || !vs || LogicalShape(*qs).GetDimNum() != 4 || LogicalShape(*vs).GetDimNum() != 4) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd q/v must be head-major [B,H,T,128]");
+        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx->GetNodeName(), "q/v",
+                "q and v must be normalized to rank-4 head-major [B,H,T,128]");
         return ge::GRAPH_FAILED;
     }
     // ACLNN 已将公开 BSND/TND 连续化为统一的 head-major 逻辑张量。
@@ -54,7 +59,8 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         (cu && (LogicalShape(*cu).GetDimNum() != 1 || LogicalShape(*cu).GetDim(0) < 2 || b != 1)) ||
         (indices && (LogicalShape(*indices).GetDimNum() != 1 || LogicalShape(*indices).GetDim(0) <= 0 ||
                      LogicalShape(*indices).GetDim(0) % 2))) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd packed input requires B=1, cu[N+1] and flat int64 indices[2*NT]");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "cu_seqlens/chunk_indices",
+                "packed input requires B=1, cu[N+1] and flat int64 indices[2*NT]");
         return ge::GRAPH_FAILED;
     }
     const int64_t n = cu ? LogicalShape(*cu).GetDim(0) - 1 : b;
@@ -65,8 +71,8 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         (initial && !HasShape(initial, {n, hv, 128, 128})) ||
         !HasShape(ctx->GetOutputShape(0), {b, tokens, hv, 128}) ||
         !HasShape(ctx->GetOutputShape(1), {n, hv, 128, 128})) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid head-major shapes B=%ld N=%ld T=%ld Hk=%ld Hv=%ld",
-                b, n, tokens, hk, hv);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "q/k/v/g/beta/output",
+                "head-major shapes must match positive B/N/T/Hk/Hv, K=V=128 and Hv divisible by Hk");
         return ge::GRAPH_FAILED;
     }
     for (size_t input = 0; input < 8; ++input) {
@@ -75,19 +81,22 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         const auto expected = input < 3 ? ge::DT_BF16 :
             ((input == 5 || input == 7) ? ge::DT_INT64 : ge::DT_FLOAT);
         if (!desc || desc->GetDataType() != expected) {
-            OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid dtype for input %zu", input);
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx->GetNodeName(), "q/k/v/g/beta/metadata",
+                    "missing or unexpected", "input dtype does not match the FlashGdnFwd contract");
             return ge::GRAPH_FAILED;
         }
     }
     const auto *seqChunks = ctx->GetAttrs()->GetListInt(1);
     const size_t seqCount = seqChunks ? seqChunks->GetSize() : 0;
     if ((cu && seqCount != static_cast<uint64_t>(n)) || (!cu && seqCount != 0)) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd seq_chunk_counts requires N entries for packed input and empty for dense");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx->GetNodeName(), "seq_chunk_counts",
+                "packed input requires N entries and dense input requires an empty list");
         return ge::GRAPH_FAILED;
     }
     auto *scale=ctx->GetAttrs()->GetAttrPointer<float>(0);
     if (!scale || !std::isfinite(*scale)) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid scale pointer=%p value=%f", scale, scale ? *scale : 0.0f);
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx->GetNodeName(), "scale",
+                "scale must point to a finite FP32 value");
         return ge::GRAPH_FAILED;
     }
     platform_ascendc::PlatformAscendC plat(ctx->GetPlatformInfo());
@@ -118,18 +127,16 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
                                    seqChunks ? seqChunks->GetData() : nullptr, static_cast<int64_t>(seqCount),
                                    indices ? static_cast<uint64_t>(LogicalShape(*indices).GetDim(0) / 2) : 0,
                                    mask ? static_cast<uint64_t>(*mask) : 0)) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd BuildPlan failed B=%ld N=%ld T=%ld Hk=%ld Hv=%ld cu=%p h0=%p "
-                "aic=%u aiv=%u sys=%lu workspace=%lu; native H/O use uint32 counters and BSND DMA byte stride", b, n, tokens, hk, hv,
-                cu, initial, cubes, vectors, sys, t.userWorkspaceBytes);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "tiling",
+                "BuildPlan rejected the normalized shapes, resources or workspace contract");
         return ge::GRAPH_FAILED;
     }
     auto *raw=ctx->GetRawTilingData();
     auto *ws=ctx->GetWorkspaceSizes(1);
     if (!ws || !raw || !raw->GetData() || raw->GetCapacity()<sizeof(t) ||
         memcpy_s(raw->GetData(),raw->GetCapacity(),&t,sizeof(t))!=EOK) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd tiling buffer failed ws=%p raw=%p data=%p capacity=%zu required=%zu "
-                "aic=%u aiv=%u sys=%lu", ws, raw, raw ? raw->GetData() : nullptr,
-                raw ? raw->GetCapacity() : 0, sizeof(t), plat.GetCoreNumAic(), plat.GetCoreNumAiv(), sys);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "tiling_buffer",
+                "raw tiling data or workspace output is missing or too small");
         return ge::GRAPH_FAILED;
     }
     raw->SetDataSize(sizeof(t)); ws[0]=sys+t.userWorkspaceBytes;

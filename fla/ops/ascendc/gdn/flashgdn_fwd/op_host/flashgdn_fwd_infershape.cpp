@@ -62,13 +62,21 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
                                                "required shape must not be nullptr");
         return ge::GRAPH_FAILED;
     }
-    if (q->GetDimNum() != 4 || !SameShape(*q, *k) || v->GetDimNum() != 4 ||
-        g->GetDimNum() != 3 || !SameShape(*g, *beta)) {
+    const bool packed = context->GetOptionalInputShape(IN_CU) != nullptr;
+    const size_t expectedRank = packed ? 3U : 4U;
+    if (q->GetDimNum() != expectedRank || !SameShape(*q, *k) || v->GetDimNum() != expectedRank ||
+        g->GetDimNum() != expectedRank - 1U || !SameShape(*g, *beta)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/k/v/g/beta",
-                                               "requires q/k/v [B,H,T,128], g/beta [B,Hv,T] and matching q/k shapes");
+                                               packed ?
+                                               "packed input requires q/k/v [T,H,128], g/beta [T,Hv]"
+                                               :
+                                               "dense input requires q/k/v [B,H,T,128], g/beta [B,Hv,T]");
         return ge::GRAPH_FAILED;
     }
-    for (size_t dim : {size_t{0}, size_t{2}}) {
+    const std::initializer_list<size_t> tokenDims = packed
+        ? std::initializer_list<size_t>{size_t{0}}
+        : std::initializer_list<size_t>{size_t{0}, size_t{2}};
+    for (size_t dim : tokenDims) {
         if (!KnownEqual(q->GetDim(dim), v->GetDim(dim)) ||
             !KnownEqual(q->GetDim(dim), g->GetDim(dim)) ||
             q->GetDim(dim) == 0 || v->GetDim(dim) == 0 || g->GetDim(dim) == 0) {
@@ -77,10 +85,12 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
             return ge::GRAPH_FAILED;
         }
     }
-    const int64_t hk = q->GetDim(1);
-    const int64_t hv = v->GetDim(1);
-    if (!KnownEqual(q->GetDim(3), HEAD_DIM) || !KnownEqual(v->GetDim(3), HEAD_DIM) ||
-        !KnownEqual(g->GetDim(1), hv) || hk == 0 || hv == 0 || g->GetDim(1) == 0 ||
+    const int64_t hk = q->GetDim(expectedRank - 2U);
+    const int64_t hv = v->GetDim(expectedRank - 2U);
+    if (!KnownEqual(q->GetDim(expectedRank - 1U), HEAD_DIM) ||
+        !KnownEqual(v->GetDim(expectedRank - 1U), HEAD_DIM) ||
+        !KnownEqual(g->GetDim(expectedRank - 2U), hv) || hk == 0 || hv == 0 ||
+        g->GetDim(expectedRank - 2U) == 0 ||
         (hk > 0 && hv > 0 && hv % hk != 0)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/v/g",
                                                "requires K=V=128, positive heads and Hv divisible by Hk");
@@ -94,7 +104,7 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
                                                "packed input requires both metadata tensors");
         return ge::GRAPH_FAILED;
     }
-    int64_t sequences = q->GetDim(0);
+    int64_t sequences = packed ? -1 : q->GetDim(0);
     if (cu != nullptr) {
         if (cu->GetDimNum() != 1 || (cu->GetDim(0) >= 0 && cu->GetDim(0) < 2) ||
             !KnownEqual(q->GetDim(0), 1) || indices->GetDimNum() != 1 ||
@@ -115,11 +125,17 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    o->SetDimNum(4);
-    o->SetDim(0, v->GetDim(0));
-    o->SetDim(1, v->GetDim(2));
-    o->SetDim(2, hv);
-    o->SetDim(3, HEAD_DIM);
+    o->SetDimNum(packed ? 3 : 4);
+    if (packed) {
+        o->SetDim(0, v->GetDim(0));
+        o->SetDim(1, hv);
+        o->SetDim(2, HEAD_DIM);
+    } else {
+        o->SetDim(0, v->GetDim(0));
+        o->SetDim(1, v->GetDim(2));
+        o->SetDim(2, hv);
+        o->SetDim(3, HEAD_DIM);
+    }
     ht->SetDimNum(4);
     ht->SetDim(0, sequences);
     ht->SetDim(1, hv);
