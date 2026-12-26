@@ -27,6 +27,7 @@ using namespace RecurrentGatedDeltaRule;
 
 static constexpr size_t RGDR_SYS_WORKSPACE_SIZE = 16U * 1024U * 1024U;
 static constexpr uint32_t RGDR_REQUIRED_DIM = 128U;
+static constexpr uint32_t RGDR_MAX_DIM = 128U;
 
 struct RecurrentGatedDeltaRuleCompileInfo {
     uint64_t aivNum{0UL};

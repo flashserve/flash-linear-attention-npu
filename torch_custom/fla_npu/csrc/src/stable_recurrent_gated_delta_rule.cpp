@@ -22,17 +22,19 @@ constexpr const char* kSchemaRecurrentGdr =
     "npu_recurrent_gated_delta_rule(Tensor query, Tensor key, Tensor value, "
     "Tensor(a!) state, Tensor beta, Tensor actual_seq_lengths, "
     "Tensor ssm_state_indices, Tensor? num_accepted_tokens, Tensor? g, Tensor? gk, "
-    "Tensor? A_log, Tensor? dt_bias, float scale, bool use_qk_l2norm_in_kernel, "
+    "Tensor? gv, Tensor? A_log, Tensor? dt_bias, float scale, bool use_qk_l2norm_in_kernel, "
     "bool use_gate_in_kernel, bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, "
-    "int stream) -> Tensor";
+    "bool state_v_first, int stream) -> Tensor";
 
 Tensor run_recurrent_gated_delta_rule(
     Tensor query, Tensor key, Tensor value, Tensor state, Tensor beta,
     Tensor actual_seq_lengths, Tensor ssm_state_indices,
     std::optional<Tensor> num_accepted_tokens, std::optional<Tensor> g,
-    std::optional<Tensor> gk, std::optional<Tensor> A_log, std::optional<Tensor> dt_bias,
+    std::optional<Tensor> gk, std::optional<Tensor> gv,
+    std::optional<Tensor> A_log, std::optional<Tensor> dt_bias,
     double scale, bool use_qk_l2norm_in_kernel, bool use_gate_in_kernel,
-    bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, int64_t stream) {
+    bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval,
+    bool state_v_first, int64_t stream) {
   const TensorMeta query_meta = meta_of(query);
   const int32_t npu_device_type = aoti_torch_device_type_privateuse1();
   // ACL descriptors retain storage metadata but not the torch device. Reject
@@ -71,6 +73,7 @@ Tensor run_recurrent_gated_delta_rule(
       num_accepted_tokens ? meta_of(*num_accepted_tokens) : TensorMeta(), "num_accepted_tokens");
   const TensorMeta g_meta = checked(g ? meta_of(*g) : TensorMeta(), "g");
   const TensorMeta gk_meta = checked(gk ? meta_of(*gk) : TensorMeta(), "gk");
+  const TensorMeta gv_meta = checked(gv ? meta_of(*gv) : TensorMeta(), "gv");
   const TensorMeta a_log_meta = checked(A_log ? meta_of(*A_log) : TensorMeta(), "A_log");
   const TensorMeta bias_meta = checked(dt_bias ? meta_of(*dt_bias) : TensorMeta(), "dt_bias");
   Tensor out = allocate_like(value_meta);
@@ -92,9 +95,10 @@ Tensor run_recurrent_gated_delta_rule(
       TensorArg(accepted_meta, kAclFormatNd),
       TensorArg(a_log_meta, kAclFormatNd),
       TensorArg(bias_meta, kAclFormatNd),
+      TensorArg(gv_meta, kAclFormatNd),
       scalar(static_cast<float>(scale)), scalar(use_qk_l2norm_in_kernel),
       scalar(use_gate_in_kernel), scalar(use_beta_sigmoid_in_kernel),
-      scalar(allow_neg_eigval), nd_out_tensor(meta_of(out)));
+      scalar(allow_neg_eigval), scalar(state_v_first), nd_out_tensor(meta_of(out)));
   return out;
 }
 }  // namespace

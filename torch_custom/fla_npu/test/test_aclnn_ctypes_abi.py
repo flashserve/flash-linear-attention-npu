@@ -102,8 +102,8 @@ class StableAbiContractTest(unittest.TestCase):
                             ssm_state_indices=values[6], num_accepted_tokens=values[7],
                             g=gate, scale=0.25, A_log=values[9], dt_bias=values[10], **flags)
                         self.launch.assert_called_once_with(
-                            *values[:8], gate, None, values[9], values[10], 0.25,
-                            norm, fused_gate, sigmoid, negative, 123)
+                            *values[:8], gate, None, None, values[9], values[10], 0.25,
+                            norm, fused_gate, sigmoid, negative, True, 123)
                         bump.assert_called_once_with((values[3],))
 
     def test_recurrent_backend_error_propagates_without_state_version_bump(self):

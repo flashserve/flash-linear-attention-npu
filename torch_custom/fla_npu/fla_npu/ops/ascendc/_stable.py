@@ -592,9 +592,10 @@ def stream_probe(device_index: int) -> tuple[int, int]:
 
 def npu_recurrent_gated_delta_rule(
     query, key, value, state, *, beta, scale=1.0, actual_seq_lengths,
-    ssm_state_indices, num_accepted_tokens=None, g=None, gk=None,
+    ssm_state_indices, num_accepted_tokens=None, g=None, gk=None, gv=None,
     use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, A_log=None,
     dt_bias=None, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
+    state_v_first=True,
 ):
     """Route every supported call to the fused RecurrentGDN implementation.
 
@@ -603,9 +604,10 @@ def npu_recurrent_gated_delta_rule(
     """
     result = _op("npu_recurrent_gated_delta_rule")(
         query, key, value, state, beta, actual_seq_lengths, ssm_state_indices,
-        num_accepted_tokens, g, gk, A_log, dt_bias, scale,
+        num_accepted_tokens, g, gk, gv, A_log, dt_bias, scale,
         use_qk_l2norm_in_kernel, use_gate_in_kernel,
-        use_beta_sigmoid_in_kernel, allow_neg_eigval, _current_stream_ptr())
+        use_beta_sigmoid_in_kernel, allow_neg_eigval, state_v_first,
+        _current_stream_ptr())
     bump = _INC_VERSION
     if bump is None:
         bump = _increment_version()

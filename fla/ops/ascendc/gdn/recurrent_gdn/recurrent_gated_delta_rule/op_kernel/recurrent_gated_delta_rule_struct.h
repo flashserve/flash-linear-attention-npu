@@ -24,65 +24,78 @@
 namespace RecurrentGatedDeltaRule {
 
 #define RGDR_TPL_BF16 10
+#define RGDR_TPL_FP16 20
 #define RGDR_TPL_FP32 30
 
 #ifndef TORCH_MODE
-ASCENDC_TPL_ARGS_DECL(RecurrentGatedDeltaRule, ASCENDC_TPL_DTYPE_DECL(D_T_STATE, RGDR_TPL_BF16, RGDR_TPL_FP32),
+ASCENDC_TPL_ARGS_DECL(RecurrentGatedDeltaRule,
+                      ASCENDC_TPL_DTYPE_DECL(D_T_QKV, RGDR_TPL_BF16, RGDR_TPL_FP16, RGDR_TPL_FP32),
+                      ASCENDC_TPL_DTYPE_DECL(D_T_STATE, RGDR_TPL_BF16, RGDR_TPL_FP16, RGDR_TPL_FP32),
                       ASCENDC_TPL_DTYPE_DECL(D_T_G, RGDR_TPL_BF16, RGDR_TPL_FP32),
                       ASCENDC_TPL_DTYPE_DECL(D_T_BETA, RGDR_TPL_BF16, RGDR_TPL_FP32),
                       ASCENDC_TPL_BOOL_DECL(USE_QK_L2NORM, 0, 1), ASCENDC_TPL_BOOL_DECL(USE_GATE_IN_KERNEL, 0, 1),
                       ASCENDC_TPL_BOOL_DECL(USE_BETA_SIGMOID, 0, 1), ASCENDC_TPL_BOOL_DECL(ALLOW_NEG_EIGVAL, 0, 1), );
 
-#define RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, USE_QK_L2NORM_VALUE, USE_GATE_IN_KERNEL_VALUE,              \
-                            USE_BETA_SIGMOID_VALUE, ALLOW_NEG_EIGVAL_VALUE)                                            \
-    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_DTYPE_SEL(D_T_STATE, STATE_TYPE), ASCENDC_TPL_DTYPE_SEL(D_T_G, G_TYPE),           \
-                         ASCENDC_TPL_DTYPE_SEL(D_T_BETA, BETA_TYPE),                                                   \
-                         ASCENDC_TPL_BOOL_SEL(USE_QK_L2NORM, USE_QK_L2NORM_VALUE),                                     \
-                         ASCENDC_TPL_BOOL_SEL(USE_GATE_IN_KERNEL, USE_GATE_IN_KERNEL_VALUE),                           \
-                         ASCENDC_TPL_BOOL_SEL(USE_BETA_SIGMOID, USE_BETA_SIGMOID_VALUE),                               \
+#define RGDR_TPL_SEL_ONE(QKV_TYPE, STATE_TYPE, G_TYPE, BETA_TYPE, USE_QK_L2NORM_VALUE, USE_GATE_IN_KERNEL_VALUE,     \
+                         USE_BETA_SIGMOID_VALUE, ALLOW_NEG_EIGVAL_VALUE)                                             \
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_DTYPE_SEL(D_T_QKV, QKV_TYPE),                                                   \
+                         ASCENDC_TPL_DTYPE_SEL(D_T_STATE, STATE_TYPE), ASCENDC_TPL_DTYPE_SEL(D_T_G, G_TYPE),         \
+                         ASCENDC_TPL_DTYPE_SEL(D_T_BETA, BETA_TYPE),                                                 \
+                         ASCENDC_TPL_BOOL_SEL(USE_QK_L2NORM, USE_QK_L2NORM_VALUE),                                   \
+                         ASCENDC_TPL_BOOL_SEL(USE_GATE_IN_KERNEL, USE_GATE_IN_KERNEL_VALUE),                         \
+                         ASCENDC_TPL_BOOL_SEL(USE_BETA_SIGMOID, USE_BETA_SIGMOID_VALUE),                             \
                          ASCENDC_TPL_BOOL_SEL(ALLOW_NEG_EIGVAL, ALLOW_NEG_EIGVAL_VALUE), )
 
-#define RGDR_TPL_SEL_FLAGS(STATE_TYPE, G_TYPE, BETA_TYPE)                                                           \
-    RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 0, 0),                                                    \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 0, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 1, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 1, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 0, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 0, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 1, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 1, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 0, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 0, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 1, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 1, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 0, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 0, 1),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 1, 0),                                                \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 1, 1)
+#define RGDR_TPL_SEL_FLAGS(STATE_TYPE, G_TYPE, BETA_TYPE)                                                            \
+    RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 0, 0),                                      \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 0, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 1, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 0, 1, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 0, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 0, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 1, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 0, 1, 1, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 0, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 0, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 1, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 0, 1, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 0, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 0, 1),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 1, 0),                                  \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, G_TYPE, BETA_TYPE, 1, 1, 1, 1)
 
-#define RGDR_TPL_SEL_SCALARS(STATE_TYPE)                                                                            \
-    RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_BF16),                                             \
-        RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_FP32),                                         \
-        RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_BF16),                                         \
+#define RGDR_TPL_SEL_SCALARS(STATE_TYPE)                                                                             \
+    RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_BF16),                                                    \
+        RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_FP32),                                                \
+        RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_BF16),                                                \
         RGDR_TPL_SEL_FLAGS(STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_FP32)
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
 // A6/arch92: RGDRV2 takes only the three dtype template parameters; the four
 // fusion switches are read from tilingData at runtime and tiling.cpp always
-// emits them as 0. Emit only that combination so the binary carries 1/16 of
-// the code (otherwise 128 keys per binary instead of 8).
-#define RGDR_TPL_SEL_ALL(STATE_TYPE)                                                                                \
-    RGDR_TPL_SEL_ONE(STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_BF16, 0, 0, 0, 0),                                         \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_FP32, 0, 0, 0, 0),                                     \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_BF16, 0, 0, 0, 0),                                     \
-        RGDR_TPL_SEL_ONE(STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_FP32, 0, 0, 0, 0)
+// emits them as 0.
+#define RGDR_TPL_SEL_A6(STATE_TYPE)                                                                                  \
+    RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_BF16, 0, 0, 0, 0),                           \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, RGDR_TPL_BF16, RGDR_TPL_FP32, 0, 0, 0, 0),                       \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_BF16, 0, 0, 0, 0),                       \
+        RGDR_TPL_SEL_ONE(RGDR_TPL_BF16, STATE_TYPE, RGDR_TPL_FP32, RGDR_TPL_FP32, 0, 0, 0, 0)
+ASCENDC_TPL_SEL(RGDR_TPL_SEL_A6(RGDR_TPL_BF16), RGDR_TPL_SEL_A6(RGDR_TPL_FP32), );
+#undef RGDR_TPL_SEL_A6
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+// A5/arch35: unchanged 128-key BF16 QKV template matrix.
+ASCENDC_TPL_SEL(RGDR_TPL_SEL_SCALARS(RGDR_TPL_BF16), RGDR_TPL_SEL_SCALARS(RGDR_TPL_FP32), );
 #else
-#define RGDR_TPL_SEL_ALL(STATE_TYPE) RGDR_TPL_SEL_SCALARS(STATE_TYPE)
+// A2/A3 (arch22): dispatch only QKV x State (3x3 = 9 bins); beta/g/gk/gv dtypes
+// and fusion flags are read from tilingData at runtime.
+#define RGDR_TPL_SEL_ARCH22_QKV(QKV_TYPE)                                                                            \
+    RGDR_TPL_SEL_ONE(QKV_TYPE, RGDR_TPL_BF16, RGDR_TPL_FP32, RGDR_TPL_FP32, 0, 0, 0, 0),                             \
+        RGDR_TPL_SEL_ONE(QKV_TYPE, RGDR_TPL_FP16, RGDR_TPL_FP32, RGDR_TPL_FP32, 0, 0, 0, 0),                         \
+        RGDR_TPL_SEL_ONE(QKV_TYPE, RGDR_TPL_FP32, RGDR_TPL_FP32, RGDR_TPL_FP32, 0, 0, 0, 0)
+ASCENDC_TPL_SEL(RGDR_TPL_SEL_ARCH22_QKV(RGDR_TPL_BF16), RGDR_TPL_SEL_ARCH22_QKV(RGDR_TPL_FP16),
+                RGDR_TPL_SEL_ARCH22_QKV(RGDR_TPL_FP32), );
+#undef RGDR_TPL_SEL_ARCH22_QKV
 #endif
 
-ASCENDC_TPL_SEL(RGDR_TPL_SEL_ALL(RGDR_TPL_BF16), RGDR_TPL_SEL_ALL(RGDR_TPL_FP32), );
-
-#undef RGDR_TPL_SEL_ALL
 #undef RGDR_TPL_SEL_SCALARS
 #undef RGDR_TPL_SEL_FLAGS
 #undef RGDR_TPL_SEL_ONE
@@ -108,8 +121,8 @@ struct alignas(8) RecurrentGatedDeltaRuleTilingData {
     uint32_t hasGama;
     uint32_t hasAcceptedTokens;
     uint32_t stateStride0;
- 	uint32_t stateStride1;
- 	uint32_t stateStride2;
+    uint32_t stateStride1;
+    uint32_t stateStride2;
     uint64_t queryStrides[3] = {};
     uint64_t keyStrides[3] = {};
     uint64_t valueStrides[3] = {};
@@ -130,6 +143,17 @@ struct alignas(8) RecurrentGatedDeltaRuleTilingData {
     uint64_t stateSlots = 0;
     uint64_t batchSize = 0;
     uint64_t checkpointWidth = 0;
+    // Extended Arch22 generalization fields (appended at tail to keep existing offsets stable).
+    uint32_t qkvDtype = RGDR_TPL_BF16;
+    uint32_t stateDtype = RGDR_TPL_FP32;
+    uint32_t hasGk = 0;
+    uint32_t hasGv = 0;
+    uint32_t gkDtype = RGDR_TPL_FP32;
+    uint32_t gvDtype = RGDR_TPL_FP32;
+    uint32_t stateVFirst = 1;
+    uint32_t reservedPad = 0;
+    uint64_t gkStrides[3] = {};
+    uint64_t gvStrides[3] = {};
 };
 #pragma pack(pop)
 

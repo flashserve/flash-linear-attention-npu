@@ -91,7 +91,7 @@ static ge::graphStatus InferDataTypeRecurrentGatedDeltaRule(gert::InferDataTypeC
         OP_LOGE_WITH_INVALID_INPUT("RecurrentGatedDeltaRule", "InferDataTypeContext");
         return ge::GRAPH_FAILED;
     }
-    context->SetOutputDataType(0, ge::DT_BF16);
+    context->SetOutputDataType(0, context->GetInputDataType(VALUE_INDEX));
     context->SetOutputDataType(1, context->GetInputDataType(STATE_INDEX));
     return ge::GRAPH_SUCCESS;
 }

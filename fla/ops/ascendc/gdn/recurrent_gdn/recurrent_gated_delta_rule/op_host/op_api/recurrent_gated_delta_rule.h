@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
  * Adapted for flash-linear-attention-npu by Tianjin University.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
  * CANN Open Software License Agreement Version 2.0 (the "License").
@@ -16,11 +16,12 @@
 
 namespace l0op {
 const aclTensor *RecurrentGatedDeltaRule(const aclTensor *query, const aclTensor *key, const aclTensor *value,
-                                           const aclTensor *beta, aclTensor *stateRef, const aclTensor *actualSeqLengths,
-                                           const aclTensor *ssmStateIndices, const aclTensor *g, const aclTensor *gk,
-                                           const aclTensor *numAcceptedTokens, const aclTensor *aLog, const aclTensor *dtBias,
-                                         float scaleValue, bool useQkL2NormInKernel, bool useGateInKernel,
-                                         bool useBetaSigmoidInKernel, bool allowNegEigval, aclOpExecutor *executor);
+                                         const aclTensor *beta, aclTensor *stateRef, const aclTensor *actualSeqLengths,
+                                         const aclTensor *ssmStateIndices, const aclTensor *g, const aclTensor *gk,
+                                         const aclTensor *numAcceptedTokens, const aclTensor *aLog, const aclTensor *dtBias,
+                                         const aclTensor *gv, float scaleValue, bool useQkL2NormInKernel,
+                                         bool useGateInKernel, bool useBetaSigmoidInKernel, bool allowNegEigval,
+                                         bool stateVFirst, aclOpExecutor *executor);
 }
 
 #endif // PTA_NPU_OP_API_COMMON_INC_LEVEL0_OP_RECURRENT_GETED_DELTA_RULE

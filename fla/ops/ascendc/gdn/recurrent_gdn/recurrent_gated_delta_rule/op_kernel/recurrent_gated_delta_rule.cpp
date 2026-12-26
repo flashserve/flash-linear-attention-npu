@@ -35,6 +35,11 @@ struct RGDRDTypeTraits<RGDR_TPL_BF16> {
 };
 
 template <>
+struct RGDRDTypeTraits<RGDR_TPL_FP16> {
+    using type = half;
+};
+
+template <>
 struct RGDRDTypeTraits<RGDR_TPL_FP32> {
     using type = float;
 };
@@ -42,20 +47,23 @@ struct RGDRDTypeTraits<RGDR_TPL_FP32> {
 } // namespace RecurrentGatedDeltaRule
 
 #ifndef TORCH_MODE
-template <int D_T_STATE, int D_T_G, int D_T_BETA, bool USE_QK_L2NORM, bool USE_GATE_IN_KERNEL, bool USE_BETA_SIGMOID,
-          bool ALLOW_NEG_EIGVAL>
+template <int D_T_QKV, int D_T_STATE, int D_T_G, int D_T_BETA, bool USE_QK_L2NORM, bool USE_GATE_IN_KERNEL,
+          bool USE_BETA_SIGMOID, bool ALLOW_NEG_EIGVAL>
 __global__ __aicore__ void
 recurrent_gated_delta_rule(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR beta, GM_ADDR state, GM_ADDR cuSeqlens,
                            GM_ADDR ssmStateIndices, GM_ADDR g, GM_ADDR gk, GM_ADDR numAcceptedTokens,
-                           GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR out,
+                           GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR gv, GM_ADDR out,
                            GM_ADDR stateOut, GM_ADDR workspaceGM, GM_ADDR tilingGM)
 {
-    (void)gk;
     REGISTER_TILING_DEFAULT(RecurrentGatedDeltaRuleTilingData);
     GET_TILING_DATA(tilingData, tilingGM);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    using QkvType = typename RGDRDTypeTraits<D_T_QKV>::type;
     using StateType = typename RGDRDTypeTraits<D_T_STATE>::type;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    (void)gk;
+    (void)gv;
+    (void)sizeof(QkvType);
     // A6/arch92: RGDRV2 reads the four fusion switches from tiling data at runtime,
     // so only the three dtype parameters reach the template.
     using BetaType = typename RGDRDTypeTraits<D_T_BETA>::type;
@@ -67,22 +75,22 @@ recurrent_gated_delta_rule(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR be
     op.Init(params);
     op.Process();
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    (void)gk;
+    (void)gv;
+    (void)sizeof(QkvType);
     using BetaType = typename RGDRDTypeTraits<D_T_BETA>::type;
     using GType = typename RGDRDTypeTraits<D_T_G>::type;
     RGDR<bfloat16_t, bfloat16_t, StateType, GType, BetaType, USE_QK_L2NORM, USE_GATE_IN_KERNEL, USE_BETA_SIGMOID,
-           ALLOW_NEG_EIGVAL>
+         ALLOW_NEG_EIGVAL>
         op(&tilingData);
     op.Init(query, key, value, g, beta, state, cuSeqlens, ssmStateIndices,
             aLog, dtBias, numAcceptedTokens, out, stateOut);
     op.Process();
 #else
     TPipe pipe;
-    using BetaType = typename RGDRDTypeTraits<D_T_BETA>::type;
-    using GType = typename RGDRDTypeTraits<D_T_G>::type;
-    RGDR<StateType, BetaType, GType, USE_QK_L2NORM, USE_GATE_IN_KERNEL, USE_BETA_SIGMOID,
-         ALLOW_NEG_EIGVAL> op(&tilingData);
+    RGDR<QkvType, StateType> op(&tilingData);
     RGDRInitParams params{query, key, value, beta, state, cuSeqlens, ssmStateIndices,
-                          g, numAcceptedTokens, aLog, dtBias, out};
+                          g, gk, gv, numAcceptedTokens, aLog, dtBias, out};
     op.Init(params, &pipe);
     op.Process();
 #endif
