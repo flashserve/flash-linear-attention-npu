@@ -56,6 +56,7 @@ INTERNAL_OP_ABI_OWNERS = {
     "chunk_kda_fwd_fused": "chunk_kda_fwd",
     "kda_gate_bwd_post": "chunk_kda_bwd",
     "kda_gate_bwd_post_varlen": "chunk_kda_bwd",
+    "kda_bwd_scan": "chunk_kda_bwd",
 }
 
 
