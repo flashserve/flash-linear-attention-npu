@@ -1,4 +1,4 @@
-"""Run one native builder, one OBS queue and one device queue per architecture."""
+"""Run one native builder, independent OBS queues and one device queue per architecture."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ from pathlib import Path
 import regression
 from build_wheels import build_native
 from package_plan import atomic_write
-from upload_plan import upload
+from upload_plan import build_destinations, upload
 from wheel_contract import SOC_TO_PACKAGE, TARGETS, expected_rows
 
 
@@ -35,7 +35,10 @@ def attempt(label, action, *args, **kwargs):
 
 
 def run():
-    credentials = os.environ.pop("OBS_ACCESS_KEY", ""), os.environ.pop("OBS_SECRET_KEY", "")
+    # Strip all upload credentials before spawning checkout, build and regression processes.
+    mirror = os.environ.pop("OBS_ACCESS_KEY", ""), os.environ.pop("OBS_SECRET_KEY", "")
+    packages = os.environ.pop("PACKAGES_AK", ""), os.environ.pop("PACKAGES_SK", "")
+    staging = os.environ.pop("STAGING_AK", ""), os.environ.pop("STAGING_SK", "")
     env = os.environ.copy()
     plan = json.loads(env["PLAN_JSON"])
     run_models = plan.get("run_models", False)
@@ -49,18 +52,25 @@ def run():
     root = Path(env["FLA_PKG_RUN_ROOT"])
     reports = Path(env["REPORTS"]).resolve()
     built = {r["branch"]: [] for r in rows}
-    uploaded = {branch: [] for branch in built}
+    validated = {branch: [] for branch in built}
+    uploaded = {branch: {dest: [] for dest in build_destinations(plan["channel"], branch)}
+                for branch in built}
     failed = False
     pending = []
     smoke = {}
     unavailable = set()
 
-    def publish(wheel, info):
-        receipt = upload(wheel, info, *credentials)
-        uploaded[info["branch"]].append(receipt)
+    def publish(wheel, info, destination):
+        if destination == "staging":
+            receipt = upload(wheel, info, *staging, destination, packages=packages)
+        else:
+            receipt = upload(wheel, info, *mirror, destination)
+        uploaded[info["branch"]][destination].append(receipt)
 
     with tempfile.TemporaryDirectory(prefix="fla-sources-") as sources, \
-            ThreadPoolExecutor(max_workers=1) as publisher, ThreadPoolExecutor(max_workers=1) as devices:
+            ThreadPoolExecutor(max_workers=1) as staging_queue, \
+            ThreadPoolExecutor(max_workers=1) as mirror_queue, \
+            ThreadPoolExecutor(max_workers=1) as devices:
         for row in rows:
             branch, soc = row["branch"], row["soc"]
             dest = reports / branch
@@ -88,7 +98,11 @@ def run():
                 traceback.print_exc()
                 print(f"::error::Build or verification failed for {label}", flush=True)
                 continue
-            pending.append(publisher.submit(attempt, f"OBS {label}", publish, wheel, info))
+            validated[branch].append(info)
+            for destination in uploaded[branch]:
+                queue = staging_queue if destination == "staging" else mirror_queue
+                pending.append(queue.submit(attempt, f"OBS {destination} {label}",
+                                            publish, wheel, info, destination))
             if soc == target and (run_atk or run_models):
                 test_env = dict(env, DAILY_BRANCH=branch, REPORTS=str(dest))
                 print(f"Queued local regression for {label}", flush=True)
@@ -105,13 +119,16 @@ def run():
     for branch, results in built.items():
         dest = reports / branch
         receipts = uploaded[branch]
-        report = {"verified": receipts}
+        report = {"verified": receipts if plan["channel"] == "daily" else receipts["release"]}
         if plan["channel"] == "daily":
             report.update(build_id=env["FLA_DAILY_RUN_ID"], branch=branch, arch=arch,
+                          built=validated[branch],
                           smoke_passed=branch in smoke and smoke[branch].result())
         atomic_write(dest / "upload.json", report)
         (dest / "build.md").write_text(f"### 构建校验 · {len(results)}/{count} 个 wheel 通过\n", encoding="utf-8")
-        (dest / "upload.md").write_text(f"### OBS 源端校验 · {len(receipts)}/{count} 个 wheel 通过\n", encoding="utf-8")
+        summary = "".join(f"### OBS {name} · {len(items)}/{count} 个 wheel 通过\n"
+                          for name, items in receipts.items())
+        (dest / "upload.md").write_text(summary, encoding="utf-8")
     return int(failed)
 
 

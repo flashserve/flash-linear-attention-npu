@@ -53,11 +53,20 @@ Daily 和 Release 每次生成计划时都从 `obs://ascend-cann-open/version_co
 
 A2、A5 都可使用空闲且状态为 `OK` 或 `Warning` 的匹配设备。A2 固定机器限 3、4 卡，每台机器最多锁定两张卡。
 
-Daily 的 `main` 和未安排 ATK 的分支只上传父目录。其余分支由 `verdict` 统一核对[两组回归和上传结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)，再由 `finalize` 回到原 ARM 和 x86 构建机，各自处理本机的三个包。
+每个 Daily wheel 编译和 CPU 安装验证通过后，先用 PACKAGES 凭证在新站平铺目录查询同名对象。大小和 ETag 都与本地 wheel 一致时跳过重复上传，否则用 STAGING 凭证上传到暂存桶。版本分支同时独立更新原镜像的 `latest/`。`main` 只上传到 staging 桶。两路上传与本地回归并行，任一路失败都会标记任务失败，其余队列继续执行。
 
-构建任务和 `finalize` 都将环境变量 `FLA_PKG_RUN_ROOT` 固定为 `$HOME/.local/state/fla-daily`，覆盖进程继承的值。两台机器各自在该目录的 `latest-approved/` 下保存通过回归的 wheel，后续构建不会清空它。换机或清理缓存后，如同名旧包缺失或与 OBS 的大小、ETag 不符，任务会拒绝覆盖。可从原构建机恢复经核对的同名副本。首次发布新文件名无需旧副本。
+`verdict` 使用本次运行的构建清单和回归报告，按[两组回归结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)决定历史归档范围。`finalize` 回到原构建机，从 `$HOME/.local/state/fla-daily` 核对当次清单和 wheel 的 SHA-256，将通过的包写入 `latest/` 的父目录。冒烟失败不改变已发布的 `latest/`。
 
-OBS 的 `rollback/` 只存临时状态记录。发布使用列举、写入和删除权限，无需下载或服务端复制旧包。
+| 目标 | Actions 凭证 | 路径与权限 |
+| --- | --- | --- |
+| DevCloud 已发布包查询 | `CI_ARTIFACTS_PACKAGES_AK`、`CI_ARTIFACTS_PACKAGES_SK` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/flash-linear-attention-npu/`，只列举同名对象 |
+| DevCloud 构建包上传 | `CI_ARTIFACTS_STAGING_AK`、`CI_ARTIFACTS_STAGING_SK` | `obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/flash-linear-attention-npu/`，列举和写入 |
+| 原镜像 Daily | `OBS_ACCESS_KEY`、`OBS_SECRET_KEY` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/<项目>/`，列举和写入，仅 `latest/` 需要删除旧版权限 |
+| Release | `OBS_ACCESS_KEY`、`OBS_SECRET_KEY` | 原正式目录，列举和写入 |
+
+原镜像沿用 `daily-mirror` 环境的凭证。新站两组凭证仅供 Daily 使用，不用于原镜像的上传或清理。Daily 校验 staging 对象的大小和 ETag，DevCloud 公开目录的可见性由下游同步决定。
+
+Daily 上传超时后等待 30 秒，复查同名对象的大小和 ETag。若未写入成功，最多重传 3 次。权限拒绝直接报错。编译和回归子进程不继承上传凭证。
 
 ## 文件调用关系
 
@@ -79,10 +88,10 @@ OBS 的 `rollback/` 只存临时状态记录。发布使用列举、写入和删
 
 | 文件 | 调用关系与职责 |
 | --- | --- |
-| [upload_plan.py](upload_plan.py) | 按构建清单上传 wheel，核对大小和 ETag。Release 只写正式目录。 |
-| [daily_latest.py](daily_latest.py) | 维护本机已通过的 wheel，处理回滚记录、重新上传和重试。 |
-| [finalize_daily.py](finalize_daily.py) | 汇总两个架构的 `upload.json`，在原构建机上按统一结果保留或恢复本机的包。 |
-| [obs_publish.py](obs_publish.py) | 为 `upload_plan.py` 创建 OBS 客户端、查询对象并解析响应。凭证来自 `daily-mirror` 环境的 `OBS_ACCESS_KEY` 和 `OBS_SECRET_KEY`。 |
+| [pipeline.py](pipeline.py) | 分别调度两路上传和本机回归，记录每个分支的构建、上传和回归结果。 |
+| [upload_plan.py](upload_plan.py) | 按目标选择 OBS 路径，校验 SHA-256、大小和 ETag，更新 `latest/` 后清理旧日期的包。 |
+| [finalize_daily.py](finalize_daily.py) | 汇总两个架构的 `upload.json`，按回归组放行并归档本机的包。 |
+| [obs_publish.py](obs_publish.py) | 创建 OBS 客户端，列举对象并解析响应。 |
 | [run_regression.sh](run_regression.sh) | 调用 `regression.py prepare` 选择 910B ARM 或 950 x86 的本地包，锁定空闲 NPU，启动容器并依次执行安装和回归。 |
 | [install_wheel.sh](install_wheel.sh) | 在容器内离线安装本地 wheel，核对版本、实际导入路径和 OPP 路径。 |
 | [regression.py](regression.py) | 按计划调用[模型执行器](../model_cases/run.py)，再用 [ATK 执行器](../../tests/atk/smoke/run.py) 跑该平台启用的全部守护用例。模型跳过或失败时仍执行 ATK。 |

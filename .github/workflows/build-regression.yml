@@ -79,6 +79,10 @@ jobs:
         env:
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+          PACKAGES_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_AK || '' }}
+          PACKAGES_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_SK || '' }}
+          STAGING_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_AK || '' }}
+          STAGING_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_SK || '' }}
           CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
           CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
         run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'
@@ -104,13 +108,12 @@ jobs:
           if-no-files-found: warn
 
   verdict:
-    name: Check both CPU uploads and A2 ARM and A5 x86 smoke results
+    name: Check CPU builds and A2 ARM and A5 x86 regressions
     needs: [plan, native]
     if: >-
       always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
       needs.plan.outputs.attempt == github.run_attempt
     runs-on: ubuntu-latest
-    environment: daily-mirror
     timeout-minutes: 15
     outputs:
       approved: ${{ steps.decide.outputs.approved }}
@@ -120,28 +123,23 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: ci/publish
-      - name: Install OBS client
-        id: sdk
-        run: python3 -m pip install -r ci/publish/requirements-publish.txt
       - uses: actions/download-artifact@v4
         with:
           pattern: daily-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: native-reports
       - name: Decide which groups passed
         id: decide
-        if: always() && steps.sdk.outcome == 'success'
         env:
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
-          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
-          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
         run: python3 ci/publish/finalize_daily.py decide
 
   finalize:
-    name: Retain or restore Daily wheels / ${{ matrix.arch }}
+    name: Archive approved Daily wheels / ${{ matrix.arch }}
     needs: [plan, verdict]
     if: >-
       always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
-      needs.plan.outputs.attempt == github.run_attempt
+      needs.plan.outputs.attempt == github.run_attempt && needs.verdict.result == 'success' &&
+      needs.verdict.outputs.approved != '{}' && needs.verdict.outputs.approved != ''
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -158,7 +156,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: ci/publish
-      - name: Retain approved wheels or restore local backups
+      - name: Upload approved native wheels to the historical directory
         env:
           DAILY_ARCH: ${{ matrix.arch }}
           PLAN_JSON: ${{ needs.plan.outputs.plan }}

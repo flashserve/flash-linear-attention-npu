@@ -11,12 +11,11 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import build_env
 import build_wheels
-import daily_latest
 import finalize_daily
 import package_plan as ci
 import pipeline
@@ -137,6 +136,8 @@ class TriggerTests(unittest.TestCase):
         verdict = jobs["verdict"]
         self.assertEqual(verdict["needs"], ["plan", "native"])
         self.assertIn("inputs.channel == 'daily'", verdict["if"])
+        self.assertNotIn("secrets.", str(verdict))
+        self.assertNotIn("environment", verdict)
         final = jobs["finalize"]
         self.assertEqual(final["needs"], ["plan", "verdict"])
         self.assertIn("always() && inputs.channel == 'daily'", final["if"])
@@ -157,6 +158,16 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual([step["run"] for step in native["steps"]
                           if "OBS_SECRET_KEY" in step.get("env", {})],
                          ['"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'])
+        publisher = next(step["env"] for step in native["steps"] if "OBS_ACCESS_KEY" in step.get("env", {}))
+        for suffix, mirror in (("AK", "OBS_ACCESS_KEY"), ("SK", "OBS_SECRET_KEY")):
+            for bucket in ("PACKAGES", "STAGING"):
+                key = bucket + "_" + suffix
+                self.assertEqual(publisher[key],
+                                 "${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_" + key + " || '' }}")
+            for step_env in (publisher, final["steps"][-1]["env"]):
+                self.assertEqual(step_env[mirror], "${{ secrets." + mirror + " }}")
+        self.assertNotIn("PACKAGES", str(final))
+        self.assertNotIn("STAGING", str(final))
         for plan in (release(), daily(MONDAY)):
             rows = ci.build_matrix(plan)["include"]
             self.assertEqual([(r["arch"], r["platform"]) for r in rows], [("arm", "A2"), ("x86", "A5")])
@@ -169,15 +180,21 @@ class PipelineTests(unittest.TestCase):
         branches = [row["branch"] for row in plan["branches"]]
         builds, uploads, tests = [], [], []
         started_upload = threading.Event()
+        started_latest = threading.Event()
         started_test = threading.Event()
         next_build = threading.Event()
         with tempfile.TemporaryDirectory() as tmp:
             reports = Path(tmp) / "reports"
             env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
                        FLA_PKG_RUN_ROOT=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img",
-                       OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret")
+                       OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret", STAGING_AK="stage", STAGING_SK="sk",
+                       PACKAGES_AK="packages-ak", PACKAGES_SK="packages-sk")
 
             def build(repo, root, plan, row, run_id, image, results):
+                self.assertNotIn("STAGING_AK", os.environ)
+                self.assertNotIn("STAGING_SK", os.environ)
+                self.assertNotIn("PACKAGES_AK", os.environ)
+                self.assertNotIn("PACKAGES_SK", os.environ)
                 self.assertNotIn("OBS_SECRET_KEY", os.environ)
                 self.assertNotIn("OBS_ACCESS_KEY", os.environ)
                 self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
@@ -186,6 +203,8 @@ class PipelineTests(unittest.TestCase):
                         if branches[0] in queued:
                             self.assertTrue(started_test.wait(5))
                         self.assertTrue(started_upload.wait(5))
+                        if plan["channel"] == "daily" and branches[0] != "main":
+                            self.assertTrue(started_latest.wait(5))
                     next_build.set()
                 builds.append((row["branch"], row["soc"]))
                 if (fail == "target" and len(builds) == 1) or (fail == "other" and len(builds) == 3):
@@ -193,18 +212,24 @@ class PipelineTests(unittest.TestCase):
                 results.append(row)
                 return repo / row["soc"], row
 
-            def publish(wheel, info, key, secret):
-                self.assertEqual((key, secret), ("key", "secret"))
-                uploads.append((info["branch"], info["soc"]))
-                started_upload.set()
+            def publish(wheel, info, key, secret, destination, *, packages=None):
+                self.assertEqual(packages, ("packages-ak", "packages-sk") if destination == "staging" else None)
+                expected = ("stage", "sk") if destination == "staging" else ("key", "secret")
+                self.assertEqual((key, secret), expected)
+                uploads.append((info["branch"], info["soc"], destination))
+                (started_latest if destination == "latest" else started_upload).set()
                 self.assertTrue(next_build.wait(5))
-                if fail == "upload" and len(uploads) == 1:
+                if fail == destination and info["soc"] == target and info["branch"] == branches[0]:
                     raise RuntimeError("OBS failed")
                 return info
 
             def test(command, *, env, check):
                 self.assertTrue(check)
                 self.assertEqual(command, ["bash", "ci/publish/run_regression.sh"])
+                self.assertNotIn("STAGING_AK", env)
+                self.assertNotIn("STAGING_SK", env)
+                self.assertNotIn("PACKAGES_AK", env)
+                self.assertNotIn("PACKAGES_SK", env)
                 self.assertNotIn("OBS_SECRET_KEY", env)
                 self.assertNotIn("OBS_ACCESS_KEY", env)
                 branch = env["DAILY_BRANCH"]
@@ -224,8 +249,17 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(builds[:len(branches)], [(b, target) for b in branches])
             self.assertCountEqual(builds, [(b, soc) for b in branches for soc in wheels.SOC_TO_PACKAGE])
             rejected = {"target": 0, "other": 2}.get(fail)
-            self.assertEqual(uploads, [row for i, row in enumerate(builds) if i != rejected])
-            self.assertEqual(tests, [(b, arch) for b in queued if (b, target) in uploads])
+            valid = [row for i, row in enumerate(builds) if i != rejected]
+            expected = []
+            for branch, soc in valid:
+                if plan["channel"] == "release":
+                    expected.append((branch, soc, "release"))
+                else:
+                    expected.append((branch, soc, "staging"))
+                    if branch != "main":
+                        expected.append((branch, soc, "latest"))
+            self.assertCountEqual(uploads, expected)
+            self.assertEqual(tests, [(b, arch) for b in queued if (b, target) in valid])
             if "main" in branches:
                 self.assertIn("按计划跳过", (reports / "main/summary.md").read_text(encoding="utf-8"))
             for branch in branches:
@@ -235,8 +269,13 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual((report["branch"], report["arch"], report["build_id"]), (branch, arch, "42-1"))
                     self.assertEqual(report["smoke_passed"], branch == "v26.12.0" and (branch, arch) in tests
                                      and not (fail == "regression" and tests[0][0] == branch))
-                expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
-                self.assertEqual([r["soc"] for r in verified], expected)
+                    self.assertEqual([r["soc"] for r in report["built"]], [soc for b, soc in valid if b == branch])
+                else:
+                    verified = {"release": verified}
+                for dest, receipts in verified.items():
+                    expected_socs = [soc for b, soc, d in uploads if b == branch and d == dest
+                                     and not (dest == fail and soc == target and b == branches[0])]
+                    self.assertEqual([r["soc"] for r in receipts], expected_socs)
 
     @patch.object(ci, "resolve_snapshot", new=lambda: {"version": "9.3.0"})
     def test_daily_selected_branches_and_release_version_only(self):
@@ -272,10 +311,14 @@ class PipelineTests(unittest.TestCase):
     def test_independent_failures_do_not_cancel_other_work(self):
         plan = dict(daily(MONDAY), channel="daily")
         plan["branches"].append({"branch": "v26.12.0", "sha": "b" * 40})
-        for failure in ("target", "other", "upload", "regression"):
+        for failure in ("target", "other", "staging", "regression"):
             with self.subTest(failure=failure):
                 self.exercise(plan, "x86", ["v26.12.0"], failure)
                 self.exercise(dict(plan, run_models=True), "x86", ["main", "v26.12.0"], failure)
+
+        version_only = dict(plan, branches=plan["branches"][1:])
+        for failure in ("staging", "latest", "regression"):
+            self.exercise(version_only, "arm", ["v26.12.0"], failure)
 
 
 class NativeBuildTests(unittest.TestCase):
@@ -339,6 +382,29 @@ class NativeBuildTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             consumer(*args, "42-1")
             self.assertEqual(len(names), 6)
+
+    def test_history_rechecks_each_native_manifest_against_cross_runner_approval(self):
+        branch = "v26.12.0"
+        plan = dict(daily(MONDAY), channel="daily", branches=[dict(branch=branch, sha=SHA)])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(finalize_daily, "upload") as upload:
+            folder = Path(tmp)
+            for arch, (_, platform) in wheels.TARGETS.items():
+                root = folder / arch
+                root.mkdir()
+                self.build(root, plan, arch)
+                built = [info for _, info in wheels.planned_wheels(root, plan, branch, arch, "42-1")]
+                report = folder / f"daily-42-1-{platform}" / branch / "upload.json"
+                report.parent.mkdir(parents=True)
+                report.write_text(json.dumps(dict(branch=branch, arch=arch, build_id="42-1",
+                                                  smoke_passed=True, built=built)))
+            approved = finalize_daily.decide(plan, "42-1", folder)
+            self.assertEqual(len(approved), 6)
+            for arch in wheels.TARGETS:
+                with patch.dict(os.environ, FLA_PKG_RUN_ROOT=str(folder / arch),
+                                OBS_ACCESS_KEY="ak", OBS_SECRET_KEY="sk"):
+                    self.assertEqual(finalize_daily.finalize(plan, "42-1", arch, approved), 0)
+            self.assertCountEqual([call.args[0].name for call in upload.call_args_list], approved)
+            self.assertTrue(all(call.args[-1] == "history" for call in upload.call_args_list))
 
     def test_invalid_wheel_never_enters_the_manifest(self):
         for options in (dict(missing=True), dict(gate_error=True), dict(head="b" * 40)):
@@ -407,6 +473,10 @@ class RegressionTests(unittest.TestCase):
 class SourceTests(unittest.TestCase):
     def setUp(self):
         self.objects = {}
+        self.published = Mock(spec=["listObjects", "close"])
+        self.published.listObjects.return_value = SimpleNamespace(
+            status=200, body=SimpleNamespace(contents=[], isTruncated=False))
+        self.buckets = []
         self.removed = []
         self.puts = []
         self.package = wheels.SOC_TO_PACKAGE["ascend910b"]
@@ -422,7 +492,7 @@ class SourceTests(unittest.TestCase):
         headers = patch.dict(sys.modules, {"obs": SimpleNamespace(PutObjectHeader=SimpleNamespace)})
         headers.start()
         self.addCleanup(headers.stop)
-        sleep = patch("daily_latest.time.sleep")
+        sleep = patch("upload_plan.time.sleep")
         self.sleep = sleep.start()
         self.addCleanup(sleep.stop)
 
@@ -437,11 +507,8 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(headers.md5), md5.digest())
         self.assertEqual(headers.contentLength, len(data))
         self.puts.append(key)
+        self.buckets.append(bucket)
         self.objects[key] = obs.RemoteObject(len(data), md5.hexdigest())
-        return SimpleNamespace(status=200)
-
-    def putContent(self, bucket, key, data):
-        self.objects[key] = obs.RemoteObject(len(data), hashlib.md5(data, usedforsecurity=False).hexdigest())
         return SimpleNamespace(status=200)
 
     def deleteObject(self, bucket, key):
@@ -450,308 +517,244 @@ class SourceTests(unittest.TestCase):
         del self.objects[key]
         return SimpleNamespace(status=204)
 
-    def test_main_and_unplanned_branches_only_upload_parent(self):
-        prefix = obs.NIGHTLY_PREFIX + "/flash-linear-attention-npu-a2/latest/"
-        old = prefix + self.wheel.name.replace("20261214", "20261213")
-        other = old.replace("aarch64", "x86_64")
-        self.objects[old] = self.objects[other] = obs.RemoteObject(3, "0" * 32)
-        report = upload_plan.publish(self, self.wheel, self.info)
-        self.assertEqual(len(report["objects"]), 1)
-        self.assertFalse(self.removed)
-        self.assertIn(old, self.objects)
-        self.assertIn(other, self.objects)
-        self.assertTrue(all("/latest/" not in key for key in self.puts))
-        self.assertFalse(upload_plan.uses_latest("v26.11.0"))
+    def test_routes_credentials_and_closes_both_devcloud_clients(self):
+        staging = Mock(wraps=self)
+        staging.close = Mock()
+        with patch.object(obs, "build_client", side_effect=[self.published, staging]) as client:
+            upload_plan.upload(self.wheel, self.info, "staging-ak", "staging-sk", "staging",
+                               packages=("packages-ak", "packages-sk"))
+        self.assertEqual([c.args for c in client.call_args_list], [
+            ("https://obs.cn-north-4.myhuaweicloud.com", "packages-ak", "packages-sk"),
+            ("https://obs.cn-southwest-2.myhuaweicloud.com", "staging-ak", "staging-sk")])
+        key = f"{upload_plan.STAGING_PREFIX}/{self.wheel.name}"
+        self.assertEqual(self.published.listObjects.call_args.args, (obs.DEFAULT_BUCKET,))
+        self.assertEqual(self.published.listObjects.call_args.kwargs["prefix"], key)
+        self.assertEqual(self.buckets, [upload_plan.STAGING_BUCKET])
+        self.published.close.assert_called_once()
+        staging.close.assert_called_once()
 
-    def stage_daily(self, a2=True, a5=True, previous=None):
-        branch = "v26.12.0"
-        self.plan = dict(daily(MONDAY), channel="daily", branches=[dict(branch=branch, sha=SHA)])
+    def test_missing_devcloud_credentials_never_use_mirror_as_fallback(self):
+        with patch.object(obs, "build_client") as client:
+            with self.assertRaisesRegex(RuntimeError, "Missing OBS credentials for staging"):
+                upload_plan.upload(self.wheel, self.info, "", "", "staging", packages=("ak", "sk"))
+            with self.assertRaisesRegex(RuntimeError, "Missing OBS credentials for packages"):
+                upload_plan.upload(self.wheel, self.info, "ak", "sk", "staging", packages=("ak", ""))
+            client.assert_not_called()
+
+    def test_manual_packages_check_only_lists_the_devcloud_flat_directory(self):
+        sdk = SimpleNamespace(ObsClient=Mock(), PutObjectHeader=SimpleNamespace)
+        with patch.dict(sys.modules, {"obs": sdk}), patch.dict(os.environ, OBS_AK="ak", OBS_SK="sk"):
+            import check_daily_archive
+            sdk.ObsClient.return_value = self.published
+            check_daily_archive.main("packages")
+        self.assertEqual(self.published.listObjects.call_args.args, (obs.DEFAULT_BUCKET,))
+        self.assertEqual(self.published.listObjects.call_args.kwargs["prefix"], upload_plan.STAGING_PREFIX + "/")
+        self.published.listObjects.assert_called_once()
+
+    def test_different_published_content_only_updates_staging_at_the_same_key(self):
+        key = f"{upload_plan.STAGING_PREFIX}/{self.wheel.name}"
+        entry = SimpleNamespace(key=key, etag="0" * 32, size=self.wheel.stat().st_size)
+        self.published.listObjects.return_value.body.contents = [entry]
+        upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+        self.assertEqual(self.puts, [key])
+        self.assertEqual(self.buckets, [upload_plan.STAGING_BUCKET])
+        self.assertFalse(self.removed)
+
+    def test_published_identical_wheel_skips_staging_and_list_denied_prevents_write(self):
+        key = f"{upload_plan.STAGING_PREFIX}/{self.wheel.name}"
+        data = self.wheel.read_bytes()
+        entry = SimpleNamespace(key=key, etag=hashlib.md5(data, usedforsecurity=False).hexdigest(), size=len(data))
+        self.published.listObjects.return_value.body.contents = [entry]
+        receipt = upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+        self.assertEqual(receipt["objects"], {key: "verified-published"})
+        self.published.listObjects.return_value = SimpleNamespace(status=403)
+        with self.assertRaisesRegex(RuntimeError, "403"):
+            upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+        self.assertFalse(self.puts)
+
+    def test_flat_staging_and_latest_have_separate_destinations(self):
+        self.assertEqual(upload_plan.build_destinations("daily", "main"), ("staging",))
+        self.assertEqual(upload_plan.build_destinations("daily", "v26.11.0"), ("staging", "latest"))
+        self.assertEqual(upload_plan.build_destinations("release", "v26.11.0"), ("release",))
+        for package in wheels.SOC_TO_PACKAGE.values():
+            for arch in wheels.ARCH_TO_WHEEL.values():
+                name = wheels.wheel_name(package, "main", "20261214", SHA, arch)
+                file = self.wheel.with_name(name)
+                file.write_bytes(self.wheel.read_bytes())
+                info = dict(self.info, package=package)
+                upload_plan.publish(self, file, info, "staging", packages_client=self.published)
+                with self.assertRaises(ValueError):
+                    upload_plan.publish(self, file, info, "latest")
+                with self.assertRaises(ValueError):
+                    upload_plan.publish(self, file, info, "history")
+        self.assertEqual(set(self.buckets), {"ascend-ci-artifacts-staging"})
+        self.assertEqual(len(self.objects), 6)
+        self.assertEqual({k.rsplit("/", 1)[0] for k in self.objects},
+                         {obs.NIGHTLY_PREFIX + "/flash-linear-attention-npu"})
+
+    def stage_daily(self, a2=True, a5=True):
+        self.branch = "v26.12.0"
+        self.plan = dict(daily(MONDAY), channel="daily", branches=[dict(branch=self.branch, sha=SHA)])
         self.folder = self.wheel.parent
         self.groups = {"A2": set(), "A5": set()}
         self.reports = {}
         for arch, platform, passed in (("arm", "A2", a2), ("x86", "A5", a5)):
-            receipts = []
+            checked = []
             for row in wheels.expected_rows(self.plan):
                 if row["arch"] != arch:
                     continue
-                name = wheels.wheel_name(row["package"], branch, row["date"], SHA, row["wheel_arch"])
+                name = wheels.wheel_name(row["package"], self.branch, row["date"], SHA, row["wheel_arch"])
                 slot = f"{row['soc']}-{arch}"
-                wheel = self.folder / "out" / "daily" / branch / "wheels" / slot / name
+                wheel = self.folder / "out/daily" / self.branch / "wheels" / slot / name
                 wheel.parent.mkdir(parents=True, exist_ok=True)
                 wheel.write_bytes(name.encode())
                 info = dict(row, wheel=name, channel="daily", build_id="42-1", sha256=build_env.digest(wheel))
-                key = upload_plan.obs_prefix("daily", row["package"]) + "/latest/" + name
-                self.groups["A5" if row["soc"] == "ascend950" else "A2"].add(key)
+                parent = f"{obs.NIGHTLY_PREFIX}/{row['package'].replace('_', '-')}"
+                self.groups["A5" if row["soc"] == "ascend950" else "A2"].add(f"{parent}/{name}")
+                key = f"{parent}/latest/{name}"
                 self.objects[key.replace("20261214", "20261213")] = obs.RemoteObject(3, "0" * 32)
-                if previous:
-                    self.objects[key] = previous
-                    path = daily_latest.approved_path(key)
-                    path.parent.mkdir(exist_ok=True)
-                    path.write_bytes(b"old")
-                receipts.append(upload_plan.publish(self, wheel, info))
-            report = self.folder / f"daily-42-1-{platform}" / branch / "upload.json"
+                upload_plan.publish(self, wheel, info, "latest")
+                checked.append(info)
+            report = self.folder / f"daily-42-1-{platform}" / self.branch / "upload.json"
             report.parent.mkdir(parents=True, exist_ok=True)
-            report.write_text(json.dumps(dict(branch=branch, arch=arch, build_id="42-1",
-                                              smoke_passed=passed, verified=receipts)))
+            report.write_text(json.dumps(dict(branch=self.branch, arch=arch, build_id="42-1",
+                                              smoke_passed=passed, built=checked)))
             self.reports[platform] = report
-        self.assertFalse(self.removed)
-        self.assertEqual(len(self.puts), 12)
-        self.assertEqual(len(self.objects), 24)
-
-    def finish(self, run_id="42-1"):
-        approved = finalize_daily.decide(self, self.plan, run_id, self.folder)
-        return max(finalize_daily.finalize(self, self.plan, run_id, arch, approved) for arch in wheels.TARGETS)
-
-    @staticmethod
-    def original():
-        return obs.RemoteObject(3, hashlib.md5(b"old", usedforsecurity=False).hexdigest())
-
-    def built_wheel(self, key):
-        return next((self.folder / "out").rglob(key.rsplit("/", 1)[1]))
-
-    def test_both_pass_retire_old_only_after_all_uploads(self):
-        self.stage_daily()
-        self.assertEqual(self.finish(), 0)
-        self.assertEqual(set(self.objects), set(self.puts))
         self.assertEqual(len(self.removed), 6)
-        for key in self.groups["A2"] | self.groups["A5"]:
-            self.assertEqual(daily_latest.approved_path(key).read_bytes(), self.built_wheel(key).read_bytes())
+        self.assertEqual(len(self.objects), 6)
+        self.assertTrue(all("/latest/" in k for k in self.objects))
+        self.assertEqual(set(self.buckets), {obs.DEFAULT_BUCKET})
 
-    def test_failed_marker_cleanup_cannot_undo_approved_replacement(self):
-        self.stage_daily(previous=self.original())
-        key = next(iter(self.groups["A2"]))
-        approved = self.objects[key]
-        marker = daily_latest.pending(self, key, "42-1").path
-        delete = self.deleteObject
+    def finish(self):
+        approved = finalize_daily.decide(self.plan, "42-1", self.folder)
 
-        def busy(bucket, name):
-            return SimpleNamespace(status=503) if name == marker else delete(bucket, name)
+        def local(root, plan, row, run):
+            name = wheels.wheel_name(row["package"], self.branch, row["date"], SHA, row["wheel_arch"])
+            wheel, = (root / "out").rglob(name)
+            return wheel, dict(row, channel="daily", sha256=build_env.digest(wheel))
 
-        with patch.object(self, "deleteObject", side_effect=busy):
-            self.assertEqual(self.finish(), 1)
-        self.assertTrue(daily_latest.pending(self, key, "42-1").approved)
-        wheel = self.built_wheel(key)
-        expected = wheel.read_bytes()
-        self.assertEqual(daily_latest.approved_path(key).read_bytes(), expected)
-        wheel.write_bytes(b"next attempt")
-        rebuilt = obs.RemoteObject(wheel.stat().st_size, hashlib.md5(wheel.read_bytes(), usedforsecurity=False).hexdigest())
-        upload_plan.ensure_object(self, wheel, key, rebuilt, run_id="42-2")
-        self.assertEqual(daily_latest.pending(self, key, "42-2").previous, approved)
-        daily_latest.resolve(self, key, "42-2")
-        self.assertEqual(self.objects[key], approved)
-        self.assertEqual(daily_latest.approved_path(key).read_bytes(), expected)
+        def publish(wheel, info, ak, sk, dest):
+            self.assertEqual((ak, sk, dest), ("ak", "sk", "history"))
+            upload_plan.publish(self, wheel, info, dest)
 
-    def test_rollback_on_wrong_runner_is_blocked_until_original_cache_is_available(self):
-        self.stage_daily(previous=self.original())
-        key = next(iter(self.groups["A2"]))
-        current = self.objects.copy()
-        with tempfile.TemporaryDirectory() as other, patch.dict(os.environ, FLA_PKG_RUN_ROOT=other):
-            with self.assertRaisesRegex(RuntimeError, "Missing or invalid"):
-                daily_latest.resolve(self, key, "42-2")
-            self.assertEqual(self.objects, current)
-        daily_latest.resolve(self, key, "42-2")
-        self.assertEqual(self.objects[key], self.original())
+        with patch.object(finalize_daily, "checked_wheel", side_effect=local), \
+                patch.object(finalize_daily, "upload", side_effect=publish), \
+                patch.dict(os.environ, OBS_ACCESS_KEY="ak", OBS_SECRET_KEY="sk"):
+            return max(finalize_daily.finalize(self.plan, "42-1", arch, approved) for arch in wheels.TARGETS)
 
-    def test_one_verdict_two_independent_native_caches(self):
-        self.stage_daily(a5=False, previous=self.original())
-        approved = finalize_daily.decide(self, self.plan, "42-1", self.folder)
-        self.assertEqual(set(approved), {k.split("/")[-1] for k in self.groups["A2"]})
-        for arch in wheels.TARGETS:
-            root = self.folder / arch
-            owned = {k for k, row in finalize_daily.candidates(self.plan) if row["arch"] == arch}
-            for key in owned:
-                wheel = self.built_wheel(key)
-                dest = root / wheel.relative_to(self.folder)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(wheel.read_bytes())
-                old = daily_latest.approved_path(key)
-                cache = root / old.relative_to(self.folder)
-                cache.parent.mkdir(exist_ok=True)
-                cache.write_bytes(old.read_bytes())
-            with patch.dict(os.environ, FLA_PKG_RUN_ROOT=str(root)):
-                self.assertEqual(finalize_daily.finalize(self, self.plan, "42-1", arch, approved), 1)
-                self.assertEqual(set((root / "latest-approved").iterdir()),
-                                 {daily_latest.approved_path(k) for k in owned})
-                for key in owned:
-                    daily_latest.verify_file(daily_latest.approved_path(key), self.objects[key])
-        self.assertTrue(all(self.objects[k] == self.original() for k in self.groups["A5"]))
-        self.assertFalse(any("/rollback/" in key for key in self.objects))
-
-    def test_failed_local_retention_never_promotes_wrong_bytes_or_deletes_older_latest(self):
-        self.stage_daily(previous=self.original())
-        key = next(iter(self.groups["A5"]))
-        self.built_wheel(key).write_bytes(b"bad")
-        self.assertEqual(self.finish(), 1)
-        self.assertIn(key.replace("20261214", "20261213"), self.objects)
-        self.assertEqual(daily_latest.approved_path(key).read_bytes(), b"old")
-        self.assertTrue(daily_latest.pending(self, key, "42-1").approved)
-
-    def test_smoke_rolls_back_only_its_own_cross_arch_group(self):
-        for a2, a5 in ((False, True), (True, False), (False, False)):
-            with self.subTest(a2=a2, a5=a5):
-                self.objects.clear()
-                self.removed.clear()
-                self.puts.clear()
-                self.stage_daily(a2, a5)
-                self.assertEqual(self.finish(), 1)
-                self.assertEqual(len(self.groups["A2"]), 4)
-                self.assertEqual(len(self.groups["A5"]), 2)
-                self.assertEqual({k for k in self.objects if "/latest/" not in k},
-                                 {k for k in self.puts if "/latest/" not in k})
-                for group, passed in (("A2", a2), ("A5", a5)):
-                    for key in self.groups[group]:
-                        self.assertEqual(key in self.objects, passed)
-                        self.assertEqual(key.replace("20261214", "20261213") in self.objects, not passed)
-
-    def test_lost_report_and_stale_attempt_keep_prior_and_unowned_objects(self):
-        self.stage_daily()
-        self.reports["A2"].unlink()
-        path = self.reports["A5"]
-        path.write_text(path.read_text().replace("42-1", "42-0"))
-        existing = next(iter(self.groups["A2"]))
-        self.objects[existing] = obs.RemoteObject(11, "d" * 32)
-        self.assertEqual(self.finish(), 1)
-        self.assertEqual(set(self.removed), (self.groups["A2"] | self.groups["A5"]) - {existing})
-        self.assertIn(existing, self.objects)
-
-    def test_missing_parent_blocks_cleanup_for_entire_affected_group(self):
-        self.stage_daily()
-        del self.objects[next(iter(self.groups["A2"])).replace("/latest/", "/")]
-        self.assertEqual(self.finish(), 1)
-        self.assertTrue(self.groups["A2"].isdisjoint(self.objects))
-        self.assertTrue(self.groups["A5"].issubset(self.objects))
-
-    def test_same_name_replacement_restores_only_failed_group_and_keeps_parents(self):
-        previous = self.original()
-        self.stage_daily(a2=False, previous=previous)
-        self.assertEqual(sum("/rollback/" in k for k in self.objects), 6)
-        uploaded = {key: self.objects[key] for key in self.puts}
-        self.assertNotIn(previous, uploaded.values())
-        for key in self.groups["A2"] | self.groups["A5"]:
-            self.assertEqual(daily_latest.approved_path(key).read_bytes(), b"old")
-            self.assertEqual(daily_latest.pending(self, key, "42-1").previous, previous)
-        self.assertEqual(self.finish(), 1)
-        self.assertEqual(self.finish(), 1)
-        self.assertEqual(len(self.puts), 16)
-        for key in self.groups["A5"]:
-            self.assertEqual(daily_latest.approved_path(key).read_bytes(), self.built_wheel(key).read_bytes())
-        for key, candidate in uploaded.items():
-            self.assertEqual(self.objects[key], previous if key in self.groups["A2"] else candidate)
-        self.assertFalse(any("/rollback/" in key for key in self.objects))
-
-    def test_identical_approved_wheel_is_never_reverted(self):
+    def test_both_groups_pass_publish_six_parent_wheels(self):
         self.stage_daily()
         self.assertEqual(self.finish(), 0)
-        key = next(iter(self.groups["A5"]))
-        wheel = self.built_wheel(key)
-        identity = self.objects[key]
-        self.assertEqual(upload_plan.ensure_object(self, wheel, key, identity, run_id="43-1"), "verified-existing")
-        daily_latest.resolve(self, key, "43-1")
-        self.assertEqual(self.objects[key], identity)
-        self.assertEqual(len(self.puts), 12)
+        self.assertEqual(set(self.puts[6:]), self.groups["A2"] | self.groups["A5"])
+        self.assertEqual(len(self.objects), 12)
 
-    def test_missing_or_corrupt_cache_stops_before_same_name_overwrite(self):
-        key = "nightly/project/latest/build.whl"
-        self.objects[key] = self.original()
-        path = daily_latest.approved_path(key)
-        path.parent.mkdir()
-        for data in (None, b"bad"):
-            if data:
-                path.write_bytes(data)
-            with self.assertRaises(RuntimeError):
-                upload_plan.ensure_object(self, self.wheel, key, obs.RemoteObject(3, "c" * 32), run_id="42-1")
-            self.assertEqual(self.objects, {key: self.original()})
-            self.assertFalse(self.puts)
+    def test_failed_a5_only_archives_a2_and_a3_and_keeps_all_latest(self):
+        self.stage_daily(a5=False)
+        before = self.objects.copy()
+        self.assertEqual(self.finish(), 1)
+        self.assertEqual(set(self.puts[6:]), self.groups["A2"])
+        self.assertEqual(len(self.groups["A2"]), 4)
+        self.assertTrue(before.items() <= self.objects.items())
 
-    def test_three_restore_retries_then_recover_on_next_failed_attempt(self):
-        previous = self.original()
-        self.stage_daily(a5=False, previous=previous)
-        key = next(iter(self.groups["A5"]))
-        candidate = self.objects[key]
-        put = self.putFile
+    def test_failed_a2_only_archives_a5(self):
+        self.stage_daily(a2=False)
+        self.assertEqual(self.finish(), 1)
+        self.assertEqual(set(self.puts[6:]), self.groups["A5"])
 
-        def fail_one(bucket, dest, path, headers):
-            if dest == key:
-                return SimpleNamespace(status=503)
-            return put(bucket, dest, path, headers)
+    def test_mismatched_attempt_or_missing_report_never_touches_latest(self):
+        self.stage_daily()
+        before = self.objects.copy()
+        self.assertEqual(finalize_daily.decide(self.plan, "42-2", self.folder), {})
+        self.reports["A5"].unlink()
+        self.assertEqual(self.finish(), 1)
+        self.assertEqual(self.objects, before)
 
-        with patch.object(self, "putFile", side_effect=fail_one) as calls:
-            self.assertEqual(self.finish(), 1)
-            self.assertEqual(sum(call.args[1] == key for call in calls.call_args_list), 4)
+    def test_incomplete_a3_or_mismatched_sha_blocks_whole_a2_group(self):
+        self.stage_daily()
+        path = self.reports["A5"]
+        report = json.loads(path.read_text())
+        a3 = next(r for r in report["built"] if r["soc"] == "ascend910_93")
+        a3["sha"] = "b" * 40
+        for remove in (False, True):
+            if remove:
+                report["built"].remove(a3)
+            path.write_text(json.dumps(report))
+            approved = finalize_daily.decide(self.plan, "42-1", self.folder)
+            self.assertEqual(set(approved), {k.split("/")[-1] for k in self.groups["A5"]})
+
+    def test_approved_hash_is_rechecked_before_history_upload(self):
+        self.stage_daily()
+        wheel = next((self.folder / "out").rglob("*.whl"))
+        wheel.write_bytes(b"changed")
+        self.assertEqual(self.finish(), 1)
+        self.assertFalse(any(k.endswith(wheel.name) for k in self.puts[6:]))
+
+    def test_same_name_replacement_survives_failed_smoke_without_a_local_backup(self):
+        name = wheels.wheel_name(self.package, "v26.12.0", "20261214", SHA, "aarch64")
+        key = f"{obs.NIGHTLY_PREFIX}/flash-linear-attention-npu-a2/latest/{name}"
+        self.objects[key] = obs.RemoteObject(3, "0" * 32)
+        self.stage_daily(a2=False, a5=False)
+        before = self.objects.copy()
+        self.assertEqual(self.finish(), 1)
+        self.assertEqual(self.objects, before)
+        self.assertEqual(self.objects[key].size, len(name.encode()))
+        self.assertEqual(len(self.objects), 6)
+
+    def test_no_atk_does_not_approve_history(self):
+        for branch in ("main", "v26.11.0"):
+            plan = dict(daily(MONDAY), channel="daily", branches=[dict(branch=branch, sha=SHA)])
+            self.assertEqual(finalize_daily.decide(plan, "42-1", self.wheel.parent), {})
+
+    def test_unverified_latest_never_removes_the_old_wheel(self):
+        name = wheels.wheel_name(self.package, "v26.12.0", "20261214", SHA, "aarch64")
+        wheel = self.wheel.with_name(name)
+        wheel.write_bytes(b"new")
+        info = dict(self.info, branch="v26.12.0", sha256=build_env.digest(wheel))
+        old = obs.NIGHTLY_PREFIX + "/flash-linear-attention-npu-a2/latest/" + name.replace("20261214", "20261213")
+        self.objects[old] = obs.RemoteObject(3, "0" * 32)
+        with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)), self.assertRaises(RuntimeError):
+            upload_plan.publish(self, wheel, info, "latest")
+        self.assertIn(old, self.objects)
+        self.assertFalse(self.removed)
+
+    def test_lost_response_reuses_verified_object_and_403_is_not_retried(self):
+        original = self.putFile
+
+        def committed(*args, **kwargs):
+            original(*args, **kwargs)
+            raise TimeoutError
+        with patch.object(self, "putFile", side_effect=committed) as put:
+            upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+            put.assert_called_once()
+        self.objects.clear()
+        with patch.object(self, "putFile", return_value=SimpleNamespace(status=403)), self.assertRaises(RuntimeError):
+            upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+        self.sleep.assert_called_once_with(30)
+
+    def test_daily_retransmits_same_file_and_key_with_bounded_retries(self):
+        original = self.putFile
+        calls = []
+
+        def recover(*args, **kwargs):
+            calls.append(args)
+            if len(calls) < 4:
+                raise TimeoutError
+            return original(*args, **kwargs)
+
+        with patch.object(self, "putFile", side_effect=recover):
+            upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+        self.assertEqual(calls, [calls[0]] * 4)
         self.assertEqual(self.sleep.call_count, 3)
-        self.assertEqual(self.objects[key], candidate)
-        wheel = self.built_wheel(key)
-        upload_plan.ensure_object(self, wheel, key, candidate, run_id="42-2")
-        self.assertEqual(self.objects[key], candidate)
-        self.assertEqual(self.finish("42-2"), 1)
-        for saved in self.groups["A5"]:
-            self.assertEqual(self.objects[saved], previous)
-            self.assertNotEqual(self.objects[saved.replace("/latest/", "/")], previous)
-        self.assertFalse(any("/rollback/" in k for k in self.objects))
+        self.objects.clear()
+        with patch.object(self, "putFile", side_effect=TimeoutError) as put, self.assertRaises(RuntimeError):
+            upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
+        self.assertEqual(put.call_count, 4)
 
-    def test_new_candidate_delete_lost_response_and_missing_report(self):
-        self.stage_daily()
-        key = next(iter(self.groups["A2"]))
-        delete = self.deleteObject
-
-        def lost_response(bucket, path):
-            result = delete(bucket, path)
-            if path == key:
-                raise TimeoutError()
-            return result
-
-        with patch.object(self, "deleteObject", side_effect=lost_response):
-            self.assertEqual(self.finish("42-2"), 1)
-        self.assertEqual(self.sleep.call_count, 1)
-        self.assertEqual(self.removed.count(key), 1)
-        self.assertFalse(any("/rollback/" in k for k in self.objects))
-
-    def test_old_attempt_cannot_undo_a_newer_candidate(self):
-        self.stage_daily()
-        before = self.objects.copy()
-        self.assertEqual(self.finish("41-3"), 1)
-        self.assertEqual(self.objects, before)
-
-    def test_restore_succeeds_on_third_retry(self):
-        previous = self.original()
-        self.stage_daily(previous=previous)
-        key = next(iter(self.groups["A2"]))
-        put = self.putFile
-        attempts = []
-
-        def flaky_put(*args, **kwargs):
-            attempts.append(args)
-            if len(attempts) < 4:
-                return SimpleNamespace(status=503)
-            return put(*args, **kwargs)
-
-        with patch.object(self, "putFile", side_effect=flaky_put):
-            daily_latest.resolve(self, key, "42-1")
-        self.assertEqual(self.objects[key], previous)
-        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 2, 4])
-        self.assertIsNone(daily_latest.pending(self, key, "42-1"))
-
-    def test_changed_rebuild_recovers_original_instead_of_failed_candidate(self):
-        previous = self.original()
-        self.stage_daily(previous=previous)
-        key = next(iter(self.groups["A2"]))
-        wheel = self.built_wheel(key)
-        wheel.write_bytes(b"new snapshot")
-        rebuilt = obs.RemoteObject(12, hashlib.md5(wheel.read_bytes(), usedforsecurity=False).hexdigest())
-        upload_plan.ensure_object(self, wheel, key, rebuilt, run_id="43-1")
-        self.assertEqual(self.objects[key], rebuilt)
-        daily_latest.resolve(self, key, "43-1")
-        self.assertEqual(self.objects[key], previous)
-
-    def test_damaged_backup_prevents_rollback_and_cleanup(self):
-        previous = self.original()
-        self.stage_daily(previous=previous)
-        key = next(iter(self.groups["A2"]))
-        daily_latest.approved_path(key).write_bytes(b"bad")
-        before = self.objects.copy()
-        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
-            daily_latest.resolve(self, key, "42-1")
-        self.assertEqual(self.objects, before)
+    def test_release_does_not_retry_daily_timeouts(self):
+        with patch.object(self, "putFile", side_effect=TimeoutError) as put, self.assertRaises(RuntimeError):
+            upload_plan.publish(self, self.wheel, dict(self.info, channel="release"), "release")
+        put.assert_called_once()
+        self.sleep.assert_not_called()
 
     def test_release_replaces_six_wheels_and_skips_identical_retries(self):
         expected = {}
@@ -763,12 +766,12 @@ class SourceTests(unittest.TestCase):
                     # Same length across builds: size alone cannot identify the content.
                     data = f"{name}:{commit}".encode()
                     wheel.write_bytes(data)
-                    info = dict(package=package, channel="release", sha=commit * 40,
+                    info = dict(package=package, channel="release", branch="v26.11.0", sha=commit * 40,
                                 sha256=build_env.digest(wheel))
                     key = f"{obs.PREFIX_ROOT}/{package.replace('_', '-')}/{name}"
                     expected[key] = obs.RemoteObject(len(data), hashlib.md5(data, usedforsecurity=False).hexdigest())
-                    self.assertEqual(upload_plan.publish(self, wheel, info)["objects"], {key: "uploaded"})
-                    retry = upload_plan.publish(self, wheel, info)
+                    self.assertEqual(upload_plan.publish(self, wheel, info, "release")["objects"], {key: "uploaded"})
+                    retry = upload_plan.publish(self, wheel, info, "release")
                     self.assertEqual(retry["objects"], {key: "verified-existing"})
             self.assertEqual(self.objects, expected)
         self.assertEqual(len(self.puts), 12)
@@ -778,18 +781,18 @@ class SourceTests(unittest.TestCase):
         wheel = self.wheel.with_name(f"{self.package}-26.11.0-py3-none-manylinux_2_34_aarch64.whl")
         wheel.write_bytes(b"old")
         info = dict(self.info, channel="release", sha256=build_env.digest(wheel))
-        key, = upload_plan.publish(self, wheel, info)["objects"]
+        key, = upload_plan.publish(self, wheel, info, "release")["objects"]
         previous = self.objects[key]
         wheel.write_bytes(b"new")
         info["sha256"] = build_env.digest(wheel)
         with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)) as put:
             with self.assertRaisesRegex(RuntimeError, "size/ETag verification failed"):
-                upload_plan.publish(self, wheel, info)
+                upload_plan.publish(self, wheel, info, "release")
             put.assert_called_once()
         self.assertEqual(self.objects[key], previous)
         self.assertFalse(self.removed)
 
     def test_successful_put_with_wrong_etag_does_not_authorize_cleanup(self):
         with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)), self.assertRaises(RuntimeError):
-            upload_plan.publish(self, self.wheel, self.info)
+            upload_plan.publish(self, self.wheel, self.info, "staging", packages_client=self.published)
         self.assertFalse(self.removed)

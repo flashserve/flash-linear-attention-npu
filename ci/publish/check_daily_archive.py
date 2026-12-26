@@ -152,18 +152,8 @@ def main(mode):
                        ssl_verify="/etc/ssl/certs/ca-certificates.crt")
     try:
         if mode == "packages":
-            failures = []
-            for soc in ("a2", "a3", "a5"):
-                for suffix in ("", "latest/"):
-                    path = f"{PREFIX}-{soc}/{suffix}"
-                    try:
-                        items = listing(client, obs.DEFAULT_BUCKET, path)
-                        print(f"LIST {path} OK ({len(items)} objects)")
-                    except RuntimeError as error:
-                        print(f"::error::{error}")
-                        failures.append(path)
-            if failures:
-                raise RuntimeError(f"Failed to list {len(failures)}/6 paths")
+            items = listing(client, obs.DEFAULT_BUCKET, PREFIX + "/")
+            print(f"LIST {PREFIX}/ OK ({len(items)} objects)")
         else:
             probe(client, cleanup=mode == "cleanup")
     finally:
