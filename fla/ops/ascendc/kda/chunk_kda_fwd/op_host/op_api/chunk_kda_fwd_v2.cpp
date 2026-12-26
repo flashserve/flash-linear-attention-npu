@@ -13,6 +13,7 @@
 #include "../../../chunk_kda_fwd_prepare/op_host/op_api/chunk_kda_fwd_prepare.h"
 #include "../../../chunk_kda_fwd_finalize/op_host/op_api/chunk_kda_fwd_finalize.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
+#include "../../../../gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 
 #include <initializer_list>
 
