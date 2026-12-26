@@ -41,7 +41,7 @@ usage() {
     echo "  prepare_wy_repr_bwd_full, chunk_gated_delta_rule_bwd_dhu,"
     echo "  chunk_bwd_dv_local, causal_conv1d, prepare_wy_repr_bwd_da,"
     echo "  chunk_bwd_dqkwg, gdn_fwd_o, gdn_fwd_h, recompute_w_u_fwd,"
-    echo "  chunk_local_cumsum, chunk_scaled_dot_kkt"
+    echo "  chunk_local_cumsum, chunk_scaled_dot_kkt, vdn_forward"
     exit 1
 }
 
@@ -160,6 +160,7 @@ echo "timeout:   ${TIMEOUT_SEC}s/每个测试"
 echo "=========================================="
 echo ""
 
+run_test "vdn_forward"                     "python3 test_npu_vdn_forward.py"
 run_test "prepare_wy_repr_bwd_full"        "python3 test_npu_prepare_wy_repr_bwd_full.py"
 run_test "chunk_gated_delta_rule_bwd_dhu"  "python3 test_npu_chunk_gated_delta_rule_bwd_dhu.py"
 run_test "chunk_bwd_dv_local"              "python3 test_npu_chunk_bwd_dv_local.py"

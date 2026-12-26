@@ -2377,6 +2377,126 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     return tuple(restored)
 
 
+def _vdn_fits_text_layout(tensor, *, key_or_value):
+    """The device indexes this view with signed 32-bit element offsets."""
+    shape, strides = tensor.shape, tensor.stride()
+    active = [(size, stride) for size, stride in zip(shape, strides) if size > 1]
+    if any(stride <= 0 for _, stride in active):
+        return False
+    if 1 + sum((size - 1) * stride for size, stride in active) > 2**31 - 1:
+        return False
+    if key_or_value:
+        length, heads, dim = shape
+        row_span = (heads - 1) * strides[1] + dim
+        return (strides[2] == 1 and (heads == 1 or strides[1] >= dim)
+                and (length == 1 or strides[0] >= row_span))
+    return True
+
+
+def _vdn_validate_video(q, k, v, beta, bounds, short_conv, frame_size):
+    """Check model views and convert optional (height, width) to a launch grid."""
+
+    import torch
+
+    def matches(tensor, shape):
+        return (tensor.device == q.device and tensor.dtype == q.dtype
+                and tensor.shape == shape and tensor.is_contiguous()
+                and tensor.data_ptr() % 32 == 0
+                and not tensor.is_neg() and not tensor.is_conj())
+
+    frames, heads, tokens, dim = q.shape
+    packed = (frames, tokens, heads, dim)
+    if not all(x.ndim == 4 and matches(x.transpose(1, 2), packed) for x in (q, k, v)):
+        raise ValueError("Q/K/V must be aligned BF16 views of contiguous [F,S,H,128] on the video device")
+    if not matches(beta, (frames, heads, tokens)):
+        raise ValueError("beta must be aligned contiguous BF16 [F,H,S] on the video device")
+    if bounds.shape != (frames, 2) or bounds.device.type != "cpu" or bounds.dtype != torch.int64:
+        raise ValueError("bounds must be CPU int64 [F,2]")
+
+    weights = short_conv or {}
+    if frame_size is not None:
+        grid = tuple(frame_size)
+        if (len(grid) != 2 or any(type(axis) is not int or axis < 1 for axis in grid)
+                or grid[0] * grid[1] != tokens):
+            raise ValueError("frame_size must be a positive (height, width) pair with height*width=S")
+    if weights:
+        if set(weights) != {"k", "v"} or frame_size is None:
+            raise ValueError("short_conv requires K and V weights and frame_size=(height, width)")
+        for pair in weights.values():
+            if (len(pair) != 2 or not matches(pair[0], (heads * dim, 1, 5, 5))
+                    or not matches(pair[1], (heads * dim, 5))):
+                raise ValueError(
+                    "short_conv requires aligned contiguous BF16 [H*128,1,5,5] and [H*128,5] weights")
+    else:
+        grid = (1, tokens)
+    if not all(0 <= lo <= i <= hi < frames for i, (lo, hi) in enumerate(bounds.tolist())):
+        raise ValueError("bounds must satisfy 0 <= lo <= frame <= hi < F")
+    return grid, weights
+
+
+def _vdn_validate_projection(q, frame_mean, down_weight, up_weight, dt_bias, a_log):
+    import torch
+
+    frames, heads, _, dim = q.shape
+    if (frame_mean.ndim != 2 or frame_mean.shape[0] != frames
+            or not 1 <= frame_mean.shape[1] <= 65536
+            or down_weight.shape != (128, frame_mean.shape[1])
+            or up_weight.shape != (heads * dim, 128)
+            or dt_bias.numel() != heads * dim or a_log.shape != (heads,)):
+        raise ValueError(
+            "expected frame_mean [F,W], down [128,W], up [H*128,128], "
+            "H*128 biases and a_log [H], with 1 <= W <= 65536")
+    inputs = (frame_mean, down_weight, up_weight, dt_bias, a_log)
+    if any(t.device != q.device or t.dtype not in (torch.float32, torch.bfloat16) for t in inputs):
+        raise ValueError("alpha inputs must be FP32 or BF16 on the video device")
+    return inputs
+
+
+def _vdn_validate_text(q, text_k, text_v, text_beta):
+    _, heads, _, dim = q.shape
+    text = (text_k, text_v, text_beta)
+    if all(t is None for t in text):
+        return 0
+    if any(t is None or t.dtype != q.dtype or t.device != q.device for t in text):
+        raise ValueError("text K, V and beta must be supplied together in BF16 on the video device")
+    if (text_k.ndim != 3 or text_k.shape[1:] != (heads, dim) or text_v.shape != text_k.shape
+            or text_beta.shape not in ((text_k.shape[0], heads), (text_k.shape[0], heads, 1))):
+        raise ValueError("text input shapes must be [L,H,128], [L,H,128] and [L,H] or [L,H,1]")
+    if text_k.shape[0] > 65536:
+        raise ValueError("VDN text length must be <= 65536")
+    return text_k.shape[0]
+
+
+def npu_vdn_forward(
+        q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias, a_log,
+        text_k=None, text_v=None, text_beta=None, k_spatial=None, k_temporal=None,
+        v_spatial=None, v_temporal=None, *, grid_h, grid_w, frame_tile=0):
+    """Launch VDN with NPU bounds [F,2] and optional projected text beta [H,L].
+
+    Q/K/V are [F,H,S,128] views of packed [F,S,H,128] storage. A frame_tile
+    of zero lets the host tiler select the panel size.
+    """
+
+    import torch
+    import torch_npu
+
+    inputs = (q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias,
+              a_log, text_k, text_v, text_beta, k_spatial, k_temporal, v_spatial, v_temporal)
+    if q.device.type != "npu" or any(t.device != q.device for t in inputs if t is not None):
+        raise ValueError("VDN requires all inputs on the same NPU")
+    with torch.npu.device(q.device):
+        # The Stable ABI sees ND descriptors. Check the actual format before
+        # dispatch, including calls made directly through npu_vdn_forward.
+        if any(torch_npu.get_npu_format(t) not in (0, 2) or t.is_neg() or t.is_conj()
+               for t in inputs if t is not None):
+            raise ValueError("VDN inputs require base NPU format without lazy negative or conjugate views")
+        return _op("npu_vdn_forward")(
+            q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias,
+            a_log, text_k, text_v, text_beta, k_spatial, k_temporal, v_spatial,
+            v_temporal, grid_h, grid_w, frame_tile, _current_stream_ptr(),
+        )
+
+
 def npu_merge_fwd_bwd_kernel(
         h, ag_hm, pre_or_post_num_ranks, rank, *, forward=True,
         state_v_first=False):
