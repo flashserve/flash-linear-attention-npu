@@ -42,7 +42,7 @@ jobs:
             sleep 3
           done
           exit 1
-      - name: List existing packages and latest directories without writing
+      - name: Check read access to the DevCloud flat package prefix
         if: "!cancelled() && steps.sdk.outcome == 'success'"
         env:
           OBS_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
