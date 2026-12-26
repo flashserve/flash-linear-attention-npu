@@ -33,6 +33,20 @@
 
 using namespace op;
 
+namespace l0op {
+OP_TYPE_REGISTER(KdaStateScan);
+
+static aclnnStatus LaunchKdaStateScan(const aclTensor *key, const aclTensor *value,
+                                      const aclTensor *gate, const aclTensor *beta,
+                                      const aclTensor *initial, const aclTensor *cu, const aclTensor *state,
+                                      int64_t chunk, bool tokenMajor, bool exp2, bool normalize,
+                                      float epsilon, float sigmoidScale, aclOpExecutor *executor)
+{
+    return ADD_TO_LAUNCHER_LIST_AICORE(KdaStateScan, OP_INPUT(key, value, gate, beta, initial, cu),
+        OP_OUTPUT(state), OP_ATTR(chunk, tokenMajor, exp2, normalize, epsilon, sigmoidScale));
+}
+} // namespace l0op
+
 static constexpr const char *OP_NAME = "aclnnChunkKdaFwd";
 
 #ifdef __cplusplus
@@ -880,6 +894,43 @@ bool IsAscend950()
 {
     return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
 }
+
+// The public caches remain low precision. Only the exported state needs a
+// recurrence from the original key and value rather than the rounded W/U.
+aclnnStatus ExportState(const ChunkKdaFwdParams &p, const KdaShapeInfo &info,
+                         KdaFwdLayout layout, const aclTensor *gk, aclOpExecutor *executor)
+{
+    const bool tokenMajor = layout == KdaFwdLayout::BSND || layout == KdaFwdLayout::TND;
+    const aclTensor *beta = p.beta;
+    if (tokenMajor) {
+        beta = info.isRank3 ? Transpose(beta, {1, 0}, executor)
+                             : Transpose(beta, {0, 2, 1}, executor);
+    }
+    if (beta && beta->GetDataType() != DataType::DT_FLOAT) {
+        beta = l0op::Cast(beta, DataType::DT_FLOAT, executor);
+    }
+    const aclTensor *initial = p.initialStateOptional;
+    if (initial && p.stateVFirst) {
+        initial = TransposeLastTwo(initial, executor);
+    }
+    const auto *cu = p.cuSeqlensOptional ? executor->ConvertToTensor(p.cuSeqlensOptional, DataType::DT_INT64) : nullptr;
+    const auto shape = MakeShape({info.seqNum, info.hvNum, info.kDim, info.vDim});
+    const auto *state = AllocTensor(executor, shape, DataType::DT_FLOAT);
+    if (!state || !beta || !gk || (p.cuSeqlensOptional && !cu) || (p.initialStateOptional && !initial)) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    const float scale = p.useBetaSigmoidInKernel ? (p.allowNegEigval ? 2.0f : 1.0f) : 0.0f;
+    const auto ret = l0op::LaunchKdaStateScan(p.k, p.v, gk, beta, initial, cu, state,
+        p.chunkSize, tokenMajor, p.useExp2, p.useQkL2normInKernel, static_cast<float>(p.epsilon), scale, executor);
+    if (ret != ACLNN_SUCCESS) {
+        return ret;
+    }
+    const auto *src = p.stateVFirst ? TransposeLastTwo(state, executor) : state;
+    if (!src || !l0op::ViewCopy(src, p.finalStateOut, executor)) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    return ACLNN_SUCCESS;
+}
 // chunk32 大融合路由实现于 chunk_kda_fwd_chunk32_route.h（body-include，仍属本匿名命名空间）。
 #include "chunk_kda_fwd_chunk32_route.h"
 
@@ -1040,7 +1091,7 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
     }
     if (gkCompute == nullptr) {
         gkCompute = AllocTensor(
-            executorPtr, splitStages ? gkShape4 : placeholderShape,
+            executorPtr, (splitStages || (IsAscend950() && params.finalStateOut)) ? gkShape4 : placeholderShape,
             DataType::DT_FLOAT);
     }
     if (!(gkCompute != nullptr)) {
@@ -1197,7 +1248,12 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         }
     }
 
-    if (outputFinalState) {
+    if (outputFinalState && IsAscend950()) {
+        const auto status = ExportState(params, info, parsedLayout, gkCompute, executorPtr);
+        if (status != ACLNN_SUCCESS) {
+            return status;
+        }
+    } else if (outputFinalState) {
         const aclTensor *finalStateResult = result[1];
         if (params.stateVFirst) {
             finalStateResult = TransposeLastTwo(finalStateResult, executorPtr);
@@ -1392,10 +1448,28 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
             "公开输出连续且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const aclnnStatus kdaFwdV2Status =
-        l0op::KdaFwdV2(MakeKdaFwdV2Args(params, info), executorPtr);
-    if (!(kdaFwdV2Status == ACLNN_SUCCESS)) {
-        return kdaFwdV2Status;
+    auto args = MakeKdaFwdV2Args(params, info);
+    const bool scanState = IsAscend950() && params.finalStateOut;
+    if (scanState) {
+        args.finalStateOut = nullptr;
+        if (!args.gkOut) {
+            auto shape = info.isRank3 ? MakeShape({info.hvNum, info.seqlen, info.kDim})
+                : MakeShape({info.batch, info.hvNum, info.seqlen, info.kDim});
+            args.gkOut = AllocTensor(executorPtr, shape, DataType::DT_FLOAT);
+            if (!args.gkOut) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+    }
+    const auto status = l0op::KdaFwdV2(args, executorPtr);
+    if (status != ACLNN_SUCCESS) {
+        return status;
+    }
+    if (scanState) {
+        const auto result = ExportState(params, info, parsedLayout, args.gkOut, executorPtr);
+        if (result != ACLNN_SUCCESS) {
+            return result;
+        }
     }
 
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
