@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import zipfile
 
 from smoke_digest import digest
@@ -74,26 +75,66 @@ def _save(path, key, tensors):
             tmp.unlink(missing_ok=True)
 
 
-def reference(key, compute):
+class ReferenceCacheMiss(RuntimeError):
+    """An explicitly cache-only model run cannot generate this reference."""
+
+
+def reference(key, compute, *, required=False, record=None):
+    # Serialize writers for the same content key; readers need no lock because
+    # records are published by atomic replacement. The runners are Linux hosts.
+    write_dir = os.getenv("CI_CPU_REFERENCE_DIR")
+    if write_dir and not required and os.name == "posix":
+        import fcntl
+        lock = Path(write_dir) / ".locks" / (digest(["cpu-reference-v1", key]) + ".lock")
+        try:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            stream = lock.open("a")
+        except OSError as exc:
+            print(f"[cpu-cache] cannot lock reference: {exc}", flush=True)
+        else:
+            with stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                return _reference(key, compute, required=required, record=record)
+    return _reference(key, compute, required=required, record=record)
+
+
+def _reference(key, compute, *, required=False, record=None):
     """Return (CPU tensors, hit). Computation errors always reach the caller."""
     import torch
     write_dir = os.getenv("CI_CPU_REFERENCE_DIR")
     shared = os.getenv("CI_CPU_REFERENCE_BASE")
     key = digest(["cpu-reference-v1", key])
     relative = Path(key[:2], key + ".zip")
+    started = time.monotonic()
+    if record is not None:
+        record.update(key=key, relative_path=relative.as_posix(), status="missing")
     for root in filter(None, (shared, write_dir)):
         try:
-            return _load(Path(root) / relative, key), True
+            path = Path(root) / relative
+            tensors = _load(path, key)
+            if record is not None:
+                record.update(status="hit", bytes=path.stat().st_size,
+                              read_seconds=round(time.monotonic() - started, 4))
+            return tensors, True
         except FileNotFoundError:
             continue
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, zipfile.BadZipFile) as exc:
             print(f"[cpu-cache] ignoring {key}: {exc}", flush=True)
+    if required:
+        raise ReferenceCacheMiss(f"CPU reference missing or invalid: {key}")
+    started = time.monotonic()
     result = tuple(compute())
     if not result or any(t.device.type != "cpu" or not torch.isfinite(t).all().item() for t in result):
         raise ValueError("invalid CPU reference output")
+    if record is not None:
+        record.update(status="computed", compute_seconds=round(time.monotonic() - started, 4))
     if write_dir:
         try:
             _save(Path(write_dir) / relative, key, result)
+            if record is not None:
+                record.update(stored=True, bytes=(Path(write_dir) / relative).stat().st_size)
         except OSError as exc:
+            if record is not None:
+                record.update(stored=False, store_error=str(exc))
             print(f"[cpu-cache] cannot store {key}: {exc}", flush=True)
     return result, False

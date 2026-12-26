@@ -437,6 +437,34 @@ __aicore__ inline void CumsumExp2VF(LocalTensor<float> &g, LocalTensor<float> &e
 }
 
 
+// Each AIV owns half of the output tile. Multiply in FP32 and round once.
+__aicore__ inline void ScaleOutputVF(LocalTensor<float> &src, LocalTensor<bfloat16_t> &dst, float scale)
+{
+    auto *input = reinterpret_cast<__ubuf__ float *>(src.GetPhyAddr());
+    auto *output = reinterpret_cast<__ubuf__ bfloat16_t *>(dst.GetPhyAddr());
+    constexpr uint16_t passes = (kBt / 2 * kDim) / (4 * kVl);
+    __VEC_SCOPE__
+    {
+        MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<float> x0, x1, x2, x3;
+        for (uint16_t i = 0; i < passes; ++i) {
+            uint32_t base = i * 4 * kVl;
+            LoadAlign(x0, input + base);
+            LoadAlign(x1, input + base + kVl);
+            LoadAlign(x2, input + base + 2 * kVl);
+            LoadAlign(x3, input + base + 3 * kVl);
+            Muls(x0, x0, scale, mask);
+            Muls(x1, x1, scale, mask);
+            Muls(x2, x2, scale, mask);
+            Muls(x3, x3, scale, mask);
+            StoreCastBf16(output + base, x0, mask);
+            StoreCastBf16(output + base + kVl, x1, mask);
+            StoreCastBf16(output + base + 2 * kVl, x2, mask);
+            StoreCastBf16(output + base + 3 * kVl, x3, mask);
+        }
+    }
+}
+
 // y[r,:] = x[r,:] * scale[r], written as tight NZ. Two rows per iteration.
 __aicore__ inline void ScaleRowsVF(LocalTensor<bfloat16_t> &x, LocalTensor<float> &scale, __ubuf__ bfloat16_t *nz)
 {

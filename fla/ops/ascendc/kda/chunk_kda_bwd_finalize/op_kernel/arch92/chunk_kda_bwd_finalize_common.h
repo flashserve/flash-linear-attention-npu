@@ -11,7 +11,7 @@ namespace KDA::Arch92 {
 using FinalizeLocalType = float;
 constexpr uint32_t KDA_FINALIZE_CHUNK = 64;
 constexpr uint32_t KDA_FINALIZE_DIM = 128;
-constexpr uint32_t KDA_FINALIZE_HEADS_PER_WINDOW = 2;
+constexpr uint32_t KDA_FINALIZE_HEADS_PER_WINDOW = 1;
 constexpr uint32_t KDA_FINALIZE_AIV_COUNT = 1;
 constexpr uint32_t KDA_FINALIZE_AIV_SLOTS = 2;
 constexpr uint32_t KDA_FINALIZE_WORKSPACE_SLOTS = 2 * KDA_FINALIZE_HEADS_PER_WINDOW;
@@ -89,9 +89,21 @@ constexpr uint32_t kLocalKn = 32 * 1024;
 constexpr uint32_t kLocalQp = 64 * 1024;
 constexpr uint32_t kLocalBp = 96 * 1024;
 constexpr uint32_t kLocalRawD = 128 * 1024;
+constexpr uint32_t kDkgRaw = 32 * 1024;     // 16 KiB [32,48) KiB (unused ResultBase(1)), overlaps dKgb MTE2 with Stage3VF
+constexpr uint32_t kDkOut = 80 * 1024;      // 8 KiB [80,88) KiB (unused RightBase(1)), disjoint from RightBase(0)
 constexpr uint32_t kDkBase = 96 * 1024;
 constexpr uint32_t kDqBase = 112 * 1024;
-constexpr uint32_t kBaseX = 128 * 1024; // dv_b -> dKgb_raw -> bandExp
+constexpr uint32_t kBaseX = 128 * 1024;     // dv_b in Stage5
+// Under HEADS_PER_WINDOW == 1, HeadBase(1) [256,368) KiB (112 KiB) is unused and
+// holds chunk/band-persistent exponential caches plus packed BF16 dG output.
+constexpr uint32_t kExp2G = 256 * 1024;      // 32 KiB [256,288) KiB, full-chunk exp2(g) from Stage0
+constexpr uint32_t kBandExpPos = 288 * 1024; // 16 KiB [288,304) KiB, band exp2(g - center) from Stage5
+constexpr uint32_t kBandExpNeg = 304 * 1024; // 16 KiB [304,320) KiB, band exp2(center - g) from Stage5
+constexpr uint32_t kGateOut = 320 * 1024;    // 16 KiB [320,336) KiB, BF16 dG output packed inside Stage11
+static_assert(KDA_FINALIZE_HEADS_PER_WINDOW == 1,
+              "kDkOut and HeadBase(1) caches require HEADS_PER_WINDOW == 1.");
+static_assert(kGateOut + KDA_FINALIZE_VECTOR_BF16_BYTES <= kUbBytes,
+              "HeadBase(1) exponential/output caches exceed kUbBytes.");
 
 constexpr uint32_t kL1A = 0;
 constexpr uint32_t kL1DwHi = 32 * 1024;

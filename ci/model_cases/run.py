@@ -15,6 +15,8 @@ from verdict import passed
 
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from cpu_reference_cache import ReferenceCacheMiss
 
 
 def read(name):
@@ -45,7 +47,7 @@ def save(path, data):
     tmp.replace(path)
 
 
-def execute(case, args):
+def execute(case, args, result):
     import torch
     import torch_npu  # Register the NPU backend.
 
@@ -55,7 +57,7 @@ def execute(case, args):
     name = torch.npu.get_device_name(device)
     if ("910B" if args.platform == "a2" else "950") not in name:
         raise RuntimeError(f"Expected {args.platform}, found {name}")
-    result = dict(case, hardware=name, passed=False)
+    result["hardware"] = name
     with torch.no_grad():
         if case["suite"] == "kda":
             import kda
@@ -79,7 +81,10 @@ def main():
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--case", help="Run one model case by its catalog ID")
     parser.add_argument("--selected", nargs="+", help="Run exactly these catalog IDs in separate processes")
+    parser.add_argument("--case-timeout", type=int, default=int(os.getenv("CI_MODEL_CASE_TIMEOUT", "3600")))
     args = parser.parse_args()
+    if args.case_timeout <= 0:
+        parser.error("--case-timeout must be positive")
     args.report_dir.mkdir(parents=True, exist_ok=True)
     cases = plan(args.date)
     if args.case:
@@ -87,10 +92,14 @@ def main():
         if case is None:
             parser.error(f"Unknown case {args.case}")
         start = time.monotonic()
+        result = dict(case, passed=False)
         try:
-            result = execute(case, args)
+            execute(case, args, result)
+        except ReferenceCacheMiss as exc:
+            result.update(passed=False, status="cache_miss", error=str(exc))
         except Exception:
-            result = dict(case, passed=False, error=traceback.format_exc())
+            result.update(passed=False, status="error", error=traceback.format_exc())
+        result.setdefault("status", "passed" if result["passed"] else "accuracy_failed")
         result["seconds"] = round(time.monotonic() - start, 2)
         save(args.report_dir / (args.case + ".json"), result)
         print(args.case, result["passed"], result.get("error", ""), flush=True)
@@ -104,12 +113,15 @@ def main():
         cases = [case for case in cases if case["id"] in selected]
     report = dict(platform=args.platform, date=args.date.isoformat(), head_sha=os.getenv("CI_ACCURACY_HEAD_SHA"),
                   run_id=os.getenv("CI_ACCURACY_RUN_ID"), attempt=os.getenv("CI_ACCURACY_RUN_ATTEMPT"), cases={})
+    report.update(expected=len(cases), expected_cpu_references=sum(4 if c["suite"] == "kda" else 1 for c in cases),
+                  cache_mode=os.getenv("CI_MODEL_CACHE_MODE", "auto"), cpu_cache_missing=0,
+                  package_version=os.getenv("CI_MODEL_PACKAGE_VERSION"), cpu_references={})
     path = args.report_dir / "summary.json"
     if not cases:
         report.update(cpu_cache_hits=0, cpu_computed=0, executed=0)
         save(path, report)
         print("[CI][MODELS] No model cases registered", flush=True)
-        return 0
+        return 1
     save(path, report)
     report.update(cpu_cache_hits=0, cpu_computed=0, executed=0)
     for case in cases:
@@ -118,11 +130,20 @@ def main():
         print(f"[CI][MODELS] RUN {ident}", flush=True)
         detail.unlink(missing_ok=True)
         # Isolate large cases so CPU and NPU allocations are released even after an error.
-        run = subprocess.run([sys.executable, __file__, *sys.argv[1:], "--case", ident], check=False)
+        try:
+            child = subprocess.run([sys.executable, __file__, *sys.argv[1:], "--case", ident],
+                                   check=False, timeout=args.case_timeout)
+            returncode = child.returncode
+        except subprocess.TimeoutExpired:
+            returncode = 124
+            save(detail, dict(case, passed=False, status="timeout", error=f"Case exceeded {args.case_timeout}s"))
         if not detail.is_file():
-            save(detail, dict(case, passed=False, error=f"Case process exited {run.returncode} without a report"))
+            save(detail, dict(case, passed=False, error=f"Case process exited {returncode} without a report"))
         row = json.loads(detail.read_bytes())
-        ok = run.returncode == 0 and passed(case, row, args.platform)
+        ok = returncode == 0 and passed(case, row, args.platform)
+        references = row.get("cpu_references", {})
+        report["cpu_references"][ident] = references
+        report["cpu_cache_missing"] += sum(r.get("status") == "missing" for r in references.values())
         cache = row.get("cpu_cache", {})
         report["cpu_cache_hits"] += sum(cache.values())
         report["cpu_computed"] += len(cache) - sum(cache.values())
@@ -131,7 +152,10 @@ def main():
         save(path, report)
     print(f"[CI][MODELS] {sum(report['cases'].values())}/{len(cases)} passed, "
           f"{report['cpu_cache_hits']} CPU hits, {report['cpu_computed']} computed", flush=True)
-    return 0 if len(report["cases"]) == len(cases) and all(report["cases"].values()) else 1
+    report["passed"] = len(report["cases"]) == len(cases) and all(report["cases"].values())
+    report["cpu_reference_records"] = sum(len(rows) for rows in report["cpu_references"].values())
+    save(path, report)
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":

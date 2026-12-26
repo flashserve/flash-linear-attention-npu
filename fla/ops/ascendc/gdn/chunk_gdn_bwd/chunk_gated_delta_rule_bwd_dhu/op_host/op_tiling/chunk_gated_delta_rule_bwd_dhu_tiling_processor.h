@@ -256,6 +256,10 @@ private:
                          2 * Align32(row * maxDim * DTYPE_SIZE_FLOAT);
         if (ctx_.qDataType == ge::DT_BF16) {
             bytes += slots * Align32(row * static_cast<uint64_t>(tiling_.V) * qSize);
+            // Single-head A6 uses the last CV slot for a full K x V termQ instead of one row tile.
+            if (ctx_.isArch92 && tiling_.headsPerTask == 1 && row == CHUNK_SIZE_64) {
+                bytes += Align32((tiling_.K - row) * static_cast<uint64_t>(tiling_.V) * qSize);
+            }
         }
         return bytes;
     }
@@ -289,7 +293,8 @@ private:
             maxRows * static_cast<uint64_t>(tiling_.V) <= 65535UL;
         if (ctx_.ubSize > UB_GUARD_BYTES) {
             if (allowResident) {
-                const uint64_t residentBytes = ResidentStateBytes(slots);
+                const uint64_t stateSlots = ctx_.isArch92 ? static_cast<uint64_t>(tiling_.headsPerTask) : slots;
+                const uint64_t residentBytes = ResidentStateBytes(stateSlots);
                 uint64_t row = maxRows;
                 while (row > 8) {
                     if (fixedBytes + VectorTileBytes(row, maxDim, qSize, slots) + residentBytes +
@@ -577,10 +582,24 @@ private:
         tiling_.headsPerTask = bestHeads;
         tiling_.headWindowNum = CeilDiv(tiling_.HV, tiling_.headsPerTask);
         tiling_.taskNum = tiling_.seqNum * tiling_.headWindowNum;
+        const uint64_t qSize = DtypeSize(ctx_.qDataType);
+        bool stateResident = false;
+        tiling_.vecRow = GetVecRow(qSize, stateResident);
+        tiling_.stateResident = stateResident ? 1 : 0;
+
+        // chunkTaskNum counts all batches for dense inputs and all packed chunks for varlen inputs.
+        constexpr int64_t VALUE_SPLITS = 2;
+        constexpr int64_t MIN_CHUNKS_PER_SEQUENCE = 16;
+        const bool localTermQ = ctx_.isArch92 && ctx_.qDataType == ge::DT_BF16 && stateResident &&
+            tiling_.headsPerTask == 1 && tiling_.vecRow == CHUNK_SIZE_64;
+        if (localTermQ && tiling_.chunkSize == CHUNK_SIZE_64 &&
+            tiling_.taskNum <= maxBlockDim / VALUE_SPLITS &&
+            tiling_.chunkTaskNum >= MIN_CHUNKS_PER_SEQUENCE * tiling_.seqNum) {
+            tiling_.taskNum *= VALUE_SPLITS;
+        }
         blockDim_ = static_cast<uint32_t>(
             std::min<int64_t>(maxBlockDim, tiling_.taskNum));
 
-        const uint64_t qSize = DtypeSize(ctx_.qDataType);
         tiling_.dh0ClearCoreNum = 0;
         tiling_.dh0ClearElemsPerCore = 0;
         tiling_.dh0ClearTailElems = 0;
@@ -610,16 +629,15 @@ private:
                 tiling_.dh0ClearTailElems = static_cast<int64_t>(clearTailBytes / qSize);
             }
         }
-        bool stateResident = false;
-        tiling_.vecRow = GetVecRow(qSize, stateResident);
-        tiling_.stateResident = stateResident ? 1 : 0;
-        tiling_.qgWorkspaceElems = tiling_.chunkSize * tiling_.K;
+        // With resident state and all three BF16 GEMM results in UB, no GM scratch is accessed.
+        const int64_t matrixElems = localTermQ ? 0 : tiling_.K * tiling_.V;
+        tiling_.qgWorkspaceElems = localTermQ ? 0 : tiling_.chunkSize * tiling_.K;
         tiling_.stateWorkspaceElems = static_cast<int64_t>(
-            Align32(static_cast<uint64_t>(tiling_.K) * static_cast<uint64_t>(tiling_.V) * DTYPE_SIZE_FLOAT) / qSize);
-        tiling_.dvStateWorkspaceElems = tiling_.chunkSize * tiling_.V;
-        tiling_.termQWorkspaceElems = tiling_.K * tiling_.V;
+            Align32(static_cast<uint64_t>(matrixElems) * DTYPE_SIZE_FLOAT) / qSize);
+        tiling_.dvStateWorkspaceElems = localTermQ ? 0 : tiling_.chunkSize * tiling_.V;
+        tiling_.termQWorkspaceElems = matrixElems;
         tiling_.dv2WorkspaceElems = 0;
-        tiling_.termWWorkspaceElems = tiling_.K * tiling_.V;
+        tiling_.termWWorkspaceElems = matrixElems;
 
         int64_t offset = 0;
         tiling_.qgWorkspaceOffset = offset;
@@ -639,7 +657,8 @@ private:
 
         const uint64_t workspaceSlotNum =
             static_cast<uint64_t>(blockDim_) * WORKSPACE_BUFFER_COUNT;
-        const uint64_t userWorkspaceBytes =
+        // The entry point still requires a non-null user workspace.
+        const uint64_t userWorkspaceBytes = localTermQ ? ALIGN_BYTES_512 :
             workspaceSlotNum *
             static_cast<uint64_t>(tiling_.workspaceElemsPerSubBlock) * qSize;
         workspaceSize_ = ctx_.sysWorkspaceSize + static_cast<size_t>(userWorkspaceBytes);

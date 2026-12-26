@@ -13,7 +13,7 @@
 > 5. `NPU CI / A2+A5 / 05 GDR Example/ST`
 > 6. `NPU CI / A2+A5 / 06 报告与 commit 校验`
 >
-> 每个平台按上述顺序执行前 5 个分项；任一前置分项失败时，后续分项会标记为未执行，不再继续运行。任一平台 job 失败后，仍在排队或运行的另一平台 job 会被取消，避免继续占用 NPU；汇总结果仍按失败收敛。失败结果会保留关键报错，并给出带 `CI_STAGE=<分项>` 的容器复现命令。汇总任务最后执行第 6 项。合入前，当前 head commit 的 6 个状态和自动执行的 `CI 契约测试` 必须全部成功，并且满足 GitHub 分支保护要求的 2 个 approval；如果本 PR 后续更新了 commit，旧 commit 的 CI 结果不再有效，需要 CI 触发名单中的账号重新触发。即使已有 2 个 approval，只要当前 commit 未完成 NPU CI，仍不可合入（`weinachuan` 可按仓库保护规则 bypass）。
+> 每个平台按上述顺序执行前 5 个分项；任一前置分项失败时，后续分项会标记为未执行，不再继续运行。一个平台失败时，另一平台继续执行。两个平台均通过后，双平台检查才会通过。失败结果会保留关键报错，并给出带 `CI_STAGE=<分项>` 的容器复现命令。汇总任务最后执行第 6 项。合入前，当前 head commit 的 6 个状态和自动执行的 `CI 契约测试` 必须全部成功，并且满足 GitHub 分支保护要求的 2 个 approval；如果本 PR 后续更新了 commit，旧 commit 的 CI 结果不再有效，需要 CI 触发名单中的账号重新触发。即使已有 2 个 approval，只要当前 commit 未完成 NPU CI，仍不可合入（`weinachuan` 可按仓库保护规则 bypass）。
 >
 > 触发方式：
 >
@@ -22,7 +22,7 @@
 > - 同一 PR 的同一 commit 如果已有 NPU CI 在排队或运行，重复评论只会更新机器人评论，不会再次占用 NPU。
 > - NPU CI 会执行 `ci/example_st_cases.json` 中启用的 Example/ST 用例；当前 `case1_current_default` 保持原始 shape。新增 GVA、`Vdim=256` 等场景时，请在用例文件中显式填写 `B`、`T`、`chunk_size`、`query_head`、`value_head`、`Kdim`、`Vdim` 等 shape 字段，以及 `gate_source`、`gate_function`、`initial_state`、`output_final_state`、`qk_l2norm` 等行为字段。
 > - Example ST 必须使用与平台匹配的已验证 PyTorch/`torch_npu` 组合；A2 与 A5 不得混用 wheel、Python ABI 或 CANN 镜像，也不要拉取 `op-plugin` 重新编译。
-> - 修改算子 `def`、`aclnn` 接口入参类型，或修改 `torch` 接口入参类型等导致不满足 ABI 一致性的改动，必须由 `weinachuan` 在当前 head commit 上检视通过；ABI 敏感路径已由 CODEOWNERS 指向 `weinachuan`。
+> - 修改算子 `def`、`aclnn` 接口入参类型或 `torch` 接口入参类型等可能影响 ABI 一致性时，须由 [CODEOWNERS](.github/CODEOWNERS) 指定的路径负责人在当前 head commit 上检视通过。
 > - NPU CI 部署与排障教程见 [`docs/Fla-npu仓CI部署教程.md`](docs/Fla-npu仓CI部署教程.md)。
 
 CI 初次触发权由默认分支 `.github/npu-ci-users.json` 名单管理。仅接受 open、未合并且非草稿的 PR。非 Markdown 的 `ci/` 或 `.github/` 变更只允许仓库 Admin 创建的 PR；作者无需在名单中，初次触发人仍须在名单中。名单内只读用户可触发 Admin 作者的 PR，名单内 Admin 不能替非 Admin 作者放行。重跑保留 PR 状态和版本一致性检查。A2/A5 直接验证当前 PR 的 `ci/`，不覆盖可信 CI 目录。
@@ -71,7 +71,7 @@ CI 初次触发权由默认分支 `.github/npu-ci-users.json` 名单管理。仅
   - [ ] 是，请说明影响面、兼容策略和回归范围:
 - ABI / 接口兼容性:
   - [ ] 不涉及算子 `def`、`aclnn` 接口或 `torch` 接口入参 / 返回值 / 必选可选属性变化
-  - [ ] 涉及 ABI 不兼容风险，已说明原因，并需要 `weinachuan` 检视通过
+  - [ ] 涉及 ABI 不兼容风险，已说明原因，须由对应路径的 Code Owner 检视通过
 - ABI 不兼容风险说明:
 
 <details>

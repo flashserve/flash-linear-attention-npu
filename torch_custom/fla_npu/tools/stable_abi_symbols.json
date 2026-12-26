@@ -22,6 +22,7 @@
   ],
   "max_glibcxx": "3.4.21",
   "symbols": [
+    "aoti_torch_call_dispatcher",
     "aoti_torch_delete_library_object",
     "aoti_torch_delete_tensor_object",
     "aoti_torch_device_type_privateuse1",

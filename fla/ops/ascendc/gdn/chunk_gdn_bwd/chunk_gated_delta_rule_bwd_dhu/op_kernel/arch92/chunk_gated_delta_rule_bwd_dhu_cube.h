@@ -86,7 +86,8 @@ public:
         vecRow_ = tiling_->vecRow > 0 ? static_cast<uint32_t>(tiling_->vecRow) : 8U;
         totalChunkNum_ = tiling_->totalChunkNum;
         headsPerTask_ = tiling_->headsPerTask;
-        headWindowNum_ = tiling_->headWindowNum;
+        vCols_ = DhuValueCols(*tiling_);
+        localTermQ_ = std::is_same<DT, bfloat16_t>::value && DhuUseLocalTermQ(*tiling_);
         taskNum_ = tiling_->taskNum;
         workspaceElemsPerSubBlock_ = tiling_->workspaceElemsPerSubBlock;
         dvStateWorkspaceOffset_ = tiling_->dvStateWorkspaceOffset;
@@ -142,9 +143,9 @@ public:
         const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
 
         for (int64_t taskIdx = blockIdx; taskIdx < taskNum_; taskIdx += blockNum) {
-            const int64_t seqIdx = taskIdx / headWindowNum_;
-            const int64_t headWindowIdx = taskIdx - seqIdx * headWindowNum_;
-            const int64_t hvBase = headWindowIdx * headsPerTask_;
+            const DhuTask task = DhuDecodeTask(*tiling_, taskIdx, vCols_);
+            const int64_t seqIdx = task.seqIdx;
+            const int64_t hvBase = task.hvBase;
             const int64_t headCnt = Min(headsPerTask_, HV_ - hvBase);
             const int64_t taskRound = (taskIdx - blockIdx) / blockNum;
             const int64_t windowStartSlot = (taskRound & 1) * WORKSPACE_HEAD_STRIDE;
@@ -176,13 +177,18 @@ public:
                         headOffset + 1 < headCnt && (hv / HRatio_) == ((hv + 1) / HRatio_);
                     const bool releaseKAfterUse = !nextHeadUsesSameK;
                     const int64_t hq = hv / HRatio_;
-                    const int64_t kBase = ((chunkInfo.bIdx * HK_ + hq) * T_ + chunkInfo.tokenStart) * K_;
-                    const int64_t dOBase = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_;
+                    const int64_t kBase = (tiling_->layout == GDN::DhuLayout::BSND)
+                        ? ((chunkInfo.bIdx * T_ + chunkInfo.tokenStart) * HK_ + hq) * K_
+                        : ((chunkInfo.bIdx * HK_ + hq) * T_ + chunkInfo.tokenStart) * K_;
+                    const int64_t dOBase =
+                        ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_ + task.vOffset;
                     const int64_t dhBase =
-                        ((chunkInfo.bIdx * totalChunkNum_ + chunkInfo.outputChunkIdx) * HV_ + hv) * K_ * V_;
+                        ((chunkInfo.bIdx * totalChunkNum_ + chunkInfo.outputChunkIdx) * HV_ + hv) * K_ * V_ +
+                        task.vOffset;
                     const int64_t slotBase = WorkspaceBase(blockIdx, workspaceSlot);
 
-                    LayoutTagK tagK = LayoutTagK::MakeLayout<DT>(chunkSize_, K_);
+                    LayoutTagK tagK = LayoutTagK::MakeLayout<DT>(chunkSize_,
+                        (tiling_->layout == GDN::DhuLayout::BSND) ? HK_ * K_ : K_);
                     LayoutTagState tagState = LayoutTagState::MakeLayout<DT>(K_, V_DIM);
                     LayoutTagDvState tagDvState = LayoutTagDvState::MakeLayout<DT>(chunkSize_, V_DIM);
                     LayoutTagDO tagDO = LayoutTagDO::MakeLayout<DT>(chunkSize_, V_DIM);
@@ -241,7 +247,7 @@ public:
                     auto tensorDO = tla::MakeTensor(gmDO, layoutDO, Catlass::Arch::PositionGM{});
                     auto blockDO = tla::GetTile(
                         tensorDO, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM)));
+                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), vCols_));
                     CopyGmToL1B_TermQ<decltype(blockDO)> copyGmToL1B_DO;
 
                     const uint32_t doScratchSlot = curL1B_;
@@ -296,10 +302,10 @@ public:
                     auto tensorDvState = tla::MakeTensor(gmDvState, layoutDvState, Catlass::Arch::PositionGM{});
                     auto blockState = tla::GetTile(
                         tensorState, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(K_), static_cast<uint32_t>(V_DIM)));
+                        tla::MakeShape(static_cast<uint32_t>(K_), vCols_));
                     auto blockDvState = tla::GetTile(
                         tensorDvState, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM)));
+                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), vCols_));
                     CopyGmToL1B_DvState<decltype(blockState)> copyGmToL1B_State;
                     CopyL1ToL0A_DvState copyL1ToL0A_DvState;
                     CopyL1ToL0B_DvState copyL1ToL0B_DvState;
@@ -318,7 +324,7 @@ public:
                         copyL1ToL0A_DvState, copyL1ToL0B_DvState, tileMmadDvState, copyL0CToGm_DvState,
                         tensorL1K, tensorL1State, blockDvState, l0A, l0B, l0C,
                         needLoadKResident, releaseKAfterUse, kResidentEvent, true, true, stateScratchEvent,
-                        static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM),
+                        static_cast<uint32_t>(chunkInfo.chunkLen), vCols_,
                         static_cast<uint32_t>(K_));
                     if (releaseKAfterUse) {
                         cachedKResidentValid_ = false;
@@ -327,7 +333,7 @@ public:
                     auto tensorTermQ = tla::MakeTensor(gmTermQ, layoutTermQ, Catlass::Arch::PositionGM{});
                     auto blockTermQ = tla::GetTile(
                         tensorTermQ, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(K_), static_cast<uint32_t>(V_DIM)));
+                        tla::MakeShape(static_cast<uint32_t>(K_), vCols_));
                     CopyL0CToGm_TermQ<decltype(blockTermQ)> copyL0CToGm_TermQ;
                     CopyL1ToL0A_TermQ copyL1ToL0A_TermQ;
                     CopyL1ToL0B_TermQ copyL1ToL0B_TermQ;
@@ -348,12 +354,13 @@ public:
                         copyL1ToL0A_TermQ, copyL1ToL0B_TermQ, tileMmadTermQ, copyL0CToGm_TermQ,
                         tensorL1QGT, tensorL1DO, blockTermQ, l0A, l0B, l0C,
                         false, false, 0, true, true, doScratchEvent,
-                        static_cast<uint32_t>(K_), static_cast<uint32_t>(V_DIM), reductionTokens);
+                        static_cast<uint32_t>(K_), vCols_, reductionTokens);
                 }
                 for (int64_t headOffset = 0; headOffset < headCnt; ++headOffset) {
                     const int64_t hv = hvBase + headOffset;
                     const int64_t workspaceSlot = windowStartSlot + headOffset;
-                    const int64_t dv2Base = ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_;
+                    const int64_t dv2Base =
+                        ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_ + task.vOffset;
                     const int64_t slotBase = WorkspaceBase(blockIdx, workspaceSlot);
                     const uint32_t residentSlot = static_cast<uint32_t>(workspaceSlot) & 1U;
 
@@ -373,10 +380,10 @@ public:
                     auto tensorTermW = tla::MakeTensor(gmTermW, layoutTermW, Catlass::Arch::PositionGM{});
                     auto blockDv2 = tla::GetTile(
                         tensorDv2, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM)));
+                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), vCols_));
                     auto blockTermW = tla::GetTile(
                         tensorTermW, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(K_), static_cast<uint32_t>(V_DIM)));
+                        tla::MakeShape(static_cast<uint32_t>(K_), vCols_));
                     CopyGmToL1B_TermW<decltype(blockDv2)> copyGmToL1B_Dv2;
                     CopyL1ToL0A_TermW copyL1ToL0A_TermW;
                     CopyL1ToL0B_TermW copyL1ToL0B_TermW;
@@ -427,7 +434,7 @@ public:
                         copyL1ToL0A_TermW, copyL1ToL0B_TermW, tileMmadTermW, copyL0CToGm_TermW,
                         tensorL1WT, tensorL1Dv2, blockTermW, l0A, l0B, l0C,
                         true, true, wEvent, true, true, dv2ScratchEvent,
-                        static_cast<uint32_t>(K_), static_cast<uint32_t>(V_DIM), reductionTokens);
+                        static_cast<uint32_t>(K_), vCols_, reductionTokens);
                 }
             }
         }
@@ -658,15 +665,16 @@ private:
     }
 
     template <typename TensorL0C>
-    __aicore__ inline void PublishCvTiles(TensorL0C &tensorL0C, uint32_t rows)
+    __aicore__ inline void PublishCvTiles(TensorL0C &tensorL0C, uint32_t rows, bool termQ = false)
     {
         using TileCopyToUb = Catlass::Gemm::Tile::PackedTileCopyTlaToUB<
             ArchTag, DT, LayoutTagK, DT, LayoutTagState, DT, LayoutTagDvState>;
-        const auto layout = tla::MakeLayout<DT, LayoutTagDvState>(vecRow_, DhuArch92::VALUE_DIM);
-        uint32_t slot = 0;
-        for (uint32_t row = 0; row < rows; row += vecRow_) {
-            const auto validRows = static_cast<uint32_t>(Min(rows - row, vecRow_));
-            const auto shape = tla::MakeShape(validRows, DhuArch92::VALUE_DIM);
+        const uint32_t tileRows = termQ ? rows : vecRow_;
+        const auto layout = tla::MakeLayout<DT, LayoutTagDvState>(tileRows, vCols_);
+        uint32_t slot = termQ ? TERM_Q_SLOT : 0;
+        for (uint32_t row = 0; row < rows; row += tileRows) {
+            const auto validRows = static_cast<uint32_t>(Min(rows - row, tileRows));
+            const auto shape = tla::MakeShape(validRows, vCols_);
             auto tensorCv = tla::MakeTensor(matrixCvBuf_[slot], layout, Catlass::Arch::PositionUB{});
             auto dst = tla::GetTile(tensorCv, tla::MakeCoord(0, 0), shape);
             auto src = tla::GetTile(tensorL0C, tla::MakeCoord(row, 0), shape);
@@ -762,7 +770,11 @@ private:
             PublishCvTiles(tensorL0C, m);
         } else {
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEvent);
-            copyL0CToGm(tensorBlockC, tensorL0C, 0b11);
+            if (localTermQ_) {
+                PublishCvTiles(tensorL0C, m, true);
+            } else {
+                copyL0CToGm(tensorBlockC, tensorL0C, 0b11);
+            }
             if constexpr (Notify != DhuReadyFlag::None) {
                 DhuSetReady<Notify, PIPE_FIX>();
             }
@@ -791,7 +803,8 @@ private:
     uint32_t vecRow_ = 8;
     int64_t totalChunkNum_ = 0;
     int64_t headsPerTask_ = 0;
-    int64_t headWindowNum_ = 0;
+    uint32_t vCols_ = 0;
+    bool localTermQ_ = false;
     int64_t taskNum_ = 0;
     int64_t workspaceElemsPerSubBlock_ = 0;
     int64_t dvStateWorkspaceOffset_ = 0;

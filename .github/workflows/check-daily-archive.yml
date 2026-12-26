@@ -1,0 +1,50 @@
+name: Daily archive verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'flashserve/flash-linear-attention-npu' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Install OBS SDK
+        id: sdk
+        run: python3 -m pip install -r ci/publish/requirements-publish.txt
+      - name: Verify staging upload and DevCloud visibility
+        id: staging
+        timeout-minutes: 16
+        env:
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+        run: python3 -u ci/publish/check_daily_archive.py staging
+      - name: Remove only this run's staging probe and verify removal
+        if: always() && steps.staging.outputs.probe != ''
+        timeout-minutes: 5
+        env:
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+          UNCERTAIN: ${{ steps.staging.outputs.uncertain }}
+          PROBE: ${{ steps.staging.outputs.probe }}
+        run: |
+          for attempt in 1 2 3; do
+            if python3 -u ci/publish/check_daily_archive.py cleanup; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+      - name: List existing packages and latest directories without writing
+        if: "!cancelled() && steps.sdk.outcome == 'success'"
+        env:
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
+        run: python3 -u ci/publish/check_daily_archive.py packages

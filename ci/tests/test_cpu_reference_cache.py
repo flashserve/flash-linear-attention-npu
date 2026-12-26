@@ -7,10 +7,48 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cpu_reference_cache import input_digest, reference
+from cpu_reference_cache import ReferenceCacheMiss, input_digest, reference
 
 
 class ReferenceCacheTests(unittest.TestCase):
+    def test_require_never_computes_and_readonly_misses_do_not_write(self):
+        import torch
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp) / "main"
+            with patch.dict(os.environ, CI_CPU_REFERENCE_BASE="", CI_CPU_REFERENCE_DIR=str(main)):
+                reference("present", lambda: (torch.tensor(1.),))
+            with patch.dict(os.environ, CI_CPU_REFERENCE_BASE=str(main), CI_CPU_REFERENCE_DIR=""):
+                self.assertTrue(reference("present", lambda: self.fail("cache hit recomputed"), required=True)[1])
+                for key in ("missing", "present"):
+                    if key == "present":
+                        next(main.rglob("*.zip")).write_bytes(b"broken")
+                    with self.assertRaises(ReferenceCacheMiss):
+                        reference(key, lambda: self.fail("require computed a reference"), required=True)
+                self.assertFalse(reference("readonly-miss", lambda: (torch.tensor(2.),))[1])
+            self.assertEqual(len(list(main.rglob("*.zip"))), 1)
+
+    @unittest.skipUnless(os.name == "posix", "Linux cache writer lock")
+    def test_concurrent_writers_compute_one_reference(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+        import torch
+        calls = []
+        barrier = threading.Barrier(2)
+        def compute():
+            calls.append(1)
+            time.sleep(0.05)
+            return (torch.tensor(3.),)
+        def writer():
+            barrier.wait()
+            return reference("same", compute)[1]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CI_CPU_REFERENCE_DIR=tmp, CI_CPU_REFERENCE_BASE=""):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                hits = list(pool.map(lambda _: writer(), range(2)))
+            self.assertEqual(sorted(hits), [False, True])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(list(Path(tmp).rglob("*.zip"))), 1)
+
     def test_numpy_attributes_keep_dtype_and_value_in_the_cache_key(self):
         import numpy as np
         import torch

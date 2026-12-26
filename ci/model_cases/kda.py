@@ -1,5 +1,6 @@
 """Compare the public KDA forward/backward chain with the ATK dual references."""
 import math
+import time
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -79,7 +80,10 @@ def npu_chain(inputs, grad, case, cu, device):
 
 def run_case(case, cu, device, result):
     inputs, grad = make_inputs(case)
+    started = time.monotonic()
     actual, caches = npu_chain(inputs, grad, case, cu, device)
+    timings = result.setdefault("timings", {})
+    timings["npu_seconds"] = time.monotonic() - started
     values = {n: inputs[n].transpose(1, 2).contiguous() for n in ("q", "k", "v", "g", "beta")}
     spec = dict(B=case["B"], H=case["H"], HV=case["H"], T=case["T"], K=128, V=128, layout="BNSD",
                 chunk_size=64, scale=128 ** -0.5, epsilon=1e-6, safe_gate=True, lower_bound=case["lower_bound"],
@@ -94,8 +98,10 @@ def run_case(case, cu, device, result):
     truth = outputs("kda-forward/high", case, materialized, spec,
                     lambda: PublicForwardApi._run_fp64(prepared, spec)[:2], result)
     metrics = result["metrics"] = {}
+    started = time.monotonic()
     for i, name in enumerate(("o", "final_state")):
         metrics[name] = compare(actual[i], control[i], truth[i], name)
+    timings["compare_seconds"] = time.monotonic() - started
     del control, truth
 
     caches.update(v=values["v"], beta=values["beta"], raw_g=values["g"], d_o=grad.transpose(1, 2).contiguous(),
@@ -110,9 +116,11 @@ def run_case(case, cu, device, result):
     control = outputs("kda-backward/control", case, caches, spec, cpu_control, result)
     truth = outputs("kda-backward/high", case, caches, spec,
                     lambda: backward.cpu_reference(caches, spec, high_precision=True)[:len(GRADIENTS)], result)
+    started = time.monotonic()
     for i, name in enumerate(GRADIENTS):
         a, low, high = actual[i + 2], control[i], truth[i]
         if cu and a.ndim == high.ndim + 1 and a.shape[0] == 1:
             low, high = low.unsqueeze(0), high.unsqueeze(0)
         metrics[name] = compare(a, low, high, name)
+    timings["compare_seconds"] += time.monotonic() - started
     return all(item["passed"] for item in metrics.values())

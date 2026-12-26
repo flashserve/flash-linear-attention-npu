@@ -643,6 +643,8 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER,
     outputIdx_ = curOutputPingPong_;
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx_]);
     Cast(outputBuf_[outputIdx_], srcTensor, RoundMode::CAST_RINT, elements);
+    // Finish reading the FP32 scratch buffer before the next input cast overwrites it.
+    PipeBarrier<PIPE_V>();
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,

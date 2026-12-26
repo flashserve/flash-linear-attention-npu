@@ -3,6 +3,7 @@
 const CODEOWNERS_PATH = '.github/CODEOWNERS';
 const STATUS_CONTEXT = 'Code Owner Approval / 2 designated reviewers';
 const REQUIRED_APPROVALS = 2;
+const REVIEW_MARKER = /^<!-- fla-review:([^:]+):[0-9a-f]{40} -->/;
 const EXPECTED_CODEOWNERS = Object.freeze([
   'weinachuan',
   'weiwei-612',
@@ -117,7 +118,76 @@ async function setStatus({ github, context, core, sha, prUrl, state, description
   core.info(`${STATUS_CONTEXT}: ${state} - ${description}`);
 }
 
-async function evaluatePullRequest({ github, context, core, pullNumber }) {
+function isReviewTarget(ref) {
+  if (ref === 'main') return true;
+  const version = /^v(\d+)\.(\d+)\.\d+$/.exec(ref);
+  if (!version) return false;
+  const major = Number(version[1]);
+  return major > 26 || (major === 26 && Number(version[2]) >= 11);
+}
+
+function hasReviewMarker(body) {
+  const match = REVIEW_MARKER.exec(body);
+  return match !== null && isReviewTarget(match[1]);
+}
+
+// Only trust the bot's review, never the author or text of a reply in a thread.
+// Include earlier commits: a push or an outdated diff is not a resolution.
+function operatorReviews(reviews) {
+  const expected = new Map();
+  for (const review of reviews) {
+    if (review.user?.login !== 'github-actions[bot]' || !hasReviewMarker(review.body)) continue;
+    const count = review.body.match(/<!-- fla-threads:(\d+) -->/) || review.body.match(/AI 行评 (\d+) 条/);
+    if (!count || !review.node_id) throw new Error('code-review 检视记录不完整，无法核对行评。');
+    if (Number(count[1])) expected.set(review.node_id, Number(count[1]));
+  }
+  return expected;
+}
+
+async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
+  if (!isReviewTarget(pr.base.ref)) return '';
+  const expected = operatorReviews(reviews);
+  if (!expected.size) return '';
+  const owners = new Set(allowedOwners.map(normalizeLogin));
+  let blocked = 0;
+  let cursor = null;
+  do {
+    const { repository } = await github.graphql(`
+      query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            headRefOid baseRefName
+            reviewThreads(first: 100, after: $cursor) {
+              nodes {
+                isResolved resolvedBy { login }
+                comments(first: 1) { nodes { pullRequestReview { id } } }
+              }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }`, { ...context.repo, number: pr.number, cursor });
+    const pull = repository.pullRequest;
+    if (pull.headRefOid !== pr.head.sha || pull.baseRefName !== pr.base.ref) {
+      throw new Error('核对 code-review 行评时 PR 已变化，请重新检查。');
+    }
+    const { nodes, pageInfo } = pull.reviewThreads;
+    for (const thread of nodes) {
+      const id = thread.comments.nodes[0]?.pullRequestReview?.id;
+      if (!expected.has(id)) continue;
+      expected.set(id, expected.get(id) - 1);
+      if (thread.isResolved !== true || !owners.has(normalizeLogin(thread.resolvedBy?.login))) blocked++;
+    }
+    if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error('code-review 行评分页信息不完整。');
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (cursor);
+  if ([...expected.values()].some(count => count !== 0)) {
+    throw new Error('code-review 行评数量不符，无法确认所有讨论均已解决。');
+  }
+  return blocked ? `code-review 有 ${blocked} 条行评须由目标分支 Code Owner 点「已解决」。他人已解决的请先重新打开。` : '';
+}
+
+async function evaluatePullRequest({ github, context, core, pullNumber, previous }) {
   const { data: pr } = await github.rest.pulls.get({
     ...context.repo,
     pull_number: pullNumber,
@@ -151,19 +221,24 @@ async function evaluatePullRequest({ github, context, core, pullNumber }) {
       per_page: 100,
     });
     const approvedOwners = computeActiveApprovals(reviews, allowedOwners);
+    const blocked = await checkThreads({ github, context, pr, reviews, allowedOwners });
 
     const { data: current } = await github.rest.pulls.get({
       ...context.repo,
       pull_number: pr.number,
     });
-    if (current.head.sha !== pr.head.sha || current.base.sha !== pr.base.sha) {
+    if (current.head.sha !== pr.head.sha || current.base.sha !== pr.base.sha ||
+        current.base.ref !== pr.base.ref || current.state !== 'open') {
       core.info(`PR #${pr.number} 在检查过程中更新，等待新事件重新计算。`);
       return;
     }
 
     let state;
     let description;
-    if (current.draft) {
+    if (blocked) {
+      state = 'pending';
+      description = blocked;
+    } else if (current.draft) {
       state = 'pending';
       description = '草稿 PR 不计入门禁；两名指定 Code Owner approval 后通过。';
     } else if (approvedOwners.length >= REQUIRED_APPROVALS) {
@@ -173,10 +248,14 @@ async function evaluatePullRequest({ github, context, core, pullNumber }) {
       state = 'pending';
       description = `指定 Code Owner approval ${approvedOwners.length}/${REQUIRED_APPROVALS}；其他账号 approval 不计入。`;
     }
-    await setStatus({
-      github, context, core, sha: current.head.sha, prUrl: current.html_url, state, description,
-    });
+    if (previous?.state !== state.toUpperCase() || previous.description !== description) {
+      await setStatus({
+        github, context, core, sha: current.head.sha, prUrl: current.html_url, state, description,
+      });
+    }
   } catch (error) {
+    const description = truncateDescription(`审批策略检查失败：${error.message}`);
+    if (previous?.state === 'FAILURE' && previous.description === description) throw error;
     try {
       await setStatus({
         github,
@@ -185,7 +264,7 @@ async function evaluatePullRequest({ github, context, core, pullNumber }) {
         sha: pr.head.sha,
         prUrl: pr.html_url,
         state: 'failure',
-        description: `审批策略检查失败：${error.message}`,
+        description,
       });
     } catch (statusError) {
       core.warning(`无法写入 Code Owner approval 失败状态：${statusError.message}`);
@@ -215,7 +294,48 @@ async function listOpenPullNumbers({ github, context, base }) {
   return pulls.map((pull) => pull.number);
 }
 
+// Discover candidates in batches. The same complete check handles manual and
+// hourly runs, including reviews on older commits and reopened discussions.
+async function refreshDiscussions({ github, context, core }) {
+  let cursor = null;
+  do {
+    const { repository } = await github.graphql(`
+      query($owner: String!, $repo: String!, $cursor: String, $status: String!) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(first: 25, states: OPEN, after: $cursor) {
+            nodes {
+              number baseRefName
+              reviews(first: 50) {
+                nodes { author { login } body }
+                pageInfo { hasNextPage }
+              }
+              commits(last: 1) { nodes { commit { status { context(name: $status) { state description } } } } }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }`, { ...context.repo, cursor, status: STATUS_CONTEXT });
+    const { nodes, pageInfo } = repository.pullRequests;
+    for (const pr of nodes) {
+      if (!isReviewTarget(pr.baseRefName)) continue;
+      const previous = pr.commits.nodes[0]?.commit.status?.context;
+      const marked = pr.reviews.nodes.some(review =>
+        ['github-actions', 'github-actions[bot]'].includes(review.author?.login) &&
+        hasReviewMarker(review.body) && !review.body.includes('<!-- fla-threads:0 -->'));
+      if (!marked && !pr.reviews.pageInfo.hasNextPage &&
+          !previous?.description?.includes('code-review')) continue;
+      try {
+        await evaluatePullRequest({ github, context, core, pullNumber: pr.number, previous });
+      } catch (error) {
+        core.setFailed(`#${pr.number} ${error.message}`);
+      }
+    }
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (cursor);
+}
+
 async function run({ github, context, core, pullNumber }) {
+  if (context.eventName === 'schedule') return refreshDiscussions({ github, context, core });
   const eventPr = context.payload.pull_request;
   const targetPullNumber = pullNumber ?? eventPr?.number;
   if (targetPullNumber !== undefined) {

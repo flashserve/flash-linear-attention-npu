@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
     constexpr const char *OP_NAME = "CausalConv1dBwd";
@@ -398,6 +399,7 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         bool allowTripleBuffer;
         uint32_t fastBtMax;
         uint32_t fastBtStep;
+        bool balanceIdSplit;
     };
     ArchHostPolicy archPolicy = {};
     {
@@ -412,9 +414,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         const auto npuArch = ascendcPlatform.GetCurNpuArch();
         isAscend910B = (npuArch == NpuArch::DAV_2201);
         if (npuArch == NpuArch::DAV_3510) {
-            archPolicy = {true, true, true, true, false, DIRECT_FAST_BT_MAX, DIRECT_FAST_BT_STEP};
+            archPolicy = {true, true, true, true, false, DIRECT_FAST_BT_MAX, DIRECT_FAST_BT_STEP, false};
         } else if (npuArch == NpuArch::DAV_9201) {
-            archPolicy = {true, true, true, true, true, 240U, 16U};
+            archPolicy = {true, true, true, true, true, 240U, 16U, true};
         }
         coreNum = ascendcPlatform.GetCoreNumAiv();
         OP_CHECK_IF(coreNum == 0,
@@ -566,6 +568,15 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
             if (btProbe >= DIRECT_FAST_BT_MIN && PerCoreTilesAt(btProbe) >= 3) {
                 inputStages = 3;
             }
+            if (archPolicy.balanceIdSplit && inputStages == 3) {
+                uint32_t btTwo = std::min(T, fastBtMax);
+                while (btTwo > DIRECT_FAST_BT_MIN && CalcArch35DirectNeed(btTwo, 2U) > ubSize) {
+                    btTwo = (btTwo > DIRECT_FAST_BT_MIN + fastBtStep) ? (btTwo - fastBtStep) : DIRECT_FAST_BT_MIN;
+                }
+                if (btTwo > btProbe && CalcNumChunks(btTwo) < CalcNumChunks(btProbe)) {
+                    inputStages = 2;
+                }
+            }
         }
         BT = std::min(T, fastBtMax);
         while (BT > DIRECT_FAST_BT_MIN && CalcArch35DirectNeed(BT, inputStages) > ubSize) {
@@ -639,6 +650,59 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
             BT >>= 1U;
         }
         numChunks = CalcNumChunks(BT);
+    }
+
+    if (archPolicy.balanceIdSplit && useIdSplit && numChunks > 1U) {
+        uint64_t idSplitUnits = static_cast<uint64_t>(CeilDiv(numBlksD, coreNum)) * numChunks;
+        uint64_t chunkSplitUnits = static_cast<uint64_t>(numBlksD) * CeilDiv(numChunks, coreNum);
+        if (chunkSplitUnits < idSplitUnits) {
+            useIdSplit = false;
+        }
+    }
+
+    if (archPolicy.balanceIdSplit && useArch35DirectFast && !useIdSplit && numChunks > 0 && numChunks < coreNum) {
+        const int64_t *qslForBalance = nullptr;
+        if (inputMode == 0) {
+            const gert::Tensor *qslTensor = context->GetOptionalInputTensor(QUERY_START_LOC_INPUT_INDEX);
+            qslForBalance = (qslTensor != nullptr) ? qslTensor->GetData<int64_t>() : nullptr;
+        }
+        if (inputMode == 1 || qslForBalance != nullptr) {
+            auto MaxRowsPerCore = [&](uint32_t bt) -> uint64_t {
+                uint64_t chunks = CalcNumChunks(bt);
+                uint32_t stride = static_cast<uint32_t>(std::min<uint64_t>(coreNum, chunks));
+                std::vector<uint64_t> perCore(stride, 0);
+                uint64_t chunkIdx = 0;
+                for (uint32_t s = 0; s < B; s++) {
+                    uint32_t seqLen = (inputMode == 0)
+                                          ? static_cast<uint32_t>(qslForBalance[s + 1] - qslForBalance[s])
+                                          : T;
+                    for (uint32_t off = 0; off < seqLen; off += bt) {
+                        perCore[chunkIdx % stride] += std::min(bt, seqLen - off);
+                        chunkIdx++;
+                    }
+                }
+                return *std::max_element(perCore.begin(), perCore.end());
+            };
+
+            uint64_t bestRows = MaxRowsPerCore(BT);
+            uint32_t bestBt = BT;
+            uint32_t btTry = BT;
+            while (btTry > DIRECT_FAST_BT_MIN) {
+                btTry = (btTry > DIRECT_FAST_BT_MIN + fastBtStep) ? (btTry - fastBtStep) : DIRECT_FAST_BT_MIN;
+                if (CalcNumChunks(btTry) > 2ULL * coreNum) {
+                    break;
+                }
+                uint64_t rows = MaxRowsPerCore(btTry);
+                if (rows < bestRows) {
+                    bestRows = rows;
+                    bestBt = btTry;
+                }
+            }
+            if (bestBt != BT) {
+                BT = bestBt;
+                numChunks = CalcNumChunks(BT);
+            }
+        }
     }
 
     // chunk × i_d 二维切分：把 numBlksD 个 i_d 与 numChunks 个 chunk 一起铺到 AIV 核上

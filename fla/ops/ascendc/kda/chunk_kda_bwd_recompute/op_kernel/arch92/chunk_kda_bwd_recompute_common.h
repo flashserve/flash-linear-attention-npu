@@ -12,7 +12,7 @@ namespace KdaBwdRecomputeArch92 {
 using namespace AscendC;
 
 struct WorkInfo {
-    uint64_t id;
+    uint64_t tokenOffset;
     uint64_t head;
     uint64_t qkOffset;
     uint64_t valueOffset;
@@ -29,7 +29,6 @@ __aicore__ inline WorkInfo GetWork(
     uint64_t id, uint64_t ordinal)
 {
     WorkInfo work;
-    work.id = id;
     work.head = id % td.Hv;
     work.slot = static_cast<uint32_t>(ordinal % kSlots);
     const uint64_t chunk = id / td.Hv;
@@ -51,6 +50,8 @@ __aicore__ inline WorkInfo GetWork(
         begin = (chunk % chunksPerBatch) * kRows;
     }
     work.rows = static_cast<uint32_t>(end - begin < kRows ? end - begin : kRows);
+    // Mixed inputs have equal head counts. Keep output and standalone GQA offsets head-major.
+    work.tokenOffset = ((batch * tokens + begin) * td.Hv + work.head) * kChannels;
     work.betaOffset = (batch * td.Hv + work.head) * tokens + begin;
     work.valueOffset = work.betaOffset * kChannels;
     work.qkOffset = ((batch * td.Hk + work.head / td.hvPerHk) * tokens + begin) * kChannels;
@@ -89,6 +90,22 @@ __aicore__ inline void CopyGmToUb(LocalTensor<T> dst, GlobalTensor<T> src, uint3
     DataCopyExtParams p{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
     DataCopyPadExtParams<T> pad{false, 0, 0, 0};
     DataCopyPad(dst, src, p, pad);
+}
+
+template <typename T>
+__aicore__ inline void CopyModelRows(LocalTensor<T> dst, const GlobalTensor<T> &src, const WorkInfo &work,
+                                    uint64_t headOffset, uint64_t heads, bool tokenMajor)
+{
+    if (!tokenMajor) {
+        CopyGmToUb(dst, src[headOffset], work.rows * kChannels);
+        return;
+    }
+    constexpr uint32_t rowBytes = kChannels * sizeof(T);
+    // DataCopyPad's GM stride excludes the row just copied. UB rows are contiguous.
+    DataCopyExtParams p{static_cast<uint16_t>(work.rows), rowBytes,
+                        static_cast<uint32_t>((heads - 1) * rowBytes), 0, 0};
+    DataCopyPadExtParams<T> pad{false, 0, 0, 0};
+    DataCopyPad(dst, src[work.tokenOffset], p, pad);
 }
 
 // Full 64-row, BF16 ND -> zN. V0 explicitly writes zero to invalid RHS rows,

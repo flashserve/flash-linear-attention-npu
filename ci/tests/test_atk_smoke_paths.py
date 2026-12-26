@@ -30,7 +30,8 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                 "chunk_gated_delta_rule_bwd_dhu": {"A5": True},
                 "recurrent_kda": {"A2": True, "A5": True},
                 "causal_conv1d": {"A2": True, "A5": True},
-                "chunk_kda_bwd_recompute": {"A2": True, "A5": False},
+                "chunk_kda_bwd_recompute": {"A2": True, "A5": True},
+                "a2_only": {"A2": True, "A5": False},
             }
             arch_names = {"A2": "arch22", "A5": "arch35"}
             roots = {op: f"fla/ops/ascendc/fixture/{op}" for op in platforms}
@@ -111,9 +112,17 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             add_file(roots["chunk_kda_bwd_recompute"] + "/op_kernel/recompute.cpp")
             git("add", ".")
             git("commit", "-qm", "change only recompute")
-            self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["chunk_kda_bwd_recompute"])
+            for arch in ("arch22", "arch35"):
+                self.assertEqual(select("affected", "--platform", arch).splitlines(), ["chunk_kda_bwd_recompute"])
+            self.assertCountEqual(json.loads(select("matrix"))["include"], [
+                {"op": "chunk_kda_bwd_recompute", "platform": arch} for arch in ("arch22", "arch35")
+            ])
+
+            add_file(roots["a2_only"] + "/op_kernel/kernel.cpp")
+            git("add", ".")
+            git("commit", "-qm", "change A2-only fixture")
             self.assertEqual(select("affected", "--platform", "arch35"), "")
-            self.assertEqual(json.loads(select("matrix"))["include"], [{"op": "chunk_kda_bwd_recompute", "platform": "arch22"}])
+            self.assertEqual(json.loads(select("matrix"))["include"], [{"op": "a2_only", "platform": "arch22"}])
 
             cmake = add_file("CMakeLists.txt")
             cmake.write_text('set(COMPILE_OP_MODE "-O2")\n')
@@ -128,3 +137,22 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "change global build parameters")
             self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)
+
+            native = "merge_fwd_bwd_kernel"
+            registration = smoke / "cases" / native / "suite.json"
+            registration.parent.mkdir()
+            registration.write_text(json.dumps({
+                "source_root": f"fla/ops/ascendc/cp/{native}", "platforms": {"A2": True, "A5": True},
+                "shared_accuracy_count": 84, "verify_saved_outputs": True, "cache_reference_dirs": [],
+            }))
+            for path in (f"tests/atk/smoke/cases/{native}/atk_{native}.json",
+                         "tests/atk/smoke/saved_outputs.py"):
+                add_file(path)
+                git("add", ".")
+                git("commit", "-qm", "change a native accuracy input")
+                for arch in ("arch22", "arch35"):
+                    self.assertEqual(select("affected", "--platform", arch).splitlines(), [native])
+            add_file(f"tests/atk/{native}/executor_{native}.py")
+            git("add", ".")
+            git("commit", "-qm", "edit the independent standalone merge suite")
+            self.assertEqual(json.loads(select("matrix"))["include"], [])

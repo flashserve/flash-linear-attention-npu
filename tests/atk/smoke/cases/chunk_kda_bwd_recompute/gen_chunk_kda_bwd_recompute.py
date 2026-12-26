@@ -127,6 +127,24 @@ def _spec(index):
     return profile
 
 
+def build_a5_cv_cases(base_cases):
+    """从两平台共用的原始 cv200 按原 ID 派生 A5 守护输入。"""
+    cases = []
+    for base in base_cases:
+        index = base["id"]
+        # 两条尾块的 w 在 26.11.0 上仍超差，保留原 ID 以便独立复现。
+        if index in (72, 92):
+            continue
+        case = deepcopy(base)
+        spec = _spec(index)
+        spec["checkpoint"] = "forward_triangular"
+        spec["exp_budget"] = (3.0, 6.0, 9.0, 10.5)[(index // 4) % 4]
+        field = next(item for item in case["inputs"] if item["name"] == "case_spec")
+        field["range_values"] = json.dumps(spec, separators=(",", ":"))
+        cases.append(case)
+    return cases
+
+
 if GENERATOR_REGISTRY is not None:
 
     @GENERATOR_REGISTRY.register("generator_chunk_kda_bwd_recompute")

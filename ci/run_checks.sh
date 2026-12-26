@@ -182,7 +182,7 @@ PY
 }
 
 classify_changed_files
-if [[ "$change_scope" == "docs-only" && -n "${CI_ATK_SMOKE_OPS:-}${CI_MODEL_CASES:-}" ]]; then
+if [[ "$change_scope" == "docs-only" && -n "${CI_ATK_SMOKE_OPS:-}" ]]; then
     # Run explicitly selected operator smoke tests with the platform wheel.
     change_scope=tests-only
     export CI_CHANGE_SCOPE="$change_scope"
@@ -736,7 +736,7 @@ run_gdr_example_st() {
         echo "[CI][ERROR] Accuracy report was not generated: $accuracy_report_file" >&2
         return 1
     fi
-    [[ -n "${CI_ATK_SMOKE_OPS:-}${CI_MODEL_CASES:-}" ]] || return 0
+    [[ -n "${CI_ATK_SMOKE_OPS:-}" ]] || return 0
     local platform="${CI_ACCURACY_PLATFORM:-}"
     if [[ -z "$platform" ]]; then
         case "$ci_soc" in
@@ -751,15 +751,6 @@ run_gdr_example_st() {
     local smoke_status=0
     if [[ -n "${CI_ATK_SMOKE_OPS:-}" ]]; then
         run_changed_atk_smoke || smoke_status=1
-    fi
-    if [[ -n "${CI_MODEL_CASES:-}" ]]; then
-        local -a model_ids
-        mapfile -t model_ids <<< "$CI_MODEL_CASES"
-        export ATK_TASK_OUTPUT_PATH="${CI_TMPDIR:-$TMPDIR}/model-atk"
-        mkdir -p "$ATK_TASK_OUTPUT_PATH"
-        ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 KDA_BWD_ATK_CPU_THREADS=1 \
-            python3 ci/model_cases/run.py --date "$(TZ=Asia/Shanghai date +%F)" --platform "$platform" \
-                --device "$ci_test_device" --report-dir "${CI_TMPDIR:-$TMPDIR}/model-cases" --selected "${model_ids[@]}" || smoke_status=1
     fi
     return "$smoke_status"
 }
@@ -781,36 +772,15 @@ if standard not in ACCURACY_REGISTRY and find_spec("atk.tasks.post_process.cv_fu
 if standard not in ACCURACY_REGISTRY:
     raise SystemExit(f"[CI][ATK] The CI image must register {standard}")
 PY
-    local -a ops pids=()
-    local count="${CI_ATK_DEVICE_COUNT:-1}" device pid status=0
+    local -a ops
+    local count="${CI_ATK_DEVICE_COUNT:-1}"
     if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
         echo "[CI][ERROR] CI_ATK_DEVICE_COUNT must be a positive integer, got '$count'." >&2
         return 1
     fi
     mapfile -t ops <<< "$CI_ATK_SMOKE_OPS"
-    # Single-device callers may explicitly choose a logical device.
-    if (( count == 1 )); then
-        run_atk_shard "$arch" "$ci_test_device" 1 "${ops[@]}"
-        return
-    fi
-    for ((device=0; device<count && device<${#ops[@]}; device++)); do
-        run_atk_shard "$arch" "$device" "$count" "${ops[@]:device}" &
-        pids+=("$!")
-    done
-    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-    return "$status"
-}
-
-run_atk_shard() {
-    local arch="$1" device="$2" stride="$3" i status=0
-    shift 3
-    local -a ops=("$@")
-    for ((i=0; i<${#ops[@]}; i+=stride)); do
-        echo "[CI][ATK] Running ${ops[i]} on $arch, device $device"
-        python3 tests/atk/smoke/run.py run --platform "$arch" --op "${ops[i]}" \
-            --device "$device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
-    done
-    return "$status"
+    python3 tests/atk/smoke/run_parallel.py --platform "$arch" --device-count "$count" \
+        --device "$ci_test_device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" "${ops[@]}"
 }
 
 check_wheel_install_layouts() {
@@ -994,7 +964,7 @@ if [[ "$requested_stage" != "all" || "$change_scope" == "tests-only" ]]; then
 fi
 run_pipeline_stage \
     gdr-example-st \
-    "run GDR Example/ST, affected operator ATK and model cases" \
+    "run GDR Example/ST and affected operator ATK" \
     "$gdr_example_enabled" \
     run_gdr_example_st
 

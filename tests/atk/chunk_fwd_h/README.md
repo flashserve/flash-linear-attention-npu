@@ -39,13 +39,19 @@ YAML 元信息覆盖 `ascend910b`、`ascend910_93` 和 `ascend950`，可配合�
 
 | 文件 | 用例数 | 用途 | 关键覆盖 |
 | --- | ---: | --- | --- |
-| `atk_chunk_fwd_h.json` | 200 | 精度 | 40 条功能/边界专项 + 5 组完整 32 项模板矩阵 |
+| `atk_chunk_fwd_h.json` | 250 | 精度 | 40 条功能/边界专项 + 5 组完整 32 项模板矩阵 + 50 条 CP 长序列回归 |
 | `atk_chunk_fwd_h_perf.json` | 44 | 性能 | 12 条模型/专项场景 + 32 项模板矩阵 |
 | `atk_chunk_fwd_h_mss.json` | 32 | 确定性与内存检测 | 每个顶层模板实例一条 |
 
 精度矩阵的 case 0-39 覆盖最小输入、分核、g/gk、state 生命周期、tail、变长和非连续 view；
 case 40-71、72-103、104-135、136-167、168-199 分别覆盖 dense tail=1、整 chunk、
-dense tail=63、terminal no-final 和 varlen explicit-index 的完整模板矩阵。性能矩阵包含
+dense tail=63、terminal no-final 和 varlen explicit-index 的完整模板矩阵。
+
+case 200-249 为 A2 CP 长序列回归，其中 205 和 240-249 为变长，其余 39 条为定长。
+g 和 gk 各 25 条，BF16 state 35 条，FP32 state 15 条。保留原始输入种子，
+覆盖整块、尾块、两种状态布局和显式或自动生成的 chunk 索引。其他平台沿用普通扫描。
+
+性能矩阵包含
 `B=2,HK=16,HV=32,T=11264` 目标场景、对应 B=1/initial-state 对照、完整模板矩阵和变长/模型
 shape。`atk_chunk_fwd_h_mss.json` 同时供 determinism 与 mssanitizer scope 使用，默认均执行
 完整 32 项模板矩阵。

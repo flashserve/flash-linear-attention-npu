@@ -1,0 +1,341 @@
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import build_env
+import build_wheels
+import prepare_publish_dependencies as prep
+from build_env import supported_torch
+
+
+class DailyImageTests(unittest.TestCase):
+    def test_native_cpu_build_pairs(self):
+        for cpu in ("aarch64", "x86_64"):
+            self.assertTrue(supported_torch(cpu, "2.12.0+cpu", "2.12.0"))
+            self.assertFalse(supported_torch(cpu, "2.12.0+cpu", "2.7.1.post5"))
+        self.assertTrue(supported_torch("aarch64", "2.7.1", "2.7.1.post5"))
+        self.assertFalse(supported_torch("x86_64", "2.7.1", "2.7.1.post5"))
+
+
+class SharedImageBuildTests(unittest.TestCase):
+    def exercise(self, build_rc=0, cleanup_fails=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, wheels = root / 'repo', root / 'wheels'
+            repo.mkdir()
+            calls, build_calls = [], []
+
+            def docker(argv, **kwargs):
+                calls.append(argv)
+                if argv[:3] == ['docker', 'image', 'inspect']:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([{'Id': 'sha256:immutable-ci-id'}]), '')
+                if cleanup_fails:
+                    raise subprocess.CalledProcessError(1, argv)
+                return subprocess.CompletedProcess(argv, 0)
+
+            def build(argv, *args, **kwargs):
+                build_calls.append(argv)
+                if not build_rc:
+                    (wheels / 'flash_linear_attention_npu_a5-0.dev20261113+main.7065b0c-py3-none-manylinux_2_34_aarch64.whl').touch()
+                return build_rc
+
+            with patch.object(build_wheels.platform, 'machine', return_value='aarch64'), \
+                 patch.object(build_wheels, 'docker_image', return_value='shared-ci:mutable'), \
+                 patch.object(build_wheels.os, 'getuid', return_value=1000, create=True), \
+                 patch.object(build_wheels.os, 'getgid', return_value=1000, create=True), \
+                 patch.object(build_wheels, 'clean_build_state'), \
+                 patch.object(build_wheels, 'wheel_check_version_args', return_value=''), \
+                 patch.object(build_wheels.subprocess, 'run', side_effect=docker), \
+                 patch.object(build_wheels, 'run_logged', side_effect=build):
+                if cleanup_fails:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                elif build_rc:
+                    with self.assertRaises(RuntimeError):
+                        build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                else:
+                    result = build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                    self.assertEqual(len(result), 1)
+            self.assertIn('sha256:immutable-ci-id', build_calls[0])
+            self.assertNotIn('shared-ci:mutable', build_calls[0])
+            self.assertEqual(build_calls[0][build_calls[0].index('--user') + 1], '0:0')
+            source = '/workspace/daily-src'
+            self.assertIn(f'{repo}:{source}', build_calls[0])
+            self.assertIn(f'cd {source}\n', build_calls[0][-1])
+            self.assertIn(f'--repo {source}', build_calls[0][-1])
+            self.assertTrue(build_wheels.HELPER.is_file())
+            self.assertIn(f'{build_wheels.HELPER}:/workspace/prepare_ci_dependencies.py:ro', build_calls[0])
+            for cmd in (build_calls[0], calls[-1]):
+                self.assertNotIn('/workspace/repo', ' '.join(cmd))
+                self.assertNotIn('--device', cmd)
+            self.assertEqual(calls[-1][-2:], [source, '/workspace/pkg-out'])
+            self.assertIn('-Rh', calls[-1])
+            self.assertIn('sha256:immutable-ci-id', calls[-1])
+
+    def test_success_restores_ownership_using_pinned_image(self):
+        self.exercise()
+
+    def test_compile_failure_still_restores_ownership(self):
+        self.exercise(build_rc=1)
+
+    def test_ownership_failure_is_not_reported_as_success(self):
+        self.exercise(cleanup_fails=True)
+
+
+def git(path, *args):
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+class PreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.out = self.root / "out"
+        (self.repo / "cmake/third_party").mkdir(parents=True)
+        (self.repo / "scripts/tools").mkdir(parents=True)
+        self.pins = {}
+        for name in ("catlass", "opbase"):
+            origin = self.root / name
+            origin.mkdir()
+            git(origin, "init", "-q")
+            git(origin, "config", "user.email", "test@localhost")
+            git(origin, "config", "user.name", "test")
+            marker = origin / ("include/catlass/catlass.hpp" if name == "catlass" else "marker.txt")
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("fixture")
+            git(origin, "add", ".")
+            git(origin, "commit", "-qm", "fixture")
+            self.pins[name] = git(origin, "rev-parse", "HEAD")
+        (self.repo / "cmake/third_party/catlass.cmake").write_text(
+            f'set(CATLASS_VENDOR_GIT_REPOSITORY "{self.root / "catlass"}")\n'
+            f'set(CATLASS_VENDOR_GIT_TAG "{self.pins["catlass"]}" CACHE STRING "pin")\n')
+        (self.repo / "cmake/third_party/opbase.cmake").write_text(
+            f'set(OPBASE_TAG_ID {self.pins["opbase"]})\nGIT_REPOSITORY "{self.root / "opbase"}"\n')
+        self.archive = self.root / "lib-1.tar.gz"
+        with tarfile.open(self.archive, "w:gz") as bundle:
+            info = tarfile.TarInfo("lib/header.h")
+            info.size = 5
+            bundle.addfile(info, io.BytesIO(b"hello"))
+        (self.repo / "scripts/tools/third_lib_download.py").write_text(f"my_urls = {[self.archive.as_uri()]!r}")
+        (self.repo / "scripts/tools/prepare_offline_bundle.py").write_text(f"_ARCHIVES = {[self.archive.name]!r}")
+        git(self.repo, "init", "-q")
+        git(self.repo, "config", "user.email", "test@localhost")
+        git(self.repo, "config", "user.name", "test")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "fixture")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_prepare(self, fresh=False, seed=None):
+        return prep.prepare(self.repo, self.out, seed, fresh)
+
+    def test_complete_set_reused_and_fresh_mode_downloads_once(self):
+        first = self.run_prepare()
+        self.assertEqual(first["archives"][0]["source"], "download")
+        with patch.object(prep.compat, "fetch", side_effect=AssertionError("unexpected Git fetch")), \
+             patch.object(prep.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")):
+            second = self.run_prepare()
+        self.assertTrue(all(x["source"] == "cache" for x in second["git"] + second["archives"]))
+        with patch.object(prep.compat, "fetch", wraps=prep.compat.fetch) as fetch, \
+             patch.object(prep.urllib.request, "urlopen", wraps=prep.urllib.request.urlopen) as download:
+            third = self.run_prepare(fresh=True)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(download.call_count, 1)
+        self.assertTrue(all(x["source"] == "download" for x in third["git"] + third["archives"]))
+
+    def test_wrong_git_seed_and_corrupt_archive_replaced(self):
+        seed = self.root / "seed"
+        seed.mkdir()
+        shutil.copytree(self.root / "catlass", seed / "catlass")
+        git(seed / "catlass", "commit", "--allow-empty", "-qm", "wrong revision")
+        self.run_prepare(seed=seed)
+        cached = self.repo / "third_party/pkg" / self.archive.name
+        cached.write_bytes(b"corrupt")
+        result = self.run_prepare(seed=seed)
+        self.assertEqual(result["archives"][0]["source"], "download")
+        self.assertEqual(git(self.repo / "third_party/catlass", "rev-parse", "HEAD"), self.pins["catlass"])
+
+    def test_partial_failure_keeps_previous_complete_set(self):
+        self.run_prepare()
+        before = (self.repo / "third_party" / prep.REPORT).read_bytes()
+        with patch.object(prep.urllib.request, "urlopen", side_effect=OSError("offline")), \
+             patch.object(prep.time, "sleep"):
+            with self.assertRaises(OSError):
+                self.run_prepare(fresh=True)
+        self.assertEqual((self.repo / "third_party" / prep.REPORT).read_bytes(), before)
+
+    def test_old_opbase_declaration_uses_toolkit_api(self):
+        path = self.repo / "cmake/third_party/opbase.cmake"
+        new = "f" * 40
+        path.write_text(f"set(OPBASE_LEGACY_TAG_ID {self.pins['opbase']})\n"
+                        f"set(OPBASE_CONST_API_TAG_ID {new})\n"
+                        f'GIT_REPOSITORY "{self.root / "opbase"}"\n')
+        toolkit = self.root / "cann"
+        header = toolkit / (prep.platform.machine() + "-linux/pkg_inc/op_common/atvoss/elewise/elewise_tiling.h")
+        with patch.dict(os.environ, {"ASCEND_HOME_PATH": str(toolkit)}):
+            self.assertEqual(prep.git_requirements(self.repo, prep.compat)[1].revision, self.pins["opbase"])
+            header.parent.mkdir(parents=True)
+            header.write_text("int64_t GetBlockDim() const;")
+            self.assertEqual(prep.git_requirements(self.repo, prep.compat)[1].revision, new)
+
+    def test_normal_entrypoints_have_one_preparation_step(self):
+        for fresh in ("0", "1"):
+            with patch.dict(os.environ, {"FLA_PKG_NO_CACHE": fresh, "CI_SEED_THIRD_PARTY": "true"}):
+                command = build_wheels.dependency_preparation_command()
+                self.assertEqual(command.count("prepare_publish_dependencies.py"), 1)
+                self.assertEqual("--fresh" in command, fresh == "1")
+
+    def test_next_soc_clears_all_previous_build_outputs(self):
+        for name in ("build", "build_out", "output", "third_party"):
+            (self.repo / name).mkdir()
+            (self.repo / name / "old-platform-result").touch()
+        build_wheels.clean_build_state(self.repo)
+        for name in ("build", "build_out", "output", "third_party"):
+            self.assertFalse((self.repo / name).exists())
+
+
+FLUSH_ERROR = ("fatal: could not read Username for 'https://github.com': "
+               "terminal prompts disabled\nfatal: expected flush after ref listing")
+
+
+class ReleaseVersionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root/'fla').mkdir()
+        self.file = self.root/'fla/__init__.py'
+
+    def test_matching_dev0_changes_only_version_and_is_idempotent(self):
+        before = '__version__ = "26.10.0.dev0"  # marker\nOTHER = 1\n'
+        self.file.write_text(before)
+        self.assertEqual(build_wheels.prepare_release_version(self.root, '26.10.0'), '26.10.0.dev0')
+        self.assertEqual(self.file.read_text(), before.replace('26.10.0.dev0', '26.10.0'))
+        self.assertEqual(build_wheels.prepare_release_version(self.root, '26.10.0'), '26.10.0')
+
+    def test_reject_other_release_prerelease_and_ambiguous_markers(self):
+        for version in ('26.9.1.dev0', '26.11.0.dev0', '26.10.0.dev1', '26.10.0rc1', '26.10.0+foo'):
+            with self.subTest(version=version):
+                before = f"__version__ = '{version}'\n"
+                self.file.write_text(before)
+                with self.assertRaises(RuntimeError):
+                    build_wheels.prepare_release_version(self.root, '26.10.0')
+                self.assertEqual(self.file.read_text(), before)
+        self.file.write_text('__version__ = "26.10.0.dev0"\n__version__ = "26.10.0.dev0"\n')
+        with self.assertRaises(RuntimeError):
+            build_wheels.prepare_release_version(self.root, '26.10.0')
+
+    def test_reject_nonformal_target(self):
+        self.file.write_text('__version__ = "26.10.0.dev0"\n')
+        with self.assertRaises(RuntimeError):
+            build_wheels.prepare_release_version(self.root, '26.10.0.dev0')
+
+
+class InstallGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.wheel = self.root / 'flash_linear_attention_npu_a2-0.dev20261126+main.abcdef0-py3-none-manylinux_2_34_aarch64.whl'
+        self.wheel.write_bytes(b'fixture')
+
+    def test_cache_has_to_match_the_official_wheel_for_this_cpu(self):
+        for arch, digest in build_env.CPU_SHA256.items():
+            remote = build_env.cpu_requirement(arch, self.root)
+            self.assertIn("https://mirrors.aliyun.com/pytorch-wheels/cpu/torch-2.12.0%2Bcpu-", remote)
+            self.assertTrue(remote.endswith("#sha256=" + digest))
+            path = self.root / f"torch-2.12.0+cpu-cp312-cp312-manylinux_2_28_{arch}.whl"
+            path.touch()
+            self.assertEqual(build_env.cpu_requirement(arch, self.root),
+                             f"torch @ {path.as_uri()}#sha256={digest}")
+            hashes = {"sha256": digest}
+            info = {"url": path.as_uri(), "archive_info": {"hashes": hashes}}
+            record = {"metadata": {"name": "torch", "version": "2.12.0+cpu"}, "download_info": info}
+            with patch.object(build_env.platform, "machine", return_value=arch):
+                build_env.validate_report({"install": [record]}, build_env.PINS)
+                info["url"] = remote.split(" @ ")[1]
+                build_env.validate_report({"install": [record]}, build_env.PINS)
+                with patch.dict(info, url=info["url"].replace("mirrors.aliyun.com", "example.invalid")):
+                    with self.assertRaisesRegex(RuntimeError, "mirror"):
+                        build_env.validate_report({"install": [record]}, build_env.PINS)
+                hashes["sha256"] = "0" * 64
+                with self.assertRaisesRegex(RuntimeError, "SHA256"):
+                    build_env.validate_report({"install": [record]}, build_env.PINS)
+                info["url"] = path.as_uri()
+                with self.assertRaisesRegex(RuntimeError, "SHA256"):
+                    build_env.validate_report({"install": [record]}, build_env.PINS)
+
+    def test_cpu_install_uses_same_pins_for_resolution_and_install(self):
+        report = self.root / 'plan.json'
+        report.write_text(json.dumps({'install': []}))
+        commands = []
+
+        def run(command, **kwargs):
+            if '--constraint' in command:
+                path = Path(command[command.index('--constraint') + 1])
+                self.assertEqual(path.read_text().splitlines(),
+                                 [f'{name}=={version}' for name, version in build_env.PINS.items()])
+                commands.append(path)
+
+        with patch('sys.platform', 'linux'), patch('sys.version_info', (3, 12)), patch('sys.prefix', 'venv'), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.metadata, 'distributions', return_value=[]), \
+                patch.object(build_env, 'validate_report', return_value={}), \
+                patch.object(build_env.subprocess, 'run', side_effect=run), \
+                patch.object(build_env.subprocess, 'check_output', return_value=json.dumps(build_env.EXPECTED_RUNTIME)):
+            build_env.install(self.wheel, report)
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        self.assertFalse(commands[0].exists())
+        self.assertEqual(json.loads((self.root / 'plan-runtime.json').read_text()), build_env.EXPECTED_RUNTIME)
+
+    def test_both_channels_use_the_cann_entrypoint_for_cpu_install(self):
+        with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='base', FLA_PKG_RUN_ROOT=str(self.root)), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
+                patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
+                patch.object(build_env.subprocess, 'check_output', return_value='sha256:test'), \
+                patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('probe')) as run:
+            for channel in ('daily', 'release'):
+                with self.subTest(channel=channel), self.assertRaisesRegex(RuntimeError, 'probe'):
+                    build_env.ensure_cpu_install(self.wheel, 'arm', channel, '9.3.0')
+                command = run.call_args.args[0]
+                self.assertNotIn('--entrypoint', command)
+                self.assertEqual(command[-5:-3], ['sha256:test', 'python3'])
+
+    def test_receipt_is_bound_to_bytes_policy_and_environment(self):
+        receipt = {'policy': build_env.POLICY, 'policy_sha256': build_env.policy_digest(),
+                   'channel': 'daily', 'cann_version': '9.3.0', 'image_id': 'sha256:daily',
+                   'wheel': self.wheel.name, 'sha256': build_env.digest(self.wheel), 'arch': 'arm', 'status': 'success'}
+        path = self.wheel.with_suffix('.cpu-install.json')
+        path.write_text(json.dumps(receipt))
+        with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='daily', FLA_PKG_RUN_ROOT=str(self.root)), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.subprocess, 'check_output', return_value='sha256:daily'), \
+                patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
+                patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
+                patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('must revalidate')):
+            args = (self.wheel, 'arm', 'daily', '9.3.0')
+            self.assertEqual(build_env.ensure_cpu_install(*args), receipt)
+            for key in ('policy_sha256', 'channel', 'image_id', 'cann_version'):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'must revalidate'):
+                    path.write_text(json.dumps(dict(receipt, **{key: 'old'})))
+                    build_env.ensure_cpu_install(*args)
+            path.write_text(json.dumps(receipt))
+            self.wheel.write_bytes(b'replaced')
+            with self.assertRaisesRegex(RuntimeError, 'must revalidate'):
+                build_env.ensure_cpu_install(*args)
+
+    def test_cross_arch_refused(self):
+        with patch.object(build_env.platform, 'machine', return_value='x86_64'):
+            with self.assertRaisesRegex(RuntimeError, 'native architecture'):
+                build_env.ensure_cpu_install(self.wheel, 'arm', 'daily', '9.3.0')

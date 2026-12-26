@@ -80,7 +80,7 @@ outputs = chunk_kda_fwd(
 - q/k/v 为 BF16，`K=V=128`；g/beta 各自可为 BF16 或 FP32，任一为 FP32 时 host 将两者
   统一上转 FP32；`A_log`、`dt_bias` 和 state 为 FP32。
 - `T>0`，kernel 处理非 128 对齐尾块；支持 dense batch、varlen，以及 `HV` 为 `H` 正整数倍的 GVA。
-  varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD；最多 1024 个序列并允许空序列。
+  varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD，允许空序列。
 - 支持可选 `initial_state` 和 `output_final_state`；`state_v_first=true` 由 host 转置适配。
 - 必须 `safe_gate=true`、`use_gate_in_kernel=true` 并提供 `A_log`；`dt_bias=None` 等价于零偏置。
   gate 语义为 `lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`。
@@ -281,7 +281,7 @@ Python/stable 包装层会在发起 aclnn 前以自身异常拒绝不符合 chun
 非 Ascend950 SoC（chunk32 单 kernel 只在 DAV_3510 编译）。直接调用
 `aclnnChunkKdaFwdGetWorkspaceSize` 或 V2 时，fused guard 覆盖：非 Ascend950 平台；
 必需指针缺失；非法 layout、rank/shape/dtype；`T<=0`、`H/HV>128`、`K!=128` 或 `V!=128`、
-非 GVA；非递减 varlen 元数据或 canonical `chunkIndices` 不满足、序列数超过 1024、
+非 GVA；非递减 varlen 元数据或 canonical `chunkIndices` 不满足、
 rank-4 varlen `B!=1`；非 `1e-6` 的 `epsilon`；`lowerBound` 非有限或不在
 `[-5, 0)`；`safeGate/useGateInKernel` 未打开或缺少 `A_log/dt_bias`；L2 state V-first；以及
 上述不支持的中间输出/反向保存值。V2 还要求 `useQkL2normInKernel=true`、

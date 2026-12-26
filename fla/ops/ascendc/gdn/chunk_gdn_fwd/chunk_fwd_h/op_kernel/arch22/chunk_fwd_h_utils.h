@@ -1480,10 +1480,13 @@ struct BlockMmadTla {
                 // Assign event ID for each stages
                 l0BEventList[i] = i + L0A_STAGES;
             }
+            // MTE1_M uses these event IDs with or without unit flags.
+            for (uint32_t i = 0; i < L0C_STAGES; i++) {
+                l0CEventList[i] = i;
+            }
             if constexpr(!ENABLE_UNIT_FLAG) {
                 for (uint32_t i = 0; i < L0C_STAGES; i++) {
                     l0CTensorList[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE * i);
-                    l0CEventList[i] = i;
                 }
             } else {
                 l0CTensorList[0] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
@@ -2539,6 +2542,8 @@ public:
             }
             Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube2Done);
         }
+        // Keep the shared L0C writes ordered before the next C1 phase.
+        AscendC::PipeBarrier<PIPE_M>();
     }
 
     __aicore__ inline void ProcessVectorStage1(
