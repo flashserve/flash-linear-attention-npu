@@ -89,6 +89,22 @@ V2 组合的内部 `hCompute` 由共享 FwdH 原生写为 NT-first，Finalize �
 也原生使用 NT-first，导出仅在 `state_v_first` 时转换末两维。`final_state` 按序列排列，与 FLA 顶层
 输出一致。
 
+### A5 的 FP32 终态导出
+
+V1 和 C64 V2 在请求 `final_state` 时共用 KdaStateScan。它读取原始 K、V、beta、
+可选初态和 FP32 的块内门控累加值。每个 AIV 负责一个序列、一个值头的 64 列，
+在 UB 中维护 FP32 状态。块首的前一项门控累加值按零处理，其他位置用相邻项之差恢复
+当前步的对数衰减，按 `use_exp2` 选用底数。
+
+```
+P = exp(g_t) * S
+S = P + k_t (beta_t * (v_t - k_t^T P))^T
+```
+
+该路径避免将 W、U 和 v_new 的低精度舍入带入终态。它不修改注意力输出和反向保存值，
+不请求终态时不会启动。额外计算量随序列长度线性增加，长序列和少头场景需要关注耗时。
+C32 融合入口以及其他平台沿用原路径。
+
 ## 重计算策略
 
 L2 不理解 autograd 重计算策略。`final_state/gk/w/u/qg/kg/v_new/h` 是相互独立的

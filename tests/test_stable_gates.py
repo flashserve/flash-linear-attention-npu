@@ -430,6 +430,7 @@ class HeaderKindGateTest(unittest.TestCase):
 
     INTERNAL_OP_CASES = (
         ("chunk_kda_fwd_fused", "chunk_kda_fwd", "aclnnChunkKdaFwd"),
+        ("kda_state_scan", "chunk_kda_fwd", "aclnnChunkKdaFwd"),
         ("kda_gate_bwd_post", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
         ("kda_gate_bwd_post_varlen", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
     )

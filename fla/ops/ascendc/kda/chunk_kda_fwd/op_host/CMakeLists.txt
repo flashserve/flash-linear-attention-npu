@@ -6,6 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # -----------------------------------------------------------------------------------------------------------
 add_op_to_compiled_list()
+if("chunk_kda_fwd" IN_LIST OP_LIST AND "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950"
+   AND NOT "kda_state_scan" IN_LIST OP_LIST)
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../internal_ops/kda_state_scan/op_host"
+        "${CMAKE_CURRENT_BINARY_DIR}/internal_ops/kda_state_scan")
+endif()
+
 # 融合实现（aclnnChunkKdaFwd）需要 chunk_gated_delta_rule_fwd_h / kda_gate_cumsum
 # 的 kernel 源码；V2 组合入口（aclnnChunkKdaFwdV2 -> KdaFwdV2）在
 # chunk_kda_fwd_v2.cpp 里直接 include 并调用这些独立算子的 op_api，chunk32
