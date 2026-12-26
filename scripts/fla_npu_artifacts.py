@@ -6,6 +6,7 @@ import argparse
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,65 @@ PACKAGE_NAME = "flash-linear-attention-npu"
 WHEEL_DIST_NAME = PACKAGE_NAME.replace("-", "_")
 DEFAULT_SOC = "ascend910b"
 DEFAULT_VENDOR_NAME = "fla_npu"
+PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "torch_custom/fla_npu/fla_npu"
+CATLASS_DSL_REQUIREMENT = "ascend-catlass-dsl>=2.1"
+
+
+def dsl_operators(package: Path = PACKAGE_ROOT) -> set[str]:
+    """Discover the shipped wrapper/kernel pairs without importing the DSL."""
+    source = package / "ops/catlass_dsl"
+    return {
+        wrapper.stem for wrapper in source.glob("*.py")
+        if not wrapper.stem.startswith("_") and (source / "kernels" / wrapper.name).is_file()
+    }
+
+
+def wheel_build_selection(build_args: str | None = None) -> tuple[str, list[str]]:
+    """Split the wheel's --ops filter from the other native build arguments.
+
+    As in build.sh, the last forwarded selector wins over FLA_NPU_OPS.
+    """
+    selected = os.getenv("FLA_NPU_OPS", "").strip()
+    arguments = shlex.split(os.getenv("FLA_NPU_BUILD_ARGS", "") if build_args is None else build_args)
+    remaining = []
+    tokens = iter(arguments)
+    for token in tokens:
+        if token in ("--ops", "--op-name", "-n"):
+            value = next(tokens, "")
+            if not value or value.startswith("-"):
+                raise ValueError(f"{token} requires a comma-separated operator list")
+            selected = value
+        elif token.startswith("--ops="):
+            selected = token.partition("=")[2]
+        else:
+            remaining.append(token)
+    return selected.strip(), remaining
+
+
+def selected_dsl_operators(build_args: str | None = None) -> set[str]:
+    if get_tier() != "a5":
+        return set()
+    available = dsl_operators()
+    raw, _ = wheel_build_selection(build_args)
+    names = {op.strip() for op in raw.split(",") if op.strip()}
+    return available if not names or names in ({"all"}, {"ALL"}) else names & available
+
+
+def wheel_python_tag() -> str:
+    if not selected_dsl_operators():
+        return "py3"
+    if sys.implementation.name != "cpython" or not (3, 10) <= sys.version_info[:2] <= (3, 13):
+        raise RuntimeError("CATLASS TLA wheels require CPython 3.10 through 3.13")
+    return f"cp3{sys.version_info.minor}"
+
+
+def wheel_requires_python() -> str:
+    tag = wheel_python_tag()
+    return ">=3.9" if tag == "py3" else f"==3.{tag[3:]}.*"
+
+
+def wheel_extras() -> dict[str, list[str]]:
+    return {"catlass": [CATLASS_DSL_REQUIREMENT]} if selected_dsl_operators() else {}
 
 
 def env_flag(name: str) -> bool:
@@ -283,17 +343,15 @@ def get_package_version(repo_root: Path) -> str:
 
 
 def get_wheel_filename(repo_root: Path) -> str:
-    public_version = read_public_version(repo_root)
     package_version = get_package_version(repo_root)
     build_tag = get_wheel_build_tag()
     platform_tag = get_wheel_platform_tag()
     dist_name = get_wheel_dist_name()
-    # The wheel is not pure Python (it carries a host launcher and the OPP) but
-    # it is not CPython-versioned either, so only the platform tag is filled in.
+    tag = wheel_python_tag()
     if build_tag:
         return (f"{dist_name}-{package_version}-{build_tag}-"
-                f"py3-none-{platform_tag}.whl")
-    return f"{dist_name}-{package_version}-py3-none-{platform_tag}.whl"
+                f"{tag}-none-{platform_tag}.whl")
+    return f"{dist_name}-{package_version}-{tag}-none-{platform_tag}.whl"
 
 
 def get_platform_name() -> str:

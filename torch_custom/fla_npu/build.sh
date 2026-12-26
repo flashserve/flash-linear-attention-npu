@@ -2,6 +2,14 @@
 set -e
 cd "$(dirname "$0")"
 PYTHONPATH="../../scripts${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'from pathlib import Path; from stable_build_policy import validate_build_options, reject_legacy_artifacts; validate_build_options(); reject_legacy_artifacts(Path("fla_npu"))'
+adapter_only="$(PYTHONPATH="../../scripts${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'from pathlib import Path; from wheel_ops import native_ops_filter; print(int(native_ops_filter(Path("../..")) is None))')"
+if [[ "$adapter_only" == 1 ]]; then
+    cd ../..
+    python3 scripts/build_wheel.py --wheel-dir torch_custom/fla_npu/dist
+    wheel_name="$(python3 scripts/fla_npu_artifacts.py wheel-filename)"
+    python3 -m fla_npu_opp_manage --overlay --source "torch_custom/fla_npu/dist/$wheel_name"
+    exit
+fi
 rm -rf build dist flash_linear_attention_npu*.egg-info fla_npu.egg-info
 run_pkg=""
 shopt -s nullglob

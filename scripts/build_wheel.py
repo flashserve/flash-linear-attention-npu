@@ -705,6 +705,15 @@ def main() -> int:
     print(f"[fla-npu build] Wheel: {wheel_path}", flush=True)
     print(f"[fla-npu build] Build log: {build_log}", flush=True)
     print(f"[fla-npu build] Install command:", flush=True)
+    if not args.experimental:
+        from fla_npu_artifacts import CATLASS_DSL_REQUIREMENT, selected_dsl_operators
+        from wheel_ops import native_ops_filter
+        if selected_dsl_operators(build_args):
+            print(f"# For DSL calls, install a matching {CATLASS_DSL_REQUIREMENT} wheel first.", flush=True)
+        if native_ops_filter(REPO_ROOT, build_args) is None:
+            print(f"{shlex.quote(sys.executable)} -m fla_npu_opp_manage --overlay "
+                  f"--source {shlex.quote(str(wheel_path))}", flush=True)
+            return 0
     print(_install_command(wheel_path), flush=True)
     return 0
 

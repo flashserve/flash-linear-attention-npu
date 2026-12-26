@@ -5,7 +5,6 @@ import importlib.util
 import io
 import os
 from pathlib import Path
-import shlex
 import shutil
 import tempfile
 import sys
@@ -32,8 +31,11 @@ class FormalPackageBoundary(unittest.TestCase):
                 output.mkdir()
                 (output / "fla_npu_experimental_linux-aarch64.run").write_bytes(b"experimental output")
 
-            scope = dict(REPO_ROOT=root, os=os, shlex=shlex, shutil=shutil,
-                         get_soc=lambda: "ascend910b", _check_ops_filter=lambda _: None,
+            with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+                from fla_npu_artifacts import wheel_build_selection
+                from wheel_ops import native_ops_filter
+            scope = dict(REPO_ROOT=root, shutil=shutil, wheel_build_selection=wheel_build_selection,
+                         get_soc=lambda: "ascend910b", native_ops_filter=native_ops_filter,
                          DEFAULT_VENDOR_NAME="fla_npu", _run=build)
             exec(compile(ast.Module(body=functions, type_ignores=[]), "setup.py", "exec"), scope)
             with patch.dict(os.environ, FLA_NPU_BUILD_ARGS="--experimental", FLA_NPU_OPS=""):
