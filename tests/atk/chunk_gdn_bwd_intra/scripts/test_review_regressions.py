@@ -108,26 +108,46 @@ class OperatorCallTests(unittest.TestCase):
 
 
 class KernelDispatchTests(unittest.TestCase):
-    def test_a5_shared_runtime_key_is_compile_time_isolated(self):
+    def test_unified_runtime_key_is_compile_time_isolated(self):
         root = Path(__file__).resolve().parents[4]
-        kernel = root / "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/op_kernel"
+        intra = root / "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra"
+        kernel = intra / "op_kernel"
+        host_tiling = (intra / "op_host/op_tiling/chunk_gdn_bwd_intra_tiling.cpp").read_text(encoding="utf-8")
+        host_api = (intra / "op_host/op_api/aclnn_chunk_gdn_bwd_intra.cpp").read_text(encoding="utf-8")
         source = (kernel / "chunk_gdn_bwd_intra.cpp").read_text(encoding="utf-8")
         table = (kernel / "chunk_gdn_bwd_intra_tiling_key.h").read_text(encoding="utf-8")
+
+        # All architectures unify on G_KEY=0 (CHUNK_GDN_BWD_INTRA_G_RUNTIME); G_KEY_GT4 is removed.
         self.assertIn("CHUNK_GDN_BWD_INTRA_TPL_MAIN(STRATEGY, 0)", table)
+        self.assertNotIn("G_KEY_GT4", table)
+        self.assertNotIn("G_KEY_GT4", source)
+        self.assertNotIn("G_KEY_GT4", host_tiling)
+        # Architecture variable naming is unified to arch35 style.
+        self.assertNotIn("isAscend950", host_api)
+        self.assertNotIn("isA5RuntimeGroup", host_tiling)
+
         dispatch = source[source.index("__aicore__ inline void DispatchKernel("):]
-        a5, arch22 = dispatch.split("#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1)[1].split("#else", 1)
+        arch92, rest = dispatch.split("#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)", 1)[1].split(
+            "#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1
+        )
+        arch35, arch22 = rest.split("#else", 1)
         arch22 = arch22.split("#endif", 1)[0]
-        self.assertNotIn("static_assert(G_KEY != 0", a5)
-        guard = a5.index("if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME)")
-        # A5 key 5 uses runtime group=0; the arch22 key 0 must stay excluded.
-        mapping = a5.index("constexpr uint32_t group = G_KEY == G_KEY_GT4 ? 0 : G_KEY;")
-        self.assertLess(guard, mapping)
-        self.assertLess(mapping, a5.index("ChunkGdnBwdIntraCube<MainT, group>"))
-        self.assertLess(mapping, a5.index("ChunkGdnBwdIntraVector<MainT, GateT, BetaT, group>"))
-        # A2/A3 retain G_KEY and must not instantiate the A5-only key 5.
-        arch22_guard = arch22.index("if constexpr (G_KEY != G_KEY_GT4)")
-        self.assertLess(arch22_guard, arch22.index("Arch22::ChunkGdnBwdIntraCube<MainT, G_KEY>"))
-        self.assertLess(arch22_guard, arch22.index("Arch22::ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY>"))
+
+        # arch92 compiles G_KEY=0 only for BF16 main dtype.
+        arch92_guard = arch92.index("MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_BF16")
+        self.assertLess(arch92_guard, arch92.index("Arch92::ChunkGdnBwdIntraCube<MainT, G_KEY>"))
+        self.assertLess(arch92_guard, arch92.index("Arch92::ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY>"))
+
+        # arch35 compiles G_KEY=0 only for BF16 + STRATEGY_KEY=FIXED (4 high-GVA instances).
+        self.assertNotIn("static_assert(G_KEY != 0", arch35)
+        arch35_guard = arch35.index("MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_BF16")
+        arch35_strat = arch35.index("STRATEGY_KEY == CHUNK_GDN_BWD_INTRA_FIXED")
+        self.assertLess(arch35_guard, arch35.index("ChunkGdnBwdIntraCube<MainT, G_KEY>"))
+        self.assertLess(arch35_strat, arch35.index("ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY>"))
+
+        # arch22 directly instantiates all G_KEY values (0..4) without G_KEY_GT4 guard.
+        self.assertIn("Arch22::ChunkGdnBwdIntraCube<MainT, G_KEY>", arch22)
+        self.assertIn("Arch22::ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY>", arch22)
 
 
 class HeadMappingTests(unittest.TestCase):

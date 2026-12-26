@@ -41,7 +41,8 @@ struct IntraAuxType<CHUNK_GDN_BWD_INTRA_GATE_FP32> {
     using type = float;
 };
 
-template <uint32_t G_KEY, uint32_t MAIN_KEY, uint32_t GATE_KEY, uint32_t BETA_KEY>
+template <uint32_t STRATEGY_KEY, uint32_t G_KEY,
+          uint32_t MAIN_KEY, uint32_t GATE_KEY, uint32_t BETA_KEY>
 __aicore__ inline void DispatchKernel(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR a, GM_ADDR dO,
     GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR w, GM_ADDR u,
@@ -52,12 +53,11 @@ __aicore__ inline void DispatchKernel(
     using GateT = typename IntraAuxType<GATE_KEY>::type;
     using BetaT = typename IntraAuxType<BETA_KEY>::type;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    (void)STRATEGY_KEY;
     (void)workspace;
-    // G_KEY=0 reads the actual GVA ratio from tiling->groupSize.
-    // A6 runtime G is BF16-only; key 5 is A5-only.
-    if constexpr (G_KEY != G_KEY_GT4 &&
-                  (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME ||
-                   MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_BF16)) {
+    // G_KEY=0 读取 tiling->groupSize；arch92 运行时 G 仅启用 BF16 主输入。
+    if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME ||
+                  MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_BF16) {
         if ASCEND_IS_AIC {
             Arch92::ChunkGdnBwdIntraCube<MainT, G_KEY> kernel;
             kernel.Init(q, k, w, u, dvLocal, cuSeqlens, chunkIndices, tiling);
@@ -72,36 +72,37 @@ __aicore__ inline void DispatchKernel(
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     // 一个 MixBlock 包含 1 个 AIC 和 2 个 AIV：AIC 顺序执行 Stage 0/2，
     // 两个 AIV 并行执行 Stage 1 的前、后半行，二者通过 CrossCore flag 交接数据。
-    // A5 跳过 arch22 的运行时 key；用运行时模板参数读取 A5 的实际比例。
-    if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME) {
-        constexpr uint32_t group = G_KEY == G_KEY_GT4 ? 0 : G_KEY;
+    // G_KEY=0 统一作为运行时 G 桶读取 tiling->groupSize；arch35 高 GVA 仅启用 BF16
+    // 且定长/变长共用 STRATEGY_KEY=0（运行期按 tiling->isVarlen 区分），保持 4 个编译期实例。
+    if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME ||
+                  (MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_BF16 &&
+                   STRATEGY_KEY == CHUNK_GDN_BWD_INTRA_FIXED)) {
         if ASCEND_IS_AIC {
-            ChunkGdnBwdIntraCube<MainT, group> kernel;
+            ChunkGdnBwdIntraCube<MainT, G_KEY> kernel;
             kernel.Init(q, k, v, dO, w, u, dvLocal, workspace,
                         cuSeqlens, chunkIndices, tiling);
             kernel.Process();
         }
         if ASCEND_IS_AIV {
-            ChunkGdnBwdIntraVector<MainT, GateT, BetaT, group> kernel;
+            ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY> kernel;
             kernel.Init(v, dO, a, g, beta, dvLocal, workspace,
                         cuSeqlens, chunkIndices, tiling);
             kernel.Process();
         }
     }
 #else
-    // G_KEY=0 是 A2 的运行时 G 桶：GVA 比例从 tiling->groupSize 读取，
+    (void)STRATEGY_KEY;
+    // G_KEY=0 是 arch22 的运行时 G 桶：GVA 比例从 tiling->groupSize 读取，
     // 复用 arch22 cube/vector 的同一套 head 级循环与同步逻辑。
-    if constexpr (G_KEY != G_KEY_GT4) {
-        if ASCEND_IS_AIC {
-            Arch22::ChunkGdnBwdIntraCube<MainT, G_KEY> kernel;
-            kernel.Init(q, k, a, dO, w, u, dvLocal, workspace, cuSeqlens, chunkIndices, tiling);
-            kernel.Process();
-        }
-        if ASCEND_IS_AIV {
-            Arch22::ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY> kernel;
-            kernel.Init(k, v, g, beta, workspace, cuSeqlens, chunkIndices, tiling);
-            kernel.Process();
-        }
+    if ASCEND_IS_AIC {
+        Arch22::ChunkGdnBwdIntraCube<MainT, G_KEY> kernel;
+        kernel.Init(q, k, a, dO, w, u, dvLocal, workspace, cuSeqlens, chunkIndices, tiling);
+        kernel.Process();
+    }
+    if ASCEND_IS_AIV {
+        Arch22::ChunkGdnBwdIntraVector<MainT, GateT, BetaT, G_KEY> kernel;
+        kernel.Init(k, v, g, beta, workspace, cuSeqlens, chunkIndices, tiling);
+        kernel.Process();
     }
 #endif
 }
@@ -116,7 +117,6 @@ __global__ __aicore__ void chunk_gdn_bwd_intra(
     GM_ADDR dO, GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR w, GM_ADDR u,
     GM_ADDR dvLocal, GM_ADDR workspace, GM_ADDR tiling)
 {
-    (void)STRATEGY_KEY;
     REGISTER_TILING_DEFAULT(GDN::ChunkGdnBwdIntraTilingData);
     GET_TILING_DATA_WITH_STRUCT(GDN::ChunkGdnBwdIntraTilingData, tilingData, tiling);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
@@ -125,7 +125,7 @@ __global__ __aicore__ void chunk_gdn_bwd_intra(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #endif
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-    GDN::DispatchKernel<G_KEY, MAIN_KEY, GATE_KEY, BETA_KEY>(
+    GDN::DispatchKernel<STRATEGY_KEY, G_KEY, MAIN_KEY, GATE_KEY, BETA_KEY>(
         q, k, v, g, beta, a, dO, cuSeqlens, chunkIndices, w, u, dvLocal,
         userWorkspace, &tilingData);
 }

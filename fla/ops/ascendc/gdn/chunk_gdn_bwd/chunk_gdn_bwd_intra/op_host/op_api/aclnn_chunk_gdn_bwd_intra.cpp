@@ -147,10 +147,10 @@ aclnnStatus Check(const Params &p)
         return ACLNN_ERR_PARAM_INVALID;
     }
     const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
-    const bool isAscend950 = arch == NpuArch::DAV_3510;
+    const bool arch35 = arch == NpuArch::DAV_3510;
     const bool arch22 = arch == NpuArch::DAV_2201;
     const bool arch92 = arch == NpuArch::DAV_9201;
-    const int64_t gvaLimit = arch22 || isAscend950 || arch92 ?
+    const int64_t gvaLimit = arch22 || arch35 || arch92 ?
         optiling::IntraMaxGvaRatio(arch22, arch92) : GVA_RATIO_MAX_OTHER;
     const int64_t ratio = hv / hk;
     if (hv % hk != 0 || ratio < 1 || ratio > gvaLimit) {
@@ -187,7 +187,7 @@ aclnnStatus Check(const Params &p)
     }
 
     const DataType mainType = p.q->GetDataType();
-    if ((isAscend950 || arch92) && ratio > 4 && mainType != DataType::DT_BF16) {
+    if ((arch35 || arch92) && ratio > 4 && mainType != DataType::DT_BF16) {
         const std::string actual = "HK=" + std::to_string(hk) + ", HV=" + std::to_string(hv) +
             ", q dtype=" + (mainType == DataType::DT_FLOAT16 ? "FP16" : std::to_string(static_cast<int>(mainType)));
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "q dtype", actual, "BF16 for HV/HK > 4 on A5/A6");
@@ -258,7 +258,7 @@ aclnnStatus Check(const Params &p)
             "cu_seqlens must span [0,T]");
         return ACLNN_ERR_PARAM_INVALID;
     }
-        const bool requireCompleteChunks = isAscend950 && ratio > 4;
+        const bool requireCompleteChunks = arch35 && ratio > 4;
         uint64_t expectedChunks = 0;
         for (size_t seq = 0; seq + 1 < cu.Size(); ++seq) {
             if (!(cu[seq] >= 0 && cu[seq + 1] >= cu[seq])) {

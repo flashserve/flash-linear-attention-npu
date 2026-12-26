@@ -169,7 +169,7 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
                 std::to_string(maxRatio) + "] on this SoC");
         return ge::GRAPH_FAILED;
     }
-    if (!arch22 && headRatio > static_cast<int64_t>(kGTemplateMax) && mainDtype != ge::DT_BF16) {
+    if ((arch35 || arch92) && headRatio > static_cast<int64_t>(kGTemplateMax) && mainDtype != ge::DT_BF16) {
         const std::string actual = "HK=" + std::to_string(qkHeads) + ", HV=" + std::to_string(valueHeads) +
             ", q dtype=" + DtypeName(mainDtype);
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
@@ -289,11 +289,12 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     tiling->scale = static_cast<float>(*scale);
     tiling->reserved = arch22 ? 2201 : 0;
     tiling->groupSize = headRatio;
-    const bool isA5RuntimeGroup = arch35 && headRatio > static_cast<int64_t>(kGTemplateMax);
-    const uint64_t strategyKey = isVarlen && !isA5RuntimeGroup ?
+    const bool arch35RuntimeGroup = arch35 && headRatio > static_cast<int64_t>(kGTemplateMax);
+    const uint64_t strategyKey = isVarlen && !arch35RuntimeGroup ?
         CHUNK_GDN_BWD_INTRA_VARLEN : CHUNK_GDN_BWD_INTRA_FIXED;
-    const uint64_t gKey = headRatio <= static_cast<int64_t>(kGTemplateMax) ? static_cast<uint64_t>(headRatio) :
-        ((arch22 || arch92) ? CHUNK_GDN_BWD_INTRA_G_RUNTIME : G_KEY_GT4);
+    const uint64_t gKey = headRatio <= static_cast<int64_t>(kGTemplateMax)
+        ? static_cast<uint64_t>(headRatio)
+        : CHUNK_GDN_BWD_INTRA_G_RUNTIME;
     const uint64_t mainKey = mainDtype == ge::DT_BF16 ?
         CHUNK_GDN_BWD_INTRA_MAIN_BF16 : CHUNK_GDN_BWD_INTRA_MAIN_FP16;
     const uint64_t gateKey = DataTypeKey(
