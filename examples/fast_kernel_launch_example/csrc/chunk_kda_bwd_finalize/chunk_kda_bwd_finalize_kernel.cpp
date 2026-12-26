@@ -13,9 +13,9 @@
 namespace ascend_ops::kda {
 namespace {
 #if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510
-template<bool Norm, class Beta>
+template <bool Norm, class Beta>
 __aicore__ inline void RunA2(const FinalizeArgs &a, const KDA::Arch22::FinalizeTilingData &t,
-                            const KDA::Arch22::FinalizeTailArgs &tail, GM_ADDR user)
+                             const KDA::Arch22::FinalizeTailArgs &tail, GM_ADDR user)
 {
     KDA::Arch22::RunFinalize<Norm, Beta>(
         a.k, a.v, a.gk, a.akk, a.vNew, a.h, a.dh, a.dvScan, a.beta, a.dv, a.q, a.dqRaw,
@@ -23,12 +23,21 @@ __aicore__ inline void RunA2(const FinalizeArgs &a, const KDA::Arch22::FinalizeT
 }
 #endif
 
-template<class Gate, class DBeta>
+// A5 executes AscendC::SyncAll<true>() before Stage 12 reduction and requires
+// BATCH_MODE_SCHEDULE (__schedmode__(1)) to avoid multi-stream barrier deadlocks.
+template <class Gate, class DBeta>
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+__global__ __schedmode__(1) __aicore__ void FinalizeKernel(FinalizeArgs a, FinalizeTiling tiling)
+#else
 __global__ __aicore__ void FinalizeKernel(FinalizeArgs a, FinalizeTiling tiling)
+#endif
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::SetSysWorkspaceForce(a.workspace);
     auto *user = AscendC::GetUserWorkspace(a.workspace);
+    if (user == nullptr) {
+        return;
+    }
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     const auto &t = tiling.a5;
     if ASCEND_IS_AIC {
@@ -72,7 +81,7 @@ __global__ __aicore__ void FinalizeKernel(FinalizeArgs a, FinalizeTiling tiling)
 }
 } // namespace
 
-template<>
+template <>
 void LaunchFinalize<DTYPE_RAW_G, DTYPE_D_BETA>(FinalizeArgs args, const FinalizeTiling &tiling,
                                                uint32_t blocks, aclrtStream stream)
 {

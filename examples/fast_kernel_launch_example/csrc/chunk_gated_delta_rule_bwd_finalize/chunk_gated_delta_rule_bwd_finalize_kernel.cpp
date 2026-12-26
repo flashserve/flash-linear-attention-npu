@@ -48,10 +48,13 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
     GM_ADDR workspace, GM_ADDR tiling)
 {
 #endif
-    // 执行完整 Stage 0--15。非最终输出的跨核中间量按生命周期
-    // 复用 workspace 区域，最终只返回 dq/dk/dv/dbeta/dg。
+    // Execute full Stage 0--15. Non-output cross-core intermediates reuse
+    // workspace regions by lifetime, and only dq/dk/dv/dbeta/dg are returned.
     AscendC::AscendCUtils::SetOverflow(1);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
+    if (userWorkspace == nullptr) {
+        return;
+    }
 
 #if defined(TORCH_MODE)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -121,7 +124,7 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
 #else
         GDN::ChunkGatedDeltaRuleBwdFinalizeCube<QType> cube;
 #endif
-        // dkb/dkb_t 分别复用 vb/dvb 区；Stage 9 写入时旧语义已完成消费。
+        // Reuse vb/dvb workspace regions for dkb/dkb_t after earlier consumers finish in Stage 9.
         cube.Init(q, k, v_new, dO, du, h, dh, A,
                   kbgDoGWorkspace, vbDkbWorkspace, dA0Workspace,
                   dqStage12Workspace, vbDkbWorkspace, dvbDkbTWorkspace,
@@ -138,7 +141,7 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
         GDN::ChunkGatedDeltaRuleBwdFinalizeVector<
 #endif
             QType, GType, BetaType, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2> vec;
-        // 跨 stage 的矩阵/向量中间量使用独立 workspace 区域。
+        // Cross-stage matrix and vector intermediates use dedicated workspace regions.
         vec.Init(q, k, v, v_new, dO, g, beta, h, dh,
                  q_rstd, k_rstd, dq, dk, dg, cu_seqlens, chunk_indices,
                  kbgDoGWorkspace, vbDkbWorkspace,

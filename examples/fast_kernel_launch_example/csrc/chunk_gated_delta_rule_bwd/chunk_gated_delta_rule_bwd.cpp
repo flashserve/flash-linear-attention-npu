@@ -23,20 +23,23 @@ BackwardResult ChunkGatedDeltaRuleBwdDirect(
     const Tensor &dO, double scale, int64_t chunk, Ints cu, Ints indices, const OptionalTensor &initial,
     const OptionalTensor &dht, const OptionalTensor &qRstd, const OptionalTensor &kRstd,
     const OptionalTensor &betaRaw, bool useExp2, bool norm, bool useGate, bool sigmoid,
-    bool /*allowNegEigval*/, bool /*returnIntermediateStates*/, bool stateVFirst,
-    const OptionalTensor & /*aLog*/, const OptionalTensor & /*dtBias*/, const std::string &layout)
+    bool allowNegEigval, bool returnIntermediateStates, bool stateVFirst,
+    const OptionalTensor &aLog, const OptionalTensor &dtBias, const std::string &layout)
 {
     const c10::OptionalDeviceGuard guard(q.device());
     const bool tokenMajor = layout == "BSND" || layout == "TND";
     TORCH_CHECK(tokenMajor || layout == "BNSD" || layout == "NTD", "layout must be BNSD, BSND, NTD or TND");
     TORCH_CHECK(!useGate, "use_gate_in_kernel=True is unsupported");
+    TORCH_CHECK(!allowNegEigval, "allow_neg_eigval=True is unsupported");
+    TORCH_CHECK(!returnIntermediateStates, "return_intermediate_states=True is unsupported");
+    TORCH_CHECK(!aLog.has_value() && !dtBias.has_value(), "a_log and dt_bias are unsupported");
     TORCH_CHECK(q.dim() == 4 && v.dim() == 4, "expected rank-4 q and v");
     Shape s(q, v, chunk, cu, indices, tokenMajor);
     TORCH_CHECK(q.scalar_type() == at::kBFloat16 && s.v == 128 && chunk == 64 && s.hv / s.hk <= 16,
                 "GDN backward requires BF16, K=V=128, chunk_size=64 and HV/HK in [1, 16]");
     TORCH_CHECK(!tokenMajor || (s.hv <= (1 << 24) && v.numel() <= INT64_MAX / 2),
                 "BSND/TND address out of range");
-    TORCH_CHECK(std::isfinite(scale), "scale must be finite");
+    TORCH_CHECK(std::isfinite(scale) && std::isfinite(static_cast<float>(scale)), "scale must be finite");
     Check(k, q, q.sizes(), at::kBFloat16, "k");
     Check(v, q, v.sizes(), at::kBFloat16, "v");
     Check(dO, q, {s.b, s.t, s.hv, 128}, at::kBFloat16, "d_o");
@@ -59,17 +62,6 @@ BackwardResult ChunkGatedDeltaRuleBwdDirect(
     }
     if (dht) {
         Check(*dht, q, {s.sequences, s.hv, 128, 128}, at::kBFloat16, "dht");
-    }
-
-    // Validate every input shape before handling empty tensors. This prevents a
-    // mismatched d_o with zero tokens from bypassing validation and returning
-    // uninitialized gradients.
-    if (!q.numel() || !k.numel() || !v.numel() || !g.numel() || !beta.numel() || !a.numel() || !dO.numel()) {
-        const int64_t dims[] = {q.size(0), q.size(tokenMajor ? 1 : 2), v.size(tokenMajor ? 2 : 1)};
-        return {at::empty(q.sizes(), q.options()), at::empty(k.sizes(), k.options()), at::empty(v.sizes(), v.options()),
-                at::empty(dims, beta.options()), at::empty(dims, g.options()),
-                initial ? OptionalTensor(at::empty(initial->sizes(), initial->options())) : c10::nullopt,
-                c10::nullopt, c10::nullopt};
     }
 
     // Q/K/V keep their public layout. All stages share the BNSD dO and BNS gates.

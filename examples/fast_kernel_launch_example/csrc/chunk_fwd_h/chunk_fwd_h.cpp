@@ -88,6 +88,8 @@ Stage FwdH(Shape &s, const Platform &p, const Tensor &k, const Tensor &w, const 
     t.coreBoundCount = ht.coreBoundCount;
     t.gatedEngine = ht.gatedEngine;
 
+    TORCH_CHECK(!initial.defined() || !final.defined() || initial.scalar_type() == final.scalar_type(),
+                "chunk_fwd_h: initial_state and final_state dtypes must match");
     const bool fp32 = initial.defined() ? initial.scalar_type() == at::kFloat :
                       !final.defined() || final.scalar_type() == at::kFloat;
     const bool dense = p.arch22 && !ht.isVariedLen && ht.batch * ht.vNumHead <= 2 * blocks;
@@ -102,7 +104,15 @@ Stage FwdH(Shape &s, const Platform &p, const Tensor &k, const Tensor &w, const 
     args.h = Ptr(h);
     args.vNew = Ptr(vNew);
     args.finalState = Ptr(final);
-    return {bytes, [=](const Buffers &buf) mutable {
+    return {bytes, [args, blocks, flags, k, w, u, gate, initial, h, vNew, final](const Buffers &buf) mutable {
+        (void)k;
+        (void)w;
+        (void)u;
+        (void)gate;
+        (void)initial;
+        (void)h;
+        (void)vNew;
+        (void)final;
         args.cuSeqlens = buf.cu;
         args.chunkIndices = buf.indices;
         args.workspace = buf.workspace;

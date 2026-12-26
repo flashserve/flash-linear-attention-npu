@@ -12,9 +12,33 @@
 namespace ascend_ops::kda {
 struct FinalizeArgs {
     using Address = GM_ADDR;
-    Address q, k, v, gk, rawG, beta, aLog, dtBias, akk, vNew, h, dh, dvScan, dAqk, dqRaw, qRstd, kRstd;
-    Address dq, dk, dv, dBeta, dG, dA, dBias;
-    Address cu, indices, workspace;
+    Address q;
+    Address k;
+    Address v;
+    Address gk;
+    Address rawG;
+    Address beta;
+    Address aLog;
+    Address dtBias;
+    Address akk;
+    Address vNew;
+    Address h;
+    Address dh;
+    Address dvScan;
+    Address dAqk;
+    Address dqRaw;
+    Address qRstd;
+    Address kRstd;
+    Address dq;
+    Address dk;
+    Address dv;
+    Address dBeta;
+    Address dG;
+    Address dA;
+    Address dBias;
+    Address cu;
+    Address indices;
+    Address workspace;
 };
 
 union FinalizeTiling {
@@ -22,6 +46,6 @@ union FinalizeTiling {
     KDA::Arch22::FinalizeTilingData a2;
 };
 
-template<class Gate, class DBeta>
+template <class Gate, class DBeta>
 void LaunchFinalize(FinalizeArgs args, const FinalizeTiling &tiling, uint32_t blocks, aclrtStream stream);
 } // namespace ascend_ops::kda

@@ -12,6 +12,12 @@ namespace ascend_ops::gdn {
 namespace {
 using FinalizeTiling = GDN::ChunkGatedDeltaRuleBwdFinalizeTilingData;
 
+constexpr int64_t A5_CHUNK_SIZE = 64;
+constexpr int64_t A5_HEAD_DIM = 128;
+constexpr int64_t A5_MAX_GROUP_HEADS = 4;
+constexpr size_t A5_WORKSPACE_BUFFER_COUNT = 8;
+constexpr size_t A5_WORKSPACE_REGION_COUNT = 7;
+
 // During the device pass A2FinalizeWorkspaceLayout is device-only.
 size_t Schedule(FinalizeTiling &t, const Platform &p, bool fp32, uint32_t &blocks);
 #ifndef __NPU_ARCH__
@@ -24,21 +30,22 @@ size_t Schedule(FinalizeTiling &t, const Platform &p, bool fp32, uint32_t &block
         return GDN::A2FinalizeWorkspaceLayout(t, blocks, fp32).totalBytes;
     }
 
-    TORCH_CHECK(t.chunkSize == 64 && t.V == 128, "A5 Finalize requires chunk_size=64 and V=128");
+    TORCH_CHECK(t.chunkSize == A5_CHUNK_SIZE && t.V == A5_HEAD_DIM,
+                "A5 Finalize requires chunk_size=64 and V=128");
     const int64_t cores = std::min(p.cores, p.vectorCores);
     const int64_t tasks = t.totalChunkNum * t.HK;
     // A5 keeps all value heads of one key head in the same logical task.
-    int64_t groups = std::min<int64_t>(4 / t.headRatio, (tasks + cores - 1) / cores);
+    int64_t groups = std::min<int64_t>(A5_MAX_GROUP_HEADS / t.headRatio, (tasks + cores - 1) / cores);
     while (groups > 1 && t.HK % groups != 0) {
         --groups;
     }
-    t.taskGroupSize = groups ? groups * t.headRatio : 4;
+    t.taskGroupSize = groups ? groups * t.headRatio : A5_MAX_GROUP_HEADS;
     t.headGroupNum = groups ? t.HK / groups : t.HK;
     t.taskNum = t.totalChunkNum * t.headGroupNum;
     blocks = std::min(cores, t.taskNum);
-    const size_t region = 8 * t.chunkSize * t.K * sizeof(uint16_t);
-    const size_t extra = t.headRatio > 4 ? 2 * GDN::GVA_ACC_CORE_BYTES : 0;
-    return blocks * (7 * region + extra);
+    const size_t region = A5_WORKSPACE_BUFFER_COUNT * t.chunkSize * t.K * sizeof(uint16_t);
+    const size_t extra = t.headRatio > A5_MAX_GROUP_HEADS ? 2 * GDN::GVA_ACC_CORE_BYTES : 0;
+    return blocks * (A5_WORKSPACE_REGION_COUNT * region + extra);
 }
 #endif
 } // namespace
@@ -66,12 +73,7 @@ Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, cons
     const bool mhaOwner = p.arch22 && s.hv == s.hk && s.v == 128 && s.chunk == 64;
     uint32_t blocks = 0;
     const size_t bytes = p.systemBytes + Schedule(t, p, gateFp32, blocks);
-    return {bytes, [=,
-        q = Ptr(in.q), k = Ptr(in.k), v = Ptr(in.v), vNew = Ptr(in.vNew), dO = Ptr(in.dO), du = Ptr(in.du),
-        g = Ptr(in.g), beta = Ptr(in.beta), h = Ptr(in.h), dh = Ptr(in.dh), a = Ptr(in.a),
-        qRstd = Ptr(in.qRstd), kRstd = Ptr(in.kRstd), betaRaw = Ptr(in.betaRaw),
-        dq = Ptr(out.dq), dk = Ptr(out.dk), dv = Ptr(out.dv),
-        dBeta = Ptr(out.dBeta), dG = Ptr(out.dG)](const Buffers &buf) {
+    return {bytes, [t, blocks, gateFp32, norm, sigmoid, useExp2, mhaOwner, in, out](const Buffers &buf) {
         Dispatch(gateFp32, [&](auto fp32) {
             Dispatch(norm, [&](auto l2) {
                 Dispatch(sigmoid, [&](auto sig) {
@@ -79,8 +81,11 @@ Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, cons
                         Dispatch(mhaOwner, [&](auto owner) {
                             chunk_gated_delta_rule_bwd_finalize<TPL_BF16, fp32 ? TPL_FP32 : TPL_BF16,
                                 l2, sig, exp2, owner><<<blocks, nullptr, buf.stream>>>(
-                                q, k, v, vNew, dO, du, g, beta, h, dh, a, qRstd, kRstd, betaRaw,
-                                buf.cu, buf.indices, dq, dk, dv, dBeta, dG, buf.workspace, t);
+                                Ptr(in.q), Ptr(in.k), Ptr(in.v), Ptr(in.vNew), Ptr(in.dO), Ptr(in.du),
+                                Ptr(in.g), Ptr(in.beta), Ptr(in.h), Ptr(in.dh), Ptr(in.a),
+                                Ptr(in.qRstd), Ptr(in.kRstd), Ptr(in.betaRaw),
+                                buf.cu, buf.indices, Ptr(out.dq), Ptr(out.dk), Ptr(out.dv),
+                                Ptr(out.dBeta), Ptr(out.dG), buf.workspace, t);
                         });
                     });
                 });
@@ -99,7 +104,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> ChunkGatedDeltaRuleBwdFinaliz
 {
     const c10::OptionalDeviceGuard guard(q.device());
     TORCH_CHECK(!useGate, "use_gate_in_kernel=True is unsupported");
-    Shape s(q, v, chunk, cu, indices, false, Chunks::Permuted);
+    Shape s(q, v, chunk, cu, indices, false, Chunks::PERMUTED);
     const float factor = scale.value_or(1.0 / std::sqrt(128.0));
     TORCH_CHECK(std::isfinite(factor), "scale must be finite");
     TORCH_CHECK(q.scalar_type() == at::kBFloat16 && (s.v == 128 || s.v == 256) && s.hv / s.hk <= 16,

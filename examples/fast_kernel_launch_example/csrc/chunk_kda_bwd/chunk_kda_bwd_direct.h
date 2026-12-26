@@ -50,8 +50,10 @@ inline gert::StorageShape Storage(const Tensor &x)
 }
 
 struct Metadata {
-    gert::StorageShape cuShape, indexShape;
-    const gert::StorageShape *cu, *indices;
+    gert::StorageShape cuShape;
+    gert::StorageShape indexShape;
+    const gert::StorageShape *cu;
+    const gert::StorageShape *indices;
 
     explicit Metadata(const Shape &s)
         : cuShape({s.sequences + 1}, {s.sequences + 1}), indexShape({2 * s.chunks}, {2 * s.chunks}),
@@ -68,28 +70,56 @@ struct Layout {
 };
 
 struct Recomputed {
-    Tensor gk, w, u, qg, kg;
+    Tensor gk;
+    Tensor w;
+    Tensor u;
+    Tensor qg;
+    Tensor kg;
 };
 
-Stage Recompute(const Shape &s, const Platform &p, const Tensor &q, const Tensor &k, const Tensor &v,
+Stage Recompute(const Shape &shape, const Platform &platform, const Tensor &q, const Tensor &k, const Tensor &v,
                 const Tensor &g, const Tensor &beta, const Tensor &a, const Tensor &aLog, const Tensor &dtBias,
                 const Recomputed &out, float lowerBound, bool useGate, bool useExp2, Layout layout);
 
 struct Prepared {
-    Tensor dAqk, dv, dqRaw;
+    Tensor dAqk;
+    Tensor dv;
+    Tensor dqRaw;
 };
 
-Stage Prepare(const Shape &s, const Platform &p, const Tensor &aqk, const Tensor &vNew, const Tensor &dO,
+Stage Prepare(const Shape &shape, const Platform &platform, const Tensor &aqk, const Tensor &vNew, const Tensor &dO,
               const Tensor &h, const Prepared &out, float scale, const char *layout, bool stateVFirst);
 
 struct FinalizeInputs {
-    Tensor q, k, v, gk, rawG, beta, aLog, dtBias, akk, vNew, h, dh, dvScan, dAqk, dqRaw, qRstd, kRstd;
+    Tensor q;
+    Tensor k;
+    Tensor v;
+    Tensor gk;
+    Tensor rawG;
+    Tensor beta;
+    Tensor aLog;
+    Tensor dtBias;
+    Tensor akk;
+    Tensor vNew;
+    Tensor h;
+    Tensor dh;
+    Tensor dvScan;
+    Tensor dAqk;
+    Tensor dqRaw;
+    Tensor qRstd;
+    Tensor kRstd;
 };
 
 struct Gradients {
-    Tensor dq, dk, dv, dBeta, dG, dA, dBias;
+    Tensor dq;
+    Tensor dk;
+    Tensor dv;
+    Tensor dBeta;
+    Tensor dG;
+    Tensor dA;
+    Tensor dBias;
 };
 
-Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, const Gradients &out,
+Stage Finalize(const Shape &shape, const Platform &platform, const FinalizeInputs &in, const Gradients &out,
                float scale, float lowerBound, bool sigmoid, bool allowNeg, Layout layout, bool outputTokenMajor);
 } // namespace ascend_ops::kda

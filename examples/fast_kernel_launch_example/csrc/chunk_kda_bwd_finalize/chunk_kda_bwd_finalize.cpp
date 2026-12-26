@@ -22,19 +22,28 @@ size_t ScheduleA2(const KDA::ChunkKdaBwdFinalizeTilingData &t, KDA::Arch22::Fina
 }
 } // namespace
 
-Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, const Gradients &out,
+Stage Finalize(const Shape &shape, const Platform &platform, const FinalizeInputs &in, const Gradients &out,
                float scale, float lowerBound, bool sigmoid, bool allowNeg, Layout layout, bool outputTokenMajor)
 {
-    TORCH_CHECK(p.arch22 || !sigmoid, "A5 does not support beta sigmoid backward");
-    const auto q = Storage(in.q), k = Storage(in.k), v = Storage(in.v), gk = Storage(in.gk);
-    const auto beta = Storage(in.beta), akk = Storage(in.akk);
-    const auto h = Storage(in.h), dh = Storage(in.dh), dv = Storage(in.dvScan);
-    const auto qr = Storage(in.qRstd), kr = Storage(in.kRstd);
-    const Metadata meta(s);
+    TORCH_CHECK(platform.arch22 || !sigmoid, "A5 does not support beta sigmoid backward");
+    const auto qShape = Storage(in.q);
+    const auto kShape = Storage(in.k);
+    const auto vShape = Storage(in.v);
+    const auto gkShape = Storage(in.gk);
+    const auto betaShape = Storage(in.beta);
+    const auto akkShape = Storage(in.akk);
+    const auto hShape = Storage(in.h);
+    const auto dhShape = Storage(in.dh);
+    const auto dvShape = Storage(in.dvScan);
+    const auto qRstdShape = Storage(in.qRstd);
+    const auto kRstdShape = Storage(in.kRstd);
+    const Metadata meta(shape);
     optiling::ChunkKdaBwdFinalizeTilingContext ctx{
-        "chunk_kda_bwd_finalize", &q, &k, &v, &gk, &beta, &akk, &h, &dh, &dv,
-        in.qRstd.defined() ? &qr : nullptr, in.kRstd.defined() ? &kr : nullptr,
-        meta.cu, meta.indices, scale, lowerBound, s.chunk, true, true, true, false, p.cores, p.systemBytes};
+        "chunk_kda_bwd_finalize", &qShape, &kShape, &vShape, &gkShape, &betaShape, &akkShape,
+        &hShape, &dhShape, &dvShape,
+        in.qRstd.defined() ? &qRstdShape : nullptr, in.kRstd.defined() ? &kRstdShape : nullptr,
+        meta.cu, meta.indices, scale, lowerBound, shape.chunk, true, true, true, false,
+        platform.cores, platform.systemBytes};
     KDA::ChunkKdaBwdFinalizeTilingData t{};
     optiling::ChunkKdaBwdFinalizeTilingProcessor processor(ctx, t);
     TORCH_CHECK(processor.Process() == ge::GRAPH_SUCCESS, "chunk_kda_bwd_finalize tiling failed");
@@ -46,21 +55,26 @@ Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, cons
     t.betaMode = sigmoid ? (allowNeg ? 2 : 1) : 0;
     const auto blocks = processor.GetBlockDim();
     FinalizeTiling tiling{t};
-    const auto bytes = p.arch22 ? ScheduleA2(t, tiling.a2, blocks, p.systemBytes) : processor.GetWorkspaceSize();
+    const auto bytes = platform.arch22
+        ? ScheduleA2(t, tiling.a2, blocks, platform.systemBytes)
+        : processor.GetWorkspaceSize();
     FinalizeArgs args{
         Ptr(in.q), Ptr(in.k), Ptr(in.v), Ptr(in.gk), Ptr(in.rawG), Ptr(in.beta), Ptr(in.aLog), Ptr(in.dtBias),
         Ptr(in.akk), Ptr(in.vNew), Ptr(in.h), Ptr(in.dh), Ptr(in.dvScan), Ptr(in.dAqk), Ptr(in.dqRaw),
         Ptr(in.qRstd), Ptr(in.kRstd), Ptr(out.dq), Ptr(out.dk), Ptr(out.dv), Ptr(out.dBeta), Ptr(out.dG),
         Ptr(out.dA), Ptr(out.dBias)};
-    const bool floatGate = in.rawG.scalar_type() == at::kFloat, floatDBeta = out.dBeta.scalar_type() == at::kFloat;
-    return {bytes, [=](const Buffers &buf) mutable {
+    const bool floatGate = (in.rawG.scalar_type() == at::kFloat);
+    const bool floatDBeta = (out.dBeta.scalar_type() == at::kFloat);
+    return {bytes, [args, tiling, blocks, floatGate, floatDBeta, in, out](const Buffers &buf) mutable {
+        (void)in;
+        (void)out;
         args.cu = buf.cu;
         args.indices = buf.indices;
         args.workspace = buf.workspace;
-        Dispatch(floatGate, [&](auto fg) {
-            using Gate = std::conditional_t<fg, float, bfloat16_t>;
-            Dispatch(floatDBeta, [&](auto fb) {
-                using DBeta = std::conditional_t<fb, float, bfloat16_t>;
+        Dispatch(floatGate, [&](auto isFloatGate) {
+            using Gate = std::conditional_t<isFloatGate, float, bfloat16_t>;
+            Dispatch(floatDBeta, [&](auto isFloatDBeta) {
+                using DBeta = std::conditional_t<isFloatDBeta, float, bfloat16_t>;
                 LaunchFinalize<Gate, DBeta>(args, tiling, blocks, buf.stream);
             });
         });

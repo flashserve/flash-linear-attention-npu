@@ -35,6 +35,11 @@ namespace {
 constexpr int64_t GDN32_CHUNK_SIZE = 32;
 constexpr int64_t GDN32_HEAD_DIM = 128;
 constexpr int64_t GDN32_SEQ_COUNT_MAX = 0x0FFFFFFFLL;
+constexpr uint32_t SEQ_FLAG_EXPORT_L2 = 0x80000000U;
+constexpr uint32_t SEQ_FLAG_EXPORT_GA = 0x40000000U;
+constexpr uint32_t SEQ_FLAG_EXPORT_H = 0x20000000U;
+constexpr uint32_t SEQ_FLAG_EXPORT_BETA = 0x10000000U;
+constexpr uint32_t SEQ_EXPORT_FLAGS_MASK = 0xF0000000U;
 
 template <bool FAST_INFER>
 __global__ __aicore__ void ChunkGdnFwd32DirectKernel(
@@ -90,7 +95,7 @@ Gdn32ShapeInfo ValidateInputs(
                 "chunk_gated_delta_rule_fwd_direct (Ascend950): chunk32 requires use_exp2=False and use_qk_l2norm_in_kernel=True");
     TORCH_CHECK(useBetaSigmoid,
                 "chunk_gated_delta_rule_fwd_direct (Ascend950): chunk32 requires use_beta_sigmoid_in_kernel=True");
-    TORCH_CHECK(std::isfinite(scale),
+    TORCH_CHECK(std::isfinite(scale) && std::isfinite(static_cast<float>(scale)),
                 "chunk_gated_delta_rule_fwd_direct (Ascend950): scale must be finite");
     TORCH_CHECK(layout == "BNSD" || layout == "BSND" || layout == "NTD" || layout == "TND",
                 "chunk_gated_delta_rule_fwd_direct (Ascend950): layout must be BNSD, BSND, NTD or TND, got ", layout);
@@ -323,7 +328,9 @@ Result DirectNpu(
     auto platform = platform_ascendc::PlatformAscendCManager::GetInstance();
     TORCH_CHECK(platform != nullptr,
                 "chunk_gated_delta_rule_fwd_direct (Ascend950): PlatformAscendCManager is null");
-    const uint32_t aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform->GetCoreNumAic()), 1U);
+    const uint32_t aicNum = static_cast<uint32_t>(platform->GetCoreNumAic());
+    TORCH_CHECK(aicNum != 0U,
+                "chunk_gated_delta_rule_fwd_direct (Ascend950): GetCoreNumAic() must be > 0");
     const uint64_t taskCount = static_cast<uint64_t>(info.seqNum) * static_cast<uint64_t>(info.hv);
     const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
 
@@ -336,10 +343,18 @@ Result DirectNpu(
     td.scale = static_cast<float>(scale);
     td.coreNum = blockDim;
     uint32_t seqNumWord = cu.has_value() ? static_cast<uint32_t>(info.seqNum) : 0U;
-    if (exportL2) seqNumWord |= 0x80000000U;
-    if (exportGA) seqNumWord |= 0x40000000U;
-    if (exportH) seqNumWord |= 0x20000000U;
-    if (exportBeta) seqNumWord |= 0x10000000U;
+    if (exportL2) {
+        seqNumWord |= SEQ_FLAG_EXPORT_L2;
+    }
+    if (exportGA) {
+        seqNumWord |= SEQ_FLAG_EXPORT_GA;
+    }
+    if (exportH) {
+        seqNumWord |= SEQ_FLAG_EXPORT_H;
+    }
+    if (exportBeta) {
+        seqNumWord |= SEQ_FLAG_EXPORT_BETA;
+    }
     td.seqNum = seqNumWord;
     td.initialFp32 = (initial.has_value() && initial->scalar_type() == at::kFloat) ? 1U : 0U;
     td.finalFp32 = (stateDtype == at::kFloat) ? 1U : 0U;
@@ -348,10 +363,10 @@ Result DirectNpu(
     td.isOutL2norm = exportL2 ? 1U : 0U;
 
     const bool fastInfer = (td.stateVFirst == 0 && td.allowNegEigval == 0 &&
-                            (td.seqNum & 0xF0000000U) == 0);
+                            (td.seqNum & SEQ_EXPORT_FLAGS_MASK) == 0);
 
-    auto ptr = [](const Tensor &t) -> GM_ADDR {
-        return t.defined() ? (GM_ADDR)t.data_ptr() : nullptr;
+    auto ptr = [](const Tensor &t) -> uint8_t * {
+        return t.defined() ? static_cast<uint8_t *>(t.data_ptr()) : nullptr;
     };
 
     auto stream = c10_npu::getCurrentNPUStream().stream(false);

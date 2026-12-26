@@ -54,45 +54,59 @@ inline bool GateType(const Tensor &tensor, const Tensor &base)
     return tensor.scalar_type() == at::kFloat || tensor.scalar_type() == base.scalar_type();
 }
 
-enum class Chunks { Ordered, Padded, Permuted, Subset };
+enum class Chunks {
+    ORDERED,
+    PADDED,
+    PERMUTED,
+    SUBSET,
+};
 
 struct Shape {
-    int64_t b, hk, hv, t, v, chunk, sequences, chunks;
-    bool tokenMajor;
+    int64_t b = 0;
+    int64_t hk = 0;
+    int64_t hv = 0;
+    int64_t t = 0;
+    int64_t v = 0;
+    int64_t chunk = 0;
+    int64_t sequences = 0;
+    int64_t chunks = 0;
+    bool tokenMajor = false;
     std::vector<int64_t> counts;
     std::vector<int64_t> metadata;
 
-    Shape(const Tensor &k, const Tensor &value, int64_t chunkSize, Ints cu, Ints indices, bool tm = false,
-          Chunks mode = Chunks::Ordered)
-        : chunk(chunkSize), tokenMajor(tm)
+    Shape(const Tensor &k, const Tensor &value, int64_t chunkSize, Ints cu, Ints indices,
+          bool isTokenMajor = false, Chunks mode = Chunks::ORDERED)
+        : chunk(chunkSize), tokenMajor(isTokenMajor)
     {
         TORCH_CHECK(chunk == 64 || chunk == 128, "invalid chunk_size");
         TORCH_CHECK(k.dim() == 4 && value.dim() == 4, "expected rank-4 key and value");
+        TORCH_CHECK(!cu.has_value() || !cu->empty(), "cu_seqlens cannot be empty");
+        TORCH_CHECK(!indices.has_value() || !indices->empty(), "chunk_indices cannot be empty");
         CheckFormat(k, "q/k");
-        if (mode != Chunks::Ordered) {
-            TORCH_CHECK((cu && !cu->empty()) == (indices && !indices->empty()),
+        if (mode != Chunks::ORDERED) {
+            TORCH_CHECK(cu.has_value() == indices.has_value(),
                         "cu_seqlens and chunk_indices must be provided together");
         }
         b = k.size(0);
-        hk = k.size(tm ? 2 : 1);
-        hv = value.size(tm ? 2 : 1);
-        t = k.size(tm ? 1 : 2);
+        hk = k.size(isTokenMajor ? 2 : 1);
+        hv = value.size(isTokenMajor ? 2 : 1);
+        t = k.size(isTokenMajor ? 1 : 2);
         v = value.size(3);
         TORCH_CHECK(k.size(3) == 128 && v > 0 && b > 0 && hk > 0 && hv > 0 && t > 0 && hv % hk == 0,
                     "expected positive B, HK, HV, T, K=128 and HV divisible by HK");
-        TORCH_CHECK(value.size(0) == b && value.size(tm ? 1 : 2) == t, "value shape mismatch");
+        TORCH_CHECK(value.size(0) == b && value.size(isTokenMajor ? 1 : 2) == t, "value shape mismatch");
         sequences = b;
         chunks = (t + chunk - 1) / chunk;
-        if (!cu || cu->empty()) {
-            TORCH_CHECK(!indices || indices->empty(), "chunk_indices requires cu_seqlens");
+        if (!cu.has_value()) {
+            TORCH_CHECK(!indices.has_value(), "chunk_indices requires cu_seqlens");
             return;
         }
         TORCH_CHECK(b == 1 && cu->size() >= 2 && cu->front() == 0 &&
-                    (mode == Chunks::Padded ? cu->back() <= t : cu->back() == t),
+                    (mode == Chunks::PADDED ? cu->back() <= t : cu->back() == t),
                     "varlen expects B=1 and cu_seqlens from 0 to T, got B=", b,
                     ", cu_size=", cu->size(), ", first=", cu->front(), ", last=", cu->back(), ", T=", t);
         sequences = cu->size() - 1;
-        metadata.reserve(cu->size() + (indices ? indices->size() : 2 * chunks));
+        metadata.reserve(cu->size() + (indices.has_value() ? indices->size() : 2 * chunks));
         metadata.assign(cu->begin(), cu->end());
         counts.reserve(sequences);
         for (int64_t i = 0; i < sequences; ++i) {
@@ -104,17 +118,17 @@ struct Shape {
             }
         }
         chunks = (metadata.size() - cu->size()) / 2;
-        if (!indices || indices->empty()) {
+        if (!indices.has_value()) {
             return;
         }
         const auto first = metadata.begin() + cu->size();
         if (indices->size() == 2 * chunks && std::equal(indices->begin(), indices->end(), first)) {
             return;
         }
-        TORCH_CHECK(mode == Chunks::Permuted || mode == Chunks::Subset,
+        TORCH_CHECK(mode == Chunks::PERMUTED || mode == Chunks::SUBSET,
                     "chunk_indices must be in sequence-major order");
         // Intra and Finalize index independent chunks. Preserve the caller's order for h and dh.
-        TORCH_CHECK(indices->size() % 2 == 0 && (mode == Chunks::Subset || indices->size() == 2 * chunks),
+        TORCH_CHECK(indices->size() % 2 == 0 && (mode == Chunks::SUBSET || indices->size() == 2 * chunks),
                     "invalid chunk_indices length");
         std::vector<int64_t> offsets(sequences + 1);
         for (int64_t i = 0; i < sequences; ++i) {
@@ -122,7 +136,8 @@ struct Shape {
         }
         std::vector<bool> seen(chunks);
         for (size_t i = 0; i < indices->size(); i += 2) {
-            const int64_t seq = (*indices)[i], local = (*indices)[i + 1];
+            const int64_t seq = (*indices)[i];
+            const int64_t local = (*indices)[i + 1];
             TORCH_CHECK(seq >= 0 && seq < sequences && local >= 0 && local < counts[seq], "invalid chunk index");
             const auto id = offsets[seq] + local;
             TORCH_CHECK(!seen[id], "duplicate chunk index");
@@ -135,22 +150,24 @@ struct Shape {
 };
 
 struct Platform {
-    uint32_t cores;
-    uint32_t vectorCores;
-    size_t systemBytes;
+    uint32_t cores = 0;
+    uint32_t vectorCores = 0;
+    size_t systemBytes = 0;
     uint64_t ubBytes = 0;
-    bool arch22;
+    bool arch22 = false;
 
     Platform()
     {
         auto *p = platform_ascendc::PlatformAscendCManager::GetInstance();
-        TORCH_CHECK(p && p->GetCoreNumAic() && p->GetCoreNumAiv(), "cannot query NPU platform");
-        arch22 = p->GetCurNpuArch() == NpuArch::DAV_2201;
+        TORCH_CHECK(p != nullptr && p->GetCoreNumAic() != 0U && p->GetCoreNumAiv() != 0U,
+                    "cannot query NPU platform");
+        arch22 = (p->GetCurNpuArch() == NpuArch::DAV_2201);
         TORCH_CHECK(arch22 || p->GetCurNpuArch() == NpuArch::DAV_3510, "GDN requires A2, A3 or A5");
         cores = p->GetCoreNumAic();
         vectorCores = p->GetCoreNumAiv();
         systemBytes = p->GetLibApiWorkSpaceSize();
         p->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
+        TORCH_CHECK(ubBytes != 0U, "cannot query NPU UB size");
     }
 };
 
@@ -168,7 +185,7 @@ struct Stage {
     std::function<void(const Buffers &)> launch;
 };
 
-inline void Run(const char *name, const Tensor &base, const Shape &s, std::vector<Stage> stages)
+inline void Run(const char *name, const Tensor &base, const Shape &shape, std::vector<Stage> stages)
 {
     size_t bytes = 0;
     for (const auto &stage : stages) {
@@ -176,62 +193,81 @@ inline void Run(const char *name, const Tensor &base, const Shape &s, std::vecto
     }
     auto workspace = at::empty({static_cast<int64_t>(bytes)}, base.options().dtype(at::kByte));
     Tensor metadata;
-    if (!s.metadata.empty()) {
-        auto cpu = at::empty({static_cast<int64_t>(s.metadata.size())},
+    if (!shape.metadata.empty()) {
+        auto cpu = at::empty({static_cast<int64_t>(shape.metadata.size())},
                              at::TensorOptions().dtype(at::kLong).pinned_memory(true));
-        std::copy(s.metadata.begin(), s.metadata.end(), cpu.data_ptr<int64_t>());
+        std::copy(shape.metadata.begin(), shape.metadata.end(), cpu.data_ptr<int64_t>());
         metadata = cpu.to(base.device(), true);
     }
     Buffers buffers{c10_npu::getCurrentNPUStream().stream(false), Ptr(workspace), nullptr, nullptr, nullptr};
-    if (!s.counts.empty()) {
+    if (!shape.counts.empty()) {
         buffers.cu = Ptr(metadata);
-        buffers.indices = buffers.cu + (s.sequences + 1) * sizeof(int64_t);
-        if (s.metadata.size() > s.sequences + 1 + 2 * s.chunks) {
-            buffers.bounds = metadata.data_ptr<int64_t>() + s.sequences + 1 + 2 * s.chunks;
+        buffers.indices = buffers.cu + (shape.sequences + 1) * sizeof(int64_t);
+        if (shape.metadata.size() > shape.sequences + 1 + 2 * shape.chunks) {
+            buffers.bounds = metadata.data_ptr<int64_t>() + shape.sequences + 1 + 2 * shape.chunks;
         }
     }
-    // Enqueue addresses only. All temporaries use the current stream and can be
-    // reused by later work on that stream as soon as these launches are queued.
-    at_npu::native::OpCommand::RunOpApi(name, [stages = std::move(stages), buffers]() {
-        for (const auto &stage : stages) {
-            stage.launch(buffers);
-        }
-        return 0;
-    });
+    // Keep workspace and metadata tensors alive until the async OpCommand callback executes.
+    at_npu::native::OpCommand::RunOpApi(
+        name,
+        [stages = std::move(stages), buffers, workspace, metadata]() {
+            (void)workspace;
+            (void)metadata;
+            for (const auto &stage : stages) {
+                stage.launch(buffers);
+            }
+            return 0;
+        });
 }
 
-template<class F>
-inline void Dispatch(bool flag, F f)
+template <class F>
+inline void Dispatch(bool flag, F func)
 {
     if (flag) {
-        f(std::true_type{});
+        func(std::true_type{});
     } else {
-        f(std::false_type{});
+        func(std::false_type{});
     }
 }
 
-Stage Intra(const Shape &s, const Platform &p, const Tensor &q, const Tensor &k, const Tensor &v,
+Stage Intra(const Shape &shape, const Platform &platform, const Tensor &q, const Tensor &k, const Tensor &v,
             const Tensor &g, const Tensor &beta, const Tensor &a, const Tensor &dO,
             const Tensor &w, const Tensor &u, const Tensor &dvLocal, float scale, bool useExp2);
 
-Stage FwdH(Shape &s, const Platform &platform, const Tensor &k, const Tensor &w, const Tensor &u,
+Stage FwdH(Shape &shape, const Platform &platform, const Tensor &k, const Tensor &w, const Tensor &u,
            const Tensor &gate, const Tensor &initial, const Tensor &h, const Tensor &vNew,
            const Tensor &final, bool useExp2, bool stateVFirst);
 
-Stage Dhu(const Shape &s, const Platform &platform, const Tensor &q, const Tensor &k, const Tensor &w,
+Stage Dhu(const Shape &shape, const Platform &platform, const Tensor &q, const Tensor &k, const Tensor &w,
           const Tensor &dO, const Tensor &dv, const Tensor &gate, const Tensor &dht,
           const Tensor &dh, const Tensor &dh0, const Tensor &dv2, float scale, bool useExp2, bool stateVFirst);
 
 struct FinalizeInputs {
-    Tensor q, k, v, vNew, dO, du, g, beta, h, dh, a;
-    Tensor qRstd, kRstd, betaRaw;
+    Tensor q;
+    Tensor k;
+    Tensor v;
+    Tensor vNew;
+    Tensor dO;
+    Tensor du;
+    Tensor g;
+    Tensor beta;
+    Tensor h;
+    Tensor dh;
+    Tensor a;
+    Tensor qRstd;
+    Tensor kRstd;
+    Tensor betaRaw;
 };
 
 struct Gradients {
-    Tensor dq, dk, dv, dBeta, dG;
+    Tensor dq;
+    Tensor dk;
+    Tensor dv;
+    Tensor dBeta;
+    Tensor dG;
 };
 
-Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, const Gradients &out,
+Stage Finalize(const Shape &shape, const Platform &platform, const FinalizeInputs &in, const Gradients &out,
                float scale, bool norm, bool sigmoid, bool stateVFirst, bool useExp2);
 
 } // namespace ascend_ops::gdn

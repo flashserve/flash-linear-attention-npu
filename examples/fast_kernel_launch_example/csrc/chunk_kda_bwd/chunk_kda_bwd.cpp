@@ -26,8 +26,8 @@ Result ChunkKdaBwdDirect(
                 "implementation must be auto, optimized or legacy");
     TORCH_CHECK(layout == "BNSD" || layout == "BSND" || layout == "NTD" || layout == "TND",
                 "layout must be BNSD, BSND, NTD or TND");
-    const bool packed = layout == "NTD" || layout == "TND";
-    const bool tm = layout == "BSND" || layout == "TND";
+    const bool packed = (layout == "NTD" || layout == "TND");
+    const bool tm = (layout == "BSND" || layout == "TND");
     TORCH_CHECK(!packed || cu, "NTD and TND require cu_seqlens");
     TORCH_CHECK(!cu || !cu->empty(), "cu_seqlens must contain at least two entries");
     TORCH_CHECK(!indices || !indices->empty(), "chunk_indices must contain the canonical chunk pairs");
@@ -46,83 +46,21 @@ Result ChunkKdaBwdDirect(
         compact.erase(std::unique(compact.begin(), compact.end()), compact.end());
         s = Shape(qInput, vForShape, chunk, at::IntArrayRef(compact), c10::nullopt, shapeTm);
     }
-    // The production Finalize stage consumes one q/k head per value head. For
-    // GVA inputs, run one equal-head slice per value-head group and reduce the
-    // shared q/k gradients. Recompute, Prepare and DHU already support GVA,
-    // while this adapter keeps their existing contracts unchanged.
-    if (s.hv > s.hk) {
-        TORCH_CHECK(s.hv % s.hk == 0 && s.hv / s.hk <= 16,
-                    "HV must be an integer multiple of HK in [1,16]");
-        TORCH_CHECK(rawG.has_value(), "raw_g is required");
-        const int64_t groups = s.hv / s.hk;
-        const int64_t publicAxis = packed ? (tm ? 1 : 0) : (tm ? 2 : 1);
-        const int64_t tokenAxis = packed ? 1 : 2;
-        const int64_t matrixAxis = packed ? 0 : 1;
-        auto slicePublic = [&](const Tensor &x, int64_t group) {
-            return x.narrow(publicAxis, group * s.hk, s.hk).contiguous();
-        };
-        auto sliceToken = [&](const Tensor &x, int64_t group) {
-            return x.narrow(tokenAxis, group * s.hk, s.hk).contiguous();
-        };
-        auto sliceCache = [&](const OptionalTensor &x, int64_t group) -> OptionalTensor {
-            if (!x) return c10::nullopt;
-            const int64_t axis = x->dim() == 4 ? 1 : 0;
-            return OptionalTensor(x->narrow(axis, group * s.hk, s.hk).contiguous());
-        };
-        auto sliceState = [&](const OptionalTensor &x, int64_t group) -> OptionalTensor {
-            if (!x) return c10::nullopt;
-            const int64_t axis = x->dim() == 5 ? 2 : 1;
-            return OptionalTensor(x->narrow(axis, group * s.hk, s.hk).contiguous());
-        };
-        auto sliceMatrix = [&](const Tensor &x, int64_t group) {
-            return x.narrow(matrixAxis, group * s.hk, s.hk).contiguous();
-        };
-        auto sliceParam = [&](const OptionalTensor &x, int64_t group) -> OptionalTensor {
-            if (!x) return c10::nullopt;
-            if (x->numel() == s.hv * 128) {
-                return OptionalTensor(x->view({s.hv, 128}).narrow(0, group * s.hk, s.hk).contiguous());
-            }
-            return OptionalTensor(x->narrow(0, group * s.hk, s.hk).contiguous());
-        };
-        std::vector<Tensor> dvGroups, dbGroups, dgGroups, dAGroups, dBiasGroups;
-        Tensor dqTotal, dkTotal;
-        for (int64_t group = 0; group < groups; ++group) {
-            const auto groupResult = ChunkKdaBwdDirect(
-                q, k, slicePublic(v, group), sliceToken(beta, group),
-                sliceCache(gk, group), sliceMatrix(aqk, group), sliceMatrix(akk, group),
-                sliceCache(w, group), sliceCache(qg, group), sliceCache(kg, group),
-                sliceCache(vNew, group), sliceState(h, group), sliceToken(dO, group), scale,
-                sliceToken(rawG.value(), group), sliceParam(aLog, group), sliceParam(dtBias, group),
-                initial, dht, cu, indices, chunk, safeGate, lowerBound, useGate, saved,
-                useExp2, stateVFirst, implementation, qRstd, kRstd, layout, sigmoid, allowNeg,
-                sliceCache(betaEff, group));
-            const auto &dqGroup = std::get<0>(groupResult);
-            const auto &dkGroup = std::get<1>(groupResult);
-            dqTotal = dqTotal.defined() ? dqTotal + dqGroup : dqGroup;
-            dkTotal = dkTotal.defined() ? dkTotal + dkGroup : dkGroup;
-            dvGroups.push_back(std::get<2>(groupResult));
-            dbGroups.push_back(std::get<3>(groupResult));
-            dgGroups.push_back(std::get<4>(groupResult));
-            dAGroups.push_back(std::get<6>(groupResult));
-            if (dtBias) dBiasGroups.push_back(*std::get<7>(groupResult));
-        }
-        auto cat = [](const std::vector<Tensor> &values, int64_t axis) {
-            return at::cat(values, axis);
-        };
-        OptionalTensor dBias = dtBias ? OptionalTensor(cat(dBiasGroups, 0)) : c10::nullopt;
-        return {dqTotal, dkTotal, cat(dvGroups, publicAxis), cat(dbGroups, tokenAxis),
-                cat(dgGroups, tokenAxis), c10::nullopt, cat(dAGroups, 0), dBias};
-    }
 
-    s.tokenMajor = false; // FwdH and DHU always consume head-major saved tensors.
+    // Validate full input shapes, dtypes and contiguity before any GVA head slicing.
+    const int64_t qkHeads[] = {s.b, s.hk, s.t, 128};
+    const int64_t qkTokens[] = {s.b, s.t, s.hk, 128};
     const int64_t heads[] = {s.b, s.hv, s.t, 128};
     const int64_t tokens[] = {s.b, s.t, s.hv, 128};
     const int64_t matrix[] = {s.b, s.hv, s.t, 64};
     const int64_t state[] = {s.b, s.chunks, s.hv, 128, 128};
+    const auto qkHead = at::IntArrayRef(qkHeads).slice(packed);
+    const auto qkToken = at::IntArrayRef(qkTokens).slice(packed);
+    const auto qkScalar = qkHead.slice(0, qkHead.size() - 1);
     const auto head = at::IntArrayRef(heads).slice(packed);
     const auto token = at::IntArrayRef(tokens).slice(packed);
     const auto scalar = head.slice(0, head.size() - 1);
-    const auto qExpected = qRstd ? head : (tm ? token : head);
+    const auto qExpected = qRstd ? qkHead : (tm ? qkToken : qkHead);
     const auto vExpected = tm ? token : head;
     Require(q, q, qExpected, at::kBFloat16, "q");
     Require(k, q, qExpected, at::kBFloat16, "k");
@@ -144,8 +82,8 @@ Result ChunkKdaBwdDirect(
         Require(*betaEff, q, scalar, at::kFloat, "beta_eff");
     }
     if (qRstd) {
-        Require(*qRstd, q, scalar, at::kFloat, "q_rstd");
-        Require(*kRstd, q, scalar, at::kFloat, "k_rstd");
+        Require(*qRstd, q, qkScalar, at::kFloat, "q_rstd");
+        Require(*kRstd, q, qkScalar, at::kFloat, "k_rstd");
     }
     if (saved) {
         TORCH_CHECK(gk && w && qg && kg && vNew && h, "saved mode requires gk, w, qg, kg, v_new and h");
@@ -160,15 +98,107 @@ Result ChunkKdaBwdDirect(
                     "recompute mode requires gk, w, qg, kg, v_new and h to be None");
     }
 
+    // The production Finalize stage consumes one q/k head per value head. For
+    // GVA inputs, run one equal-head slice per value-head group and reduce the
+    // shared q/k gradients in FP32.
+    if (s.hv > s.hk) {
+        TORCH_CHECK(s.hv % s.hk == 0 && s.hv / s.hk <= 16,
+                    "HV must be an integer multiple of HK in [1,16]");
+        const int64_t groups = s.hv / s.hk;
+        const int64_t publicAxis = packed ? (tm ? 1 : 0) : (tm ? 2 : 1);
+        const int64_t tokenAxis = packed ? 1 : 2;
+        const int64_t matrixAxis = packed ? 0 : 1;
+        auto slicePublic = [&](const Tensor &x, int64_t group) {
+            return x.narrow(publicAxis, group * s.hk, s.hk).contiguous();
+        };
+        auto sliceToken = [&](const Tensor &x, int64_t group) {
+            return x.narrow(tokenAxis, group * s.hk, s.hk).contiguous();
+        };
+        auto sliceCache = [&](const OptionalTensor &x, int64_t group) -> OptionalTensor {
+            if (!x) {
+                return c10::nullopt;
+            }
+            const int64_t axis = (x->dim() == 4) ? 1 : 0;
+            return OptionalTensor(x->narrow(axis, group * s.hk, s.hk).contiguous());
+        };
+        auto sliceState = [&](const OptionalTensor &x, int64_t group) -> OptionalTensor {
+            if (!x) {
+                return c10::nullopt;
+            }
+            const int64_t axis = (x->dim() == 5) ? 2 : 1;
+            return OptionalTensor(x->narrow(axis, group * s.hk, s.hk).contiguous());
+        };
+        auto sliceMatrix = [&](const Tensor &x, int64_t group) {
+            return x.narrow(matrixAxis, group * s.hk, s.hk).contiguous();
+        };
+        auto sliceParam = [&](const OptionalTensor &x, int64_t group) -> OptionalTensor {
+            if (!x) {
+                return c10::nullopt;
+            }
+            if (x->numel() == s.hv * 128) {
+                return OptionalTensor(x->view({s.hv, 128}).narrow(0, group * s.hk, s.hk).contiguous());
+            }
+            return OptionalTensor(x->narrow(0, group * s.hk, s.hk).contiguous());
+        };
+        std::vector<Tensor> dvGroups;
+        std::vector<Tensor> dbGroups;
+        std::vector<Tensor> dgGroups;
+        std::vector<Tensor> dAGroups;
+        std::vector<Tensor> dBiasGroups;
+        Tensor dqAccum;
+        Tensor dkAccum;
+        // Two-group BF16 addition is exact (single rounding); use in-place FP32 accumulation for >= 3 groups.
+        const bool useFp32Accum = (groups > 2);
+        for (int64_t group = 0; group < groups; ++group) {
+            const auto groupResult = ChunkKdaBwdDirect(
+                q, k, slicePublic(v, group), sliceToken(beta, group),
+                sliceCache(gk, group), sliceMatrix(aqk, group), sliceMatrix(akk, group),
+                sliceCache(w, group), sliceCache(qg, group), sliceCache(kg, group),
+                sliceCache(vNew, group), sliceState(h, group), sliceToken(dO, group), scale,
+                sliceToken(rawG.value(), group), sliceParam(aLog, group), sliceParam(dtBias, group),
+                initial, dht, cu, indices, chunk, safeGate, lowerBound, useGate, saved,
+                useExp2, stateVFirst, implementation, qRstd, kRstd, layout, sigmoid, allowNeg,
+                sliceCache(betaEff, group));
+            const auto &dqGroup = std::get<0>(groupResult);
+            const auto &dkGroup = std::get<1>(groupResult);
+            if (!dqAccum.defined()) {
+                dqAccum = useFp32Accum ? dqGroup.to(at::kFloat) : dqGroup;
+                dkAccum = useFp32Accum ? dkGroup.to(at::kFloat) : dkGroup;
+            } else {
+                dqAccum.add_(dqGroup);
+                dkAccum.add_(dkGroup);
+            }
+            dvGroups.push_back(std::get<2>(groupResult));
+            dbGroups.push_back(std::get<3>(groupResult));
+            dgGroups.push_back(std::get<4>(groupResult));
+            dAGroups.push_back(std::get<6>(groupResult));
+            if (dtBias) {
+                dBiasGroups.push_back(*std::get<7>(groupResult));
+            }
+        }
+        auto cat = [](const std::vector<Tensor> &values, int64_t axis) {
+            return at::cat(values, axis);
+        };
+        OptionalTensor dBias = dtBias
+            ? OptionalTensor(cat(dBiasGroups, 0).view(dtBias->sizes()))
+            : c10::nullopt;
+        Tensor dqOut = useFp32Accum ? dqAccum.to(at::kBFloat16) : dqAccum;
+        Tensor dkOut = useFp32Accum ? dkAccum.to(at::kBFloat16) : dkAccum;
+        return {dqOut, dkOut,
+                cat(dvGroups, publicAxis), cat(dbGroups, tokenAxis),
+                cat(dgGroups, tokenAxis), c10::nullopt, cat(dAGroups, 0), dBias};
+    }
+
+    s.tokenMajor = false; // FwdH and DHU always consume head-major saved tensors.
     auto empty = [&](at::IntArrayRef dims, at::ScalarType dtype) {
         return at::empty(dims, q.options().dtype(dtype));
     };
     const bool outputTokenMajor = tm;
     const auto dqDims = outputTokenMajor ? std::vector<int64_t>{s.b, s.t, s.hk, 128}
-                           : std::vector<int64_t>{s.b, s.hk, s.t, 128};
+                                         : std::vector<int64_t>{s.b, s.hk, s.t, 128};
     const auto dkDims = dqDims;
     const auto dvDims = outputTokenMajor ? std::vector<int64_t>{s.b, s.t, s.hv, 128}
-                           : std::vector<int64_t>{s.b, s.hv, s.t, 128};
+                                         : std::vector<int64_t>{s.b, s.hv, s.t, 128};
     // Finalize writes dBeta and dG directly in public token-major layout when mixed=true.
     const std::vector<int64_t> dbDims{s.b, s.t, s.hv};
     const std::vector<int64_t> dgDims{s.b, s.t, s.hv, 128};
@@ -212,7 +242,8 @@ Result ChunkKdaBwdDirect(
     const at::IntArrayRef internalHead(internalHeadDims);
     const at::IntArrayRef internalState(internalStateDims);
 
-    Tensor values, states;
+    Tensor values;
+    Tensor states;
     Recomputed cache;
     std::vector<Stage> stages;
     stages.reserve(5);
@@ -266,7 +297,8 @@ Result ChunkKdaBwdDirect(
     Tensor outDv = saved ? empty(dvDims, at::kBFloat16) : cache.w.view(dvDims);
     Tensor outDg = (needDoTranspose && dOInput.data_ptr() != dO.data_ptr() &&
                     rawG->scalar_type() == at::kBFloat16)
-        ? dOInput.view(dgDims) : empty(dgDims, rawG->scalar_type());
+        ? dOInput.view(dgDims)
+        : empty(dgDims, rawG->scalar_type());
     Gradients out{outDq, outDk, outDv, empty(dbDims, beta.scalar_type()),
                   outDg, empty({s.hv}, at::kFloat),
                   empty(dtBias ? dtBias->sizes() : at::IntArrayRef({s.hv, 128}), at::kFloat)};

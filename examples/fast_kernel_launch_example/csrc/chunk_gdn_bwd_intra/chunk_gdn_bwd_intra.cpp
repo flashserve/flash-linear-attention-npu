@@ -77,21 +77,21 @@ Stage Intra(const Shape &s, const Platform &p, const Tensor &q, const Tensor &k,
     const bool floatGate = g.scalar_type() == at::kFloat;
     const bool floatBeta = beta.scalar_type() == at::kFloat;
     const bool arch22 = p.arch22;
-    return {schedule.workspaceBytes, [=,
-        q = Ptr(q), k = Ptr(k), v = Ptr(v), g = Ptr(g), beta = Ptr(beta), a = Ptr(a), dO = Ptr(dO),
-        w = Ptr(w), u = Ptr(u), dvLocal = Ptr(dvLocal)](const Buffers &buf) {
-        DispatchGroup(ratio, arch22, [&](auto group) {
-            Dispatch(halfInput, [&](auto fp16) {
-                Dispatch(floatGate, [&](auto gFp32) {
-                    Dispatch(floatBeta, [&](auto betaFp32) {
-                        IntraKernel<group, fp16, gFp32, betaFp32><<<schedule.blockDim, nullptr, buf.stream>>>(
-                            q, k, v, g, beta, a, dO, buf.cu, buf.indices,
-                            w, u, dvLocal, buf.workspace, t);
+    return {schedule.workspaceBytes,
+            [ratio, arch22, halfInput, floatGate, floatBeta, blockDim = schedule.blockDim, t,
+             q, k, v, g, beta, a, dO, w, u, dvLocal](const Buffers &buf) {
+                DispatchGroup(ratio, arch22, [&](auto group) {
+                    Dispatch(halfInput, [&](auto fp16) {
+                        Dispatch(floatGate, [&](auto gFp32) {
+                            Dispatch(floatBeta, [&](auto betaFp32) {
+                                IntraKernel<group, fp16, gFp32, betaFp32><<<blockDim, nullptr, buf.stream>>>(
+                                    Ptr(q), Ptr(k), Ptr(v), Ptr(g), Ptr(beta), Ptr(a), Ptr(dO),
+                                    buf.cu, buf.indices, Ptr(w), Ptr(u), Ptr(dvLocal), buf.workspace, t);
+                            });
+                        });
                     });
                 });
-            });
-        });
-    }};
+            }};
 }
 
 namespace {
@@ -100,10 +100,11 @@ std::tuple<Tensor, Tensor, Tensor> ChunkGdnBwdIntra(
     const Tensor &a, const Tensor &dO, double scale, int64_t chunk, Ints cu, Ints indices, bool useExp2)
 {
     const c10::OptionalDeviceGuard guard(q.device());
-    Shape s(q, v, chunk, cu, indices, false, Chunks::Subset);
+    Shape s(q, v, chunk, cu, indices, false, Chunks::SUBSET);
     const auto dtype = q.scalar_type();
     TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf, "q must be BF16 or FP16");
     TORCH_CHECK(s.v == 128 && chunk == 64 && s.hv <= 16 * s.hk, "expected V=128, chunk_size=64 and HV/HK <= 16");
+    TORCH_CHECK(std::isfinite(static_cast<float>(scale)), "scale must be finite");
     Check(k, q, q.sizes(), dtype, "k");
     Check(v, q, {s.b, s.hv, s.t, 128}, dtype, "v");
     Check(dO, q, v.sizes(), dtype, "d_o");
@@ -118,7 +119,7 @@ std::tuple<Tensor, Tensor, Tensor> ChunkGdnBwdIntra(
     if (!q.is_meta()) {
         Run("ChunkGdnBwdIntraDirect", q, s,
             {Intra(s, Platform{}, q.contiguous(), k.contiguous(), v.contiguous(), g.contiguous(), beta.contiguous(),
-                   a.contiguous(), dO.contiguous(), w, u, dvLocal, scale, useExp2)});
+                   a.contiguous(), dO.contiguous(), w, u, dvLocal, static_cast<float>(scale), useExp2)});
     }
     return {w, u, dvLocal};
 }

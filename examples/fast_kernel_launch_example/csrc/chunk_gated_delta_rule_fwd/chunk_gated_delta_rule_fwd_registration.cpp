@@ -1,4 +1,6 @@
-/** Direct GDN forward dispatcher for the ABI-compatible operator boundary. */
+// Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License.
+// Direct GDN forward dispatcher for the ABI-compatible operator boundary.
+#include "chunk_gated_delta_rule_fwd_bridge.h"
 #include "chunk_gated_delta_rule_fwd_direct.h"
 
 #include <ATen/ATen.h>
@@ -9,22 +11,11 @@
 #include <string>
 #include <tuple>
 
+namespace ascend_ops::gdn {
+
 using Tensor = at::Tensor;
 using OptionalTensor = c10::optional<Tensor>;
 using OptionalInts = c10::OptionalIntArrayRef;
-
-extern "C" {
-void gdn_direct_clear_cache_bridge();
-void gdn_forward_direct_bridge(
-    const Tensor *q, const Tensor *k, const Tensor *v, const Tensor *g,
-    const Tensor *beta, const Tensor *initial, bool outputFinal, int64_t chunk,
-    const int64_t *cuData, size_t cuSize, const int64_t *indexData, size_t indexSize,
-    double scale, bool useExp2, bool useNorm, bool useBetaSigmoid, bool allowNeg,
-    bool disableRecompute, bool returnStates, bool stateVFirst, const char *layout,
-    Tensor *outputs, bool *defined);
-}
-
-namespace ascend_ops::gdn {
 using Result = std::tuple<Tensor, OptionalTensor, OptionalTensor, OptionalTensor,
                           OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor,
                           OptionalTensor, OptionalTensor>;
@@ -36,12 +27,15 @@ Result Direct(
     bool allowNeg, bool disableRecompute, bool returnStates, bool stateVFirst,
     const std::string &layout)
 {
-    Tensor outputs[10];
-    bool defined[10] = {};
-    gdn_forward_direct_bridge(
+    TORCH_CHECK(!cu.has_value() || !cu->empty(), "cu_seqlens cannot be empty");
+    TORCH_CHECK(!indices.has_value() || !indices->empty(), "chunk_indices cannot be empty");
+
+    Tensor outputs[GDN_FWD_OUTPUT_COUNT];
+    bool defined[GDN_FWD_OUTPUT_COUNT] = {};
+    GdnForwardDirectBridge(
         &q, &k, &v, &g, &beta, initial ? &*initial : nullptr, outputFinal, chunk,
-        cu ? cu->data() : nullptr, cu ? cu->size() : 0,
-        indices ? indices->data() : nullptr, indices ? indices->size() : 0,
+        cu.has_value(), cu ? cu->data() : nullptr, cu ? cu->size() : 0,
+        indices.has_value(), indices ? indices->data() : nullptr, indices ? indices->size() : 0,
         scale, useExp2, useNorm, useBetaSigmoid, allowNeg, disableRecompute,
         returnStates, stateVFirst, layout.c_str(), outputs, defined);
     auto optional = [&](size_t slot) -> OptionalTensor {
@@ -53,8 +47,9 @@ Result Direct(
 
 void ClearCache()
 {
-    gdn_direct_clear_cache_bridge();
+    GdnDirectClearCacheBridge();
 }
+
 } // namespace ascend_ops::gdn
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
