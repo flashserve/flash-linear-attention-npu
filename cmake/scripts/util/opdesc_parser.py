@@ -46,6 +46,7 @@ SOC_TO_SHORT_SOC_MAP = {
     "ascend310b1": "ascend310b",
     "bs9sx1aa": "bs9sx1a",
     "ascend610lite": "ascend610lite",
+    "ascend950": "ascend950",
     "ascend950pr_9599": "ascend950",
     "ascend960dt_969b5": "ascend960dt",
     "ascend960dt_969b6": "ascend960dt",
@@ -263,14 +264,16 @@ def _is_op_type_in_opdesc(op_descs: list, op_type: str):
 
 def _set_all_options_to_opdescs(op_descs, soc_ver_compile_options):
     for op in op_descs:
-        op.custom_all_compile_options = soc_ver_compile_options
+        for soc_ver, options in soc_ver_compile_options.items():
+            op.custom_all_compile_options.setdefault(soc_ver, []).extend(options)
 
 
 def _set_options_to_opdesc(op_descs, op_type, soc_ver_compile_options):
     for op in op_descs:
         if op.op_type != op_type:
             continue
-        op.custom_compile_options.update(soc_ver_compile_options)
+        for soc_ver, options in soc_ver_compile_options.items():
+            op.custom_compile_options.setdefault(soc_ver, []).extend(options)
 
 
 def _trans_soc_ver_to_short(soc_ver: str):
