@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "chunk_kda_fwd_fused_tiling.h"
 
 #include <cstdint>
@@ -191,8 +192,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
 
     // 每个 block 只处理一个 task；超出物理核数的 block 由 runtime 调度，
     // 避免软件多 task 共享同步状态时发生死锁。
-    const uint64_t blockNum = taskCount;
-    context->SetBlockDim(static_cast<uint32_t>(blockNum));
     const uint64_t groupCount = (seqLen + KDA_FD32_CHUNK_TOKENS - 1) / KDA_FD32_CHUNK_TOKENS;
     if (context->GetWorkspaceSizes(1) != nullptr) {
         context->GetWorkspaceSizes(1)[0] = 0;
@@ -209,7 +208,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_qkGroup(hvNum / headNum);
     tiling.set_taskCount(taskCount);
     tiling.set_hvNumReal(hvReal);
-    tiling.set_blockNum(blockNum);
     tiling.set_varlenMode(headMajorVarlen ? 2 : (isVarlen ? 1 : 0));
     tiling.set_outTokenMajor(!isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0 ? 1 : 0);
     const bool outputGk = OutputRequested(context, OUTPUT_GK_IDX);
@@ -229,6 +227,21 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
             "partial", "gk/qg/kg/v_new/h must be requested together");
         return ge::GRAPH_FAILED;
     }
+    uint64_t blockNum = taskCount;
+    if (fullExports) {
+        const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+        const uint64_t sequences = taskCount / hvReal;
+        const uint64_t available = platform.GetCoreNumAic() / sequences;
+        uint64_t blocksPerSeq = (hvReal + 1) / 2;
+        if (available != 0) {
+            // Pack full waves in pairs and spread the last wave across available cores.
+            const uint64_t tail = hvReal % (2 * available);
+            blocksPerSeq = (hvReal - tail) / 2 + std::min(tail, available);
+        }
+        blockNum = sequences * blocksPerSeq;
+    }
+    context->SetBlockDim(static_cast<uint32_t>(blockNum));
+    tiling.set_blockNum(blockNum);
     context->SetTilingKey(fullExports ? 1 : 0);
     const bool exportSavedValues = OutputRequested(context, OUTPUT_Q_HAT_IDX) ||
                                    OutputRequested(context, OUTPUT_K_HAT_IDX) ||

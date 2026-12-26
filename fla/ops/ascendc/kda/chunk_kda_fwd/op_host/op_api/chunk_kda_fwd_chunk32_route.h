@@ -673,8 +673,8 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     const aclTensor *vNewCompute = params.vNewOut;
     if (allocateRecomputeScratch) {
         gkCompute = AllocTensor(executor, gNtd->GetViewShape(), DataType::DT_FLOAT);
-        qgCompute = AllocTensor(executor, qNtd->GetViewShape(), params.q->GetDataType());
-        kgCompute = AllocTensor(executor, kNtd->GetViewShape(), params.k->GetDataType());
+        qgCompute = AllocTensor(executor, vNtd->GetViewShape(), params.q->GetDataType());
+        kgCompute = AllocTensor(executor, vNtd->GetViewShape(), params.k->GetDataType());
         vNewCompute = AllocTensor(executor, vNtd->GetViewShape(), params.v->GetDataType());
         if (!(gkCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate h-only recompute scratch", __func__);
@@ -884,8 +884,8 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     const aclTensor *vNewCompute = params.vNewOut;
     if (allocateRecomputeScratch) {
         gkCompute = AllocTensor(executor, gTok->GetViewShape(), DataType::DT_FLOAT);
-        qgCompute = AllocTensor(executor, qTok->GetViewShape(), params.q->GetDataType());
-        kgCompute = AllocTensor(executor, kTok->GetViewShape(), params.k->GetDataType());
+        qgCompute = AllocTensor(executor, vTok->GetViewShape(), params.q->GetDataType());
+        kgCompute = AllocTensor(executor, vTok->GetViewShape(), params.k->GetDataType());
         vNewCompute = AllocTensor(executor, vTok->GetViewShape(), params.v->GetDataType());
         if (!(gkCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate varlen h-only recompute scratch", __func__);
