@@ -49,7 +49,7 @@ h, v_new, final_state = chunk_fwd_h(
 ```text
 H_c = cast_BF16(R_c)
 Pacc_c = W_c @ H_c
-P_c = cast_PType(Pacc_c)  # StateT=BF16 时 PType=BF16，否则为 FP32
+P_c = cast_PType(Pacc_c)  # A2 CP 和 scalar-g preload 使用 FP32，其余路径随 StateT
 V_new_fp32_c = fp32(U_c) - fp32(P_c)
 V_new_c = cast_BF16(V_new_fp32_c)
 
@@ -63,6 +63,8 @@ gk-only:
     R_{c+1}[k,v] = E(gk_last[k]) * R_c[k,v] + D_c[k,v]
 ```
 
+A2 CP 的递推状态和段入口保持 FP32，仅在输出末态时转换为 StateT。H 快照仍为 BF16。
+
 Stage0 和 Stage2 均使用 BF16 矩阵乘输入、FP32 累加。Stage0 在写出时按 `PType` 转换，
 `D_c` 保持 FP32 进入 Stage3。`StateT` 按以下优先级确定：
 
@@ -70,7 +72,8 @@ Stage0 和 Stage2 均使用 BF16 矩阵乘输入、FP32 累加。Stage0 在写�
 2. 否则输出 `final_state` 时，取 `final_state.dtype`。
 3. 否则使用 FP32 rolling state。
 
-最终 chunk 若不输出 `final_state`，只执行 Stage0/Stage1，跳过 Stage2/Stage3，也不生成 Stage2 的 L1 右操作数。
+未请求 `final_state` 时，普通路径的最后一个 chunk 只执行 Stage0/Stage1。
+A2 CP 仍执行各段最后一个 chunk 的 Stage2/Stage3，省略公开末态写回。
 
 ## 输入输出
 

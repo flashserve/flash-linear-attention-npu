@@ -476,11 +476,12 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         return ge::GRAPH_SUCCESS;
     }
     if (compileInfo_.isA6) {
-        // A6/arch92: RGDRV2 uses the same 4-token / 3-bank layout as arch35, plus one
-        // extra BF16 State conversion buffer (stateIo_ in
-        // op_kernel/arch92/recurrent_gated_delta_rule.h) and two strided copy staging
-        // buffers (stridedStaging_ / stridedOffsets_).
-        constexpr uint64_t tokenTile = 4;
+        // A6/arch92: RGDRV2 uses a 32-token tile, 3 FP32 state banks, and two BF16
+        // checkpoint buffers (stateIo_[2] in
+        // op_kernel/arch92/recurrent_gated_delta_rule.h). For long-sequence prefill,
+        // adaptively split V=128 into 64- or 32-row slices when doing so reduces
+        // wave-quantization tail imbalance across A6 AIV cores.
+        constexpr uint64_t tokenTile = 32;
         constexpr uint64_t stateBanks = 3;
         constexpr uint64_t inputBuffers = 2;
         constexpr uint64_t dim = RGDR_REQUIRED_DIM;
@@ -495,9 +496,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dim * bf16Bytes +
-            (stateIsFp32 ? 0U : dim * dim * bf16Bytes) +
-            dim * dataBlockBytes +
-            dim * sizeof(uint32_t);
+            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes);
         if (pipelineBytes + ubGuardBytes > compileInfo_.ubSize ||
             pipelineBytes > std::numeric_limits<uint32_t>::max()) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -505,9 +504,38 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
                 rgdn_error::Format("UB cannot hold the Ascend960 arch92 V2 pipeline"));
             return ge::GRAPH_FAILED;
         }
+        uint32_t selectedVStep = RGDR_REQUIRED_DIM;
+        const uint64_t baseTasks = tilingData_.batchSize * tilingData_.valueHeads;
+        const uint64_t maxDmaElements = std::numeric_limits<uint32_t>::max() / bf16Bytes;
+        if (baseTasks > 0 &&
+            tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / 16ULL &&
+            tilingData_.totalTokens >= tilingData_.batchSize * 16ULL &&
+            baseTasks <= std::numeric_limits<uint64_t>::max() / 4ULL &&
+            tilingData_.valueStrides[0] >= 32ULL &&
+            tilingData_.valueStrides[0] - 32ULL <= maxDmaElements &&
+            tilingData_.valueHeads * dim - 32ULL <= maxDmaElements) {
+            // Per-token Q/K norm + gate/beta header equals ~14 V-rows of 4-row unrolled
+            // compute; require >=10% wave-adjusted cost reduction to avoid marginal splits.
+            constexpr uint64_t headerRowCost = 14;
+            uint64_t bestCost = ((baseTasks - 1) / compileInfo_.aivNum + 1) * (dim + headerRowCost);
+            for (uint32_t candidateVStep : {64U, 32U}) {
+                const uint64_t slices = dim / candidateVStep;
+                const uint64_t subTasks = baseTasks * slices;
+                const uint64_t waves = (subTasks - 1) / compileInfo_.aivNum + 1;
+                const uint64_t cost = waves * (candidateVStep + headerRowCost);
+                if (cost + bestCost / 10ULL < bestCost) {
+                    bestCost = cost;
+                    selectedVStep = candidateVStep;
+                }
+            }
+        }
+        const uint64_t selectedSlices = dim / selectedVStep;
+        tilingData_.taskCount = baseTasks * selectedSlices;
+        const uint64_t tasksPerCore = (tilingData_.taskCount - 1) / compileInfo_.aivNum + 1;
+        tilingData_.vectorCoreNum = static_cast<uint32_t>((tilingData_.taskCount - 1) / tasksPerCore + 1);
         tilingData_.ubCalSize = static_cast<uint32_t>(pipelineBytes);
         tilingData_.ubRestBytes = 0;
-        tilingData_.vStep = RGDR_REQUIRED_DIM;
+        tilingData_.vStep = selectedVStep;
         tilingData_.stateOutBufferNum = 1;
         tilingData_.attnOutBufferNum = 1;
         return ge::GRAPH_SUCCESS;

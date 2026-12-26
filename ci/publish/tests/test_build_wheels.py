@@ -298,17 +298,44 @@ class InstallGateTests(unittest.TestCase):
         self.assertFalse(commands[0].exists())
         self.assertEqual(json.loads((self.root / 'plan-runtime.json').read_text()), build_env.EXPECTED_RUNTIME)
 
-    def test_receipt_is_bound_to_bytes_and_policy(self):
+    def test_both_channels_use_the_cann_entrypoint_for_cpu_install(self):
+        with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='base', FLA_PKG_RUN_ROOT=str(self.root)), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
+                patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
+                patch.object(build_env.subprocess, 'check_output', return_value='sha256:test'), \
+                patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('probe')) as run:
+            for channel in ('daily', 'release'):
+                with self.subTest(channel=channel), self.assertRaisesRegex(RuntimeError, 'probe'):
+                    build_env.ensure_cpu_install(self.wheel, 'arm', channel, '9.3.0')
+                command = run.call_args.args[0]
+                self.assertNotIn('--entrypoint', command)
+                self.assertEqual(command[-5:-3], ['sha256:test', 'python3'])
+
+    def test_receipt_is_bound_to_bytes_policy_and_environment(self):
         receipt = {'policy': build_env.POLICY, 'policy_sha256': build_env.policy_digest(),
+                   'channel': 'daily', 'cann_version': '9.3.0', 'image_id': 'sha256:daily',
                    'wheel': self.wheel.name, 'sha256': build_env.digest(self.wheel), 'arch': 'arm', 'status': 'success'}
-        self.wheel.with_suffix('.cpu-install.json').write_text(json.dumps(receipt))
-        with patch.object(build_env.platform, 'machine', return_value='aarch64'), patch.object(build_env.subprocess, 'check_output', side_effect=RuntimeError('must revalidate')):
-            self.assertEqual(build_env.ensure_cpu_install(self.wheel, 'arm'), receipt)
+        path = self.wheel.with_suffix('.cpu-install.json')
+        path.write_text(json.dumps(receipt))
+        with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='daily', FLA_PKG_RUN_ROOT=str(self.root)), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.subprocess, 'check_output', return_value='sha256:daily'), \
+                patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
+                patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
+                patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('must revalidate')):
+            args = (self.wheel, 'arm', 'daily', '9.3.0')
+            self.assertEqual(build_env.ensure_cpu_install(*args), receipt)
+            for key in ('policy_sha256', 'channel', 'image_id', 'cann_version'):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'must revalidate'):
+                    path.write_text(json.dumps(dict(receipt, **{key: 'old'})))
+                    build_env.ensure_cpu_install(*args)
+            path.write_text(json.dumps(receipt))
             self.wheel.write_bytes(b'replaced')
             with self.assertRaisesRegex(RuntimeError, 'must revalidate'):
-                build_env.ensure_cpu_install(self.wheel, 'arm')
+                build_env.ensure_cpu_install(*args)
 
     def test_cross_arch_refused(self):
         with patch.object(build_env.platform, 'machine', return_value='x86_64'):
             with self.assertRaisesRegex(RuntimeError, 'native architecture'):
-                build_env.ensure_cpu_install(self.wheel, 'arm')
+                build_env.ensure_cpu_install(self.wheel, 'arm', 'daily', '9.3.0')

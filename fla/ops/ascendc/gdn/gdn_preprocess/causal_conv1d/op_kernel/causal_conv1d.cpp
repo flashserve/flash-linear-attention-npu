@@ -12,6 +12,15 @@
  * \brief CausalConv1d kernel entry functions.
  */
 
+// Arch selection happens here so the shared headers stay arch-agnostic. The
+// arch header defines the layout macros consumed by causal_conv1d_tiling_data.h
+// and provides the CausalConv1dArch hooks the shared code calls.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/causal_conv1d_arch92.h"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "arch35/causal_conv1d_regbase.h"
+#endif
+
 #include "causal_conv1d_fn.h"
 #include "causal_conv1d_update.h"
 

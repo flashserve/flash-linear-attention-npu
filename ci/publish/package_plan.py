@@ -13,13 +13,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from nightly_cann import resolve_snapshot
 from wheel_contract import SCHEMA, SHA_RE, TARGETS, validate_date, validate_plan
 
 # China Standard Time has no daylight-saving transitions.  A fixed UTC+08:00
 # timezone keeps the planner portable even on minimal Python installations
 # without the optional tzdata package.
 TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
-DAILY_CUTOFF = dt.time(0, 15)  # Asia/Shanghai, 15 minutes before the scheduled run
+DAILY_CUTOFF = dt.time(1, 45)  # Asia/Shanghai, 15 minutes before the scheduled run
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
 DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
 DEFAULT_RUNNERS = {
@@ -191,6 +192,7 @@ def workflow_plan(channel, event, env, day):
         raise ValueError(f"Unsupported channel: {channel}")
     plan["channel"] = channel
     validate_plan(plan)
+    plan["cann"] = resolve_snapshot()
     return plan
 
 

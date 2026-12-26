@@ -1,9 +1,14 @@
 """Publish one validated native wheel to OBS."""
-import base64
 import hashlib
 
+from daily_latest import prepare, put_verified, resolve, stat_object
 from package_plan import stale_latest_keys
 import obs_publish as obs
+from regression import should_run_atk
+
+
+def uses_latest(branch):
+    return branch != "main" and should_run_atk("daily", branch)
 
 
 def obs_prefix(channel, package):
@@ -18,25 +23,14 @@ def list_project(client, bucket, prefix):
     return objects
 
 
-def stat_object(client, key):
-    status, message, objects = obs.list_all(client, obs.DEFAULT_BUCKET, key, page_size=10)
-    if not obs.is_ok(status):
-        raise RuntimeError(f"OBS listing failed: {key}: {status} {message}")
-    return objects.get(key)
-
-
-def ensure_object(client, wheel, key, identity):
-    existing = stat_object(client, key)
-    if existing == identity:
+def ensure_object(client, wheel, key, identity, *, run_id=None):
+    if run_id:
+        if not prepare(client, key, identity, run_id):
+            return "verified-existing"
+    elif stat_object(client, key) == identity:
         return "verified-existing"
 
-    from obs import PutObjectHeader
-    md5 = base64.b64encode(bytes.fromhex(identity.etag)).decode("ascii")
-    headers = PutObjectHeader(md5=md5, contentLength=identity.size)
-    response = client.putFile(obs.DEFAULT_BUCKET, key, str(wheel), headers=headers)
-    status, message = obs.resp_status(response)
-    if not obs.is_ok(status) or stat_object(client, key) != identity:
-        raise RuntimeError(f"OBS PUT or size/ETag verification failed: {key}: {status} {message}")
+    put_verified(client, wheel, key, identity)
     return "uploaded"
 
 
@@ -55,24 +49,18 @@ def publish(client, wheel, info):
     if sha.hexdigest() != info["sha256"]:
         raise ValueError(f"Wheel changed after validation: {wheel.name}")
     identity = obs.RemoteObject(wheel.stat().st_size, digest.hexdigest())
-    keys = [f"{prefix}/{wheel.name}"]
-    if channel == "daily":
+    parent = f"{prefix}/{wheel.name}"
+    results = {parent: ensure_object(client, wheel, parent, identity)}
+    if channel == "daily" and uses_latest(info["branch"]):
+        # Both architectures publish now. Keep the previous latest until the cross-runner verdict.
+        if not info.get("build_id"):
+            raise ValueError("Missing Daily run attempt for latest")
         latest = prefix + "/latest"
-        stale_latest_keys(list_project(client, obs.DEFAULT_BUCKET, latest), latest, [wheel.name])
-        keys.append(f"{latest}/{wheel.name}")
-    results = {key: ensure_object(client, wheel, key, identity) for key in keys}
-    if channel == "daily":
-        # Check both destinations again before retiring older versions of this slot.
-        listing = list_project(client, obs.DEFAULT_BUCKET, latest)
-        if listing.get(keys[1]) != identity or stat_object(client, keys[0]) != identity:
-            raise RuntimeError("OBS objects changed before latest cleanup")
-        stale = stale_latest_keys(listing, latest, [wheel.name])
-        if len(stale) > 200:
-            raise RuntimeError("Too many obsolete latest objects")
-        for key in stale:
-            status, message = obs.resp_status(client.deleteObject(obs.DEFAULT_BUCKET, key))
-            if not obs.is_ok(status):
-                raise RuntimeError(f"Could not retire {key}: {status} {message}")
+        stale = stale_latest_keys(list_project(client, obs.DEFAULT_BUCKET, latest), latest, [wheel.name])
+        for old in stale:
+            resolve(client, old, info["build_id"])
+        key = f"{latest}/{wheel.name}"
+        results[key] = ensure_object(client, wheel, key, identity, run_id=info["build_id"])
     return dict(info, size=identity.size, md5=identity.etag, objects=results)
 
 

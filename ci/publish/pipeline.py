@@ -52,6 +52,7 @@ def run():
     uploaded = {branch: [] for branch in built}
     failed = False
     pending = []
+    smoke = {}
     unavailable = set()
 
     def publish(wheel, info):
@@ -91,8 +92,11 @@ def run():
             if soc == target and (run_atk or run_models):
                 test_env = dict(env, DAILY_BRANCH=branch, REPORTS=str(dest))
                 print(f"Queued local regression for {label}", flush=True)
-                pending.append(devices.submit(attempt, f"Regression {label}", subprocess.run,
-                                              ["bash", "ci/publish/run_regression.sh"], env=test_env, check=True))
+                job = devices.submit(attempt, f"Regression {label}", subprocess.run,
+                                     ["bash", "ci/publish/run_regression.sh"], env=test_env, check=True)
+                pending.append(job)
+                if run_atk:
+                    smoke[branch] = job
 
     # All work is joined, including independent work after a build, OBS or ATK failure.
     if not all(future.result() for future in pending):
@@ -101,7 +105,11 @@ def run():
     for branch, results in built.items():
         dest = reports / branch
         receipts = uploaded[branch]
-        atomic_write(dest / "upload.json", {"verified": receipts})
+        report = {"verified": receipts}
+        if plan["channel"] == "daily":
+            report.update(build_id=env["FLA_DAILY_RUN_ID"], branch=branch, arch=arch,
+                          smoke_passed=branch in smoke and smoke[branch].result())
+        atomic_write(dest / "upload.json", report)
         (dest / "build.md").write_text(f"### 构建校验 · {len(results)}/{count} 个 wheel 通过\n", encoding="utf-8")
         (dest / "upload.md").write_text(f"### OBS 源端校验 · {len(receipts)}/{count} 个 wheel 通过\n", encoding="utf-8")
     return int(failed)

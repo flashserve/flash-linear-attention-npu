@@ -38,6 +38,8 @@ __aicore__ inline int32_t SlotPrefetch(int32_t t)
     return (t + 4) % kRingSlotCnt;
 }
 
+static_assert(kCalcSlotCnt >= MAX_WIDTH + 3, "CalcBufLayout addresses at least the first three float tiles");
+
 struct CalcBufLayout {
     AscendC::LocalTensor<float> weightF;
     AscendC::LocalTensor<float> biasF;
@@ -56,8 +58,6 @@ struct CalcBufLayout {
         layout.biasF = calc[MAX_WIDTH * tileStep];
         layout.accF = layout.biasF[tileStep];
         layout.tmpF = layout.accF[tileStep];
-        // RegBase archs never read currF: its slot pays for the 2 extra output
-        // slots (see kCalcSlotCnt in causal_conv1d_tiling_data.h).
         layout.currF = layout.tmpF[tileStep];
         return layout;
     }
