@@ -150,6 +150,17 @@ __simd_callee__ inline void StoreFloatOne(
     DataCopy<float, StoreDist::DIST_NORM_B32>(dst, src, maskF32);
 }
 
+template <typename T>
+__simd_callee__ inline void LoadRowAsFloat(
+    RegTensor<float> &dst, __ubuf__ T *src, MaskReg &maskF32)
+{
+    if constexpr (std::is_same<T, float>()) {
+        LoadFloatOne(dst, src);
+    } else {
+        LoadB16AsFloat<T>(dst, src, maskF32);
+    }
+}
+
 template <uint32_t BD = BWD_DIRECT_BD>
 __simd_callee__ inline void StoreDwSumOne(
     __ubuf__ float *dwAddr, RegTensor<float> &sum, uint32_t wIdx, MaskReg &maskF32)
@@ -158,6 +169,130 @@ __simd_callee__ inline void StoreDwSumOne(
     LoadFloatOne(old, dwAddr + wIdx * BD);
     Add(old, old, sum, maskF32);
     StoreFloatOne(dwAddr + wIdx * BD, old, maskF32);
+}
+
+template <typename TX, typename TY, uint32_t BD>
+__simd_callee__ inline void SumDw4Rows(
+    __ubuf__ TX *xBase, __ubuf__ TY *dyBase,
+    RegTensor<float> &out, RegTensor<float> &p0, RegTensor<float> &p1,
+    RegTensor<float> &t, MaskReg &maskF32)
+{
+    LoadRowAsFloat<TX>(t, xBase, maskF32);
+    LoadRowAsFloat<TY>(p0, dyBase, maskF32);
+    Mul(p0, t, p0, maskF32);
+    LoadRowAsFloat<TX>(t, xBase + BD, maskF32);
+    LoadRowAsFloat<TY>(p1, dyBase + BD, maskF32);
+    Mul(p1, t, p1, maskF32);
+    Add(out, p0, p1, maskF32);
+    LoadRowAsFloat<TX>(t, xBase + 2U * BD, maskF32);
+    LoadRowAsFloat<TY>(p0, dyBase + 2U * BD, maskF32);
+    Mul(p0, t, p0, maskF32);
+    LoadRowAsFloat<TX>(t, xBase + 3U * BD, maskF32);
+    LoadRowAsFloat<TY>(p1, dyBase + 3U * BD, maskF32);
+    Mul(p1, t, p1, maskF32);
+    Add(p0, p0, p1, maskF32);
+    Add(out, out, p0, maskF32);
+}
+
+// 按 16 行为一组做配对树归约后再累加（与普通路径 ReduceRowsInplace 的树形归约同量级精度），
+// 避免长行序列线性累加在正负抵消场景下放大舍入误差；乘法与加法总数与逐行累加相同。
+// TX 为 x 行元素类型，TY 为 dy 行元素类型（activated 路径为 float，direct 路径与 TX 相同）。
+template <typename TX, typename TY, uint32_t BD>
+__simd_callee__ inline void AccumulateDw(
+    __ubuf__ TX *xAddr, __ubuf__ TY *dyBase, __ubuf__ float *dwAddr,
+    uint32_t wIdx, uint32_t rows, MaskReg &maskF32)
+{
+    RegTensor<float> sum;
+    RegTensor<float> lo;
+    RegTensor<float> hi;
+    RegTensor<float> blk;
+    RegTensor<float> p0;
+    RegTensor<float> p1;
+    RegTensor<float> t;
+
+    Duplicate(sum, 0.0f, maskF32);
+
+    uint32_t row = 0;
+    for (; row + 16U <= rows; row += 16U) {
+        __ubuf__ TX *xb = xAddr + row * BD;
+        __ubuf__ TY *yb = dyBase + row * BD;
+        SumDw4Rows<TX, TY, BD>(xb, yb, lo, p0, p1, t, maskF32);
+        SumDw4Rows<TX, TY, BD>(xb + 4U * BD, yb + 4U * BD, blk, p0, p1, t, maskF32);
+        Add(lo, lo, blk, maskF32);
+        SumDw4Rows<TX, TY, BD>(xb + 8U * BD, yb + 8U * BD, hi, p0, p1, t, maskF32);
+        SumDw4Rows<TX, TY, BD>(xb + 12U * BD, yb + 12U * BD, blk, p0, p1, t, maskF32);
+        Add(hi, hi, blk, maskF32);
+        Add(lo, lo, hi, maskF32);
+        Add(sum, sum, lo, maskF32);
+    }
+    for (; row + 4U <= rows; row += 4U) {
+        SumDw4Rows<TX, TY, BD>(xAddr + row * BD, dyBase + row * BD, lo, p0, p1, t, maskF32);
+        Add(sum, sum, lo, maskF32);
+    }
+    for (; row < rows; row++) {
+        LoadRowAsFloat<TX>(t, xAddr + row * BD, maskF32);
+        LoadRowAsFloat<TY>(p0, dyBase + row * BD, maskF32);
+        Mul(p0, t, p0, maskF32);
+        Add(sum, sum, p0, maskF32);
+    }
+
+    StoreDwSumOne<BD>(dwAddr, sum, wIdx, maskF32);
+}
+
+template <typename T, uint32_t BD>
+__simd_callee__ inline void SumDb4Rows(
+    __ubuf__ T *base, RegTensor<float> &out, RegTensor<float> &t0, RegTensor<float> &t1,
+    MaskReg &maskF32)
+{
+    LoadRowAsFloat<T>(t0, base, maskF32);
+    LoadRowAsFloat<T>(t1, base + BD, maskF32);
+    Add(out, t0, t1, maskF32);
+    LoadRowAsFloat<T>(t0, base + 2U * BD, maskF32);
+    LoadRowAsFloat<T>(t1, base + 3U * BD, maskF32);
+    Add(t0, t0, t1, maskF32);
+    Add(out, out, t0, maskF32);
+}
+
+template <typename T, uint32_t BD>
+__simd_callee__ inline void AccumulateDb(
+    __ubuf__ T *srcAddr, __ubuf__ float *dbAddr, uint32_t rows, MaskReg &maskF32)
+{
+    RegTensor<float> sum;
+    RegTensor<float> lo;
+    RegTensor<float> hi;
+    RegTensor<float> blk;
+    RegTensor<float> t0;
+    RegTensor<float> t1;
+    RegTensor<float> old;
+
+    Duplicate(sum, 0.0f, maskF32);
+
+    // 按 16 行为一组做配对树归约后再累加，避免长行序列线性累加在正负抵消场景下
+    // 放大舍入误差；加法总数与逐行累加相同。
+    uint32_t row = 0;
+    for (; row + 16U <= rows; row += 16U) {
+        __ubuf__ T *base = srcAddr + row * BD;
+        SumDb4Rows<T, BD>(base, lo, t0, t1, maskF32);
+        SumDb4Rows<T, BD>(base + 4U * BD, blk, t0, t1, maskF32);
+        Add(lo, lo, blk, maskF32);
+        SumDb4Rows<T, BD>(base + 8U * BD, hi, t0, t1, maskF32);
+        SumDb4Rows<T, BD>(base + 12U * BD, blk, t0, t1, maskF32);
+        Add(hi, hi, blk, maskF32);
+        Add(lo, lo, hi, maskF32);
+        Add(sum, sum, lo, maskF32);
+    }
+    for (; row + 4U <= rows; row += 4U) {
+        SumDb4Rows<T, BD>(srcAddr + row * BD, lo, t0, t1, maskF32);
+        Add(sum, sum, lo, maskF32);
+    }
+    for (; row < rows; row++) {
+        LoadRowAsFloat<T>(t0, srcAddr + row * BD, maskF32);
+        Add(sum, sum, t0, maskF32);
+    }
+
+    LoadFloatOne(old, dbAddr);
+    Add(old, old, sum, maskF32);
+    StoreFloatOne(dbAddr, old, maskF32);
 }
 
 template <typename T, uint32_t BD = BWD_DIRECT_BD>
@@ -209,23 +344,9 @@ static __simd_vf__ inline void ComputeDwOneActivatedB16Vf(
 {
     MaskReg maskF32 = MaskF32ForBd<BD>();
 
-    RegTensor<float> sum;
-    RegTensor<float> x;
-    RegTensor<float> dy;
-    RegTensor<float> prod;
-
     for (uint16_t wIdx = 0; wIdx < width; wIdx++) {
-        Duplicate(sum, 0.0f, maskF32);
-
         uint16_t iW = static_cast<uint16_t>(width - wIdx - BWD_TAP_REVERSE_STEP);
-        for (uint16_t row = 0; row < rows; row++) {
-            LoadB16AsFloat<T>(x, xAddr + row * BD, maskF32);
-            LoadFloatOne(dy, dyActAddr + (row + iW) * BD);
-            Mul(prod, dy, x, maskF32);
-            Add(sum, sum, prod, maskF32);
-        }
-
-        StoreDwSumOne<BD>(dwAddr, sum, wIdx, maskF32);
+        AccumulateDw<T, float, BD>(xAddr, dyActAddr + iW * BD, dwAddr, wIdx, rows, maskF32);
     }
 }
 
@@ -234,20 +355,7 @@ static __simd_vf__ inline void ComputeDbActivatedB16Vf(
     __ubuf__ float *dyActAddr, __ubuf__ float *dbAddr, uint32_t rows)
 {
     MaskReg maskF32 = MaskF32ForBd<BD>();
-
-    RegTensor<float> sum;
-    RegTensor<float> dy;
-    RegTensor<float> old;
-
-    Duplicate(sum, 0.0f, maskF32);
-    for (uint32_t row = 0; row < rows; row++) {
-        LoadFloatOne(dy, dyActAddr + row * BD);
-        Add(sum, sum, dy, maskF32);
-    }
-
-    LoadFloatOne(old, dbAddr);
-    Add(old, old, sum, maskF32);
-    StoreFloatOne(dbAddr, old, maskF32);
+    AccumulateDb<float, BD>(dyActAddr, dbAddr, rows, maskF32);
 }
 
 template <typename T, uint32_t BD = BWD_DIRECT_BD>
@@ -282,23 +390,9 @@ static __simd_vf__ inline void ComputeDwOneDirectB16Vf(
 {
     MaskReg maskF32 = MaskF32ForBd<BD>();
 
-    RegTensor<float> sum;
-    RegTensor<float> x;
-    RegTensor<float> dy;
-    RegTensor<float> prod;
-
     for (uint16_t wIdx = 0; wIdx < width; wIdx++) {
-        Duplicate(sum, 0.0f, maskF32);
-
         uint16_t iW = static_cast<uint16_t>(width - wIdx - BWD_TAP_REVERSE_STEP);
-        for (uint16_t row = 0; row < rows; row++) {
-            LoadB16AsFloat<T>(x, xAddr + row * BD, maskF32);
-            LoadB16AsFloat<T>(dy, dyAddr + (row + iW) * BD, maskF32);
-            Mul(prod, dy, x, maskF32);
-            Add(sum, sum, prod, maskF32);
-        }
-
-        StoreDwSumOne<BD>(dwAddr, sum, wIdx, maskF32);
+        AccumulateDw<T, T, BD>(xAddr, dyAddr + iW * BD, dwAddr, wIdx, rows, maskF32);
     }
 }
 
@@ -307,20 +401,7 @@ static __simd_vf__ inline void ComputeDbDirectB16Vf(
     __ubuf__ T *dyAddr, __ubuf__ float *dbAddr, uint32_t rows)
 {
     MaskReg maskF32 = MaskF32ForBd<BD>();
-
-    RegTensor<float> sum;
-    RegTensor<float> dy;
-    RegTensor<float> old;
-
-    Duplicate(sum, 0.0f, maskF32);
-    for (uint32_t row = 0; row < rows; row++) {
-        LoadB16AsFloat<T>(dy, dyAddr + row * BD, maskF32);
-        Add(sum, sum, dy, maskF32);
-    }
-
-    LoadFloatOne(old, dbAddr);
-    Add(old, old, sum, maskF32);
-    StoreFloatOne(dbAddr, old, maskF32);
+    AccumulateDb<T, BD>(dyAddr, dbAddr, rows, maskF32);
 }
 
 // fp32 行宽 BD 模板化 VF：BD=64 时行步长恰为一个 fp32 寄存器全宽；BD=16 时用 16 车道掩码，
@@ -368,73 +449,6 @@ static __simd_vf__ inline void ComputeDxActivatedF32Vf(
 }
 
 template <uint32_t BD>
-__simd_callee__ inline void SumDw4RowsF32(
-    __ubuf__ float *xBase, __ubuf__ float *dyBase,
-    RegTensor<float> &out, RegTensor<float> &p0, RegTensor<float> &p1,
-    RegTensor<float> &t, MaskReg &maskF32)
-{
-    LoadFloatOne(t, xBase);
-    LoadFloatOne(p0, dyBase);
-    Mul(p0, t, p0, maskF32);
-    LoadFloatOne(t, xBase + BD);
-    LoadFloatOne(p1, dyBase + BD);
-    Mul(p1, t, p1, maskF32);
-    Add(out, p0, p1, maskF32);
-    LoadFloatOne(t, xBase + 2U * BD);
-    LoadFloatOne(p0, dyBase + 2U * BD);
-    Mul(p0, t, p0, maskF32);
-    LoadFloatOne(t, xBase + 3U * BD);
-    LoadFloatOne(p1, dyBase + 3U * BD);
-    Mul(p1, t, p1, maskF32);
-    Add(p0, p0, p1, maskF32);
-    Add(out, out, p0, maskF32);
-}
-
-// 按 16 行为一组做配对树归约后再累加（与普通路径 ReduceRowsInplace 的树形归约同量级精度），
-// 避免长行序列线性累加在正负抵消场景下放大舍入误差；乘法与加法总数与逐行累加相同。
-template <uint32_t BD>
-__simd_callee__ inline void AccumulateDwF32Vf(
-    __ubuf__ float *xAddr, __ubuf__ float *dyBase, __ubuf__ float *dwAddr,
-    uint32_t wIdx, uint32_t rows, MaskReg &maskF32)
-{
-    RegTensor<float> sum;
-    RegTensor<float> lo;
-    RegTensor<float> hi;
-    RegTensor<float> blk;
-    RegTensor<float> p0;
-    RegTensor<float> p1;
-    RegTensor<float> t;
-
-    Duplicate(sum, 0.0f, maskF32);
-
-    uint32_t row = 0;
-    for (; row + 16U <= rows; row += 16U) {
-        __ubuf__ float *xb = xAddr + row * BD;
-        __ubuf__ float *yb = dyBase + row * BD;
-        SumDw4RowsF32<BD>(xb, yb, lo, p0, p1, t, maskF32);
-        SumDw4RowsF32<BD>(xb + 4U * BD, yb + 4U * BD, blk, p0, p1, t, maskF32);
-        Add(lo, lo, blk, maskF32);
-        SumDw4RowsF32<BD>(xb + 8U * BD, yb + 8U * BD, hi, p0, p1, t, maskF32);
-        SumDw4RowsF32<BD>(xb + 12U * BD, yb + 12U * BD, blk, p0, p1, t, maskF32);
-        Add(hi, hi, blk, maskF32);
-        Add(lo, lo, hi, maskF32);
-        Add(sum, sum, lo, maskF32);
-    }
-    for (; row + 4U <= rows; row += 4U) {
-        SumDw4RowsF32<BD>(xAddr + row * BD, dyBase + row * BD, lo, p0, p1, t, maskF32);
-        Add(sum, sum, lo, maskF32);
-    }
-    for (; row < rows; row++) {
-        LoadFloatOne(t, xAddr + row * BD);
-        LoadFloatOne(p0, dyBase + row * BD);
-        Mul(p0, t, p0, maskF32);
-        Add(sum, sum, p0, maskF32);
-    }
-
-    StoreDwSumOne<BD>(dwAddr, sum, wIdx, maskF32);
-}
-
-template <uint32_t BD>
 static __simd_vf__ inline void ComputeDwOneActivatedF32Vf(
     __ubuf__ float *xAddr, __ubuf__ float *dyActAddr, __ubuf__ float *dwAddr,
     uint16_t rows, uint16_t width)
@@ -443,64 +457,8 @@ static __simd_vf__ inline void ComputeDwOneActivatedF32Vf(
 
     for (uint16_t wIdx = 0; wIdx < width; wIdx++) {
         uint16_t iW = static_cast<uint16_t>(width - wIdx - BWD_TAP_REVERSE_STEP);
-        AccumulateDwF32Vf<BD>(xAddr, dyActAddr + iW * BD, dwAddr, wIdx, rows, maskF32);
+        AccumulateDw<float, float, BD>(xAddr, dyActAddr + iW * BD, dwAddr, wIdx, rows, maskF32);
     }
-}
-
-template <uint32_t BD>
-__simd_callee__ inline void SumDb4RowsF32(
-    __ubuf__ float *base, RegTensor<float> &out, RegTensor<float> &t0, RegTensor<float> &t1,
-    MaskReg &maskF32)
-{
-    LoadFloatOne(t0, base);
-    LoadFloatOne(t1, base + BD);
-    Add(out, t0, t1, maskF32);
-    LoadFloatOne(t0, base + 2U * BD);
-    LoadFloatOne(t1, base + 3U * BD);
-    Add(t0, t0, t1, maskF32);
-    Add(out, out, t0, maskF32);
-}
-
-template <uint32_t BD>
-__simd_callee__ inline void AccumulateDbF32Vf(
-    __ubuf__ float *srcAddr, __ubuf__ float *dbAddr, uint32_t rows, MaskReg &maskF32)
-{
-    RegTensor<float> sum;
-    RegTensor<float> lo;
-    RegTensor<float> hi;
-    RegTensor<float> blk;
-    RegTensor<float> t0;
-    RegTensor<float> t1;
-    RegTensor<float> old;
-
-    Duplicate(sum, 0.0f, maskF32);
-
-    // 按 16 行为一组做配对树归约后再累加，避免长行序列线性累加在正负抵消场景下
-    // 放大舍入误差；加法总数与逐行累加相同。
-    uint32_t row = 0;
-    for (; row + 16U <= rows; row += 16U) {
-        __ubuf__ float *base = srcAddr + row * BD;
-        SumDb4RowsF32<BD>(base, lo, t0, t1, maskF32);
-        SumDb4RowsF32<BD>(base + 4U * BD, blk, t0, t1, maskF32);
-        Add(lo, lo, blk, maskF32);
-        SumDb4RowsF32<BD>(base + 8U * BD, hi, t0, t1, maskF32);
-        SumDb4RowsF32<BD>(base + 12U * BD, blk, t0, t1, maskF32);
-        Add(hi, hi, blk, maskF32);
-        Add(lo, lo, hi, maskF32);
-        Add(sum, sum, lo, maskF32);
-    }
-    for (; row + 4U <= rows; row += 4U) {
-        SumDb4RowsF32<BD>(srcAddr + row * BD, lo, t0, t1, maskF32);
-        Add(sum, sum, lo, maskF32);
-    }
-    for (; row < rows; row++) {
-        LoadFloatOne(t0, srcAddr + row * BD);
-        Add(sum, sum, t0, maskF32);
-    }
-
-    LoadFloatOne(old, dbAddr);
-    Add(old, old, sum, maskF32);
-    StoreFloatOne(dbAddr, old, maskF32);
 }
 
 template <uint32_t BD>
@@ -508,7 +466,7 @@ static __simd_vf__ inline void ComputeDbActivatedF32Vf(
     __ubuf__ float *dyActAddr, __ubuf__ float *dbAddr, uint32_t rows)
 {
     MaskReg maskF32 = MaskF32ForBd<BD>();
-    AccumulateDbF32Vf<BD>(dyActAddr, dbAddr, rows, maskF32);
+    AccumulateDb<float, BD>(dyActAddr, dbAddr, rows, maskF32);
 }
 
 // activation == NONE 时的 fp32 直接路径：与 Activated 版本同构，仅把 dyAct 换成 dy 直读。
@@ -546,7 +504,7 @@ static __simd_vf__ inline void ComputeDwOneDirectF32Vf(
 
     for (uint16_t wIdx = 0; wIdx < width; wIdx++) {
         uint16_t iW = static_cast<uint16_t>(width - wIdx - BWD_TAP_REVERSE_STEP);
-        AccumulateDwF32Vf<BD>(xAddr, dyAddr + iW * BD, dwAddr, wIdx, rows, maskF32);
+        AccumulateDw<float, float, BD>(xAddr, dyAddr + iW * BD, dwAddr, wIdx, rows, maskF32);
     }
 }
 
@@ -555,7 +513,7 @@ static __simd_vf__ inline void ComputeDbDirectF32Vf(
     __ubuf__ float *dyAddr, __ubuf__ float *dbAddr, uint32_t rows)
 {
     MaskReg maskF32 = MaskF32ForBd<BD>();
-    AccumulateDbF32Vf<BD>(dyAddr, dbAddr, rows, maskF32);
+    AccumulateDb<float, BD>(dyAddr, dbAddr, rows, maskF32);
 }
 
 template <typename T>
