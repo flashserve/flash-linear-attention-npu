@@ -151,6 +151,16 @@ namespace c10::detail {
 {
     throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + " " + function + ": " + message);
 }
+[[noreturn]] void torchInternalAssertFail(const char *func, const char *file, uint32_t line,
+                                          const char *condMsg, const std::string &userMsg)
+{
+    throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + " " + func + ": " + condMsg + " " + userMsg);
+}
+[[noreturn]] void torchInternalAssertFail(const char *func, const char *file, uint32_t line,
+                                          const char *condMsg, const char *userMsg)
+{
+    throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + " " + func + ": " + condMsg + " " + userMsg);
+}
 }
 
 namespace ascend_ops::gdn {
