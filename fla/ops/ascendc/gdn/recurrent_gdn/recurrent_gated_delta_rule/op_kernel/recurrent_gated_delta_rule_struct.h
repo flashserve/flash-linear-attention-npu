@@ -130,6 +130,8 @@ struct alignas(8) RecurrentGatedDeltaRuleTilingData {
     uint64_t stateSlots = 0;
     uint64_t batchSize = 0;
     uint64_t checkpointWidth = 0;
+    uint32_t vBlocks = 1;
+    uint32_t vBlockSize = 128;
 };
 #pragma pack(pop)
 

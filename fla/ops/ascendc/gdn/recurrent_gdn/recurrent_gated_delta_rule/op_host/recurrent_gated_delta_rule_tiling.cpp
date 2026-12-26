@@ -263,7 +263,16 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
     if (tilingData_.batchSize > std::numeric_limits<uint64_t>::max() / valueHeads ||
                 compileInfo_.aivNum == 0 || compileInfo_.aivNum > std::numeric_limits<uint32_t>::max()) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "B,HV,aivNum", "B="+std::to_string(tilingData_.batchSize)+", HV="+std::to_string(valueHeads)+", aivNum="+std::to_string(compileInfo_.aivNum)+"; task count must fit uint64 and aivNum must be in [1,UINT32_MAX]");
                 return ge::GRAPH_FAILED; };
-    tilingData_.taskCount = tilingData_.batchSize * valueHeads;
+    // A2/A3 (arch22) split the value dimension across independent AIV tasks so
+    // the row-local recurrent scan can use more cores than B*HV. A5 (arch35) and
+    // A6 (arch92) keep their own scheduling (vStep-based) and taskCount.
+    const uint64_t vDim = static_cast<uint64_t>(value.GetDim(2));
+    uint64_t vBlockSize = vDim;
+    if (!compileInfo_.isA5 && !compileInfo_.isA6 && vDim != 0 && vDim % 64 == 0) { vBlockSize = 64; }
+    if (vBlockSize == 0) { vBlockSize = 1; }
+    tilingData_.vBlockSize = static_cast<uint32_t>(vBlockSize);
+    tilingData_.vBlocks = static_cast<uint32_t>(vDim / vBlockSize);
+    tilingData_.taskCount = tilingData_.batchSize * valueHeads * tilingData_.vBlocks;
     const uint64_t tasksPerCore = (tilingData_.taskCount - 1) / compileInfo_.aivNum + 1;
     tilingData_.vectorCoreNum = static_cast<uint32_t>((tilingData_.taskCount - 1) / tasksPerCore + 1);
 
