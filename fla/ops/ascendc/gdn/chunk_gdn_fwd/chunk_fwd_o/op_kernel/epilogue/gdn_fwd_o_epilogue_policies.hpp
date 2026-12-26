@@ -10,13 +10,19 @@
 #ifndef CATLASS_EPILOGUE_GDN_FWD_O_EPILOGUE_POLICIES_HPP
 #define CATLASS_EPILOGUE_GDN_FWD_O_EPILOGUE_POLICIES_HPP
 
+#include <cstdint>
+
 #include "catlass/catlass.hpp"
 
 namespace Catlass::Epilogue {
 
-struct EpilogueAtlasGDNFwdOQkmask {
+template <uint32_t MaskTileN_>
+struct EpilogueAtlasGDNFwdOQkmaskChunk {
     using ArchTag = Arch::AtlasA2;
+    static constexpr uint32_t MASK_TILE_N = MaskTileN_;
 };
+
+using EpilogueAtlasGDNFwdOQkmask = EpilogueAtlasGDNFwdOQkmaskChunk<64>;
 
 struct EpilogueAtlasGDNFwdOOutput {
     using ArchTag = Arch::AtlasA2;

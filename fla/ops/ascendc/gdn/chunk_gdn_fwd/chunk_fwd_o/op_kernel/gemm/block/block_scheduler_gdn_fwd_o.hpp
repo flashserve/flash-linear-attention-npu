@@ -62,7 +62,9 @@ struct BlockSchedulerGdnFwdO {
     uint32_t chunkSize;
     uint32_t isVariedLen;
     uint32_t tokenBatch;
-    uint32_t numChunks{0};
+    uint32_t numChunks{0}; // 全域chunk数，H快照的batch stride始终使用它。
+    uint32_t taskChunks{0}; // 每个物理batch本次调度的chunk数。
+    uint32_t chunkBegin{0};
     uint32_t vBlockSize{128};
 
     uint32_t taskIdx;
@@ -105,7 +107,8 @@ struct BlockSchedulerGdnFwdO {
 
     CATLASS_DEVICE
     void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, const GDN::ChunkFwdOTilingData *tilingData,
-              uint32_t coreIdx, uint32_t coreNum) {
+              uint32_t coreIdx, uint32_t coreNum, uint32_t firstChunk = 0,
+              uint32_t chunkCount = 0, uint32_t firstCore = 0) {
         shapeBatch = tilingData->shapeBatch;
         seqlen = tilingData->seqlen;
         kNumHead = tilingData->kNumHead;
@@ -130,9 +133,27 @@ struct BlockSchedulerGdnFwdO {
         cubeCoreIdx = coreIdx;
         cubeCoreNum = coreNum;
         vBlockSize = vHeadDim;
-        taskNum = shapeBatch * numChunks * vNumHead;
+        taskChunks = numChunks;
+        chunkBegin = 0;
+        uint32_t dispatchCoreIdx = coreIdx;
+        if (chunkCount != 0) {
+            // 子域仅用于定长；减法检查避免firstChunk+chunkCount溢出。
+            // cubeCoreIdx保留物理核号，独立workspace仍按全部物理核分槽。
+            if (isVariedLen || firstCore >= coreNum || coreIdx < firstCore || coreIdx >= coreNum ||
+                firstChunk >= numChunks || chunkCount > numChunks - firstChunk) {
+                taskNum = 0;
+                taskIdx = 0;
+                isRunning = false;
+                return;
+            }
+            taskChunks = chunkCount;
+            chunkBegin = firstChunk;
+            dispatchCoreIdx = coreIdx - firstCore;
+            cubeCoreNum = coreNum - firstCore;
+        }
+        taskNum = shapeBatch * taskChunks * vNumHead;
         headGroups = vNumHead / kNumHead;
-        taskIdx = cubeCoreIdx * PING_PONG_STAGES;
+        taskIdx = dispatchCoreIdx * PING_PONG_STAGES;
         isRunning = taskIdx < taskNum;
 
     }
@@ -154,8 +175,8 @@ struct BlockSchedulerGdnFwdO {
             return;
         }
 
-        shapeBatchIdx = curTaskIdx / (numChunks * vNumHead);
-        chunkIdx = (curTaskIdx - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
+        shapeBatchIdx = curTaskIdx / (taskChunks * vNumHead);
+        chunkIdx = (curTaskIdx - shapeBatchIdx * taskChunks * vNumHead) / vNumHead + chunkBegin;
         vHeadIdx = curTaskIdx % vNumHead;
         kHeadIdx = vHeadIdx / headGroups;
         tokenBatchIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx) : 0;
@@ -215,9 +236,10 @@ struct BlockSchedulerGdnFwdOCube : public BlockSchedulerGdnFwdO {
     BlockSchedulerGdnFwdOCube() {}
 
     CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, const GDN::ChunkFwdOTilingData *tilingData) {
+    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, const GDN::ChunkFwdOTilingData *tilingData,
+              uint32_t firstChunk = 0, uint32_t chunkCount = 0, uint32_t firstCore = 0) {
         BlockSchedulerGdnFwdO::Init(cu_seqlens, chunk_offsets, tilingData, AscendC::GetBlockIdx(),
-                                    AscendC::GetBlockNum());
+                                    AscendC::GetBlockNum(), firstChunk, chunkCount, firstCore);
     }
 
     CATLASS_DEVICE
@@ -269,9 +291,11 @@ struct BlockSchedulerGdnFwdOVec : public BlockSchedulerGdnFwdO {
     BlockSchedulerGdnFwdOVec() {}
 
     CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, const GDN::ChunkFwdOTilingData *tilingData) {
+    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, const GDN::ChunkFwdOTilingData *tilingData,
+              uint32_t firstChunk = 0, uint32_t chunkCount = 0, uint32_t firstCore = 0) {
         BlockSchedulerGdnFwdO::Init(cu_seqlens, chunk_offsets, tilingData,
-                                    AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum());
+                                    AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum(),
+                                    firstChunk, chunkCount, firstCore);
     }
 
     CATLASS_DEVICE

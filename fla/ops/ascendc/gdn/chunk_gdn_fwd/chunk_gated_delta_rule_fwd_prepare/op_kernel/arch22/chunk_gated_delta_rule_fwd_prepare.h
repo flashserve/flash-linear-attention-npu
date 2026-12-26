@@ -13,7 +13,8 @@
 namespace GdnUnifiedPrepare {
 
 // 只改变同 owner 的 Scores 发射时点；所有证明失败都沿原顺序。
-template <typename InputT, bool Prepared, int V, int BT>
+template <typename InputT, bool Prepared, int V, int BT, bool UOutputFp32 = false,
+          bool PrivateInverse = false, bool PairKkQk = false>
 class ScoreLookahead {
     struct Range { GM_ADDR address; uint64_t bytes; };
     const Args &a_;
@@ -84,10 +85,15 @@ public:
             !ScaleBytes(keys, 128 * sizeof(InputT)) ||
             !ScaleBytes(rows, a.hv) || !ScaleBytes(rows, a.tokens)) return;
         uint64_t gate = rows, matrix = rows, w = rows, u = rows, scratch = p.coreBytes;
-        if (!ScaleBytes(gate, sizeof(float)) || !ScaleBytes(matrix, BT * sizeof(InputT)) ||
-            !ScaleBytes(w, 128 * sizeof(InputT)) || !ScaleBytes(u, V * sizeof(InputT)) ||
-            !ScaleBytes(scratch, cores) || !AddWrite(a.a, matrix) || !AddWrite(a.w, w) ||
-            !AddWrite(a.u, u) || !AddWrite(a.gBht, gate) || !AddWrite(a.scratch, scratch)) return;
+        if (!ScaleBytes(gate, sizeof(float)) ||
+            !ScaleBytes(w, 128 * sizeof(InputT)) || !ScaleBytes(u, V * (UOutputFp32 ? sizeof(float) : sizeof(InputT))) ||
+            !ScaleBytes(scratch, cores)) return;
+        if constexpr (!PrivateInverse) {
+            if (!ScaleBytes(matrix, BT * sizeof(InputT)) || !AddWrite(a.a, matrix)) return;
+        }
+        // 私有A位于scratch的x双槽；完整scratch范围已覆盖全部core实际写入。
+        if (!AddWrite(a.w, w) || !AddWrite(a.u, u) ||
+            !AddWrite(a.gBht, gate) || !AddWrite(a.scratch, scratch)) return;
         if constexpr (Prepared) {
             uint64_t last = a.batch;
             if (!ScaleBytes(last, a.nt) || !ScaleBytes(last, CeilDiv(a.hv, 8)) ||
@@ -96,7 +102,18 @@ public:
         }
         if (a.outputG != 0 && a.gBth != nullptr && !AddWrite(a.gBth, gate)) return;
         if (a.betaEff != nullptr && !AddWrite(a.betaEff, gate)) return;
-        enabled_ = SafeRead(a.k, keys);
+        if constexpr (PrivateInverse) {
+            if (a.qkRaw != nullptr) {
+                uint64_t raw = a.batch;
+                if (!ScaleBytes(raw, a.hk) || !ScaleBytes(raw, a.tokens) ||
+                    !ScaleBytes(raw, BT * sizeof(float)) || !AddWrite(a.qkRaw, raw)) return;
+            }
+            if (a.qkMasked != nullptr) {
+                uint64_t masked = rows;
+                if (!ScaleBytes(masked, BT * sizeof(InputT)) || !AddWrite(a.qkMasked, masked)) return;
+            }
+        }
+        enabled_ = SafeRead(a.k, keys) && (!PairKkQk || SafeRead(a.q, keys));
     }
 
     __aicore__ inline bool Next(uint64_t work, uint64_t hksPerTask, Chunk &c) const
@@ -145,33 +162,48 @@ public:
     }
 };
 
-template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false>
-__aicore__ inline void Run(const Args &args)
+template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
+          bool RawBthPrefix = false, bool UOutputFp32 = false, bool VectorSolve32 = false,
+          bool PairKkQk = false>
+__aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t firstCore = 0)
 {
+    static_assert(!PairKkQk || (VectorSolve32 && !Prepared && !QkNorm && BT == 32),
+        "Paired KK/QK requires the private masked BT32 path");
+    static_assert(!VectorSolve32 || (BT == 32 && UOutputFp32), "Vector Solve requires FlashGDN BT32");
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
     static_assert(V == 128 || V == 256);
-    static_assert(BT == 64 || BT == 128);
+    static_assert(BT == 32 || BT == 64 || BT == 128);
     static_assert(QkvLayout == 0 || QkvLayout == 1);
+    static_assert(!UOutputFp32 || (BT == 32 && V == 128 && std::is_same<InputT, bfloat16_t>::value),
+        "FP32 U is a private FlashGDN BT32/BF16 opt-in");
+    static_assert(!RawBthPrefix || !Prepared,
+        "Raw BTH prefix requires unprepared scalar gates");
     constexpr uint32_t Window = kHeadsPerWindow;
     const uint64_t g = args.hv / args.hk;
-    const auto p = MakeWorkspaceLayout(BT, V, g);
-    const uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
-    const uint64_t group = GroupId();
+    const auto p = MakeWorkspaceLayout(BT, V, g, PairKkQk);
+    uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
+    uint64_t group = GroupId();
+    const uint64_t step = GetBlockNum() - firstCore;
+    if constexpr (VectorSolve32) {
+        // 只切最后一个 batch 的完整 chunk。保持绝对 work 编号、batch stride 和物理核槽。
+        const uint64_t tail = static_cast<uint64_t>(tailChunks) * CeilDiv(args.hk, p.hkPerTask);
+        if (firstCore != 0) group = total - tail + (group - firstCore);
+        else total -= tail;
+    }
     if (group >= total) return; // 空物理组不建立资源、不 seed、不等待集合。
-    Resources owner(Cube<InputT, V, BT, QkvLayout>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
+    Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32, PairKkQk>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
     if ASCEND_IS_AIC {
         SetHF32Mode(false);
-        Cube<InputT, V, BT, QkvLayout> cube(owner, args, p);
+        Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32, PairKkQk> cube(owner, args, p);
         // 整个持久 work 循环仅 seed 一次。Norm模板专用0，1仍留给其它kernel。
         CrossCoreSetFlag<0x2, PIPE_MTE2>(6);
         CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
         uint64_t wave = 0;
-        const uint64_t step = GetBlockNum();
-        ScoreLookahead<InputT, Prepared, V, BT> lookahead(args, p, step, step < total - group);
+        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32, VectorSolve32, PairKkQk> lookahead(args, p, GetBlockNum(), step < total - group);
         bool primed = false;
         uint64_t pendingWork = 0;
         Chunk pendingChunk{};
-        for (uint64_t work = group; work < total; work += GetBlockNum()) {
+        for (uint64_t work = group; work < total; work += step) {
             const bool fromPending = primed && pendingWork == work;
             const Chunk c = fromPending ? pendingChunk : Decode<BT>(args, work, p.hkPerTask);
             primed = false;
@@ -182,28 +214,47 @@ __aicore__ inline void Run(const Args &args)
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
-                // 必须先发布本组全部 raw-ready，AIV 才能完成两窗 KKT 并进入 Assemble16。
+                if constexpr (VectorSolve32 && !PairKkQk) {
+                    // 预mask读取raw QK：先完成其FIX，再复用原4/5发布KK与QK就绪。
+                    if (begin == c.headBegin && args.qkMasked != nullptr && args.qkRaw != nullptr)
+                        cube.QueryScores(c);
+                }
+                // 两窗先收到本任务的 raw score，跨窗共用的分数在最后一窗读完后才可覆盖。
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint32_t slot = (wave + i) & 1;
                     CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
                 }
-                for (uint32_t i = 0; i < windows; ++i) {
-                    const uint64_t head = begin + i * Window;
-                    const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
-                    const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    cube.template Merge<16>(c, slot, active);
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                if constexpr (VectorSolve32) {
+                    // 4/5已发布KK：在AIV做KKT/求逆时，每个owned HK仅生成一次独立QK。
+                    // 必须在下一work的Scores覆盖retained K之前完成其末次MTE1读取。
+                    if constexpr (!PairKkQk) {
+                        if (begin == c.headBegin && args.qkRaw != nullptr && args.qkMasked == nullptr) cube.QueryScores(c);
+                    }
+                    // 两个 AIV 的最后一次 MTE2 读完成后，允许下一任务的 Scores 与求逆并行。
+                    if (c.headEnd - begin <= windows * Window) {
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);
+                    }
+                } else {
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        cube.template Merge<16>(c, slot, active);
+                        CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    }
                 }
-                for (uint32_t i = 0; i < windows; ++i) {
-                    const uint64_t head = begin + i * Window;
-                    const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
-                    const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    cube.template Merge<32>(c, slot, active);
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                if constexpr (BT >= 64) {
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        cube.template Merge<32>(c, slot, active);
+                        CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    }
                 }
                 if constexpr (BT == 128) {
                     for (uint32_t i = 0; i < windows; ++i) {
@@ -243,9 +294,9 @@ __aicore__ inline void Run(const Args &args)
         }
     }
     if ASCEND_IS_AIV {
-        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm> vector(owner, args, p);
+        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix, VectorSolve32, PairKkQk> vector(owner, args, p);
         uint64_t wave = 0;
-        for (uint64_t work = group; work < total; work += GetBlockNum()) {
+        for (uint64_t work = group; work < total; work += step) {
             const Chunk c = Decode<BT>(args, work, p.hkPerTask);
             if (c.valid == 0) continue;
             if constexpr (QkNorm) {
@@ -255,14 +306,17 @@ __aicore__ inline void Run(const Args &args)
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
-                const bool prefixPair = Prepared && windows == 2 && vector.CanPrefixPair();
+                const bool prefixPair = windows == 2 && ((Prepared && vector.CanPrefixPair()) ||
+                    (RawBthPrefix && (VectorSolve32 || (BT == 64 && QkvLayout == 1))));
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
                     // 空 AIV 仍参加全部集合；wave 只对本组实际窗口递增。
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(6 + slot);
-                    if (prefixPair) {
+                    if constexpr (BT == 32 && !VectorSolve32) {
+                        vector.Prefix(c, head, active, slot);
+                    } else if (prefixPair) {
                         if (i == 0) vector.PrefixPair(c, begin,
                             static_cast<uint32_t>(Min(2 * Window, c.headEnd - begin)), slot);
                     } else {
@@ -279,17 +333,23 @@ __aicore__ inline void Run(const Args &args)
                     }
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
-                    vector.KktAndLeaves(c, head, active, slot);
-                    vector.Publish(slot);
+                    if constexpr (VectorSolve32) {
+                        vector.KktAndLeaves(c, head, active, slot, c.headEnd - head <= Window);
+                    } else {
+                        vector.KktAndLeaves(c, head, active, slot);
+                        vector.Publish(slot);
+                    }
                 }
-                for (uint32_t i = 0; i < windows; ++i) {
-                    const uint64_t head = begin + i * Window;
-                    const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
-                    const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    vector.template Assemble<16>(c, head, active, slot);
-                    vector.Publish(slot);
+                if constexpr (BT >= 64) {
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        vector.template Assemble<16>(c, head, active, slot);
+                        vector.Publish(slot);
+                    }
                 }
                 if constexpr (BT == 128) {
                     for (uint32_t i = 0; i < windows; ++i) {
@@ -302,17 +362,30 @@ __aicore__ inline void Run(const Args &args)
                         vector.Publish(slot);
                     }
                 }
-                // 本 AIV 的两槽 Assemble16 都已完成，才可用整个 leaf 区做 Final/RHS。
+                if constexpr (BT == 32 && !VectorSolve32) {
+                    // Final 仍读取两槽的 UB 16 叶；全部消费后才允许 RHS 换义该区。
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        vector.template Assemble<16>(c, head, active, slot);
+                    }
+                }
+                // 两槽的叶读者均已结束，整个 leaf 区可换义为 RHS 工作区。
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
                     vector.Rhs(c, head, active, slot);
-                    // 完整 RHS 已写独立 GM；先关闭 MTE3，再进入 Final 的 Scalar DCCI。
+                    // 完整 RHS 已写独立 GM；关闭 MTE3 后再组装或发布给 Cube。
                     owner.template Fence<HardEvent::MTE3_S>();
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    vector.template Assemble<BT / 2>(c, head, active, slot);
+                    if constexpr (BT >= 64) {
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        vector.template Assemble<BT / 2>(c, head, active, slot);
+                    }
                     vector.Publish(slot);
                 }
                 begin += windows * Window;

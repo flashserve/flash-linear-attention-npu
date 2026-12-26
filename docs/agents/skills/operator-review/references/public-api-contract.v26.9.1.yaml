@@ -12,7 +12,7 @@ baseline:
 scope:
   source: docs/op_list.md
   exclude_deprecated: true
-  active_operator_count: 26
+  active_operator_count: 27
 operators:
   causal_conv1d_fn:
     python: fla_npu.ops.ascendc.causal_conv1d_fn
@@ -443,6 +443,33 @@ operators:
         output_layout:
           default: BNSD
     returns:
+    - Tensor
+  flashgdn_fwd:
+    python: fla_npu.ops.ascendc.flashgdn_fwd
+    stable_op: npu_flashgdn_fwd
+    signature:
+      positional_or_keyword:
+        q:
+          required: true
+        k:
+          required: true
+        v:
+          required: true
+        g:
+          required: true
+        beta:
+          required: true
+      keyword_only:
+        cu_seqlens:
+          default: null
+        initial_state:
+          default: null
+        scale:
+          default: null
+        layout:
+          default: null
+    returns:
+    - Tensor
     - Tensor
   chunk_gated_delta_rule_fwd_h:
     python: fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd_h

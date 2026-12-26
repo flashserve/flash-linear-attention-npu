@@ -43,7 +43,7 @@ struct WorkspaceLayout {
     uint64_t coreBytes;
 };
 
-GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, uint64_t g)
+GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, uint64_t g, bool pairKkQk = false)
 {
     WorkspaceLayout p{};
     p.taskHeadCapacity = kTaskTokenBudget / bt;
@@ -51,8 +51,9 @@ GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, ui
     p.hkPerTask = Max(1, p.taskHeadCapacity / g);
     p.xOffset = 0;
     p.d0Offset = bt * bt * sizeof(float);
-    p.d1Offset = p.d0Offset + bt * (bt == 64 ? 16 : 64) * sizeof(float);
-    p.resultOffset = p.d1Offset + bt * 32 * sizeof(float);
+    p.d1Offset = p.d0Offset + bt * (bt <= 64 ? 16 : 64) * sizeof(float);
+    // BT32 的两个 16 叶仅合成一次；没有供下一层读取的 D32 GM 记录。
+    p.resultOffset = p.d1Offset + (bt == 32 ? 0 : bt * 32 * sizeof(float));
     const uint64_t solveEnd = p.resultOffset + bt * bt / 4 * sizeof(float);
     p.kbgOffset = Align512(solveEnd);
     p.vbOffset = p.kbgOffset + bt * 128 * 2;
@@ -60,7 +61,7 @@ GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, ui
     p.headBytes = Align512(rhsEnd);
     p.slotBytes = p.slotHeadCapacity * p.headBytes;
     // 固定按最大 HK 数预留，host 的每组步长只依赖 BT/V；实际只写 hkPerTask 份。
-    p.scoreBytes = Align512(p.taskHeadCapacity * bt * bt * sizeof(float));
+    p.scoreBytes = Align512(p.taskHeadCapacity * bt * bt * sizeof(float) * (pairKkQk ? 2 : 1));
     p.slotsOffset = p.scoreBytes;
     p.tempOffset = p.slotsOffset + 2 * p.slotBytes;
     p.coreBytes = Align512(p.tempOffset + bt * bt); // 一个最大 (BT/2)^2 FP32 GM 桥。
@@ -121,6 +122,11 @@ struct Arguments {
     uint64_t useBetaSigmoid{};
     uint64_t allowNegEigval{};
     uint64_t useExp2{};
+    // FlashGDN私有：默认空，不改变独立Prepare的计算路径或输出。
+    Address q{};           // 原始Q，与K具有相同HK/Dk，物理布局独立。
+    Address qkRaw{};       // 可空FP32 [B,HK,T,BT]，仅写valid×valid，行步长BT。
+    uint64_t qTokenMajor{};
+    Address qkMasked{};    // 可空BF16 [B,Hv,T,BT]，仅VectorSolve32使用；有效行写满BT列。
 };
 
 namespace Local {

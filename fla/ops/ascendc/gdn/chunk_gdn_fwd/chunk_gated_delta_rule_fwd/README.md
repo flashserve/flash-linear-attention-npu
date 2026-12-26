@@ -43,8 +43,8 @@
 | `v` | 必选 | 由 `layout` 决定；与 q 同 dtype | Value |
 | `g` | 必选 | `[B,T,Hv]`；FP32 或与 q 同 dtype | 门控值，固定为 sequence-major |
 | `beta` | 必选 | 与 g 同 shape；FP32 或与 q 同 dtype | Delta 系数 |
-| `aLogOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | gate-in-kernel 预留参数。三段式路径（A2/A3 与 A5）均支持并消费；chunkSize=32 报错；A5 Phase6 回退路径下被忽略；Python 稳定入口当前拒绝非空值 |
-| `dtBiasOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | gate-in-kernel 预留参数。三段式路径（A2/A3 与 A5）均支持并消费，且必须与 `aLogOptional` 同时提供；chunkSize=32 报错；A5 Phase6 回退路径下被忽略；Python 稳定入口当前拒绝非空值 |
+| `aLogOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | gate-in-kernel 参数。三段式路径（A2/A3 与 A5）均支持并消费；chunkSize=32 报错；A5 Phase6 回退路径下被忽略；必须与 `dtBiasOptional` 同时提供 |
+| `dtBiasOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | gate-in-kernel 参数。三段式路径（A2/A3 与 A5）均支持并消费，且必须与 `aLogOptional` 同时提供；chunkSize=32 报错；A5 Phase6 回退路径下被忽略 |
 | `initialStateOptional` | 可选 | `stateVFirst=false` 时为 `[N,Hv,K,V]`，否则为 `[N,Hv,V,K]`；FP32 或与 q 同 dtype | 初始状态 |
 | `cuSeqlensOptional` | 可选 | `[N+1]`；INT64 | 变长序列累计长度，需与 `chunkIndicesOptional` 同时提供 |
 | `chunkIndicesOptional` | 可选 | `[2*Nc]`；INT64 | canonical sequence-major chunk 索引 |
@@ -82,8 +82,8 @@ h 的 shape 为 dense `[B,NT,Hv,K,V]`，带 cu_seqlens 的 packed 为 `[1,total_
 `g/beta` 固定以 BSN 输入，在 ACLNN 内转为 BNS；任一输入为 FP32 时，
 另一个先提升为 FP32。两个输入均为主 dtype 时：A5 保留该 dtype，后续分支支持范围不变；
 A2/A3 统一提升为 FP32 计算（三段式路径与 Phase6 路径均如此）。
-Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
-`use_gate_in_kernel=False`，非空 a_log/dt_bias 或启用 gate 均报错。
+Python 接受 `a_log`、`dt_bias` 并在 `use_gate_in_kernel=True` 时转发到三段式路径；两者必须同时提供。
+`allow_neg_eigval=True` 时还必须打开 `use_beta_sigmoid_in_kernel`，以确保 `beta_eff` 有明确输出槽。
 
 ## 属性
 

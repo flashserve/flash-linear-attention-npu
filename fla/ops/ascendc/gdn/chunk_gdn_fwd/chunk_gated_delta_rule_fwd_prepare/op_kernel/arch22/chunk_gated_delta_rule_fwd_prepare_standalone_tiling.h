@@ -26,14 +26,16 @@ inline bool StandaloneAdd(uint64_t a, uint64_t b, uint64_t &out)
 }
 
 // WorkItems 与每核 arena 直接复用当前核心，先 checked 所有进入内核的总量。
+// BT32 由融合入口显式启用；独立 Prepare 继续沿用默认的 BT64/128 校验。
 inline bool MakeStandalonePlan(uint64_t batch, uint64_t hk, uint64_t hv, uint64_t tokens,
                               uint64_t bt, uint64_t valueDim, uint64_t nt, bool isVarlen,
                               uint64_t aicCores, uint64_t aivCores, bool outputA,
-                              StandaloneTiling &out)
+                              StandaloneTiling &out, bool allowBt32 = false)
 {
     out = {};
     if (!batch || !hk || !hv || !tokens || !nt || hv % hk ||
-        (bt != 64 && bt != 128) || (valueDim != 128 && valueDim != 256) ||
+        (bt != 64 && bt != 128 && !(allowBt32 && bt == 32)) ||
+        (valueDim != 128 && valueDim != 256) ||
         (isVarlen && batch != 1) || !aicCores || aivCores < 2) return false;
     const uint64_t group = hv / hk;
     const auto layout = MakeWorkspaceLayout(bt, valueDim, group);

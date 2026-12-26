@@ -7,8 +7,11 @@
 #include "chunk_gated_delta_rule_fwd_prepare_activation.h"
 
 namespace GdnUnifiedPrepare {
-template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false>
+template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
+          bool RawBthPrefix = false, bool VectorSolve32 = false, bool PairKkQk = false>
 class Vector {
+    static_assert(!PairKkQk || (VectorSolve32 && BT == 32 && !Prepared && !QkNorm),
+        "Paired score planes require the private masked BT32 consumer");
     static constexpr uint32_t Half = kHeadsPerWindow / 2;
     static constexpr uint32_t KktRows = BT == 64 ? 64 : 32;
     static constexpr uint32_t KktBatchRows = Half * KktRows;
@@ -20,6 +23,10 @@ class Vector {
     static constexpr uint32_t E = L * 256;
     static constexpr uint32_t ContextBytes = Half * BT * sizeof(float);
     static constexpr uint32_t LeafBytes = E * sizeof(float);
+    // BT32 的 Final 先消费两槽叶，再生成 RHS；cast 暂存区须避开两个活跃槽。
+    static constexpr uint32_t FinalTypedOffset = Local::kLeaf + (BT == 32 ? 2 * LeafBytes : 0);
+    static_assert(BT != 32 || FinalTypedOffset + BT * BT * sizeof(InputT) <= Local::kArena,
+        "BT32 final cast overlaps live leaves or the FP32 assembly arena");
     static constexpr uint32_t InputBth = 4096;
     static constexpr uint32_t PairTokenIndices = InputBth + 64 * 8 * sizeof(float);
     static constexpr uint32_t PrefixBth = 8192;
@@ -39,6 +46,29 @@ class Vector {
     static_assert(Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
         KktBatchRows * 8 * sizeof(float) <= Local::kUbBytes, "KKT rows exceed UB");
     static constexpr uint32_t RhsKCache = Local::kUbBytes - 64 * 128 * sizeof(float);
+    // 系数广播区缩为 [80,116) KiB。原有的常驻单位阵和 RHS 缓存不动。
+    static constexpr uint32_t RowCoefficients = 80 * 1024;
+    // k=1..30 的有效系数数目从 30 降到 1，每列补至 8 的整数倍。
+    static constexpr uint32_t PackedColumnCount = 6 * 32 + 8 * 24 + 8 * 16 + 8 * 8;
+    static constexpr uint32_t SolvePitch = 40 * 32;
+    static constexpr uint32_t Identity = RhsKCache - 32 * 32 * sizeof(float);
+    static constexpr uint32_t TransposeIndex = Identity - Half * PackedColumnCount * sizeof(uint32_t);
+    // 预mask仅在KKT与RowSolve之间使用尚未生成的coeff；Norm区在该私有模板中禁用。
+    static constexpr uint32_t MaskedQkGate = RowCoefficients;
+    static constexpr uint32_t MaskedQkRaw = MaskedQkGate + Half * 32 * 32 * sizeof(float);
+    static constexpr uint32_t MaskedQkCausal = MaskedQkRaw + Half * 32 * 32 * sizeof(float);
+    static constexpr uint32_t MaskedQkTyped = MaskedQkCausal + 32 * 32 * sizeof(float);
+    static constexpr uint32_t MaskedQkBits = NormIndices;
+    static constexpr uint32_t MaskedQkOne = MaskedQkBits + 32 * sizeof(uint64_t);
+    static_assert(!VectorSolve32 || (MaskedQkTyped + Half * 32 * 32 * sizeof(InputT) <= TransposeIndex &&
+        MaskedQkOne + 32 <= Local::kContextEnd && MaskedQkGate >=
+        Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
+        KktBatchRows * 8 * sizeof(float)), "QK mask overlaps live KKT/row-solve context");
+    static_assert(!VectorSolve32 || (BT == 32 && !QkNorm && V == 128 && !Prepared &&
+        Identity + 32 * 32 * sizeof(float) <= RhsKCache &&
+        Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
+        KktBatchRows * 8 * sizeof(float) <= RowCoefficients),
+        "BT32 row solve overlaps retained K or KKT scratch");
     static constexpr bool RetainD32 = BT == 64 && V == 128;
     static constexpr uint32_t D32HeadBytes = BT * 32 * sizeof(float);
     static constexpr uint32_t D32SlotBytes = Half * D32HeadBytes;
@@ -172,6 +202,19 @@ class Vector {
         return x <= y ? y - x >= n : x - y >= m;
     }
 
+    __aicore__ inline bool InverseWriteRange(uint64_t rows, GM_ADDR &address, uint64_t &bytes) const
+    {
+        if constexpr (VectorSolve32) {
+            address = a_.scratch;
+            bytes = p_.coreBytes;
+            return ScaleBytes(bytes, GetBlockNum()) && address != nullptr && RhsKRangeSafe(address, bytes);
+        } else {
+            address = a_.a;
+            bytes = rows;
+            return ScaleBytes(bytes, BT) && ScaleBytes(bytes, sizeof(InputT));
+        }
+    }
+
     __aicore__ inline bool PrefixPairOutputSafe() const
     {
         if (a_.outputG == 0 || a_.gBth == nullptr) {
@@ -181,10 +224,11 @@ class Vector {
         if (!ScaleBytes(rows, a_.hv) || !ScaleBytes(rows, a_.tokens)) {
             return false;
         }
-        uint64_t gate = rows, values = rows, matrix = rows, keys = a_.batch;
+        uint64_t gate = rows, values = rows, matrix = 0, keys = a_.batch;
+        GM_ADDR inverse{};
+        if (!InverseWriteRange(rows, inverse, matrix)) return false;
         if (!ScaleBytes(gate, sizeof(float)) ||
             !ScaleBytes(values, V) || !ScaleBytes(values, sizeof(InputT)) ||
-            !ScaleBytes(matrix, BT) || !ScaleBytes(matrix, sizeof(InputT)) ||
             !ScaleBytes(keys, a_.hk) || !ScaleBytes(keys, a_.tokens) ||
             !ScaleBytes(keys, 128) || !ScaleBytes(keys, sizeof(InputT))) {
             return false;
@@ -194,7 +238,7 @@ class Vector {
             Disjoint(a_.gBth, gate, a_.beta, gate) &&
             Disjoint(a_.gBth, gate, a_.k, keys) &&
             Disjoint(a_.gBth, gate, a_.v, values) &&
-            Disjoint(a_.gBth, gate, a_.a, matrix);
+            Disjoint(a_.gBth, gate, inverse, matrix);
     }
 
     __aicore__ static inline bool RhsKRangeSafe(GM_ADDR address, uint64_t bytes)
@@ -211,10 +255,18 @@ class Vector {
             !ScaleBytes(rows, a_.hv) || !ScaleBytes(rows, a_.tokens)) {
             return false;
         }
-        uint64_t matrix = rows;
-        if (!ScaleBytes(matrix, BT * sizeof(InputT)) || !RhsKRangeSafe(a_.k, keys) ||
-            !RhsKRangeSafe(a_.a, matrix) || !Disjoint(a_.k, keys, a_.a, matrix)) {
+        uint64_t matrix = 0;
+        GM_ADDR inverse{};
+        if (!InverseWriteRange(rows, inverse, matrix) || !RhsKRangeSafe(a_.k, keys) ||
+            !RhsKRangeSafe(inverse, matrix) || !Disjoint(a_.k, keys, inverse, matrix)) {
             return false;
+        }
+        if constexpr (VectorSolve32) {
+            if (a_.qkMasked != nullptr) {
+                uint64_t masked = rows;
+                if (!ScaleBytes(masked, BT * sizeof(InputT)) || !RhsKRangeSafe(a_.qkMasked, masked) ||
+                    !Disjoint(a_.k, keys, a_.qkMasked, masked)) return false;
+            }
         }
         if (a_.betaEff == nullptr && (a_.outputG == 0 || a_.gBth == nullptr)) {
             return true;
@@ -256,6 +308,26 @@ class Vector {
         DataCopyPad(dst, gm[HeadOffset(a_, c, begin)], cp, pad);
     }
 
+    __aicore__ inline void LoadTokenMajorGate(LocalTensor<float> dst, GM_ADDR src,
+                                             const Chunk &c, uint64_t begin, uint32_t count)
+    {
+        // 只改变搬运：原槽与后续 PrefixPairPublic 的逐行加法顺序保持一致。
+        static_assert(BT == 64, "Raw BTH gates reuse the BT64 staging area");
+        auto input = r_.template UB<float>(InputBth);
+        Duplicate(input, 0.0f, BT * 8);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE2>();
+        auto gm = Gm<float>(src, a_.batch * a_.tokens * a_.hv);
+        DataCopyExtParams cp{static_cast<uint16_t>(c.valid), count * 4,
+            static_cast<uint32_t>((a_.hv - count) * 4), 0, 0};
+        DataCopyPadExtParams<float> pad{true, 0, static_cast<uint8_t>(8 - count), 0};
+        DataCopyPad(input, gm[(c.batch * a_.tokens + c.row) * a_.hv + begin], cp, pad);
+        r_.template Fence<HardEvent::MTE2_V>();
+        Gather(dst, input, r_.template UB<uint32_t>(HeadIndices), 0, Half * BT);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE2>();
+    }
+
     __aicore__ inline void StoreHeadMajor(GM_ADDR dst, LocalTensor<float> src,
                                          const Chunk &c, uint64_t begin, uint32_t count)
     {
@@ -293,10 +365,169 @@ class Vector {
         }
     }
 
+    __aicore__ inline void InitRowSolve()
+    {
+        auto indices = r_.template UB<int32_t>(TransposeIndex);
+        auto eye = r_.template UB<float>(Identity);
+        auto strides = r_.template UB<int32_t>(RowCoefficients);
+        CreateVecIndex(strides, int32_t(0), 32);
+        Duplicate(indices, int32_t(0), Half * PackedColumnCount);
+        Duplicate(eye, 0.0f, 32 * 32);
+        PipeBarrier<PIPE_V>();
+        Muls(strides, strides, int32_t(32 * sizeof(float)), 32);
+        PipeBarrier<PIPE_V>();
+        uint32_t first = 0;
+        for (uint32_t k = 1; k < 31; ++k) {
+            Adds(indices[first], strides, static_cast<int32_t>(((k + 1) * 32 + k) * sizeof(float)), 31 - k);
+            first += (31 - k + 7) & ~7u;
+        }
+        PipeBarrier<PIPE_V>();
+        Adds(indices[PackedColumnCount], indices, static_cast<int32_t>(SolvePitch * sizeof(float)), PackedColumnCount);
+        for (uint32_t i = 0; i < 32; i += 2) {
+            uint64_t mask[2] = {0x0000000200000001ULL << i, 0};
+            Duplicate(eye[i * 32], 1.0f, mask, 1, 1, 8);
+        }
+        PipeBarrier<PIPE_V>();
+        ResetMask();
+    }
+
+    __aicore__ inline void RowSolve32(const Chunk &c, uint32_t count, uint32_t slot,
+                                     LocalTensor<float> lower)
+    {
+        if (count == 0) return;
+        constexpr uint32_t Matrix = 32 * 32;
+        // 一次更新 8 个目标行的 8 列。最后一组最多多写 7 行，
+        // 只写本头私有的零填充，不参与后续有效行的主元或最终写回。
+        constexpr uint32_t Pitch = SolvePitch;
+        static_assert(Half == 2 && Half * PackedColumnCount / 8 <= 255 &&
+            RowCoefficients + Half * PackedColumnCount * 8 * sizeof(float) <= TransposeIndex,
+            "BT32 inter-head triangular coefficient layout exceeds broadcast capacity");
+        static_assert(Local::kLeaf + Half * Pitch * sizeof(float) <= Local::kArena,
+            "BT32 padded inverse rows must fit the leaf scratch");
+        const uint32_t rows = static_cast<uint32_t>(c.valid);
+        auto x = r_.template UB<float>(Local::kLeaf);
+        auto transposed = r_.template UB<float>(Local::kArena);
+        auto coeff = r_.template UB<float>(RowCoefficients);
+        auto indices = r_.template UB<uint32_t>(TransposeIndex);
+        auto eye = r_.template UB<float>(Identity);
+        for (uint32_t h = 0; h < count; ++h) {
+            Muls(x[h * Pitch], lower[h * rows * 32], -1.0f, rows * 32);
+            Duplicate(x[h * Pitch + rows * 32], 0.0f, (40 - rows) * 32);
+        }
+        PipeBarrier<PIPE_V>();
+        // 对 X = (I + L)^(-1) - I 做前代，先固定原始系数 -L[i,k]。
+        // 一次 Gather 读取这一对 head 的有效下三角，再用一条 Brcb 展开。
+        Gather(transposed, x, indices, 0, count * PackedColumnCount);
+        PipeBarrier<PIPE_V>();
+        Brcb(coeff, transposed, static_cast<uint8_t>(count * PackedColumnCount / 8), {1, 8});
+        PipeBarrier<PIPE_V>();
+        uint32_t first = 0;
+        // 每轮用已完成的第 k 行更新下方各行。第 0 行全零，最后再补单位阵。
+        // 主元行的非零列都在 [0,k)，从低到高仍按 k 的原顺序累加。
+        // 同一主元块广播给 8 行，每行乘一个已展开的系数块。
+        uint32_t k = 1;
+        for (; k <= 16 && k + 1 < rows; ++k) {
+            const uint8_t repeats = static_cast<uint8_t>((rows - k - 1 + 7) / 8);
+            for (uint32_t h = 0; h < count; ++h) {
+                auto pivot = x[h * Pitch + k * 32];
+                auto scales = coeff[(h * PackedColumnCount + first) * 8];
+                MulAddDst(pivot[32], pivot, scales, uint64_t(64), repeats, {4, 0, 1, 32, 0, 8});
+                if (k > 8) {
+                    MulAddDst(pivot[40], pivot[8], scales, uint64_t(64), repeats, {4, 0, 1, 32, 0, 8});
+                }
+            }
+            first += (31 - k + 7) & ~7u;
+            PipeBarrier<PIPE_V>();
+        }
+        for (; k + 1 < rows; ++k) {
+            const uint8_t repeats = static_cast<uint8_t>(rows - k - 1);
+            for (uint32_t h = 0; h < count; ++h) {
+                const uint32_t row = h * Pitch + k * 32;
+                MulAddDst(x[row + 32], x[row], coeff[(h * PackedColumnCount + first) * 8],
+                          uint64_t(32), repeats, {1, 1, 0, 4, 0, 1});
+            }
+            first += (31 - k + 7) & ~7u;
+            PipeBarrier<PIPE_V>();
+        }
+        for (uint32_t h = 0; h < count; ++h) {
+            Add(x[h * Pitch], x[h * Pitch], eye, rows * 32);
+        }
+        PipeBarrier<PIPE_V>();
+        auto typed = r_.template UB<InputT>(Local::kArena);
+        for (uint32_t h = 0; h < count; ++h) {
+            Cast(typed[h * Matrix], x[h * Pitch], RoundMode::CAST_RINT, Matrix);
+        }
+        r_.template Fence<HardEvent::V_MTE3>();
+        DataCopyExtParams cp{static_cast<uint16_t>(rows), 32 * sizeof(InputT), 0, 0, 0};
+        // 相同RINT结果只改GM桥；6/7信用保护该x槽至Cube末读。
+        for (uint32_t h = 0; h < count; ++h) {
+            auto inverse = Gm<InputT>(Head(slot, sub_ * Half + h) + p_.xOffset, Matrix);
+            DataCopyPad(inverse, typed[h * Matrix], cp);
+        }
+    }
+
+    __aicore__ inline void ProduceMaskedQk(const Chunk &c, uint64_t headBegin,
+                                          uint32_t count, LocalTensor<float> delta)
+    {
+        static_assert(VectorSolve32 && BT == 32 && !Prepared && !QkNorm &&
+            std::is_same<InputT, bfloat16_t>::value, "QK mask requires private BF16 BT32");
+        if (count == 0 || c.valid == 0 || a_.qkMasked == nullptr || (!PairKkQk && a_.qkRaw == nullptr)) return;
+        const uint32_t rows = static_cast<uint32_t>(c.valid);
+        const uint32_t elements = count * rows * BT;
+        auto decay = r_.template UB<float>(MaskedQkGate);
+        auto raw = r_.template UB<float>(MaskedQkRaw);
+        auto causal = r_.template UB<float>(MaskedQkCausal);
+        auto typed = r_.template UB<InputT>(MaskedQkTyped);
+        auto zero = r_.template UB<float>(SelectZero);
+        auto one = r_.template UB<float>(MaskedQkOne);
+        auto future = r_.template UB<uint64_t>(MaskedQkBits);
+        // 只复制Sub结果，KKT的原delta、score、beta和广播区均保持。
+        DataCopy(decay, delta, {static_cast<uint16_t>(count * rows), BT / 8, 0, 0});
+        if constexpr (!PairKkQk) Duplicate(raw, 0.0f, elements);
+        Select(causal, future, zero, one, SELMODE::VSEL_TENSOR_TENSOR_MODE,
+            uint64_t(BT), static_cast<uint8_t>(rows), {1, 0, 0, BT / 8, 0, 0});
+        PipeBarrier<PIPE_V>();
+        if constexpr (!PairKkQk) {
+            r_.template Fence<HardEvent::V_MTE2>();
+            auto qk = Gm<float>(a_.qkRaw, a_.batch * a_.hk * a_.tokens * BT);
+            Invalidate(qk);
+            for (uint32_t h = 0; h < count; ++h) {
+                const uint64_t global = headBegin + sub_ * Half + h;
+                const uint64_t key = global / (a_.hv / a_.hk);
+                const uint64_t offset = ((c.batch * a_.hk + key) * a_.tokens + c.row) * BT;
+                LoadRect(raw[h * rows * BT], qk[offset], rows, rows, BT, BT);
+            }
+        }
+        // 与O保持逐步FP32舍入：min(delta,0) -> exp -> 乘含对角mask -> raw QK。
+        Mins(decay, decay, 0.0f, elements);
+        PipeBarrier<PIPE_V>();
+        Exp(decay, decay, elements);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t h = 0; h < count; ++h) {
+            Mul(decay[h * rows * BT], decay[h * rows * BT], causal,
+                uint64_t(BT), static_cast<uint8_t>(rows), {1, 1, 1, BT / 8, BT / 8, BT / 8});
+        }
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::MTE2_V>();
+        Mul(decay, raw, decay, elements);
+        PipeBarrier<PIPE_V>();
+        Cast(typed, decay, RoundMode::CAST_RINT, elements);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE3>();
+        auto output = Gm<InputT>(a_.qkMasked, a_.batch * a_.hv * a_.tokens * BT);
+        DataCopyExtParams cp{static_cast<uint16_t>(rows), BT * sizeof(InputT), 0, 0, 0};
+        for (uint32_t h = 0; h < count; ++h) {
+            const uint64_t global = headBegin + sub_ * Half + h;
+            DataCopyPad(output[HeadOffset(a_, c, global, BT)], typed[h * rows * BT], cp);
+        }
+        // typed的MTE3读者在RowSolve复用coeff之前关闭，期间可与原KKT后处理重叠。
+    }
+
 public:
     __aicore__ inline Vector(Resources &r, const Args &a, WorkspaceLayout p)
         : r_(r), a_(a), p_(p), core_(a.scratch + GroupId() * p.coreBytes), sub_(GetSubBlockIdx())
     {
+        if constexpr (VectorSolve32) InitRowSolve();
         if constexpr (Prepared) {
             prefixPairSafe_ = PrefixPairOutputSafe();
         }
@@ -311,11 +542,23 @@ public:
             }
         }
         auto triangleMask = r_.template UB<uint64_t>(TriangleMask);
-        for (uint32_t row = 0; row < KktRows; ++row)
+        for (uint32_t row = 0; row < KktRows; ++row) {
             triangleMask.SetValue(row, (KktRows == 64 ? ~0ULL : 0xFFFFFFFFULL) & (~0ULL << row));
+            if constexpr (VectorSolve32) {
+                if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
+                    r_.template UB<uint64_t>(MaskedQkBits).SetValue(row,
+                        0xFFFFFFFFULL & (~0ULL << (row + 1)));
+            }
+        }
         auto zero = r_.template UB<uint64_t>(SelectZero);
         for (uint32_t word = 0; word < 4; ++word) zero.SetValue(word, uint64_t(0));
         r_.template Fence<HardEvent::S_V>();
+        if constexpr (VectorSolve32) {
+            if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr)) {
+                Duplicate(r_.template UB<float>(MaskedQkOne), 1.0f, 8);
+                PipeBarrier<PIPE_V>();
+            }
+        }
         if constexpr (!Prepared && BT == 64 && QkvLayout == 0) {
             static_assert(InputBth + BT * 8 * sizeof(float) <= PairTokenIndices &&
                 PairTokenIndices % 32 == 0 &&
@@ -535,6 +778,18 @@ public:
         }
     }
 
+    // 单个 32 B 块容纳至多 8 个头。直接写入目标行，下一行继续从上一行累加。
+    __aicore__ inline void PrefixRows(LocalTensor<float> prefix, LocalTensor<float> input,
+                                     uint32_t rows, uint32_t heads)
+    {
+        Adds(prefix, input, 0.0f, heads);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t i = 1; i < rows; ++i) {
+            Add(prefix[i * 8], prefix[(i - 1) * 8], input[i * 8], heads);
+            PipeBarrier<PIPE_V>();
+        }
+    }
+
     __aicore__ inline bool CanPrefixPair() const { return prefixPairSafe_; }
 
     __aicore__ inline void PrefixPair(const Chunk &c, uint64_t headBegin,
@@ -557,16 +812,45 @@ public:
         }
         Duplicate(prefix, 0.0f, BT * 8);
         Duplicate(acc, 0.0f, 8);
+        if constexpr (RawBthPrefix) {
+            static_assert(!Prepared && (BT == 64 || VectorSolve32) &&
+                InputBth + BT * 8 * sizeof(float) <= PrefixBth,
+                "Raw BTH prefix pair must fit its input staging area");
+            // beta 的两槽 Gather 读取整个 BT，未 DMA 的真实尾行须与单窗路径同为零。
+            Duplicate(input, 0.0f, BT * 8);
+        }
         PipeBarrier<PIPE_V>();
         r_.template Fence<HardEvent::V_MTE2>();
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
-            if (count == 0) {
-                continue;
+        if constexpr (RawBthPrefix) {
+            auto rawBeta = Gm<float>(a_.beta, a_.batch * a_.tokens * a_.hv);
+            DataCopyExtParams load{static_cast<uint16_t>(c.valid), activeHeads * 4,
+                static_cast<uint32_t>((a_.hv - activeHeads) * 4), 0, 0};
+            DataCopyPadExtParams<float> pad{true, 0, static_cast<uint8_t>(8 - activeHeads), 0};
+            DataCopyPad(input, rawBeta[(c.batch * a_.tokens + c.row) * a_.hv + headBegin], load, pad);
+            r_.template Fence<HardEvent::MTE2_V>();
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
+                if (count == 0) {
+                    continue;
+                }
+                const uint32_t slot = (firstSlot + i) & 1;
+                const uint32_t base = (i * kHeadsPerWindow + sub_ * Half) * sizeof(float);
+                Gather(r_.template UB<float>(Local::kBeta + slot * ContextBytes), input,
+                    r_.template UB<uint32_t>(HeadIndices), base, Half * BT);
+                PipeBarrier<PIPE_V>();
             }
-            const uint32_t slot = (firstSlot + i) & 1;
-            LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta,
-                c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            // 两个 beta Gather 的读者均退出，再让 raw g 的 DMA 换义 InputBth。
+            r_.template Fence<HardEvent::V_MTE2>();
+        } else {
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
+                if (count == 0) {
+                    continue;
+                }
+                const uint32_t slot = (firstSlot + i) & 1;
+                LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta,
+                    c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            }
         }
         auto raw = Gm<float>(a_.rawG, a_.batch * a_.tokens * a_.hv);
         DataCopyExtParams load{static_cast<uint16_t>(c.valid), activeHeads * 4,
@@ -586,15 +870,19 @@ public:
         }
         ActivatePrepareGate<BT>(r_, a_, input, headBegin, activeHeads,
             static_cast<uint32_t>(c.valid), firstSlot);
-        for (uint32_t row = 0; row < c.valid; ++row) {
-            if (row == 0) {
-                Adds(acc, input[row * 8], 0.0f, activeHeads);
-            } else {
-                Add(acc, acc, input[row * 8], activeHeads);
+        if constexpr (VectorSolve32) {
+            PrefixRows(prefix, input, static_cast<uint32_t>(c.valid), activeHeads);
+        } else {
+            for (uint32_t row = 0; row < c.valid; ++row) {
+                if (row == 0) {
+                    Adds(acc, input[row * 8], 0.0f, activeHeads);
+                } else {
+                    Add(acc, acc, input[row * 8], activeHeads);
+                }
+                PipeBarrier<PIPE_V>();
+                Copy(prefix[row * 8], acc, activeHeads, 1, {1, 1, 8, 8});
+                PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_V>();
-            Copy(prefix[row * 8], acc, activeHeads, 1, {1, 1, 8, 8});
-            PipeBarrier<PIPE_V>();
         }
         ScalePrepareCumsum(a_, prefix, acc, static_cast<uint32_t>(c.valid), activeHeads);
         for (uint32_t i = 0; i < 2; ++i) {
@@ -624,41 +912,43 @@ public:
                 static_cast<uint32_t>((a_.hv - activeHeads) * 4), 0};
             DataCopyPad(publicG[(c.batch * a_.tokens + c.row) * a_.hv + headBegin], prefix, cp);
         }
-        Duplicate(input, c.valid == 1 ? 1.0f : 0.0f, BT * 8);
-        PipeBarrier<PIPE_V>();
-        if (c.valid > 1) {
-            for (uint32_t row = 0; row < c.valid; ++row) Sub(input[row * 8], acc, prefix[row * 8], activeHeads);
+        if constexpr (Prepared) {
+            Duplicate(input, c.valid == 1 ? 1.0f : 0.0f, BT * 8);
             PipeBarrier<PIPE_V>();
-            PrepareExp(a_, input, input, static_cast<uint32_t>(c.valid * 8));
-            PipeBarrier<PIPE_V>();
-        }
-        PrepareExp(a_, acc, acc, activeHeads);
-        PipeBarrier<PIPE_V>();
-        r_.template Fence<HardEvent::V_MTE3>();
-        if (sub_ == 0) {
-            auto last = Gm<float>(a_.gLastExp, a_.batch * a_.nt * ((a_.hv + 7) / 8 * 8));
-            DataCopyExtParams cp{1, activeHeads * 4, 0, 0, 0};
-            DataCopyPad(last[(c.batch * a_.nt + c.index) * ((a_.hv + 7) / 8 * 8) + headBegin], acc, cp);
-        }
-        r_.template Fence<HardEvent::MTE3_V>(); // 公开 BTH 的最后 Prefix 读者退出。
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
-            if (count == 0) {
-                continue;
+            if (c.valid > 1) {
+                for (uint32_t row = 0; row < c.valid; ++row) Sub(input[row * 8], acc, prefix[row * 8], activeHeads);
+                PipeBarrier<PIPE_V>();
+                PrepareExp(a_, input, input, static_cast<uint32_t>(c.valid * 8));
+                PipeBarrier<PIPE_V>();
             }
-            auto decay = r_.template UB<float>(PrefixBth + i * ContextBytes);
-            const uint32_t base = (i * kHeadsPerWindow + sub_ * Half) * sizeof(float);
-            Gather(decay, input, r_.template UB<uint32_t>(HeadIndices), base, Half * BT);
+            PrepareExp(a_, acc, acc, activeHeads);
             PipeBarrier<PIPE_V>();
             r_.template Fence<HardEvent::V_MTE3>();
-            StoreHeadMajor(a_.gDecay, decay, c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            if (sub_ == 0) {
+                auto last = Gm<float>(a_.gLastExp, a_.batch * a_.nt * ((a_.hv + 7) / 8 * 8));
+                DataCopyExtParams cp{1, activeHeads * 4, 0, 0, 0};
+                DataCopyPad(last[(c.batch * a_.nt + c.index) * ((a_.hv + 7) / 8 * 8) + headBegin], acc, cp);
+            }
+            r_.template Fence<HardEvent::MTE3_V>(); // 公开 BTH 的最后 Prefix 读者退出。
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
+                if (count == 0) {
+                    continue;
+                }
+                auto decay = r_.template UB<float>(PrefixBth + i * ContextBytes);
+                const uint32_t base = (i * kHeadsPerWindow + sub_ * Half) * sizeof(float);
+                Gather(decay, input, r_.template UB<uint32_t>(HeadIndices), base, Half * BT);
+                PipeBarrier<PIPE_V>();
+                r_.template Fence<HardEvent::V_MTE3>();
+                StoreHeadMajor(a_.gDecay, decay, c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            }
         }
     }
 
     __aicore__ inline void PrefixPairPublic(const Chunk &c, uint64_t headBegin,
                                             uint32_t activeHeads, uint32_t firstSlot)
     {
-        static_assert(!Prepared && BT == 64 && QkvLayout == 0, "Public Prefix pair requires BT64 BHT input");
+        static_assert(!Prepared && BT == 64 && QkvLayout == 0, "Public Prefix pair requires BT64 head-major QKV");
         auto input = r_.template UB<float>(InputBth);
         auto prefix = r_.template UB<float>(PrefixBth);
         auto acc = r_.template UB<float>(Acc);
@@ -682,8 +972,13 @@ public:
             }
             const uint32_t slot = (firstSlot + i) & 1;
             const uint64_t begin = headBegin + i * kHeadsPerWindow + sub_ * Half;
-            LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta, c, begin, count);
-            LoadHeadMajor(r_.template UB<float>(Local::kG + slot * ContextBytes), a_.rawG, c, begin, count);
+            if constexpr (RawBthPrefix) {
+                LoadTokenMajorGate(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta, c, begin, count);
+                LoadTokenMajorGate(r_.template UB<float>(Local::kG + slot * ContextBytes), a_.rawG, c, begin, count);
+            } else {
+                LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta, c, begin, count);
+                LoadHeadMajor(r_.template UB<float>(Local::kG + slot * ContextBytes), a_.rawG, c, begin, count);
+            }
         }
         r_.template Fence<HardEvent::MTE2_V>();
         for (uint32_t i = 0; i < 2; ++i) {
@@ -763,10 +1058,30 @@ public:
         Duplicate(beta, 0.0f, Half * BT);
         Duplicate(prefix, 0.0f, BT * 8);
         Duplicate(acc, 0.0f, 8);
+        if constexpr (RawBthPrefix) {
+            // BTH beta 的 Gather 覆盖整个 BT；未 DMA 的尾行必须与原 BHT 路径同为零。
+            static_assert(InputBth + BT * 8 * sizeof(float) <= PrefixBth,
+                "Raw BTH prefix must fit the existing context staging area");
+            Duplicate(input, 0.0f, BT * 8);
+        }
         PipeBarrier<PIPE_V>();
         r_.template Fence<HardEvent::V_MTE2>();
-        LoadHeadMajor(beta, a_.beta, c, begin, count);
-        if constexpr (Prepared) {
+        if constexpr (RawBthPrefix) {
+            // 仅布局搬运：BTH -> [valid,8] -> 原 beta[head,BT] 常驻槽。
+            auto rawBeta = Gm<float>(a_.beta, a_.batch * a_.tokens * a_.hv);
+            DataCopyExtParams cp{static_cast<uint16_t>(c.valid), count * 4,
+                static_cast<uint32_t>((a_.hv - count) * 4), 0, 0};
+            DataCopyPadExtParams<float> pad{true, 0, static_cast<uint8_t>(8 - count), 0};
+            DataCopyPad(input, rawBeta[(c.batch * a_.tokens + c.row) * a_.hv + begin], cp, pad);
+            r_.template Fence<HardEvent::MTE2_V>();
+            Gather(beta, input, r_.template UB<uint32_t>(HeadIndices), 0, Half * BT);
+            PipeBarrier<PIPE_V>();
+            // input 的 Gather 读者退出后，才允许下一条 g DMA 换义同一暂存区。
+            r_.template Fence<HardEvent::V_MTE2>();
+        } else {
+            LoadHeadMajor(beta, a_.beta, c, begin, count);
+        }
+        if constexpr (Prepared || RawBthPrefix) {
             auto raw = Gm<float>(a_.rawG, a_.batch * a_.tokens * a_.hv);
             DataCopyExtParams cp{static_cast<uint16_t>(c.valid), count * 4,
                 static_cast<uint32_t>((a_.hv - count) * 4), 0, 0};
@@ -781,7 +1096,9 @@ public:
         }
         EffectiveBeta(c, begin, count, slot, slot);
         ActivatePrepareGate<BT>(r_, a_, input, begin, count, static_cast<uint32_t>(c.valid), slot);
-        if (!CompensatePublicGatePrefix(input, prefix, acc, static_cast<uint32_t>(c.valid), count, slot)) {
+        if constexpr (VectorSolve32) {
+            PrefixRows(prefix, input, static_cast<uint32_t>(c.valid), count);
+        } else if (!CompensatePublicGatePrefix(input, prefix, acc, static_cast<uint32_t>(c.valid), count, slot)) {
             for (uint32_t row = 0; row < c.valid; ++row) {
                 if (row == 0) {
                     Adds(acc, input[row * 8], 0.0f, count);
@@ -829,7 +1146,8 @@ public:
         }
     }
 
-    __aicore__ inline void KktAndLeaves(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
+    __aicore__ inline void KktAndLeaves(const Chunk &c, uint64_t headBegin, uint32_t activeHeads,
+                                       uint32_t slot, bool releaseScores = false)
     {
         auto leaves = r_.template UB<float>(Local::kLeaf + slot * LeafBytes);
         auto score = r_.template UB<float>(Local::kArena);
@@ -840,8 +1158,10 @@ public:
         auto triangleMask = r_.template UB<uint64_t>(TriangleMask);
         auto zero = r_.template UB<float>(SelectZero);
         r_.template Fence<HardEvent::MTE3_V>();
-        Duplicate(leaves, 0.0f, E);
-        PipeBarrier<PIPE_V>();
+        if constexpr (!VectorSolve32) {
+            Duplicate(leaves, 0.0f, E);
+            PipeBarrier<PIPE_V>();
+        }
         auto scores = Gm<float>(core_, p_.scoreBytes / 4);
         Invalidate(scores);
         const uint32_t count = Heads(activeHeads);
@@ -850,7 +1170,7 @@ public:
         for (uint32_t h = 0; h < count; ++h) {
             const uint32_t local = sub_ * Half + h;
             hk[h] = (headBegin + local) / (a_.hv / a_.hk) - c.hkBegin;
-            xAddress[h] = Head(slot, local) + p_.xOffset;
+            if constexpr (!VectorSolve32) xAddress[h] = Head(slot, local) + p_.xOffset;
         }
         auto g = r_.template UB<float>(Local::kG + slot * ContextBytes);
         auto beta = r_.template UB<float>(Local::kBeta + slot * ContextBytes);
@@ -859,9 +1179,23 @@ public:
             const uint32_t batchRows = count * rows;
             const uint32_t cols = rowBase + rows;
             r_.template Fence<HardEvent::MTE3_V>();
+            if constexpr (PairKkQk) {
+                // 同一次 Fix 已写两面。先清理 QK 尾部，再共用 scores 的失效和 V→MTE2 保护。
+                Duplicate(r_.template UB<float>(MaskedQkRaw), 0.0f, batchRows * BT);
+                PipeBarrier<PIPE_V>();
+            }
             r_.template Fence<HardEvent::V_MTE2>();
-            for (uint32_t h = 0; h < count; ++h)
-                LoadRect(score[h * rows * BT], scores[hk[h] * BT * BT + rowBase * BT], rows, c.valid, BT, BT);
+            for (uint32_t h = 0; h < count; ++h) {
+                LoadRect(score[h * rows * BT], scores[hk[h] * (PairKkQk ? 2 : 1) * BT * BT + rowBase * BT], rows, c.valid, BT, BT);
+                if constexpr (PairKkQk) {
+                    auto raw = r_.template UB<float>(MaskedQkRaw);
+                    LoadRect(raw[h * rows * BT], scores[(hk[h] * 2 + 1) * BT * BT], rows, rows, BT, BT);
+                }
+            }
+            if constexpr (PairKkQk) {
+                // 两面 MTE2 末读都已发出，最后一窗不再等本地前代再放行下一组 Scores。
+                if (releaseScores) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
+            }
             Duplicate(gate, 0.0f, batchRows * BT);
             PipeBarrier<PIPE_V>();
             const uint8_t rs = BT / 8;
@@ -881,6 +1215,10 @@ public:
                     {1, 0, 1, rs, 1, rs});
             }
             PipeBarrier<PIPE_V>();
+            if constexpr (VectorSolve32) {
+                if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
+                    ProduceMaskedQk(c, headBegin, count, gate);
+            }
             for (uint32_t col = 0; col < cols; col += 64)
                 Maxs(gate[col], gate[col], -50.0f, Min(64, cols - col), static_cast<uint8_t>(batchRows), {1, 1, rs, rs});
             PipeBarrier<PIPE_V>();
@@ -922,6 +1260,7 @@ public:
             PipeBarrier<PIPE_V>();
             Cast(out, typed, RoundMode::CAST_NONE, batchRows * BT);
             PipeBarrier<PIPE_V>();
+            if constexpr (VectorSolve32) break; // BT32 每个 head 仅一个条带。
             for (uint32_t h = 0; h < count; ++h) {
                 for (uint32_t leafRow = 0; leafRow < rows; leafRow += 16) {
                     const uint32_t leafRows = static_cast<uint32_t>(Min(16, rows - leafRow));
@@ -937,6 +1276,14 @@ public:
                 DataCopyExtParams cp{static_cast<uint16_t>(rows), BT * 4, 0, 0, 0};
                 DataCopyPad(x[rowBase * BT], out[h * rows * BT], cp);
             }
+        }
+        if constexpr (VectorSolve32) {
+            // 无有效头的半核不会进入条带循环，仍需参与最后一窗的确认。
+            if (releaseScores && (!PairKkQk || count == 0 || c.valid == 0)) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
+            if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
+                r_.template Fence<HardEvent::MTE3_V>(); // coeff即将覆盖预mask typed，先关闭末读。
+            RowSolve32(c, count, slot, out);
+            return;
         }
         r_.template Fence<HardEvent::MTE3_V>(); // prod 与 epilogue arena 换义。
         auto prod = r_.template UB<float>(Local::kArena);
@@ -992,9 +1339,11 @@ public:
     template <int S>
     __aicore__ inline void Assemble(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
     {
+        static_assert((S == 16 || S == 32 || S == 64) && 2 * S <= BT,
+            "Assembly must fit one binary level of the current chunk");
         constexpr bool Final = 2 * S == BT;
         auto out = r_.template UB<float>(Local::kArena);
-        auto typed = r_.template UB<InputT>(Local::kLeaf); // Final 使用全区起点，不附加 slot 偏移。
+        auto typed = r_.template UB<InputT>(FinalTypedOffset);
         auto leaves = r_.template UB<float>(Local::kLeaf + slot * LeafBytes); // 仅 Assemble16 读取。
         const uint32_t count = Heads(activeHeads);
         auto publicA = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
@@ -1075,6 +1424,105 @@ public:
         }
     }
 
+    // 保留逐 head、先 V 后 K 的原算术。原 raw 输入16KiB划成两个8KiB bank，
+    // 两路raw Cast完成后一起提前装下一head，覆盖当前K的后续向量计算。
+    __aicore__ inline void RhsPrefetch32(const Chunk &c, uint64_t headBegin,
+                                         uint32_t count, uint32_t slot, bool useKCache)
+    {
+        static_assert(VectorSolve32 && BT == 32 && V == 128 && sizeof(InputT) == 2 && Half == 2,
+            "RHS raw prefetch requires the private FlashGDN BT32 path");
+        constexpr uint32_t Rows = 64;
+        constexpr uint32_t MatrixBytes = Rows * V * sizeof(InputT);
+        constexpr uint32_t BankElements = BT * V;
+        static_assert(2 * BankElements * sizeof(InputT) == MatrixBytes,
+            "RHS raw banks must stay inside the original input area");
+        if (count == 0 || c.valid == 0) return;
+        auto in = r_.template UB<InputT>(Local::kLeaf);
+        auto out = r_.template UB<InputT>(Local::kLeaf + MatrixBytes);
+        auto fp = r_.template UB<float>(Local::kLeaf + 2 * MatrixBytes);
+        auto factor = r_.template UB<float>(Factor);
+        auto broadcast = r_.template UB<float>(useKCache ? InputBth :
+            Local::kLeaf + 2 * MatrixBytes + Rows * V * 4);
+        auto cache = r_.template UB<float>(RhsKCache);
+        auto k = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
+        auto v = Gm<InputT>(a_.v, a_.batch * a_.hv * a_.tokens * V);
+        const uint32_t rows = static_cast<uint32_t>(c.valid);
+        const uint64_t ratio = a_.hv / a_.hk;
+        const uint64_t first = headBegin + sub_ * Half;
+        const uint64_t firstKey = first / ratio;
+        const bool firstKHit = useKCache && rhsKReady_ && rhsKHk_ == firstKey;
+        const uint64_t vStride = QkvLayout == 1 ? a_.hv * V : V;
+        const uint64_t kStride = QkvLayout == 1 ? a_.hk * V : V;
+        DataCopyExtParams loadV{static_cast<uint16_t>(rows), V * sizeof(InputT),
+            static_cast<uint32_t>((vStride - V) * sizeof(InputT)), 0, 0};
+        DataCopyExtParams loadK{static_cast<uint16_t>(rows), V * sizeof(InputT),
+            static_cast<uint32_t>((kStride - V) * sizeof(InputT)), 0, 0};
+        DataCopyPadExtParams<InputT> pad{false, 0, 0, 0};
+        // Rhs入口已关闭旧MTE3；该V→MTE2关闭两bank可能保留的旧Vector读者。
+        r_.template Fence<HardEvent::V_MTE2>();
+        DataCopyPad(in, v[InputOffset<QkvLayout>(a_, c, first, a_.hv, V)], loadV, pad);
+        if (!firstKHit) {
+            DataCopyPad(in[BankElements], k[InputOffset<QkvLayout>(a_, c, firstKey, a_.hk, V)], loadK, pad);
+        }
+        for (uint32_t h = 0; h < count; ++h) {
+            const uint32_t local = sub_ * Half + h;
+            const uint64_t global = headBegin + local;
+            const bool hasNext = h + 1 < count;
+            auto beta = r_.template UB<float>(Local::kBeta + slot * ContextBytes)[h * BT];
+            auto g = r_.template UB<float>(Local::kG + slot * ContextBytes)[h * BT];
+            PrepareExp(a_, factor, g, rows);
+            PipeBarrier<PIPE_V>();
+            Mul(factor, beta, factor, rows);
+            PipeBarrier<PIPE_V>();
+            auto rhs = Gm<InputT>(Head(slot, local), p_.headBytes / sizeof(InputT));
+            for (uint32_t kind = 0; kind < 2; ++kind) {
+                const bool cachedK = useKCache && kind == 1;
+                const uint64_t sourceHead = kind == 0 ? global : global / ratio;
+                const bool kHit = cachedK && rhsKReady_ && rhsKHk_ == sourceHead;
+                // 两bank当前head的DMA均早于此等待；K不再重复发空的搬运屏障。
+                if (kind == 0) r_.template Fence<HardEvent::MTE2_V>();
+                if (cachedK) {
+                    if (!kHit) {
+                        Cast(cache, in[BankElements], RoundMode::CAST_NONE, rows * V);
+                    }
+                } else {
+                    Cast(fp, in[kind * BankElements], RoundMode::CAST_NONE, rows * V);
+                }
+                PipeBarrier<PIPE_V>();
+                if (cachedK && !kHit) {
+                    rhsKHk_ = sourceHead;
+                    rhsKReady_ = true;
+                }
+                if (hasNext && kind == 1) {
+                    const uint64_t nextKey = (global + 1) / ratio;
+                    const bool nextHit = useKCache && rhsKReady_ && rhsKHk_ == nextKey;
+                    // 同时关闭两个raw bank的Cast读者；fp/out/cache仍供当前K继续使用。
+                    // 每head只发布一次V→MTE2，下一head的MTE2→V后再复用该event。
+                    r_.template Fence<HardEvent::V_MTE2>();
+                    DataCopyPad(in, v[InputOffset<QkvLayout>(a_, c, global + 1, a_.hv, V)], loadV, pad);
+                    if (!nextHit) {
+                        DataCopyPad(in[BankElements],
+                            k[InputOffset<QkvLayout>(a_, c, nextKey, a_.hk, V)], loadK, pad);
+                    }
+                }
+                Brcb(broadcast, kind == 0 ? beta : factor, static_cast<uint8_t>((rows + 7) / 8), {1, 8});
+                PipeBarrier<PIPE_V>();
+                for (uint32_t col = 0; col < V; col += 64) {
+                    Mul(fp[col], cachedK ? cache[col] : fp[col], broadcast, 64, static_cast<uint8_t>(rows),
+                        {1, 1, 0, V / 8, V / 8, 1});
+                }
+                PipeBarrier<PIPE_V>();
+                r_.template Fence<HardEvent::MTE3_V>();
+                Cast(out, fp, RoundMode::CAST_RINT, rows * V);
+                PipeBarrier<PIPE_V>();
+                r_.template Fence<HardEvent::V_MTE3>();
+                DataCopyExtParams store{static_cast<uint16_t>(rows), V * sizeof(InputT), 0, 0, 0};
+                const uint64_t base = kind == 0 ? p_.vbOffset : p_.kbgOffset;
+                DataCopyPad(rhs[base / sizeof(InputT)], out, store);
+            }
+        }
+    }
+
     __aicore__ inline void Rhs(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
     {
         constexpr uint32_t Rows = 64;
@@ -1086,7 +1534,7 @@ public:
         auto k = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
         auto v = Gm<InputT>(a_.v, a_.batch * a_.hv * a_.tokens * V);
         // 本 AIV 两槽叶/低层组装的最后读者已结束，整体换义为完整 RHS 工作区。
-        // 输出写独立 GM，入口在 Final 等待前关闭最后 MTE3 reader，再复用本区组装 A。
+        // 输出写独立 GM，入口在最终发布前关闭全部 MTE3 写者。
         r_.template Fence<HardEvent::MTE3_V>();
         r_.template Fence<HardEvent::MTE3_MTE2>();
         const uint32_t count = Heads(activeHeads);
@@ -1106,6 +1554,10 @@ public:
             }
         } else {
             rhsKReady_ = false; // 原fallback的尾部Brcb会覆盖cache首2KiB。
+        }
+        if constexpr (VectorSolve32) {
+            RhsPrefetch32(c, headBegin, count, slot, useKCache);
+            return;
         }
         // V/K两kind统一迁移；不能让V的Brcb污染跨head/slot保留的K。
         auto broadcast = r_.template UB<float>(useKCache ? InputBth :

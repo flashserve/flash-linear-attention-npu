@@ -13,9 +13,12 @@
 #include "tla/tensor.hpp"
 
 namespace GdnUnifiedPrepare {
-template <typename InputT, int V, int BT, int QkvLayout>
+template <typename InputT, int V, int BT, int QkvLayout, bool UOutputFp32 = false,
+          bool VectorSolve32 = false, bool PairKkQk = false>
 class Cube {
 public:
+    static_assert(!PairKkQk || (BT == 32 && V == 128 && UOutputFp32 && VectorSolve32 &&
+        std::is_same<InputT, bfloat16_t>::value), "Paired scores require private BF16 BT32");
     static constexpr uint64_t kFullCBytes = CeilDiv(BT, 16) * 16 *
         CeilDiv(Max(BT, Max(V, 128)), 16) * 16 * sizeof(float);
     static constexpr uint32_t kCSlots = kFullCBytes <= Local::kL0CBytes / 2 ? 2 : 1;
@@ -37,6 +40,13 @@ private:
     static_assert(64 * 64 * sizeof(float) <= kMergeBankBytes);
     static_assert(Local::kGemmA + kMergeBankOffset + kMergeBankBytes <= Local::kGemmB);
     static_assert(Local::kGemmB + kMergeBankOffset + kMergeBankBytes <= Local::kRhsA);
+
+    // BT32最多16个owned HK；L1通用GEMM/merge区在112KiB前结束，RHS从240KiB开始。
+    static constexpr uint32_t kRetainKeyOffset = 112 * 1024;
+    static constexpr uint32_t kRetainKeySlotBytes = 32 * 128 * sizeof(InputT);
+    static_assert(kRetainKeyOffset >= Local::kGemmB + kMergeBankOffset + kMergeBankBytes &&
+        kRetainKeyOffset + (kTaskTokenBudget / 32) * kRetainKeySlotBytes <= Local::kRhsA,
+        "Retained QK keys overlap general GEMM or WU RHS L1");
 
     template <class T, class C, bool TransB, class LA, class LB>
     __aicore__ inline void MultiplyL1(const LA &left, const LB &right, GlobalTensor<C> output,
@@ -81,6 +91,100 @@ private:
         store(cg, c0, kCSlots == 2 ? 0 : 0b11);
         SetFlag<HardEvent::FIX_M>(r_.cFree[cSlot_]);
         if constexpr (kCSlots == 2) cSlot_ ^= 1;
+    }
+
+    // KK和QK共用同一份L1 K右操作数；一个work的所有HK保留到QK结束。
+    template <bool Query>
+    __aicore__ inline void RetainedKeyProduct(const Chunk &c, uint64_t hk, GlobalTensor<float> output)
+    {
+        static_assert(BT == 32 && UOutputFp32, "Retained QK is a private FlashGDN BT32 path");
+        using TC = Copy<InputT, float, true>;
+        const uint32_t valid = static_cast<uint32_t>(c.valid);
+        const uint32_t mmRows = valid == 1 ? 16 : valid;
+        const uint64_t kOffset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
+        const uint64_t kStride = QkvLayout == 1 ? a_.hk * 128 : 128;
+        uint64_t offset = kOffset, stride = kStride;
+        if constexpr (Query) {
+            if (a_.qTokenMajor != 0) {
+                offset = ((c.batch * a_.tokens + c.row) * a_.hk + hk) * 128;
+                stride = a_.hk * 128;
+            } else {
+                offset = ((c.batch * a_.hk + hk) * a_.tokens + c.row) * 128;
+                stride = 128;
+            }
+        }
+        auto input = Gm<InputT>(Query ? a_.q : a_.k, a_.batch * a_.hk * a_.tokens * 128);
+        auto ag = tla::MakeTensor(input[offset],
+            tla::MakeLayoutFromTag(Catlass::layout::RowMajor(valid, 128, stride)), Catlass::Arch::PositionGM{});
+        auto left = tla::MakeTensor(r_.template L1<InputT>(Local::kGemmA),
+            tla::MakeLayout<InputT, typename TC::LayoutTagL1A>(mmRows, uint32_t{128}),
+            Catlass::Arch::PositionL1{});
+        auto right = tla::MakeTensor(r_.template L1<InputT>(kRetainKeyOffset + (hk - c.hkBegin) * kRetainKeySlotBytes),
+            tla::MakeLayout<InputT, typename TC::LayoutTagL1B>(uint32_t{128}, valid),
+            Catlass::Arch::PositionL1{});
+        typename TC::template CopyGmToL1A<decltype(ag)> copyA;
+        WaitFlag<HardEvent::MTE1_MTE2>(r_.l1Free[0]);
+        WaitFlag<HardEvent::MTE1_MTE2>(r_.l1Free[1]);
+        copyA(left, ag);
+        if constexpr (!Query) {
+            auto kg = tla::MakeTensor(input[kOffset],
+                tla::MakeLayoutFromTag(Catlass::layout::ColumnMajor(128, valid, kStride)),
+                Catlass::Arch::PositionGM{});
+            typename TC::template CopyGmToL1B<decltype(kg)> copyB;
+            copyB(right, kg);
+        }
+        SetFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
+        WaitFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
+        // 两个通用lane的信用仍在末次MTE1读后归还；没有新增或复用未闭合event。
+        MultiplyL1<InputT, float, true>(left, right, output, valid, valid, 128, BT, 128, true);
+    }
+
+    __aicore__ inline void PairedKeyProduct(const Chunk &c, uint64_t hk, GlobalTensor<float> output)
+    {
+        static_assert(BT == 32 && UOutputFp32 && VectorSolve32,
+            "KK/QK pair is a private Flash BT32 product");
+        using TC = Copy<InputT, float, true>;
+        static_assert(64 * 128 * sizeof(InputT) <= kMergeBankOffset);
+        static_assert(64 * BT * sizeof(float) <= kFullCBytes);
+        const uint32_t valid = static_cast<uint32_t>(c.valid);
+        const uint64_t kOffset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
+        const uint64_t kStride = QkvLayout == 1 ? a_.hk * 128 : 128;
+        const uint64_t qOffset = a_.qTokenMajor != 0
+            ? ((c.batch * a_.tokens + c.row) * a_.hk + hk) * 128
+            : ((c.batch * a_.hk + hk) * a_.tokens + c.row) * 128;
+        const uint64_t qStride = a_.qTokenMajor != 0 ? a_.hk * 128 : 128;
+        auto kg = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
+        auto qg = Gm<InputT>(a_.q, a_.batch * a_.hk * a_.tokens * 128);
+        auto kA = tla::MakeTensor(kg[kOffset],
+            tla::MakeLayoutFromTag(Catlass::layout::RowMajor(valid, 128, kStride)), Catlass::Arch::PositionGM{});
+        auto qA = tla::MakeTensor(qg[qOffset],
+            tla::MakeLayoutFromTag(Catlass::layout::RowMajor(valid, 128, qStride)), Catlass::Arch::PositionGM{});
+        auto kB = tla::MakeTensor(kg[kOffset],
+            tla::MakeLayoutFromTag(Catlass::layout::ColumnMajor(128, valid, kStride)), Catlass::Arch::PositionGM{});
+        auto leftStorage = r_.template L1<InputT>(Local::kGemmA);
+        auto left = tla::MakeTensor(leftStorage,
+            tla::MakeLayout<InputT, typename TC::LayoutTagL1A>(uint32_t{64}, uint32_t{128}),
+            Catlass::Arch::PositionL1{});
+        auto right = tla::MakeTensor(r_.template L1<InputT>(Local::kGemmB),
+            tla::MakeLayout<InputT, typename TC::LayoutTagL1B>(uint32_t{128}, valid), Catlass::Arch::PositionL1{});
+        // 在完整父zN中按坐标叠行，Q始终位于32行；尾块GM只读valid行。
+        auto top = tla::GetTile(left, tla::MakeCoord(0, 0), tla::MakeShape(valid, uint32_t{128}));
+        auto bottom = tla::GetTile(left, tla::MakeCoord(BT, 0), tla::MakeShape(valid, uint32_t{128}));
+        typename TC::template CopyGmToL1A<decltype(kA)> copyA;
+        typename TC::template CopyGmToL1B<decltype(kB)> copyB;
+        WaitFlag<HardEvent::MTE1_MTE2>(r_.l1Free[0]);
+        WaitFlag<HardEvent::MTE1_MTE2>(r_.l1Free[1]);
+        // M64的未用行也定义为+0；清零与三次copy同属MTE2，ready关闭全部写者。
+        AscendC::InitConstValueParams<InputT> clear(1,
+            static_cast<uint16_t>(64 * 128 * sizeof(InputT) / 32), 0, static_cast<InputT>(0));
+        AscendC::InitConstValue(leftStorage, clear);
+        copyA(top, kA);
+        copyA(bottom, qA);
+        copyB(right, kB);
+        SetFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
+        WaitFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
+        // GM为[2,BT,BT]，KK/QK的固定起点分别为0和BT*BT。
+        MultiplyL1<InputT, float, true>(left, right, output, 64, valid, 128, BT, 128, true);
     }
 
     template <class T, class C, bool TransB = false>
@@ -166,6 +270,18 @@ private:
 
     __aicore__ inline GM_ADDR Head(uint32_t slot, uint32_t localHead) const
     { return core_ + p_.slotsOffset + slot * p_.slotBytes + localHead * p_.headBytes; }
+
+    __aicore__ inline GlobalTensor<InputT> WUInverse(const Chunk &c, uint64_t headBegin,
+                                                    uint32_t slot, uint32_t localHead) const
+    {
+        if constexpr (VectorSolve32) {
+            static_assert(BT == 32 && UOutputFp32, "Private A requires FlashGDN BT32");
+            return Gm<InputT>(Head(slot, localHead) + p_.xOffset, BT * BT);
+        } else {
+            return Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT)
+                [HeadOffset(a_, c, headBegin + localHead, BT)];
+        }
+    }
 
     struct MergeProduct { uint32_t head, row, pair, n0, n1; };
     struct MergeCursor { uint32_t head{}, row{}, pair{}; };
@@ -291,21 +407,48 @@ public:
 
     __aicore__ inline void Scores(const Chunk &c)
     {
-        auto kg = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
-        auto scores = Gm<float>(core_, p_.scoreBytes / sizeof(float));
-        for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
-            const uint64_t offset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
-            const uint64_t stride = QkvLayout == 1 ? a_.hk * 128 : 128;
-            GmProduct<InputT, float, true>(kg[offset], kg[offset], scores[(hk - c.hkBegin) * BT * BT],
-                c.valid, c.valid, 128, stride, stride, BT);
+        if constexpr (PairKkQk) {
+            auto scores = Gm<float>(core_, p_.scoreBytes / sizeof(float));
+            for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+                PairedKeyProduct(c, hk, scores[(hk - c.hkBegin) * 2 * BT * BT]);
+            }
+        } else {
+            auto kg = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
+            auto scores = Gm<float>(core_, p_.scoreBytes / sizeof(float));
+            if constexpr (BT == 32 && UOutputFp32) {
+                if (a_.qkRaw != nullptr) {
+                    for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+                        RetainedKeyProduct<false>(c, hk, scores[(hk - c.hkBegin) * BT * BT]);
+                    }
+                    return;
+                }
+            }
+            for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+                const uint64_t offset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
+                const uint64_t stride = QkvLayout == 1 ? a_.hk * 128 : 128;
+                GmProduct<InputT, float, true>(kg[offset], kg[offset], scores[(hk - c.hkBegin) * BT * BT],
+                    c.valid, c.valid, 128, stride, stride, BT);
+            }
+            // raw score 仅在下一个 HK task 开始时覆盖；本 task 的所有 G>pack waves 只读它。
+
         }
-        // raw score 仅在下一个 HK task 开始时覆盖；本 task 的所有 G>pack waves 只读它。
+    }
+
+    __aicore__ inline void QueryScores(const Chunk &c)
+    {
+        static_assert(BT == 32 && UOutputFp32, "Early QK requires private FlashGDN BT32");
+        auto raw = Gm<float>(a_.qkRaw, a_.batch * a_.hk * a_.tokens * BT);
+        for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+            const uint64_t offset = ((c.batch * a_.hk + hk) * a_.tokens + c.row) * BT;
+            RetainedKeyProduct<true>(c, hk, raw[offset]);
+        }
     }
 
     template <int S>
     __aicore__ inline void Merge(const Chunk &c, uint32_t slot, uint32_t activeHeads)
     {
-        static_assert(S == 16 || S == 32 || S == 64);
+        static_assert((S == 16 || S == 32 || S == 64) && 2 * S <= BT,
+            "Merge must fit one binary level of the current chunk");
         // 整包 AIV 写已由入口 ready 关闭；ENTIRE_DATA_CACHE 覆盖所有 head，
         // 无需在互不重叠的 head 记录之间重复清理和 DDR 屏障。
         Invalidate(Gm<float>(Head(slot, 0), p_.slotBytes / sizeof(float)));
@@ -321,9 +464,9 @@ public:
     __aicore__ inline void WU(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
     {
         using TC = Copy<InputT, InputT, false>;
-        auto ag = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
         auto wg = Gm<InputT>(a_.w, a_.batch * a_.hv * a_.tokens * 128);
-        auto ug = Gm<InputT>(a_.u, a_.batch * a_.hv * a_.tokens * V);
+        using UOutputT = std::conditional_t<UOutputFp32, float, InputT>;
+        auto ug = Gm<UOutputT>(a_.u, a_.batch * a_.hv * a_.tokens * V);
         const uint32_t valid = static_cast<uint32_t>(c.valid);
         // 按完整 BT 包络判断，不能因 BT128 尾块较短而越过原 L1 分区。
         constexpr bool fitsFourHeads =
@@ -341,9 +484,8 @@ public:
             if (!prefetchSecond || first == 0) {
                 for (uint32_t pair = 0; pair < count; ++pair) {
                     const uint32_t h = first + pair;
-                    const uint64_t globalHead = headBegin + h;
                     auto rhs = Gm<InputT>(Head(slot, h), p_.headBytes / sizeof(InputT));
-                    ResidentCopy<InputT, true>(ag[HeadOffset(a_, c, globalHead, BT)],
+                    ResidentCopy<InputT, true>(WUInverse(c, headBegin, slot, h),
                         Local::kRhsA + pair * BT * BT * sizeof(InputT), valid, valid, BT);
                     ResidentCopy<InputT, false>(rhs[p_.kbgOffset / sizeof(InputT)],
                         Local::kRhsK + pair * BT * 128 * sizeof(InputT), valid, 128, 128);
@@ -362,7 +504,7 @@ public:
                 // 已发出 ready0 等待；异址 DMA 可先行，ready1 仍受下一轮 rhsFree Wait 约束。
                 for (uint32_t h = 2; h < activeHeads; ++h) {
                     auto rhs = Gm<InputT>(Head(slot, h), p_.headBytes / sizeof(InputT));
-                    ResidentCopy<InputT, true>(ag[HeadOffset(a_, c, headBegin + h, BT)],
+                    ResidentCopy<InputT, true>(WUInverse(c, headBegin, slot, h),
                         Local::kRhsA + h * BT * BT * sizeof(InputT), valid, valid, BT);
                     ResidentCopy<InputT, false>(rhs[p_.kbgOffset / sizeof(InputT)],
                         Local::kRhsK + h * BT * 128 * sizeof(InputT), valid, 128, 128);
@@ -384,7 +526,8 @@ public:
                     r_.template L1<InputT>(Local::kRhsK + resident * BT * 128 * sizeof(InputT)),
                     tla::MakeLayout<InputT, typename TC::LayoutTagL1B>(valid, 128), Catlass::Arch::PositionL1{});
                 // 原 V256 路径的累加边界为 64，原 V128 路径为 128；W 与 U 使用同一边界。
-                MultiplyL1<InputT, InputT, false>(left, vb, ug[HeadOffset(a_, c, globalHead, V)],
+                // 大融合可保留 U 的 FP32 累加值；W 和 A/RHS 的舍入位置不变。
+                MultiplyL1<InputT, UOutputT, false>(left, vb, ug[HeadOffset(a_, c, globalHead, V)],
                     valid, V, valid, V, V == 256 ? 64 : 128, false);
                 MultiplyL1<InputT, InputT, false>(left, kbg, wg[HeadOffset(a_, c, globalHead, 128)],
                     valid, 128, valid, 128, V == 256 ? 64 : 128, false);

@@ -1095,6 +1095,90 @@ def npu_causal_conv1d_bwd(x, y, weight, dy, initial_state=None, dht=None, *,
     )
 
 
+def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale=None,
+                    layout=None, chunk_size=32, use_exp2=False,
+                    use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
+                    use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
+                    disable_recompute=False, return_intermediate_states=False,
+                    state_v_first=False, a_log=None, dt_bias=None):
+    """返回 token-major O 和 FP32 KV 末状态。
+
+    ``layout`` 显式描述 Q/K/V：BSND/BNSD 为四维定长输入，TND/NTD 为
+    三维 packed 输入。省略时沿用原 BSND/TND 调用。BNSD/NTD 在 Python
+    中仅交换 view 的 token/head 轴，共用原存储后进入 BSND/TND ACLNN ABI。
+    g/beta 始终使用 [B,T,Hv] 或 [T,Hv]，O 始终使用 BSND 或 TND。
+    """
+    layout_codes = {"BSND": 0, "BNSD": 1, "TND": 2, "NTD": 3}
+    feature_mode = (int(chunk_size) != 32 or bool(use_exp2) or
+                    bool(use_qk_l2norm_in_kernel) or bool(use_gate_in_kernel) or
+                    bool(use_beta_sigmoid_in_kernel) or bool(allow_neg_eigval) or
+                    bool(disable_recompute) or bool(return_intermediate_states) or
+                    bool(state_v_first) or initial_state is not None or
+                    a_log is not None or dt_bias is not None)
+    if feature_mode:
+        # A2/A3 feature semantics already exist in the three-stage public
+        # operator. Keep the default FlashGdnFwd call on Stream32, and use the
+        # reference-compatible path for extended modes until those modes have
+        # their own fused scheduling and device gates.
+        reference_layout = layout or ("TND" if cu_seqlens is not None else "BSND")
+        reference_chunk = 64 if int(chunk_size) == 32 else int(chunk_size)
+        reference_cu_seqlens, reference_chunk_indices = _normalize_chunk_metadata(
+            cu_seqlens, None)
+        if reference_cu_seqlens and not reference_chunk_indices:
+            reference_chunk_indices = _canonical_chunk_indices(
+                reference_cu_seqlens, reference_chunk)
+        reference_q, reference_k, reference_v = q, k, v
+        reference_g, reference_beta = g, beta
+        # FlashGdnFwd accepts packed rank-3 tensors. The three-stage stable
+        # entry consumes the equivalent rank-4 view with physical B=1.
+        if (cu_seqlens is not None and hasattr(q, "dim") and q.dim() == 3):
+            reference_q = q.unsqueeze(0)
+            reference_k = k.unsqueeze(0)
+            reference_v = v.unsqueeze(0)
+            reference_g = g.unsqueeze(0)
+            reference_beta = beta.unsqueeze(0)
+        packed_input = hasattr(q, "dim") and q.dim() == 3
+        result = npu_chunk_gated_delta_rule_fwd(
+            reference_q, reference_k, reference_v, reference_g, reference_beta,
+            initial_state=initial_state,
+            output_final_state=True, chunk_size=reference_chunk,
+            cu_seqlens=reference_cu_seqlens,
+            chunk_indices=reference_chunk_indices, scale=scale,
+            use_exp2=bool(use_exp2),
+            use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
+            use_gate_in_kernel=bool(use_gate_in_kernel),
+            use_beta_sigmoid_in_kernel=bool(use_beta_sigmoid_in_kernel),
+            allow_neg_eigval=bool(allow_neg_eigval),
+            disable_recompute=bool(disable_recompute),
+            return_intermediate_states=bool(return_intermediate_states),
+            state_v_first=bool(state_v_first), a_log=a_log, dt_bias=dt_bias,
+            layout=reference_layout)
+        if packed_input:
+            # The compatibility backend consumes a physical B=1 view. Keep
+            # FlashGdnFwd's packed O contract as [T, Hv, V] for callers.
+            result = (result[0].squeeze(0), *result[1:])
+        # Once an extension flag selects the three-stage contract, preserve
+        # its fixed ten-slot return tuple even when a particular optional
+        # output is None. The default Stream32 path below remains two-slot.
+        return result
+    layout_code = -1 if layout is None else layout_codes.get(layout, -2) \
+        if isinstance(layout, str) else -2
+    if layout in ("BNSD", "NTD"):
+        packed = layout == "NTD"
+        rank = 3 if packed else 4
+        if all(tensor is not None and tensor.dim() == rank for tensor in (q, k, v)):
+            token_axis = 0 if packed else 1
+            q = q.transpose(token_axis, token_axis + 1)
+            k = k.transpose(token_axis, token_axis + 1)
+            v = v.transpose(token_axis, token_axis + 1)
+    if scale is None:
+        scale = 128 ** -0.5
+    return _op("npu_flashgdn_fwd")(
+        q, k, v, g, beta, _host_ints(cu_seqlens), initial_state, scale, layout_code,
+        _current_stream_ptr(),
+    )
+
+
 def npu_chunk_fwd_o(q, k, v, h, scale, *, g=None, g_gamma=None,
                     cu_seqlens=None, chunk_indices=None, chunk_size=None,
                     transpose_state_layout=False, use_exp2=False,
@@ -1872,10 +1956,19 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
     """
 
-    # Gate-in-kernel is unsupported by this kernel build, and the reference
-    # refuses the flag together with a_log/dt_bias before the launch.  Dropping
-    # them here instead would turn a rejected call into a silently different
-    # one, so the refusal is repeated.
+    if use_gate_in_kernel:
+        if a_log is None or dt_bias is None:
+            raise RuntimeError(
+                "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias are "
+                "both required when use_gate_in_kernel=True.")
+    elif a_log is not None or dt_bias is not None:
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias require "
+            "use_gate_in_kernel=True.")
+    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: allow_neg_eigval=True requires "
+            "use_beta_sigmoid_in_kernel=True.")
     if int(chunk_size) == 32:
         if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
                 or not bool(use_beta_sigmoid_in_kernel)):
@@ -1892,18 +1985,11 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             raise RuntimeError(
                 "npu_chunk_gated_delta_rule_fwd: chunk_size=32 initial_state "
                 "must be bfloat16 or float32.")
-    if use_gate_in_kernel:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_fwd: use_gate_in_kernel=True is not "
-            "supported.")
-    if a_log is not None or dt_bias is not None:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias must be None "
-            "while gate-in-kernel is unsupported.")
     if scale is None:
         scale = float(k.shape[-1]) ** -0.5
     return _op("npu_chunk_gated_delta_rule_fwd")(
-        q, k, v, g, beta, initial_state,
+        q, k, v, g, beta, a_log if use_gate_in_kernel else None,
+        dt_bias if use_gate_in_kernel else None, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
         _char_code("npu_chunk_gated_delta_rule_fwd", "layout", layout),
         float(scale), chunk_size, bool(use_exp2),
