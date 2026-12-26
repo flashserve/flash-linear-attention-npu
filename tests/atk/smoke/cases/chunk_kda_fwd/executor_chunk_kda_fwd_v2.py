@@ -67,7 +67,11 @@ def _forward_reference(inputs, spec, role):
         rounded = v_new[region].to(compute_dtype)
         last_gate = gate[b, :, end - 1].to(compute_dtype)
         state[seq] = exp(last_gate).unsqueeze(-1) * state[seq] + keys[region].to(compute_dtype).transpose(-1, -2) @ rounded
-        output[region] = queries[region].to(compute_dtype) @ previous.to(compute_dtype) + scores[region][..., :end-start].to(compute_dtype) @ rounded
+        # In FP64, previous can alias the state just updated. Read the saved chunk input.
+        output[region] = (
+            queries[region].to(compute_dtype) @ history[b, chunk].to(compute_dtype)
+            + scores[region][..., :end-start].to(compute_dtype) @ rounded
+        )
 
     if spec["state_v_first"]:
         state = state.transpose(-1, -2)
