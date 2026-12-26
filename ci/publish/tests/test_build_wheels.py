@@ -24,6 +24,29 @@ class DailyImageTests(unittest.TestCase):
         self.assertFalse(supported_torch("x86_64", "2.7.1", "2.7.1.post5"))
 
 
+@unittest.skipUnless(shutil.which('nproc') and shutil.which('bash'), 'Requires Linux build tools')
+class BuildParallelismTests(unittest.TestCase):
+    def test_default_uses_all_available_cpus_and_respects_explicit_job_count(self):
+        env = dict(os.environ, OMP_NUM_THREADS='1', OMP_THREAD_LIMIT='1', MAX_JOBS='1', OPS_CPU_NUMBER='1')
+        env.pop('FLA_PKG_BUILD_JOBS', None)
+        available = subprocess.check_output(
+            ['env', '-u', 'OMP_NUM_THREADS', '-u', 'OMP_THREAD_LIMIT', 'nproc'], text=True).strip()
+        show = 'echo "$FLA_NPU_BUILD_ARGS $OPS_CPU_NUMBER $CMAKE_BUILD_PARALLEL_LEVEL $MAX_JOBS $MAKEFLAGS"'
+        for override in (None, '7'):
+            if override:
+                env['FLA_PKG_BUILD_JOBS'] = override
+            n = override or available
+            output = subprocess.check_output(
+                ['bash', '-ec', build_wheels.BUILD_PARALLELISM + show], env=env, text=True)
+            self.assertEqual(output.splitlines()[-1], f'-j{n} {n} {n} {n} -j{n}')
+
+    def test_invalid_job_count_fails_before_build(self):
+        for jobs in ('0', '-2', 'auto'):
+            result = subprocess.run(['bash', '-ec', build_wheels.BUILD_PARALLELISM],
+                                    env=dict(os.environ, FLA_PKG_BUILD_JOBS=jobs), capture_output=True)
+            self.assertEqual(result.returncode, 2)
+
+
 class SharedImageBuildTests(unittest.TestCase):
     def exercise(self, build_rc=0, cleanup_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +88,10 @@ class SharedImageBuildTests(unittest.TestCase):
                     self.assertEqual(len(result), 1)
             self.assertIn('sha256:immutable-ci-id', build_calls[0])
             self.assertNotIn('shared-ci:mutable', build_calls[0])
+            self.assertNotIn('--cpus', build_calls[0])
+            self.assertNotIn('--cpuset-cpus', build_calls[0])
+            command = build_calls[0][-1]
+            self.assertLess(command.index(build_wheels.BUILD_PARALLELISM), command.index('scripts/build_wheel.py'))
             self.assertEqual(build_calls[0][build_calls[0].index('--user') + 1], '0:0')
             source = '/workspace/daily-src'
             self.assertIn(f'{repo}:{source}', build_calls[0])
