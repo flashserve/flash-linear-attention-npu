@@ -90,6 +90,36 @@ class FlashGdnWrapperTest(unittest.TestCase):
         self.assertIs(args[6], dt_bias)
 
     @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
+    def test_extended_packed_path_restores_flash_output_rank(self):
+        q = torch.empty(7, 2, 128)
+        k = torch.empty_like(q)
+        v = torch.empty_like(q)
+        g = torch.empty(7, 4)
+        beta = torch.empty_like(g)
+        metadata = [0, 7]
+        reference_output = (torch.empty(1, 7, 4, 128), torch.empty(1, 4, 128, 128))
+        with mock.patch.object(self.stable, "npu_chunk_gated_delta_rule_fwd",
+                               return_value=reference_output) as reference:
+            actual = self.stable.npu_flashgdn_fwd(
+                q, k, v, g, beta, cu_seqlens=metadata, layout="TND",
+                use_qk_l2norm_in_kernel=True)
+        self.assertEqual(actual[0].shape, (7, 4, 128))
+        self.assertEqual(actual[1].shape, (1, 4, 128, 128))
+        self.assertEqual(reference.call_args.args[0].shape, (1, 7, 2, 128))
+
+    def test_gate_feature_requires_both_gate_parameters(self):
+        inputs = tuple(object() for _ in range(5))
+        with self.assertRaisesRegex(RuntimeError, "both required"):
+            self.stable.npu_chunk_gated_delta_rule_fwd(
+                *inputs, use_gate_in_kernel=True, a_log=object())
+
+    def test_negative_eigenvalue_requires_beta_output(self):
+        inputs = tuple(object() for _ in range(5))
+        with self.assertRaisesRegex(RuntimeError, "beta_sigmoid"):
+            self.stable.npu_chunk_gated_delta_rule_fwd(
+                *inputs, allow_neg_eigval=True)
+
+    @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
     def test_explicit_layout_preserves_values_storage_and_gate_contract(self):
         for layout in ("BSND", "BNSD", "TND", "NTD"):
             with self.subTest(layout=layout):

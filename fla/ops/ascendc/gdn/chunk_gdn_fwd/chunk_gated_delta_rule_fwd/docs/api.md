@@ -67,7 +67,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 | `v` | BF16 | 四维；BNSD/NTD 为 `[B,Hv,T,128]`，BSND/TND 为 `[B,T,Hv,128]`；`Hv % Hk == 0` |
 | `g` | BF16/FP32 | `[B,T,Hv]`；融合路径内部转 FP32 |
 | `beta` | BF16/FP32 | `[B,T,Hv]`；融合路径内部转 FP32 |
-| `a_log`、`dt_bias` | FP32/FP16/BF16 | 融合路径要求为空；非空时 ACLNN 保留 prepare/H/O 组合。Python 稳定入口当前直接拒绝非空值 |
+| `a_log`、`dt_bias` | FP32/FP16/BF16 | 三段式路径可选，必须同时提供并配合 `use_gate_in_kernel=True`；chunk32 不接受 |
 | `initial_state` | BF16/FP32 | 可空；`[N,Hv,128,128]`，末两维物理顺序由 `state_v_first` 决定 |
 | `cu_seqlens` | host INT64 数组 | 可空；变长时从 0 开始、以 `T` 结束且单调不降；必须与 `chunk_indices` 同时提供 |
 | `chunk_indices` | host INT64 数组 | 可空；canonical sequence-major `(seq, chunk)` 对；变长时容器 `B=1` |
@@ -76,7 +76,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 | `chunk_size` | int64 | 融合路径只接受 `64`；`32` 和 `128` 走各自既有路径 |
 | `use_exp2` | bool | 控制门控 `exp2` 域；key64 融合路径固定为 false，其它合法组合回退 |
 | `use_qk_l2norm_in_kernel` | bool | 控制核内 Q/K L2Norm，关闭时直接使用输入 Q/K |
-| `use_gate_in_kernel` | bool | 融合路径必须为 false；当前 Python 入口拒绝 true |
+| `use_gate_in_kernel` | bool | 三段式路径支持 true；需同时提供 `a_log` 与 `dt_bias` |
 | `use_beta_sigmoid_in_kernel` | bool | 为 true 时 Python 入口分配并返回 `beta_eff` |
 | `allow_neg_eigval` | bool | 为 true 时要求 `beta_eff` 输出非空 |
 | `disable_recompute` | bool | 为 true 时导出 `g_cumsum`、`A` 以及可用的 Q/K hat/rstd；为 false 时这些槽位为 None |
@@ -88,7 +88,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 
 - `chunk_size == 64`，SoC 为 Ascend 950 / arch35；
 - `q/k/v` 为 BF16，`K=V=128`，`Hv % Hk == 0` 且 `Hv/Hk` 为任意正整数；
-- `a_log`、`dt_bias` 均为空；
+- `a_log`、`dt_bias` 均为空，或两者同时提供以启用 gate-in-kernel；
 - `use_exp2=false`，Q/K L2Norm 和 beta sigmoid 可分别开关；
 - `o` 为连续 ND 且 view offset 为 0。
 

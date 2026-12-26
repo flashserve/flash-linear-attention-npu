@@ -1131,6 +1131,7 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
             reference_v = v.unsqueeze(0)
             reference_g = g.unsqueeze(0)
             reference_beta = beta.unsqueeze(0)
+        packed_input = hasattr(q, "dim") and q.dim() == 3
         result = npu_chunk_gated_delta_rule_fwd(
             reference_q, reference_k, reference_v, reference_g, reference_beta,
             initial_state=initial_state,
@@ -1145,6 +1146,10 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
             return_intermediate_states=bool(return_intermediate_states),
             state_v_first=bool(state_v_first), a_log=a_log, dt_bias=dt_bias,
             layout=reference_layout)
+        if packed_input:
+            # The compatibility backend consumes a physical B=1 view. Keep
+            # FlashGdnFwd's packed O contract as [T, Hv, V] for callers.
+            result = (result[0].squeeze(0), *result[1:])
         if return_intermediate_states or disable_recompute:
             return result
         return result[0], result[1]
@@ -1944,14 +1949,18 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     """
 
     if use_gate_in_kernel:
-        if a_log is None:
+        if a_log is None or dt_bias is None:
             raise RuntimeError(
-                "npu_chunk_gated_delta_rule_fwd: a_log is required when "
-                "use_gate_in_kernel=True.")
+                "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias are "
+                "both required when use_gate_in_kernel=True.")
     elif a_log is not None or dt_bias is not None:
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias require "
             "use_gate_in_kernel=True.")
+    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: allow_neg_eigval=True requires "
+            "use_beta_sigmoid_in_kernel=True.")
     if int(chunk_size) == 32:
         if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
                 or not bool(use_beta_sigmoid_in_kernel)):
