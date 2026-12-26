@@ -384,18 +384,39 @@ private:
         }
     }
 
+    __aicore__ inline void PrefetchStage1Inputs(const FwdHWorkUnit &unit,
+                                                const FwdHChunkSpan &chunk,
+                                                const FwdHHeadBinding &head)
+    {
+        const uint32_t slot = head.localSlot;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
+        AscendC::GlobalTensor<bfloat16_t> u;
+        u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
+        AscendC::DataCopy(io_[slot][0], u[UOffset(unit, chunk, head, 0)],
+                          TileRows(chunk.validTokens) * FWD_H_V);
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
+            // gateRaw_ 独占此 head 的尾行，直至本块 S3；不输出终态的末块跳过。
+            if (CompilePolicy::STORE_FINAL || !chunk.last) {
+                AscendC::GlobalTensor<GateT> gk;
+                gk.SetGlobalBuffer(reinterpret_cast<__gm__ GateT *>(args_.gk));
+                const uint64_t offset = GateOffset(unit, chunk, head) +
+                    static_cast<uint64_t>(chunk.validTokens - 1) * FWD_H_K;
+                AscendC::DataCopy(gateRaw_[slot], gk[offset], FWD_H_K);
+            }
+        }
+    }
+
     template <bool HAS_P>
     __aicore__ inline void PrefetchStage1Head(const FwdHWorkUnit &unit,
                                               const FwdHChunkSpan &chunk,
                                               const FwdHHeadBinding &head)
     {
         const uint32_t slot = head.localSlot;
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
-        AscendC::GlobalTensor<bfloat16_t> u;
-        u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
-        const uint32_t firstRows = TileRows(chunk.validTokens);
-        AscendC::DataCopy(io_[slot][0], u[UOffset(unit, chunk, head, 0)], firstRows * FWD_H_V);
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
+            PrefetchStage1Inputs(unit, chunk, head);
+        }
         if constexpr (HAS_P) {
+            const uint32_t firstRows = TileRows(chunk.validTokens);
             const uint64_t pByteOffset = ScratchByteOffset(args_.tiling.vWorkspaceOffset,
                                                            head.roundHead,
                                                            FWD_H_TOKEN_MATRIX_FP32_BYTES);
@@ -519,17 +540,14 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, buf));
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, buf));
         AscendC::DataCopy(vNew[UOffset(unit, chunk, head, row)], io_[slot][buf], elements);
-        if constexpr (WRITE_RIGHT) {
+        // KEY_GK 的 right 就是 v_new。保留 MTE3 上的 RIGHT_READY，供 AIC 直接回读。
+        if constexpr (WRITE_RIGHT && CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
             const uint64_t rightOffset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
                 FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V) +
                 row * FWD_H_V;
             AscendC::GlobalTensor<bfloat16_t> rightGm;
             rightGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace));
-            if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-                AscendC::DataCopy(rightGm[rightOffset], right_[slot][buf], elements);
-            } else {
-                AscendC::DataCopy(rightGm[rightOffset], io_[slot][buf], elements);
-            }
+            AscendC::DataCopy(rightGm[rightOffset], right_[slot][buf], elements);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, buf));
     }
@@ -591,6 +609,13 @@ private:
         const bool writeRight = CompilePolicy::STORE_FINAL || !chunk.last;
         const uint32_t pairCount = FwdHMode2PairCount(unit.headRound.activeHeadCount);
         for (uint32_t pairSlot = 0; pairSlot < pairCount; ++pairSlot) {
+            if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
+                // U 和 G_last 不依赖 P/D。先预取下一组独立 slot 的输入，再消费上一组。
+                // P_READY 仍留在上一组计算之后，页 0 的 IoReady 合并发布本组 U、G_last 和 P。
+                if (FwdHMode2PairHasHead(unit.headRound.activeHeadCount, pairSlot, aiv_)) {
+                    PrefetchStage1Inputs(unit, chunk, unit.headRound.heads[pairSlot * 2U + aiv_]);
+                }
+            }
             if (hasP && pairSlot > 0) {
                 // A2/A3 的跨核 wait 会阻塞全部流水；先消费已 ready 的 ping，不能让它
                 // 等待下一个 pair 的 P_READY。无 P 时保留 pong MTE2 与 ping VEC 的重叠。
@@ -648,9 +673,7 @@ private:
         }
     }
 
-    __aicore__ inline void PrefetchStage3Head(const FwdHWorkUnit &unit,
-                                              const FwdHChunkSpan &chunk,
-                                              const FwdHHeadBinding &head)
+    __aicore__ inline void PrefetchStage3Head(const FwdHHeadBinding &head)
     {
         const uint32_t slot = head.localSlot;
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
@@ -660,14 +683,7 @@ private:
         AscendC::GlobalTensor<float> d;
         d.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.workspace + dByteOffset));
         AscendC::DataCopy(raw_[slot].template ReinterpretCast<float>(), d, TILE_ELEMENTS);
-        // STATE_FP32 的 rolling state 常驻 UB，不再从 GM（initial/kDecayWorkspace）读取。
-        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
-            AscendC::GlobalTensor<GateT> gk;
-            gk.SetGlobalBuffer(reinterpret_cast<__gm__ GateT *>(args_.gk));
-            const uint64_t offset = GateOffset(unit, chunk, head) +
-                static_cast<uint64_t>(chunk.validTokens - 1) * FWD_H_K;
-            AscendC::DataCopy(gateRaw_[slot], gk[offset], FWD_H_K);
-        }
+        // KEY_GK 尾行已在 S1 预取，S3 的页 0 只需等待 D。
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(IoReadyEvent(slot, 0));
     }
 
@@ -721,14 +737,15 @@ private:
                               alphaValue, TILE_ELEMENTS);
             }
         }
+        auto stateInput = CalcBuf(slot, buf);
         if constexpr (!G_FP32_AXPY && CompilePolicy::STATE_FP32) {
             if (chunk.first && args_.tiling.useInitialState == 0) {
-                AscendC::Duplicate(CalcBuf(slot, buf), 0.0f, TILE_ELEMENTS);
+                AscendC::Duplicate(stateInput, 0.0f, TILE_ELEMENTS);
+            } else if (chunk.first || STATE_V_FIRST) {
+                AscendC::Adds(stateInput, stateFp32_[slot][row * FWD_H_V], 0.0f, TILE_ELEMENTS);
             } else {
-                // rolling state 常驻 UB：V pipe 内同序拷贝（RAW 于上一 tile 写回，
-                // 由同 pipe FIFO 保序），不再经 GM kDecayWorkspace。
-                AscendC::Adds(CalcBuf(slot, buf), stateFp32_[slot][row * FWD_H_V], 0.0f,
-                              TILE_ELEMENTS);
+                // 上一块写回时已执行 Adds(0)，K-major 递推可直接读常驻状态。
+                stateInput = stateFp32_[slot][row * FWD_H_V];
             }
         }
         if constexpr (!CompilePolicy::STATE_FP32) {
@@ -752,7 +769,7 @@ private:
                                                 dstShape, srcShape, share_[slot]);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                AscendC::Mul(CalcBuf(slot, buf), CalcBuf(slot, buf), cast_[slot], TILE_ELEMENTS);
+                AscendC::Mul(CalcBuf(slot, buf), stateInput, cast_[slot], TILE_ELEMENTS);
             }
             AscendC::PipeBarrier<PIPE_V>();
 
@@ -829,10 +846,20 @@ private:
         if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
             alphaValue = ReadScalar(alpha_[slot], 0, slot);
         }
-        ComputeStage3Tile<WRITE_H>(unit, chunk, head, 0, alphaValue);
-        for (uint32_t row = TILE_ROWS; row < FWD_H_K; row += TILE_ROWS) {
-            LoadStage3Tile(unit, chunk, head, row);
-            ComputeStage3Tile<WRITE_H>(unit, chunk, head, row, alphaValue);
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
+            // 首片在 Prefetch 中发出。复用另一页时先等 IoFree，再提交下一片。
+            for (uint32_t row = 0; row < FWD_H_K; row += TILE_ROWS) {
+                if (row + TILE_ROWS < FWD_H_K) {
+                    LoadStage3Tile(unit, chunk, head, row + TILE_ROWS);
+                }
+                ComputeStage3Tile<WRITE_H>(unit, chunk, head, row, alphaValue);
+            }
+        } else {
+            ComputeStage3Tile<WRITE_H>(unit, chunk, head, 0, alphaValue);
+            for (uint32_t row = TILE_ROWS; row < FWD_H_K; row += TILE_ROWS) {
+                LoadStage3Tile(unit, chunk, head, row);
+                ComputeStage3Tile<WRITE_H>(unit, chunk, head, row, alphaValue);
+            }
         }
         if constexpr (!WRITE_H) {
             if constexpr (CompilePolicy::STORE_FINAL) {
@@ -883,7 +910,7 @@ private:
                 FwdHAivLocalFlag(FWD_H_D_READY_FLAG, pairSlot));
             if (FwdHMode2PairHasHead(unit.headRound.activeHeadCount, pairSlot, aiv_)) {
                 const FwdHHeadBinding &head = unit.headRound.heads[pairSlot * 2U + aiv_];
-                PrefetchStage3Head(unit, chunk, head);
+                PrefetchStage3Head(head);
             }
         }
         if (pairCount > 0) {

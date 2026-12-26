@@ -76,8 +76,14 @@ value-head consumer，则该份 `K` 只从 GM 读取一次并使用 bypass；con
 ### Stage1：向量修正
 
 AIV 读取 `U` 和 P，计算 `V_new`；g-only 同时生成带相对 gate 的 BF16 right，gk-only
-直接以 BF16 `V_new` 作为 right。`V_new` 写 GM。right 必须经 MTE3 写 GM workspace，禁止
-UB 直搬 L1。
+直接以 BF16 `V_new` 作为 right。A2/A3 的 KEY_GK 路径在等待本组 `P_READY` 前先取得
+本地页 0 的 `IoFree`，搬入 U 首片。若需要执行 Stage3，同时把最后一行 G 放入本组独立的
+`gateRaw_`。下一组可在上一组开始消费前预取这两份输入。P 仍等通知后读取，页 0 的
+`IoReady` 覆盖该组首片的所有输入。没有 P 的首块也遵守相同的页所有权。
+
+A2/A3 的 KEY_GK 只经 MTE3 写一份 `V_new`，在原来的 MTE3 位置发布 `RIGHT_READY`。
+AIC 按物理 batch、全局 value head 和 chunk 起始 token 从这个输出读回 right。
+尾块仍先清零 L1 并仅加载有效行。`RIGHT_FREE` 的时序不变。其余路径保留原 right 写回。
 
 A5 从 MTE2 后开始的全部向量计算由 RegBase VF 完成。g-only 的完整 chunk 先将 64 个
 `exp(g_last-g_i)` 一次性向量化写入 gate-scale bank，Stage1 逐行广播该结果，不再重复执行
@@ -99,6 +105,12 @@ right 槽分别清零后再覆盖有效数据，Cube K 取 `AlignUp(valid_tokens
 
 AIV 用 FP32 算术执行 `R_next=decay*R+D`，按 StateT 保存 BF16 或 FP32 rolling state，并按需
 写下一 chunk 的 H 或 final_state。A5 使用独立 RegBase VF，不调用 A2/A3 向量实现。
+
+A2/A3 的 KEY_GK 仍等本组 `D_READY` 后读取 D 首片。对第 i 片，若还有下一片，
+先在另一页等 `IoFree` 并提交第 i+1 片的 MTE2，再等本页的 `IoReady` 并计算第 i 片。
+首片消费 Stage1 保留的 G 尾行。每片沿用原有 V 到 MTE3 的交接和用完后的页释放。
+对逻辑布局为 `[K,V]` 的 FP32 常驻状态，非首块的乘法直接读上一块写回的状态。
+首块初态处理、递推状态写回的 `Adds(0)`、BF16 快照转换和终态写出顺序保持不变。
 
 A2 scalar-g FP32 final-state 路径保留未量化的 `hUpdate` 作为下一 chunk 的 rolling state：首块
 从 initial state 读取，后续块直接从当前 ping/pong 的 `hUpdate` 读取；因此中间 chunk 不再将
@@ -330,7 +342,7 @@ head round 的展开数组。kernel 在进入 chunk 循环前，按 `kNumHead/vN
 | `shapeBatch` | dense 的物理 batch；varlen 固定为 1 |
 | `tokenBatch` | varlen 的 sequence 数；dense 固定为 1 |
 | `vWorkspaceOffset` | A2/A3 P 的 GM scratch，按 FP32 slot stride 预留 `[blockDim,4,64,128]`；实际元素为 PType |
-| `vUpdateWorkspaceOffset` | Stage1 BF16 right 的 GM workspace，形状为 `[blockDim,4,64,128]` |
+| `vUpdateWorkspaceOffset` | Stage1 BF16 right 的 GM workspace，A2/A3 KEY_GK 仅保留空间并直接使用 V_new，形状为 `[blockDim,4,64,128]` |
 | `kDecayWorkspaceOffset` | FP32 rolling state 的 GM workspace，形状为 `[blockDim,4,128,128]`；A5 使用每 AIV 两份常驻 state，不访问该段 |
 | `hWorkspaceOffset` | A2/A3 D 的 FP32 GM scratch，形状为 `[blockDim,4,128,128]` |
 

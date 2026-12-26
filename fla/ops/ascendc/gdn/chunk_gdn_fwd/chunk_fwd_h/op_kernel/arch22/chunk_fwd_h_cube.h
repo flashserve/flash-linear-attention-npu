@@ -450,17 +450,25 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(WDoneEvent(slot));
     }
 
-    __aicore__ inline void LoadRight(const FwdHChunkSpan &chunk, const FwdHHeadBinding &head)
+    __aicore__ inline void LoadRight(const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk,
+                                      const FwdHHeadBinding &head)
     {
         const uint32_t slot = head.roundHead;
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(HRightReadyEvent(slot));
         if (chunk.validTokens < FWD_H_CHUNK) {
             ClearL1(l1HRight_[slot], FWD_H_L1_KG_SLOT_BYTES);
         }
-        const uint64_t rightOffset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
-            FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
         AscendC::GlobalTensor<bfloat16_t> gmRight;
-        gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + rightOffset);
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
+            // 与 AIV 的 UOffset(..., 0) 一致。v_new 按物理 batch、全局头和 token 寻址。
+            const uint64_t offset = FwdHInputOffset(args_.tiling, unit.sequence.physicalBatch,
+                                                     head.hv, chunk.tokenBegin, FWD_H_V);
+            gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew) + offset);
+        } else {
+            const uint64_t rightOffset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
+                FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
+            gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + rightOffset);
+        }
         if constexpr (!STATE_V_FIRST) {
             auto tensorGm = tla::MakeTensor(gmRight,
                 tla::MakeLayout<bfloat16_t, LayoutRightS2>(chunk.validTokens, FWD_H_V),
@@ -579,7 +587,7 @@ private:
                 unit.headRound.activeHeadCount - firstHead > 1U ? 2U : 1U;
             for (uint32_t pairHead = 0; pairHead < pairHeads; ++pairHead) {
                 const uint32_t headId = firstHead + pairHead;
-                LoadRight(chunk, unit.headRound.heads[headId]);
+                LoadRight(unit, chunk, unit.headRound.heads[headId]);
                 if (pairHead > 0) {
                     const uint32_t previous = headId - 1U;
                     ComputeStage2Head(unit, chunk, unit.headRound.heads[previous], previous & 1U);
