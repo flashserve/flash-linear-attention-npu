@@ -34,6 +34,7 @@ _ASCENDC_OPS = (
     "npu_causal_conv1d",
     "npu_causal_conv1d_fn",
     "npu_causal_conv1d_update",
+    "npu_gdn_recoverssm_commit_compact_fused",
     "npu_causal_conv1d_bwd",
     "npu_prepare_wy_repr_bwd_full",
     "npu_prepare_wy_repr_bwd",
@@ -81,6 +82,8 @@ BACKWARD_OPS = {
 # ACLNN 直接写 tensor storage 时，dispatcher 不会自动发现所有副作用。
 # 这里集中声明被修改的参数，由 direct-op wrapper 负责 grad 限制和版本计数。
 MUTATED_ARGUMENTS = {
+    "npu_gdn_recoverssm_commit_compact_fused": ("convstates", "state"),
+    "gdn_recoverssm_commit_compact_fused": ("convstates", "state"),
     "causal_conv1d": ("conv_states",),
     "causal_conv1d_fn": ("conv_states",),
     "causal_conv1d_update": ("conv_state",),

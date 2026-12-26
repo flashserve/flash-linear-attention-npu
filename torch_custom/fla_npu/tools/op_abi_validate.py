@@ -207,6 +207,8 @@ def adapter_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
                     kinds.append("char_ptr")
                 elif callee == "int_array":
                     kinds.append(INT_ARRAY)
+                elif callee == "GdnListArg":
+                    kinds.append(_abi.TENSOR_LIST)
                 elif callee in _TENSOR_HOLDERS:
                     kinds.append(TENSOR)
                 else:

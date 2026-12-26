@@ -18,6 +18,7 @@
 #include "stable_causal_conv1d_bwd.cpp"
 #include "stable_causal_conv1d_fn.cpp"
 #include "stable_causal_conv1d_update.cpp"
+#include "stable_gdn_recoverssm_commit_compact_fused.cpp"
 #include "stable_chunk_bwd_dqkwg.cpp"
 #include "stable_chunk_bwd_dv_local.cpp"
 #include "stable_pre_process_bwd_kernel_merged.cpp"
@@ -121,6 +122,9 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_chunk_gdn_bwd_intra);
   m.def(kSchema_causal_conv1d_fn);
   m.def(kSchema_causal_conv1d_update);
+  m.def("_gdn_collect_layer(int call, Tensor conv, Tensor state, Tensor correction, Tensor key, Tensor decay) -> ()");
+  m.def("_gdn_discard_layers(Tensor anchor, int call) -> ()");
+  m.def(kSchema_gdn_commit);
   m.def(kSchema_causal_conv1d);
   m.def(kSchema_chunk_fwd_h);
   m.def(kSchema_chunk_gated_delta_rule_fwd_h);
@@ -194,6 +198,9 @@ static void register_implementations(StableLibrary& m) {
          &fla_npu_stable::stable::boxed_adapter<run_npu_causal_conv1d_fn>);
   m.impl("npu_causal_conv1d_update",
          &fla_npu_stable::stable::boxed_adapter<run_npu_causal_conv1d_update>);
+  m.impl("_gdn_collect_layer", &fla_npu_stable::stable::boxed_adapter<collect_gdn_layer>);
+  m.impl("_gdn_discard_layers", &fla_npu_stable::stable::boxed_adapter<discard_gdn_layers>);
+  m.impl("npu_gdn_recoverssm_commit_compact_fused", &fla_npu_stable::stable::boxed_adapter<run_gdn_commit>);
   m.impl("npu_causal_conv1d",
          &fla_npu_stable::stable::boxed_adapter<run_npu_causal_conv1d>);
   m.impl("npu_chunk_fwd_h",

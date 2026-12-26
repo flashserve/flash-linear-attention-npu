@@ -420,6 +420,12 @@ class AclTensorView {
   }
 
   aclTensor* get() const { return ptr_; }
+  // aclDestroyTensorList takes ownership of each member descriptor.
+  aclTensor* release() {
+    auto* ptr = ptr_;
+    ptr_ = nullptr;
+    return ptr;
+  }
 
  private:
   aclTensor* ptr_ = nullptr;

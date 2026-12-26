@@ -1,0 +1,8 @@
+if(NOT "ascend910b" IN_LIST ASCEND_COMPUTE_UNIT)
+    return()
+endif()
+add_op_to_compiled_list()
+if(BUILD_OPEN_PROJECT)
+    target_sources(op_host_aclnn PRIVATE inplace_gdn_recoverssm_commit_compact_fused_def.cpp)
+endif()
+add_modules_sources(OPTYPE inplace_gdn_recoverssm_commit_compact_fused ACLNNTYPE aclnn)
