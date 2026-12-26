@@ -1121,6 +1121,11 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
         # their own fused scheduling and device gates.
         reference_layout = layout or ("TND" if cu_seqlens is not None else "BSND")
         reference_chunk = 64 if int(chunk_size) == 32 else int(chunk_size)
+        reference_cu_seqlens, reference_chunk_indices = _normalize_chunk_metadata(
+            cu_seqlens, None)
+        if reference_cu_seqlens and not reference_chunk_indices:
+            reference_chunk_indices = _canonical_chunk_indices(
+                reference_cu_seqlens, reference_chunk)
         reference_q, reference_k, reference_v = q, k, v
         reference_g, reference_beta = g, beta
         # FlashGdnFwd accepts packed rank-3 tensors. The three-stage stable
@@ -1136,7 +1141,8 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
             reference_q, reference_k, reference_v, reference_g, reference_beta,
             initial_state=initial_state,
             output_final_state=True, chunk_size=reference_chunk,
-            cu_seqlens=cu_seqlens, scale=scale,
+            cu_seqlens=reference_cu_seqlens,
+            chunk_indices=reference_chunk_indices, scale=scale,
             use_exp2=bool(use_exp2),
             use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
             use_gate_in_kernel=bool(use_gate_in_kernel),

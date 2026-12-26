@@ -75,6 +75,18 @@ class FlashGdnWrapperTest(unittest.TestCase):
         self.assertTrue(reference.call_args.kwargs["use_beta_sigmoid_in_kernel"])
         self.assertTrue(reference.call_args.kwargs["return_intermediate_states"])
 
+    def test_extended_varlen_route_generates_canonical_chunk_indices(self):
+        sentinel = tuple(object() for _ in range(2))
+        inputs = tuple(object() for _ in range(5))
+        with mock.patch.object(self.stable, "npu_chunk_gated_delta_rule_fwd",
+                               return_value=sentinel) as reference:
+            self.stable.npu_flashgdn_fwd(
+                *inputs, cu_seqlens=[0, 65, 128], layout="TND",
+                use_qk_l2norm_in_kernel=True)
+        self.assertEqual(reference.call_args.kwargs["cu_seqlens"], [0, 65, 128])
+        self.assertEqual(reference.call_args.kwargs["chunk_indices"],
+                         [0, 0, 0, 1, 1, 0])
+
     def test_gate_inputs_are_forwarded_to_three_stage_adapter(self):
         inputs = tuple(object() for _ in range(5))
         a_log, dt_bias = object(), object()
