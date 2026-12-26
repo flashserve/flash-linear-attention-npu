@@ -1856,7 +1856,8 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
                                    disable_recompute=True,
                                    return_intermediate_states=False,
                                    state_v_first=False, a_log=None,
-                                   dt_bias=None, layout="BNSD"):
+                                   dt_bias=None, layout="BNSD", checkpoint_offsets=None,
+                                   checkpoint_state=None):
     """Fused GDN forward: `o` plus the intermediates the backward consumes.
 
     ``disable_recompute`` gates g_cumsum, A and the q/k hats. ``False`` leaves
@@ -1870,7 +1871,24 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     Chunk 32 runs L2 and beta sigmoid inside the kernel. It requires
     ``use_exp2=False``, ``use_qk_l2norm_in_kernel=True`` and
     ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
+
+    Ascend 950 packed CHUNK32 can save one internal state per sequence.
+    Pass contiguous device int32 checkpoint_offsets[N] and a separate writable
+    checkpoint_state[N, Hv, V, K] matching the final state dtype. Offsets are
+    sequence-relative token counts. Only positive multiples of 32 strictly
+    inside the sequence write a row. Zero leaves that row unchanged.
+    The output tuple and the recurrent computation are unchanged.
     """
+
+    if (checkpoint_offsets is None) != (checkpoint_state is None):
+        raise ValueError("checkpoint_offsets and checkpoint_state must be supplied together")
+    if checkpoint_offsets is not None:
+        if not (chunk_size == 32 and cu_seqlens is not None and state_v_first and output_final_state):
+            raise ValueError("checkpoints require packed CHUNK32, state_v_first and output_final_state")
+        if checkpoint_offsets.device != q.device or checkpoint_state.device != q.device:
+            raise ValueError("checkpoint tensors must be on the input device")
+        if not checkpoint_offsets.is_contiguous() or not checkpoint_state.is_contiguous():
+            raise ValueError("checkpoint tensors must be contiguous")
 
     # Gate-in-kernel is unsupported by this kernel build, and the reference
     # refuses the flag together with a_log/dt_bias before the launch.  Dropping
@@ -1911,8 +1929,11 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         bool(use_beta_sigmoid_in_kernel), bool(allow_neg_eigval),
         bool(disable_recompute), bool(output_final_state),
         bool(return_intermediate_states), bool(state_v_first),
-        _current_stream_ptr(),
+        checkpoint_offsets, checkpoint_state, _current_stream_ptr(),
     )
+
+
+npu_chunk_gated_delta_rule_fwd.fp32_checkpoint_chunk_sizes = (32,)
 
 
 def npu_solve_tri(x, *, cu_seqlens=None, chunk_indices=None, layout="bsnd"):

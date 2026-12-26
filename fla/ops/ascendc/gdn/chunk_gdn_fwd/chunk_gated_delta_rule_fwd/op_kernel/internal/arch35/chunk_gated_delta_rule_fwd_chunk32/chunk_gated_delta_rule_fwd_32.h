@@ -112,7 +112,8 @@ public:
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR initial,
                                 GM_ADDR cuSeqlens, GM_ADDR o, GM_ADDR finalState, GM_ADDR gCumsum, GM_ADDR aOut,
                                 GM_ADDR qHat, GM_ADDR kHat, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR hOut,
-                                GM_ADDR betaEff, const ChunkGatedDeltaRuleFwd32TilingData &tilingData)
+                                GM_ADDR betaEff, GM_ADDR checkpointOffsets, GM_ADDR checkpointState,
+                                const ChunkGatedDeltaRuleFwd32TilingData &tilingData)
     {
         sub_ = GetSubBlockIdx();
         batchSize_ = tilingData.B;
@@ -154,6 +155,16 @@ public:
             stateFGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(finalState));
         } else {
             stateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(finalState));
+        }
+        exportCheckpoint_ = checkpointOffsets != nullptr && checkpointState != nullptr &&
+                            checkpointState != finalState;
+        if (exportCheckpoint_) {
+            checkpointOffsetsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(checkpointOffsets));
+            if (finalFp32_ != 0) {
+                checkpointStateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(checkpointState));
+            } else {
+                checkpointBfGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(checkpointState));
+            }
         }
         if (hasInitial_ != 0 && initial != nullptr) {
             if (initialFp32_ != 0) {
@@ -1410,8 +1421,36 @@ private:
         }
     }
 
+    __aicore__ inline void StoreCheckpoint()
+    {
+        // The final-state ND staging aliases buffers still used by later chunks.
+        // Copy each state panel directly into the caller's strided ND rows.
+        constexpr uint16_t rows = 64;
+        constexpr uint16_t panelWidth = 16;
+        constexpr uint16_t elementsPerBlock = 8;
+        const DataCopyParams copyParams{
+            rows, panelWidth / elementsPerBlock, 0, (kDim - panelWidth) / elementsPerBlock};
+        const int64_t checkpointOffset = StateElem();
+        SetFlag<HardEvent::V_MTE3>(4);
+        WaitFlag<HardEvent::V_MTE3>(4);
+        for (uint32_t panel = 0; panel < kDim / panelWidth; ++panel) {
+            if (finalFp32_ != 0) {
+                DataCopy(checkpointStateGm_[checkpointOffset + panel * panelWidth],
+                         ubStateF_[panel * rows * panelWidth], copyParams);
+            } else {
+                // One 32-byte block per BF16 panel row. Store the same state as StoreH.
+                const DataCopyParams bfParams{rows, 1, 0, (kDim - panelWidth) / 16};
+                DataCopy(checkpointBfGm_[checkpointOffset + panel * panelWidth],
+                         ubState_[panel * rows * panelWidth], bfParams);
+            }
+        }
+        SetFlag<HardEvent::MTE3_V>(4);
+        WaitFlag<HardEvent::MTE3_V>(4);
+    }
+
     __aicore__ inline void RunSequence()
     {
+        const int32_t checkpoint = exportCheckpoint_ ? checkpointOffsetsGm_.GetValue(stateSlot_) : 0;
         const bool moreThanOneChunk = nChunk_ > 1;
         const bool loadPrologue = sub_ == 0 || moreThanOneChunk;
         if (loadPrologue) {
@@ -1472,6 +1511,10 @@ private:
                 PublishQFlag(nxt);
             }
             StoreO(c);
+            if (checkpoint > 0 && c + 1 < nChunk_ &&
+                static_cast<uint32_t>(checkpoint) == (c + 1) * kBt) {
+                StoreCheckpoint();
+            }
         }
     }
 
@@ -1679,7 +1722,10 @@ private:
             betaCopyLive_ = 0;
         }
     }
-    GlobalTensor<float> gGm_, stateFGm_, initFGm_;
+    GlobalTensor<float> gGm_, stateFGm_, initFGm_, checkpointStateGm_;
+    GlobalTensor<bfloat16_t> checkpointBfGm_;
+    GlobalTensor<int32_t> checkpointOffsetsGm_;
+    bool exportCheckpoint_ = false;
     GlobalTensor<int64_t> cuGm_;
     LocalTensor<bfloat16_t> ubState_, ubQ_, ubK_, ubV_, ubQnz_, ubKnz_, ubKbg_, ubQexp_, ubVnz_;
     LocalTensor<bfloat16_t> ubBeta_, ubAbf_, ubAttn_, ubU_, ubVn_, ubVg_, ubO_, ubD_;

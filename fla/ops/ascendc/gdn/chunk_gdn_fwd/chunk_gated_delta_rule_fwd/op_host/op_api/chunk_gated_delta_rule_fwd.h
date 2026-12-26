@@ -62,7 +62,9 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *qRstdOut, const aclTensor *kRstdOut,
     bool isOutL2norm, const aclTensor *hOut, bool outputH,
     const aclTensor *betaEffOut, bool outputBetaEff,
-    aclOpExecutor *executor);
+    aclOpExecutor *executor,
+    const aclTensor *checkpointOffsets = nullptr,
+    const aclTensor *checkpointState = nullptr);
 
 } // namespace l0op
 
