@@ -46,6 +46,7 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     const auto *qs = ctx->GetInputShape(0), *vs = ctx->GetInputShape(2);
     if (!qs || !vs || LogicalShape(*qs).GetDimNum() != 4 || LogicalShape(*vs).GetDimNum() != 4) {
         OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx->GetNodeName(), "q/v",
+                qs ? std::to_string(LogicalShape(*qs).GetDimNum()) : "missing",
                 "q and v must be normalized to rank-4 head-major [B,H,T,128]");
         return ge::GRAPH_FAILED;
     }
@@ -90,12 +91,14 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     const size_t seqCount = seqChunks ? seqChunks->GetSize() : 0;
     if ((cu && seqCount != static_cast<uint64_t>(n)) || (!cu && seqCount != 0)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx->GetNodeName(), "seq_chunk_counts",
+                std::to_string(seqCount),
                 "packed input requires N entries and dense input requires an empty list");
         return ge::GRAPH_FAILED;
     }
     auto *scale=ctx->GetAttrs()->GetAttrPointer<float>(0);
     if (!scale || !std::isfinite(*scale)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx->GetNodeName(), "scale",
+                scale ? std::to_string(*scale) : "missing",
                 "scale must point to a finite FP32 value");
         return ge::GRAPH_FAILED;
     }
