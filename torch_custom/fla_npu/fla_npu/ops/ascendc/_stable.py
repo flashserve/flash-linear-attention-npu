@@ -1495,6 +1495,124 @@ def npu_chunk_kda_bwd_recompute(q, k, v, g, beta, a, chunk_size, *,
     )
 
 
+def npu_chunk_gdn2_fwd(
+    q, k, v, g, b_gate, w_gate, metadata=None, initial_state=None,
+    A_log=None, dt_bias=None, cu_seqlens=None, cu_seqlens_cpu=None, seqused=None,
+    *, scale=None, output_final_state=False, return_intermediate_states=False,
+    use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
+    use_bw_sigmoid_in_kernel=False, allow_neg_eigval=False,
+    disable_recompute=False, lower_bound=None, layout="BSND", chunk_size=64,
+    safe_gate=False, state_v_first=False,
+):
+    """Fused GDN2 with independent erase and write vectors. Returns (out, ht, h)."""
+    import math
+    import torch
+
+    for name, flag in (
+        ("output_final_state", output_final_state), ("return_intermediate_states", return_intermediate_states),
+        ("use_qk_l2norm_in_kernel", use_qk_l2norm_in_kernel), ("use_gate_in_kernel", use_gate_in_kernel),
+        ("use_bw_sigmoid_in_kernel", use_bw_sigmoid_in_kernel), ("allow_neg_eigval", allow_neg_eigval),
+        ("disable_recompute", disable_recompute), ("safe_gate", safe_gate), ("state_v_first", state_v_first),
+    ):
+        if type(flag) is not bool:
+            raise TypeError(f"{name} must be bool, got {flag!r}")
+    if layout != "BSND" or type(chunk_size) is not int or chunk_size not in (32, 64):
+        raise ValueError(f"invalid layout={layout!r}, chunk_size={chunk_size!r}")
+    if metadata is not None or seqused is not None:
+        raise ValueError("metadata and seqused must both be None")
+    if return_intermediate_states and (disable_recompute or not torch.is_inference_mode_enabled()):
+        raise ValueError("chunk states require inference_mode and disable_recompute=False")
+    if not isinstance(q, torch.Tensor) or q.ndim != 4 or min(q.shape) < 1 or q.shape[-1] > 256:
+        raise ValueError(f"expected positive BSND with K<=256, got {getattr(q, 'shape', None)}")
+    batch, capacity, heads, keys = q.shape
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError(f"unsupported q dtype {q.dtype}")
+    if not isinstance(v, torch.Tensor) or v.ndim != 4 or v.shape[-1] < 1:
+        raise ValueError(f"expected BSND with positive V, got {getattr(v, 'shape', None)}")
+    values = v.shape[-1]
+
+    def check(name, tensor, shape, *dtypes):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a tensor, got {type(tensor)}")
+        if tensor.device != q.device or tensor.shape != shape or tensor.dtype not in dtypes:
+            raise ValueError(f"{name} has {tensor.shape}, {tensor.dtype}, {tensor.device}, "
+                             f"expected {shape}, {dtypes}, {q.device}")
+
+    check("k", k, q.shape, q.dtype)
+    check("g", g, q.shape, q.dtype, torch.float32)
+    check("b_gate", b_gate, q.shape, q.dtype)
+    check("v", v, (batch, capacity, heads, values), q.dtype)
+    check("w_gate", w_gate, v.shape, q.dtype)
+    if scale is None:
+        scale = keys ** -0.5
+    for name, val in (("scale", scale), ("lower_bound", lower_bound)):
+        if val is not None and (type(val) not in (int, float) or not math.isfinite(val)):
+            raise ValueError(f"invalid {name}={val!r}")
+    if not use_gate_in_kernel and (A_log is not None or dt_bias is not None):
+        raise ValueError("A_log and dt_bias require use_gate_in_kernel")
+    if use_gate_in_kernel:
+        if safe_gate and (lower_bound is None or not -5 <= lower_bound < 0):
+            raise ValueError(f"expected safe lower_bound in [-5, 0), got {lower_bound}")
+        if lower_bound is None and A_log is None:
+            raise ValueError("unbounded gate requires A_log")
+    if A_log is not None:
+        check("A_log", A_log, (heads,), torch.float32)
+    if dt_bias is not None:
+        check("dt_bias", dt_bias, (heads * keys,), torch.float32)
+
+    inputs = (q, k, v, g, b_gate, w_gate, initial_state, A_log, dt_bias)
+    needs_context = torch.is_grad_enabled() and any(t.requires_grad for t in inputs if t is not None)
+    save_states = needs_context and disable_recompute
+    sequences = batch
+    if cu_seqlens is None:
+        if cu_seqlens_cpu is not None:
+            raise ValueError("cu_seqlens_cpu requires cu_seqlens")
+    else:
+        if (batch != 1 or not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.ndim != 1
+                or cu_seqlens.numel() < 2):
+            raise ValueError(f"invalid Packed batch {batch} or offsets shape {getattr(cu_seqlens, 'shape', None)}")
+        check("cu_seqlens", cu_seqlens, cu_seqlens.shape, torch.int64)
+        cu_seqlens = cu_seqlens.contiguous()
+        sequences = cu_seqlens.numel() - 1
+        if cu_seqlens_cpu is not None:
+            if (not isinstance(cu_seqlens_cpu, torch.Tensor) or cu_seqlens_cpu.device.type != "cpu"
+                    or cu_seqlens_cpu.dtype != torch.int64 or cu_seqlens_cpu.shape != cu_seqlens.shape):
+                raise ValueError(f"cu_seqlens_cpu must be CPU int64 with shape {cu_seqlens.shape}")
+            cu_seqlens_cpu = cu_seqlens_cpu.clone(memory_format=torch.contiguous_format)
+        elif save_states or return_intermediate_states:
+            cu_seqlens_cpu = cu_seqlens.cpu()
+        # The host phase reads device offsets before submitting work to the stream.
+        if q.device.type == "npu":
+            torch.npu.current_stream(q.device).synchronize()
+    if initial_state is not None:
+        dims = (values, keys) if state_v_first else (keys, values)
+        check("initial_state", initial_state, (sequences, heads, *dims), torch.float32)
+
+    def launch(tensors):
+        q, k, v, g, b, w, initial, alpha, bias = tensors
+        return _op("npu_chunk_gdn2_fwd")(
+            q, k, v, g, b, w, None, initial, alpha, bias, cu_seqlens, cu_seqlens_cpu, None,
+            float(scale), use_qk_l2norm_in_kernel, use_gate_in_kernel, use_bw_sigmoid_in_kernel,
+            allow_neg_eigval, lower_bound is not None, float(lower_bound or 0), 0, chunk_size,
+            safe_gate, state_v_first, output_final_state, return_intermediate_states,
+            save_states, _current_stream_ptr())
+
+    if not needs_context:
+        return launch(inputs)
+
+    class _Gdn2Forward(torch.autograd.Function):
+        """Keep private chunk states alive with the outputs. Only forward is supported."""
+
+        @staticmethod
+        def forward(ctx, *tensors):
+            out, final, states = launch(tensors)
+            ctx.save_for_backward(*tensors, cu_seqlens, cu_seqlens_cpu, states)
+            return out, final
+
+    out, final = _Gdn2Forward.apply(*inputs)
+    return out, final, None
+
+
 def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
