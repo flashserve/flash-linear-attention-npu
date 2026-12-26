@@ -316,6 +316,62 @@ inline void check_async_failure() {
   throw std::runtime_error("fla_npu(stable): " + message);
 }
 
+// ACL stream resource bindings are thread-local.  Bind the operator's stream
+// while ACLNN prepares or launches the kernel, then restore the default state
+// on the same thread.
+class StreamResourceScope {
+ public:
+  explicit StreamResourceScope(int64_t stream)
+      : stream_(reinterpret_cast<void*>(stream)) {
+    const Api& api = api_state();
+    unuse_ = api.unuse;
+    if (api.use == nullptr || api.unuse == nullptr) {
+      return;
+    }
+    const int ret = api.use(stream_);
+    if (ret != 0) {
+      error_code_ = ret;
+      return;
+    }
+    bound_ = true;
+  }
+
+  ~StreamResourceScope() noexcept {
+    if (bound_) {
+      (void)unuse_(stream_);
+    }
+  }
+
+  bool ok() const { return error_code_ == 0; }
+  int error_code() const { return error_code_; }
+
+ private:
+  using UseFn = int (*)(void*);
+  using UnuseFn = int (*)(void*);
+  struct Api {
+    UseFn use{nullptr};
+    UnuseFn unuse{nullptr};
+  };
+
+  static const Api& api_state() {
+    static const Api api = [] {
+      auto& runtime = Runtime::instance();
+      return Api{
+          reinterpret_cast<UseFn>(
+              runtime.acl_rt_symbol("aclrtUseStreamResInCurrentThread")),
+          reinterpret_cast<UnuseFn>(
+              runtime.acl_rt_symbol("aclrtUnuseStreamResInCurrentThread")),
+      };
+    }();
+    return api;
+  }
+
+  void* stream_;
+  UnuseFn unuse_{nullptr};
+  bool bound_{false};
+  int error_code_{0};
+};
+
 // The argument tuple the macro builds is a tuple of references to holders, so
 // it cannot be handed to the task queue as it stands: the queue runs the launch
 // after the calling full-expression is gone.  These turn it into a tuple of
@@ -388,8 +444,11 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
   // costs nothing per call.
   auto call = [state, launch, workspace_ptr, workspace_size, executor, api,
                stream]() -> int {
-    const int ret = launch(workspace_ptr, workspace_size, executor,
-                           reinterpret_cast<void*>(stream));
+    StreamResourceScope scope(stream);
+    const int ret = scope.ok()
+                        ? launch(workspace_ptr, workspace_size, executor,
+                                 reinterpret_cast<void*>(stream))
+                        : scope.error_code();
     if (ret != 0) {
       report_async_failure(api, ret);
     }
@@ -470,17 +529,29 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  const int get_ret =
-      detail::call_get_workspace(get_workspace, args,
-                                 std::make_index_sequence<
-                                     std::tuple_size<Elements>::value>{},
-                                 &workspace_size, &executor);
+  int get_ret = 0;
+  std::string get_details;
+  {
+    detail::StreamResourceScope scope(stream);
+    if (!scope.ok()) {
+      throw std::runtime_error(
+          "fla_npu(stable): " + base +
+          " could not bind stream resources: " +
+          std::to_string(scope.error_code()));
+    }
+    get_ret = detail::call_get_workspace(
+        get_workspace, args,
+        std::make_index_sequence<std::tuple_size<Elements>::value>{},
+        &workspace_size, &executor);
+    if (get_ret != 0) {
+      get_details = runtime.recent_error_message();
+    }
+  }
   if (get_ret != 0) {
-    const auto details = runtime.recent_error_message();
     throw std::runtime_error("fla_npu(stable): " + base +
                              "GetWorkspaceSize failed: " +
                              std::to_string(get_ret) +
-                             (details.empty() ? "" : ". Error message: " + details));
+                             (get_details.empty() ? "" : ". Error message: " + get_details));
   }
   if (trace_enabled()) {
     trace_once(api, workspace_size, stream);
@@ -521,13 +592,26 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
     return;
   }
 
-  const int launch_ret = launch(workspace_ptr, workspace_size, executor,
-                                reinterpret_cast<void*>(stream));
+  int launch_ret = 0;
+  std::string launch_details;
+  {
+    detail::StreamResourceScope scope(stream);
+    if (!scope.ok()) {
+      throw std::runtime_error(
+          "fla_npu(stable): " + base +
+          " could not bind stream resources: " +
+          std::to_string(scope.error_code()));
+    }
+    launch_ret = launch(workspace_ptr, workspace_size, executor,
+                        reinterpret_cast<void*>(stream));
+    if (launch_ret != 0) {
+      launch_details = runtime.recent_error_message();
+    }
+  }
   if (launch_ret != 0) {
-    const auto details = runtime.recent_error_message();
     throw std::runtime_error("fla_npu(stable): " + base + " failed: " +
                              std::to_string(launch_ret) +
-                             (details.empty() ? "" : ". Error message: " + details));
+                             (launch_details.empty() ? "" : ". Error message: " + launch_details));
   }
 }
 

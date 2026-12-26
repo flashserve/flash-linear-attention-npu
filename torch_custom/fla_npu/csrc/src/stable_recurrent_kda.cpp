@@ -36,6 +36,7 @@ using fla_npu_stable::stable::kAclFormatNd;
 using fla_npu_stable::stable::note_launch_stream;
 using fla_npu_stable::stable::detail::check_async_failure;
 using fla_npu_stable::stable::detail::enqueue_launch;
+using fla_npu_stable::stable::detail::StreamResourceScope;
 
 using fla_npu_stable::stable::aclOpExecutor;
 using fla_npu_stable::stable::aclTensor;
@@ -117,13 +118,22 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  const int get_ret = get_ws(
-      v_q.get(), v_k.get(), v_v.get(), v_g.get(), v_beta.get(), v_state.get(),
-      v_cu.get(), v_idx.get(), v_alog.get(), v_dtb.get(), v_accepted.get(),
-      enum_name(kRecurrentKdaLayoutNames, layout), scale, output_final_state,
-      inplace_final_state, use_qk_l2norm_in_kernel, use_gate_in_kernel,
-      use_beta_sigmoid_in_kernel, allow_neg_eigval, safe_gate, lower_bound,
-      state_v_first, v_out.get(), v_final.get(), &workspace_size, &executor);
+  int get_ret = 0;
+  {
+    StreamResourceScope scope(stream);
+    if (!scope.ok()) {
+      throw std::runtime_error(
+          "fla_npu(stable): aclnnRecurrentKda could not bind stream resources: " +
+          std::to_string(scope.error_code()));
+    }
+    get_ret = get_ws(
+        v_q.get(), v_k.get(), v_v.get(), v_g.get(), v_beta.get(), v_state.get(),
+        v_cu.get(), v_idx.get(), v_alog.get(), v_dtb.get(), v_accepted.get(),
+        enum_name(kRecurrentKdaLayoutNames, layout), scale, output_final_state,
+        inplace_final_state, use_qk_l2norm_in_kernel, use_gate_in_kernel,
+        use_beta_sigmoid_in_kernel, allow_neg_eigval, safe_gate, lower_bound,
+        state_v_first, v_out.get(), v_final.get(), &workspace_size, &executor);
+  }
   if (get_ret != 0) {
     throw std::runtime_error(
         "fla_npu(stable): aclnnRecurrentKdaGetWorkspaceSize failed: " +
@@ -150,9 +160,17 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
                      workspace_size, executor, held)) {
     return;
   }
-  const int launch_ret =
-      launch(workspace_ptr, workspace_size, executor,
-             reinterpret_cast<void*>(stream));
+  int launch_ret = 0;
+  {
+    StreamResourceScope scope(stream);
+    if (!scope.ok()) {
+      throw std::runtime_error(
+          "fla_npu(stable): aclnnRecurrentKda could not bind stream resources: " +
+          std::to_string(scope.error_code()));
+    }
+    launch_ret = launch(workspace_ptr, workspace_size, executor,
+                        reinterpret_cast<void*>(stream));
+  }
   if (launch_ret != 0) {
     throw std::runtime_error(
         "fla_npu(stable): aclnnRecurrentKda failed: " +

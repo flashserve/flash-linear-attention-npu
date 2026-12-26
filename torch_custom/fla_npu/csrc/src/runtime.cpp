@@ -156,6 +156,27 @@ void* Runtime::symbol(const std::string& name) {
   return addr;
 }
 
+void* Runtime::acl_rt_symbol(const std::string& name) {
+  // aclrt* entry points are exported by libascendcl, which torch_npu loads
+  // globally by the time an operator runs.  The global lookup therefore
+  // normally wins; the explicit dlopen and symbol() fallbacks cover a host that
+  // loaded it locally or vendored the symbol elsewhere.
+  if (void* address = dlsym(RTLD_DEFAULT, name.c_str())) {
+    return address;
+  }
+  static void* acl = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
+  if (acl != nullptr) {
+    if (void* address = dlsym(acl, name.c_str())) {
+      return address;
+    }
+  }
+  try {
+    return symbol(name);
+  } catch (const std::exception&) {
+    return nullptr;
+  }
+}
+
 std::string Runtime::recent_error_message() {
   using GetError = const char* (*)();
   GetError get_error = nullptr;
