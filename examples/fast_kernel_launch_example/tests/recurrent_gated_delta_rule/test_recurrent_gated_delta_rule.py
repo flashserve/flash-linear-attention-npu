@@ -13,7 +13,7 @@
 """
 Accuracy test for npu_recurrent_gated_delta_rule.
 
-Compares NPU output against the canonical CPU reference from tests/atk.
+Compares NPU output against the canonical CPU reference from local.
 """
 
 import os
@@ -25,16 +25,7 @@ import pytest
 import torch
 import torch_npu
 
-_ATK_DIR = (
-    Path(__file__).resolve().parents[4]
-    / "tests/atk/recurrent_gated_delta_rule"
-)
-sys.path.insert(0, str(_ATK_DIR))
-
-from reference_recurrent_gated_delta_rule import (
-    recurrent_gated_delta_rule_reference,
-)
-
+from cpu_reference import recurrent_gated_delta_rule_reference
 
 STATE_HEAD_PREFIX_PADDING = 16
 STATE_LAYOUTS = ("contiguous", "noncontiguous")
