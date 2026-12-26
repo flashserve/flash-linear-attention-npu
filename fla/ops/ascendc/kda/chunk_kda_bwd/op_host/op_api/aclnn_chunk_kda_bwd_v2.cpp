@@ -28,6 +28,19 @@
 
 using namespace op;
 
+namespace l0op {
+OP_TYPE_REGISTER(KdaBwdScan);
+
+static aclnnStatus LaunchKdaBwdScan(const aclTensor *qg, const aclTensor *kg, const aclTensor *w,
+                                     const aclTensor *aqk, const aclTensor *dO, const aclTensor *gk,
+                                     const aclTensor *cu, float scale, const aclTensor *dh,
+                                     const aclTensor *dv, aclOpExecutor *executor)
+{
+    return ADD_TO_LAUNCHER_LIST_AICORE(KdaBwdScan, OP_INPUT(qg, kg, w, aqk, dO, gk, cu),
+                                       OP_OUTPUT(dh, dv), OP_ATTR(scale));
+}
+} // namespace l0op
+
 static constexpr const char *OP_NAME = "aclnnChunkKdaBwdV2";
 namespace {
 void NormalizeOriginalShapes(
@@ -562,11 +575,16 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
     const auto *dAqk = alloc(matrix, DataType::DT_FLOAT);
     const auto *dvLocal = alloc(token, DataType::DT_BF16);
     const auto *dqRaw = alloc(token, DataType::DT_FLOAT);
-    const auto *dh = alloc(state, DataType::DT_BF16);
-    const auto *dvScan = alloc(token, DataType::DT_BF16);
+    // A5 keeps the recurrent scan in FP32. Pack high and residual planes
+    // contiguously for the private Finalize input, leaving the public ABI intact.
+    const bool splitScan = !isA6;
+    const auto scanState = packed ? MakeShape({nc,H,128,256}) : MakeShape({B,nc,H,128,256});
+    const auto scanToken = packed ? MakeShape({H,T,256}) : MakeShape({B,H,T,256});
+    const auto *dh = alloc(splitScan ? scanState : state, DataType::DT_BF16);
+    const auto *dvScan = alloc(splitScan ? scanToken : token, DataType::DT_BF16);
     if (!(dAqk && dvLocal && dqRaw && dh && dvScan)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "ChunkFwdH",
+            OP_NAME, "KDA backward workspace",
             "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
@@ -604,17 +622,34 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
-    const auto scan = l0op::ChunkGatedDeltaRuleBwdDhu(
-        BatchView(qg, packed, ex), BatchView(kg, packed, ex), BatchView(w, packed, ex),
-        BatchView(dOInput, packed, ex), BatchView(dvLocal, packed, ex), nullptr,
-        BatchView(gk, packed, ex), nullptr, nullptr, cuSeqlensOptional, chunkIndicesOptional,
-        scale, chunkSize, useExp2, false, BatchView(dh, packed, ex), nullptr,
-        BatchView(dvScan, packed, ex), ex);
-    if (!(scan[0] && scan[2])) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "ChunkGatedDeltaRuleBwdDhu",
-            "L0 interface execution failed");
-        return ACLNN_ERR_INNER_NULLPTR;
+    if (splitScan) {
+        // Recompute Aqk^T @ dO in FP32 on chip instead of consuming the
+        // rounded public Prepare dvLocal. dO is always token-major here.
+        const auto *cu = variable ? ex->ConvertToTensor(cuSeqlensOptional, DataType::DT_INT64) : nullptr;
+        if (variable && !cu) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        const auto status = l0op::LaunchKdaBwdScan(
+            BatchView(qg, packed, ex), BatchView(kg, packed, ex), BatchView(w, packed, ex),
+            BatchView(aqk, packed, ex), BatchView(dO, packed, ex), BatchView(gk, packed, ex),
+            cu, scale, BatchView(dh, packed, ex), BatchView(dvScan, packed, ex), ex);
+        if (status != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "KdaBwdScan", "L0 interface execution failed");
+            return status;
+        }
+    } else {
+        const auto scan = l0op::ChunkGatedDeltaRuleBwdDhu(
+            BatchView(qg, packed, ex), BatchView(kg, packed, ex), BatchView(w, packed, ex),
+            BatchView(dOInput, packed, ex), BatchView(dvLocal, packed, ex), nullptr,
+            BatchView(gk, packed, ex), nullptr, nullptr, cuSeqlensOptional, chunkIndicesOptional,
+            scale, chunkSize, useExp2, false, BatchView(dh, packed, ex), nullptr,
+            BatchView(dvScan, packed, ex), ex);
+        if (!(scan[0] && scan[2])) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ChunkGatedDeltaRuleBwdDhu",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     // Finalize converts original gate parameters on-chip.
     const auto *betaFinal = betaHead;

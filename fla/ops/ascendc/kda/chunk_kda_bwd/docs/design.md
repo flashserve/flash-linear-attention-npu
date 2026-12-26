@@ -146,6 +146,30 @@ A2/A3 vector 写回改用输出 DTYPE_D_BETA，使用已有每行 32 字节对�
 CPU 公式不变；新增 BF16 db 的预期为旧 FP32 梯度按模型 beta dtype 舍入。验证需覆盖原始 beta 两种 dtype、融合开关/scale=2、保存/重计算、四种 layout、两套 Python 后端、独立 Finalize 回归与非法缓存。
 
 
+## A5 V2 的 FP32 反向扫描
+
+A5 的组合入口保留 Prepare 的 dAqk 和 dqRaw，改由内部 KdaBwdScan
+直接从 Aqk 和原始 token-major dO 在片上计算 dvLocal。Prepare 公开接口的
+低精度 dvLocal 输出不参与递推。A6 和独立 Dhu 的接口及调度不变。
+
+每个 AIV 独占一个序列、一个头和 64 列 V，沿 chunk 逆序执行以下 FP32 计算。
+空序列不占用 chunk。状态在每个序列开始时清零。
+
+```
+dh[i] = state
+dvScan = Aqk.T @ dO + kg @ state
+state = exp2(gk_last) * state + scale * qg.T @ dO - w.T @ dvScan
+```
+
+组合入口内部约定 dh 和 dvScan 的最后一维为 256，物理布局为两张连续的
+128 列矩阵集合。前一半保存 BF16(x)，后一半保存 BF16(x - FP32(BF16(x)))。
+Finalize 的 Stage0 通过两次矩阵乘累加或两次点积归约同时消费两部分。
+两路残差各使用 48 KiB，复用 Stage3 写入 Tza 之前的 L1 空间。
+独立 Finalize 的 128 列输入仍按单平面读取。
+
+这条路径额外占用一份 dh 和 dvScan，并增加计算量。固定前向缓存可单独验证
+扫描误差。与原始输入的 FP64 递推对比时，还会包含前向缓存本身的舍入误差。
+
 ## A5 V2 单 layout 适配
 
 本节扩展总接口；历史 legacy 的流水和 workspace 说明不代表 V2 实现。
@@ -176,7 +200,7 @@ GM→UB 每行连续 128 元素，非连续行使用 DataCopyPad；GM→L1 保�
 
 BF16 raw_g 的 Stage 11 转换使用 BF16 全掩码，覆盖全部 128 个元素；此前误用 FP32 掩码会遗漏部分 BF16 lane，影响 dg/dA/dbias。本次同步修正，不改变 FP32 路径。
 
-## A5 V2 原生 token-major do 输入
+## A5 V2 原生 token-major do 输入（原 Dhu 方案）
 
 模型输入 do 始终为 BSND/TND，与 qkv 的 layout 无关。旧路径先在总接口执行
 `SwapHeadToken + Contiguous`，生成 head-major dOHead，再由 Prepare 和 Dhu 顺序共用。

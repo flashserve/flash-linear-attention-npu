@@ -1,3 +1,9 @@
+if("chunk_kda_bwd" IN_LIST OP_LIST AND "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950"
+   AND NOT "kda_bwd_scan" IN_LIST OP_LIST)
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../internal_ops/kda_bwd_scan/op_host"
+        "${CMAKE_CURRENT_BINARY_DIR}/internal_ops/kda_bwd_scan")
+endif()
+
 if("chunk_kda_bwd" IN_LIST OP_LIST AND
    NOT "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
     # These post kernels only serve the legacy fused L0, never the A6 V2 chain.

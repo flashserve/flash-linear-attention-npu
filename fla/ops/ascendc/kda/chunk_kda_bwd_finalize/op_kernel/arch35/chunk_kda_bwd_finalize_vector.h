@@ -101,6 +101,28 @@ __simd_vf__ inline void FinalizeStage5TailVF(
     }
 }
 
+__simd_vf__ inline void AccumulateStateResidual(
+    __ubuf__ float *rH, __ubuf__ bfloat16_t *h, __ubuf__ bfloat16_t *low)
+{
+    MaskReg fpMask = CreateMask<float, MaskPattern::ALL>();
+    MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
+    RegTensor<bfloat16_t> hb, dhb;
+    RegTensor<float> h0, h1, dh0, dh1, sum, high;
+    for (uint16_t i = 0; i < KDA_FINALIZE_DIM; ++i) {
+        LoadIn<bfloat16_t, false>(hb, h + i * KDA_FINALIZE_DIM);
+        LoadIn<bfloat16_t, false>(dhb, low + i * KDA_FINALIZE_DIM);
+        CastHalf2Float<bfloat16_t>(h0, h1, hb, bfMask);
+        CastHalf2Float<bfloat16_t>(dh0, dh1, dhb, bfMask);
+        Mul(h0, h0, dh0, fpMask);
+        Mul(h1, h1, dh1, fpMask);
+        Add(h0, h0, h1, fpMask);
+        ReduceSum(sum, h0, fpMask);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(high, rH + i);
+        Add(sum, sum, high, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(rH + i, sum, fpMask);
+    }
+}
+
 __simd_vf__ inline void FinalizeStage0VF(
     __ubuf__ bfloat16_t *kENd, __ubuf__ bfloat16_t *lowNd, __ubuf__ float *rH,
     __ubuf__ bfloat16_t *k, __ubuf__ float *gk,
@@ -1397,6 +1419,19 @@ private:
             reinterpret_cast<__ubuf__ bfloat16_t *>(hUb.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(dhUb.GetPhyAddr()),
             static_cast<uint16_t>(chunk.validRows));
+        if (tiling_->splitScan) {
+            auto freeId = pipe_->FetchEventID<AscendC::HardEvent::V_MTE2>();
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeId);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeId);
+            const int64_t plane = tiling_->totalChunkNum * tiling_->NV * KDA_FINALIZE_STATE_ELEMS;
+            AscendC::DataCopy(dhUb, dh_[state + plane], KDA_FINALIZE_STATE_ELEMS);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+            AccumulateStateResidual(
+                reinterpret_cast<__ubuf__ float *>(rH.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(hUb.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(dhUb.GetPhyAddr()));
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
 
