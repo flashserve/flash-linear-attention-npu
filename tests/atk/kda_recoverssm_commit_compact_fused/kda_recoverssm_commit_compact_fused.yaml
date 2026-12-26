@@ -2,13 +2,17 @@ api: pytorch
 api_type: executor_kda_recoverssm_commit_compact_fused
 version: v2.1
 generate: generator_kda_recoverssm_commit_compact_fused
-dtype_numbers: 100
+dtype_numbers: 102
 extra_numbers: 0
 shape_distributions: [[0, 1.0]]
 name: kda_recoverssm_commit_compact_fused
-aclnn_name: aclnnKdaRecoverssmCommitCompactFused
+aclnn_name: aclnnInnerKdaRecoverssmCommitCompactFused
 standard:
-  acc: mixed_tolerance_bm
+  acc:
+    cv_fused_double_benchmark:
+      max_re_ratio: 5
+      avg_re_ratio: 1.5
+      root_mean_squared_ratio: 1.5
   perf: not_key
 # The case name selects the TensorList fixture. ATK uses state_indices
 # to select the address space for fixture materialization.

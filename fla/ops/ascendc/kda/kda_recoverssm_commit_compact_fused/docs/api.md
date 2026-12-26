@@ -2,7 +2,7 @@
 
 一次调用消费已有提交计划，原位更新所有层的状态池和卷积池。每层从 Verify 缓存读取归一化 key、逐列衰减系数和校正量。
 
-ACLNN 要求输入 Tensor 的 storage format 为 ND。卷积缓存的 PCW 和 PWC 存储顺序由 ND Tensor 的 stride 表达。
+ACLNN 要求所有输入 Tensor 的 storage format 为 ND 且采用行优先连续排布（`stride=1`，卷积缓存采用 PCW 布局 `[P, C, W]`）。
 
 ## 接口签名
 
@@ -29,7 +29,7 @@ def kda_recoverssm_commit_compact_fused(
 ```
 
 ```c
-aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
+aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     const aclTensorList *state,
     const aclTensorList *correction,
     const aclTensorList *conv,
@@ -48,32 +48,39 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor);
 
-aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
+aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFused(
     void *workspace,
     uint64_t workspaceSize,
     aclOpExecutor *executor,
     aclrtStream stream);
 ```
 
-CMake 依据算子注册定义生成两个公开 ACLNN 入口。Python 仍按 `conv, state, correction, normalized_key, decay` 传参。Stable-ABI 按上面的 ACLNN 签名重排列表，并将 `state` 和 `conv` 分别复用为 `initialStateOutOut` 和 `convStateOutOut`。直接调用 ACLNN 时也必须传入这两个别名。内核原位写回输入页，不能把输出指向独立的缓存。
+CMake 依据算子注册定义生成两个内部 Inner ACLNN 入口（头文件归档在 `op_api/abi/inner/aclnnInner_kda_recoverssm_commit_compact_fused.h`，不导出到公开 SDK 头文件）。Python 仍按 `conv, state, correction, normalized_key, decay` 传参。Stable-ABI 按上面的 ACLNN 签名重排列表，并将 `state` 和 `conv` 分别复用为 `initialStateOutOut` 和 `convStateOutOut`。直接调用内部 ACLNN 时也必须传入这两个别名。内核原位写回输入页，不能把输出指向独立的缓存。
 
 三个边界计划向量仅在 Python 普通模式下可省略。ACLNN 的六个请求向量均为必传参数。普通模式下，Stable-ABI 用 `stateIndices` 作为缺省向量的占位，内核忽略这些占位值。对齐模式必须提供三个有效边界向量。
 
 ## ACLNN 返回值
 
-两个阶段均以 `ACLNN_SUCCESS` 表示成功。查询成功后按返回的 `workspaceSize` 准备工作区，并在指定 stream 提交执行。查询失败时不要提交执行。错误码以实际生成接口和运行时返回值为准。设备向量中的块号和提交长度由调用方按下文约定生成，工作区查询不读取这些元素。
+两个阶段均以 `ACLNN_SUCCESS (0)` 表示成功。查询成功后按返回的 `workspaceSize` 准备工作区，并在指定 stream 提交执行。查询失败时不要提交执行。设备向量中的块号和提交长度由调用方按下文约定生成，工作区查询不读取这些元素。
+
+| 返回码 | 含义 | 典型触发场景 |
+| --- | --- | --- |
+| `0` (`ACLNN_SUCCESS`) | 成功 | 合法连续 PCW 输入，工作区查询或执行成功 |
+| `161001` | 必选输入为空 | `state` 等动态列表为空，或 `align_mode=True` 时缺失三个边界向量 |
+| `161002` | 参数 dtype/类型非法 | `conv`/`state`/`correction`/`normalized_key`/`decay` 或请求向量 dtype 不在支持范围 |
+| `561002` | Tiling 校验失败（附带结构化 `OP_LOGE_FOR_*` 错误信息） | 列表层数不一致、跨层 dtype 不一致、秩/形状不合法、`HV % HK != 0`、`R < B`、`W < S`、非连续 stride、平台不受支持或 UB/workspace 超限 |
 
 ## 支持范围
 
 | 参数 | 形状与 dtype | 寻址 |
 | --- | --- | --- |
-| conv | 每层逻辑 [P,C,W]，FP16/BF16 | PWC 物理存储用 transpose 视图表达 |
+| conv | 每层连续 [P,C,W]，FP16/BF16 | 行优先连续 PCW 布局 |
 | state | 每层 [P,HV,V,K]，FP32/BF16 | 用 state_indices[b] 读源状态 |
 | correction | 每层 [R,HV,S,V]，FP32 | R 是请求记录容量，按批内行 b 读 |
 | normalized_key | 每层 [R,HK,S,K]，BF16 | Verify 已归一化的 key |
 | decay | 每层 [R,HK,S,K]，BF16 | Verify 已计算的逐列衰减系数 |
 | state_indices | INT32 [B] | 每行的源物理块号 src |
-| state_commit_lens | INT32 [B] | 完整提交长度 T，状态重放和卷积均使用此值 |
+| state_commit_lens | INT32 [B] | 完整提交长度 T，普通模式与对齐模式的状态和卷积均共用此值 |
 | final_state_indices | INT32 [B] | 最终状态和卷积窗口的目标块号 dst |
 | boundary_commit_lens | 可选 INT32 [B] | 对齐模式中，边界分支的有效行取 T，普通状态行取 0 |
 | boundary_state_indices | 可选 INT32 [B] | 边界状态和卷积窗口的目标块号 |
@@ -81,13 +88,13 @@ CMake 依据算子注册定义生成两个公开 ACLNN 入口。Python 仍按 `c
 | align_mode | Python bool / ACLNN bool | 默认 False；True 表示本批采用对齐提交计划 |
 | null_block_id | Python int / ACLNN int64_t | 默认 -1；块号 ≤ 此值代表无效块。对接 vLLM 时传调用方的实际哨兵 |
 
-D 是层数，P 是状态池块数，R 是 Verify 记录容量，B 是本批请求数。每层 conv 的 C、W 分别是通道数和时间槽数，S 是每行记录的 token 容量。HV、HK 分别为 value head 数和 key head 数。读取行 b 时，state 和 conv 取物理块 state_indices[b]，另外三类缓存取记录行 b。六个请求向量各自按自身的 stride(0) 读取。
+D 是层数，P 是状态池块数，R 是 Verify 记录容量，B 是本批请求数。每层 conv 的 C、W 分别是通道数和时间槽数，S 是每行记录的 token 容量。HV、HK 分别为 value head 数和 key head 数。读取行 b 时，state 和 conv 取物理块 state_indices[b]，另外三类缓存取记录行 b。六个请求向量均为连续一维 INT32 张量。
 
-state、normalized_key、decay 的 K 轴和 correction 的 V 轴必须满足 stride(-1) == 1，包括 S=0 时的空视图。其余轴仍按实际元素步长寻址，允许行间填充。该约束不适用于 conv 和请求向量。算子不申请 GM 中转空间，调用方仍按 ACLNN 返回的大小提供运行时工作区。
+五组缓存（conv、state、correction、normalized_key、decay）与六个请求向量均要求标准行优先连续排布（conv 为 PCW 布局，所有维度步长满足连续行优先约束；非连续视图由 host tiling 拒绝）。算子不申请 GM 中转空间，调用方仍按 ACLNN 返回的大小提供运行时工作区。
 
-五个非空输入列表长度均为 D，按同一层序传入。调用方保证同组各层 shape、dtype、各轴的元素 stride 一致，所有张量均位于同一设备。tiling 从各组第 0 层读取步长，kernel 按层索引读取对应视图的逻辑首地址。各层可使用独立的存储地址和 storage offset。不同组可使用不同的步长。
+五个非空输入列表长度均为 D，按同一层序传入。调用方保证同组各层 shape、dtype、各轴的元素 stride 一致，所有张量均位于同一设备。tiling 校验各组第 0 层的连续步长，kernel 按层索引读取对应视图的逻辑首地址。各层可使用独立的存储地址和 storage offset。
 
-conv 和 state 的每个可写视图内，逻辑元素必须对应不同的存储位置。其余三个缓存只读，仅允许在非尾轴使用广播步长。调用方应保持底层存储有效到 stream 执行完成。S=0 时仍按两阶段接口调用，工作区大小为 0，内核在访问页和请求向量前返回，原位输出保留原值。
+conv 和 state 的每个可写视图内，逻辑元素必须对应不同的存储位置。调用方应保持底层存储有效到 stream 执行完成。S=0 时仍按两阶段接口调用，工作区大小为 0，内核在访问页和请求向量前返回，原位输出保留原值。
 
 1≤D≤UINT32_MAX，R≥B>0，P、HK、HV 为正，1≤C,W≤INT32_MAX，K=V=128，HV 是 HK 的正整数倍，0≤S≤W。对 hv 取 hk=hv//(HV//HK)。从源状态开始，按批内请求行 b 的记录重放：
 
@@ -95,7 +102,7 @@ conv 和 state 的每个可写视图内，逻辑元素必须对应不同的存�
 X[t+1,v,j] = X[t,v,j] * decay[b,hk,t,j] + correction[b,hv,t,v] * normalized_key[b,hk,t,j]
 ```
 
-对齐模式下，每条有效请求的 `boundary_commit_lens[b]` 为 0（普通行）或 T（边界分支行）。例如接受 5 个 token 且在第 2 步保存边界时，`state_commit_lens[b] = 5`、`boundary_commit_lens[b] = 5`，边界前缀长度为 2。普通模式直接按 T 提交。衰减系数来自已写回的 decay 缓存，kernel 将它和 normalized_key 分别扩展为 FP32 后递推。
+对齐模式下，普通模式与对齐模式共用 `state_commit_lens[b] = T`；普通状态行置 `boundary_commit_lens[b] = 0`，边界行置 `boundary_commit_lens[b] = T` 并由 `boundary_recovery_lens[b]` 指定边界前缀长度 L（例如接受 5 个 token 且在第 2 步保存边界时，`state_commit_lens[b] = 5`、`boundary_commit_lens[b] = 5`、`boundary_recovery_lens[b] = 2`）。普通模式直接按 `state_commit_lens[b]` 提交。衰减系数来自已写回的 decay 缓存，kernel 将它和 normalized_key 分别扩展为 FP32 后递推。
 
 ## 边界行为
 
@@ -105,12 +112,11 @@ T=state_commit_lens[b]，0≤T≤S。T=0 或源/最终块号≤null_block_id 时
 
 ## 调用示例
 
-普通提交示例。此处底层卷积页是 PWC，因此对每一层交换最后两轴，保留原存储。
+普通提交示例（`conv` 为连续 PCW `[P, C, W]`）。
 
 ```python
 from fla_npu.ops.ascendc import kda_recoverssm_commit_compact_fused
 
-conv = [page.transpose(1, 2) for page in conv_pages_pwc]
 kda_recoverssm_commit_compact_fused(
     conv, state, correction, normalized_key, decay,
     state_indices, plan.state_commit_lens, plan.final_state_indices,

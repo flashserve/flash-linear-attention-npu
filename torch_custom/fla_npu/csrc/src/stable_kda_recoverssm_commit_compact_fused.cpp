@@ -168,7 +168,7 @@ std::tuple<> run_kda_recoverssm_commit_compact_fused(
   auto plan = [&](const KdaOptional& value) -> const KdaOptional& {
     return value ? value : placeholder;
   };
-  FLA_STABLE_EXEC("aclnnKdaRecoverssmCommitCompactFused", device, stream,
+  FLA_STABLE_EXEC("aclnnInnerKdaRecoverssmCommitCompactFused", device, stream,
                   KdaListArg(state_list), KdaListArg(std::move(correction)), KdaListArg(conv_list),
                   KdaListArg(std::move(normalized_key)), KdaListArg(std::move(decay)),
                   kda_tensor(state_indices), kda_tensor(state_commit_lens), kda_tensor(final_state_indices),

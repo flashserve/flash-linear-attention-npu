@@ -3,13 +3,19 @@
     "id": 0,
     "default_seed": 1729,
     "name": "model_pcw_ordinary_fp32_fp16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -32,13 +38,19 @@
     "id": 1,
     "default_seed": 1729,
     "name": "model_pcw_ordinary_fp32_bf16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -61,13 +73,19 @@
     "id": 2,
     "default_seed": 1729,
     "name": "model_pcw_ordinary_bf16_fp16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -90,13 +108,19 @@
     "id": 3,
     "default_seed": 1729,
     "name": "model_pcw_ordinary_bf16_bf16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -119,13 +143,19 @@
     "id": 4,
     "default_seed": 1729,
     "name": "model_pcw_boundary_fp32_fp16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -148,13 +178,19 @@
     "id": 5,
     "default_seed": 1729,
     "name": "model_pcw_boundary_fp32_bf16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -177,13 +213,19 @@
     "id": 6,
     "default_seed": 1729,
     "name": "model_pcw_boundary_bf16_fp16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },
@@ -206,13 +248,19 @@
     "id": 7,
     "default_seed": 1729,
     "name": "model_pcw_boundary_bf16_bf16",
-    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
       "perf": "not_key",
       "mem": 1.1
     },

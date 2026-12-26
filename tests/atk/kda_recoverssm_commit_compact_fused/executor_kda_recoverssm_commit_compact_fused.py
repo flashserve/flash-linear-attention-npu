@@ -1,9 +1,6 @@
 """ATK harness for the public RecoverSSM TensorList operator."""
-import ctypes
 import math
 import sys
-from contextlib import contextmanager
-from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -34,8 +31,14 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
            decay_layers, state_indices, state_commit_lens, final_state_indices,
            boundary_commit_lens=None,
            boundary_state_indices=None, boundary_recovery_lens=None,
-           *, align_mode=False, null_block_id=-1):
-    """CPU reference for the layered, strided in-place updates."""
+           *, align_mode=False, null_block_id=-1, return_fp64_state=False):
+    """CPU reference for the layered, strided in-place updates.
+
+    When return_fp64_state is False, runs the FP32 benchmark reference and writes
+    quantized outputs back into state_layers in-place. When return_fp64_state is
+    True, evaluates the recurrence in true FP64 without quantizing intermediate
+    or final states and returns the list of FP64 state tensors.
+    """
     groups = (conv_layers, state_layers, correction_layers, normalized_key_layers, decay_layers)
     if not state_layers or any(len(group) != len(state_layers) for group in groups):
         raise ValueError("Expected the same positive layer count for all page types")
@@ -81,22 +84,26 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
             elif aligned != 0:
                 raise ValueError("Invalid boundary commit length")
         plan.append((b, src, steps, dst, boundary, cut))
-    for conv, state, correction, key, decay in zip(*groups):
+    fp64_states = [s.double().clone() for s in state_layers] if return_fp64_state else None
+    calc_dtype = torch.float64 if return_fp64_state else torch.float32
+    for layer_idx, (conv, state, correction, key, decay) in enumerate(zip(*groups)):
+        target_state = fp64_states[layer_idx] if return_fp64_state else state
         for b, src, steps, dst, boundary, cut in plan:
             # Capture both overlapping source windows before either destination is written.
             history = conv[src].clone()
-            live = state[src].float()
+            live = target_state[src].to(calc_dtype).clone()
             for t in range(steps):
-                keys = key[b, :, t].float().repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
-                scales = decay[b, :, t].float().repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
-                corr = correction[b, :, t].float().unsqueeze(-1)
+                keys = key[b, :, t].to(calc_dtype).repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
+                scales = decay[b, :, t].to(calc_dtype).repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
+                corr = correction[b, :, t].to(calc_dtype).unsqueeze(-1)
                 decayed = live * scales
                 live = decayed + corr * keys
                 if boundary is not None and t + 1 == cut and boundary != dst:
-                    state[boundary].copy_(live)
+                    target_state[boundary].copy_(live)
                     conv[boundary, :, :width].copy_(history[:, cut - 1:cut - 1 + width])
-            state[dst].copy_(live)
+            target_state[dst].copy_(live)
             conv[dst, :, :width].copy_(history[:, steps - 1:steps - 1 + width])
+    return fp64_states
 
 
 def snapshot_metrics(actual, golden):
@@ -126,10 +133,9 @@ def check_snapshot(actual, golden):
     return metrics, all(metrics[name] <= limit for name, limit in SNAPSHOT_LIMITS.items())
 
 
-def make_inputs(device, dtype, slots, aligned, conv_dtype, *, layout=None, strided=True, seed=1729,
+def make_inputs(device, dtype, slots, aligned, conv_dtype, *, seed=1729,
                 layers=2, value_heads=4, key_heads=2, channels=3, history_extra=2):
-    # All values originate on CPU. Transfer the backing tensors before making
-    # views so that both devices see the same offsets, strides and padding.
+    # All values originate on CPU with contiguous row-major (PCW) layout.
     generator = torch.Generator().manual_seed(seed)
     pages = [[] for _ in range(5)]
     backing = [[] for _ in pages]
@@ -137,45 +143,26 @@ def make_inputs(device, dtype, slots, aligned, conv_dtype, *, layout=None, strid
     def allocate(shape, kind):
         return torch.rand(shape, generator=generator).to(dtype=kind).to(device)
 
-    for layer in range(layers):
+    for _ in range(layers):
         blocks, records = 8, 6
         history = slots + history_extra
-        offset = 1 + layer % 2
-        if layout == "PWC" or (layout is None and aligned):
-            conv = allocate((blocks, history, channels + 2), conv_dtype)
-            conv_view = conv[:, :, offset:offset + channels].transpose(1, 2)
-        else:
-            conv = allocate((blocks, channels, history + 2), conv_dtype)
-            conv_view = conv[:, :, offset:offset + history]
+        conv = allocate((blocks, channels, history), conv_dtype)
         # Every committed window from block 6 includes three distinct 16-bit payloads.
         # One payload is NaN in both formats. A floating-point conversion could change its bits.
         for channel, payload in enumerate((-32768, 1, 0x7FC1)[:channels]):
             time = max(0, slots - 1) if channel < 2 else max(0, min(9, slots) - 1)
-            conv_view[6, channel, time:time + 1].view(torch.int16).fill_(payload)
-        state = allocate((blocks, value_heads, 128, 258), dtype)
-        corr = allocate((records, value_heads, slots, 258), torch.float32)
-        key = allocate((records, key_heads, slots, 258), torch.bfloat16)
-        decay = allocate((records, key_heads, slots, 130), torch.bfloat16)
-        row = slice(offset, offset + 128)
-        views = (conv_view, state[..., row], corr[..., row],
-                 key[..., row], decay[..., row])
-        if not strided:
-            if conv_view.stride(1) == 1:
-                conv = conv_view.transpose(1, 2).contiguous()
-                conv_view = conv.transpose(1, 2)
-            else:
-                conv = conv_view.contiguous()
-                conv_view = conv
-            state, corr, key, decay = (page.contiguous() for page in views[1:])
-            views = (conv_view, state, corr, key, decay)
-        for group, owners, view, owner in zip(pages, backing, views, (conv, state, corr, key, decay)):
-            group.append(view)
-            owners.append(owner)
+            conv[6, channel, time:time + 1].view(torch.int16).fill_(payload)
+        state = allocate((blocks, value_heads, 128, 128), dtype)
+        corr = allocate((records, value_heads, slots, 128), torch.float32)
+        key = allocate((records, key_heads, slots, 128), torch.bfloat16)
+        decay = allocate((records, key_heads, slots, 128), torch.bfloat16)
+        views = (conv, state, corr, key, decay)
+        for group, owners, page in zip(pages, backing, views):
+            group.append(page)
+            owners.append(page)
 
     def vector(values):
-        owner = torch.full((2 * len(values),), -99, dtype=torch.int32)
-        owner[1::2] = torch.tensor(values, dtype=torch.int32)
-        return owner.to(device)[1::2]
+        return torch.tensor(values, dtype=torch.int32, device=device)
 
     # Rows cover a boundary on the source page, L=T on the final page,
     # an ordinary in-place write, an empty row and a nonnegative sentinel.
@@ -197,7 +184,8 @@ def freeze_case(dtype, slots, aligned, conv_dtype, **profile):
     pages, backing, plan, written = make_inputs("cpu", dtype, slots, aligned, conv_dtype,
                                                 **profile)
     views = [[(tuple(page.shape), page.stride(), page.storage_offset()) for page in group] for group in pages]
-    vectors = [(vec._base, tuple(vec.shape), vec.stride(), vec.storage_offset()) for vec in plan]
+    vectors = [(vec._base if vec._base is not None else vec, tuple(vec.shape), vec.stride(), vec.storage_offset())
+               for vec in plan]
     return dict(dtype=str(dtype), conv_dtype=str(conv_dtype), slots=slots, aligned=aligned, owners=backing, views=views,
                 plan=vectors, written=sorted(written))
 
@@ -285,56 +273,6 @@ def model_inputs(kind, state_dtype, conv_dtype, device):
     return pages, (conv_pool, state_pool), tuple(v.to(device, dtype=torch.int32) for v in plan)
 
 
-def _strided_tail_segments(tensor):
-    """Yield exact live bytes beyond the numel-based DFX range, excluding stride holes."""
-    if tensor.numel() == 0 or tensor.is_contiguous():
-        return
-    item = tensor.element_size()
-    ptr = tensor.data_ptr()
-    dense_end = ptr + tensor.numel() * item
-    storage = tensor.untyped_storage()
-    storage_end = storage.data_ptr() + storage.nbytes()
-    axes = sorted((step, size) for step, size in zip(tensor.stride(), tensor.shape) if size > 1)
-    width = 1
-    while axes and axes[0][0] == width:
-        width *= axes.pop(0)[1]
-    for coords in product(*(range(size) for _, size in axes)):
-        offset = sum(index * step for index, (step, _) in zip(coords, axes))
-        begin = ptr + offset * item
-        end = begin + width * item
-        if begin < storage.data_ptr() or end > storage_end:
-            raise ValueError("Test tensor exceeds its backing allocation")
-        if end > dense_end:
-            start = max(begin, dense_end)
-            yield start, end - start
-
-
-@contextmanager
-def _report_strided_views(pages, plan):
-    # On 910B, generated ACLNN reports only the view's logical byte count
-    # to memcheck. Never register that prefix twice: DFX releases it itself.
-    if "910B" not in torch.npu.get_device_name(plan[0].device):
-        yield
-        return
-    api = ctypes.CDLL(None)
-    report_malloc = api.__sanitizer_report_malloc
-    report_free = api.__sanitizer_report_free
-    report_malloc.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    report_free.argtypes = [ctypes.c_void_p]
-    report_malloc.restype = report_free.restype = None
-    registered = []
-    try:
-        for group in (*pages, plan):
-            for tensor in group:
-                for start, length in _strided_tail_segments(tensor):
-                    report_malloc(start, length)
-                    registered.append(start)
-        yield
-    finally:
-        for start in reversed(registered):
-            report_free(start)
-
-
 def check_rejected(kind, operator, pages, plan, options):
     pages = [list(group) for group in pages]
     plan = list(plan)
@@ -352,7 +290,7 @@ def check_rejected(kind, operator, pages, plan, options):
     elif kind == "layer-count":
         pages[0].pop()
     elif kind == "state-width":
-        pages[1] = [page[..., :-1] for page in pages[1]]
+        pages[1] = [page[..., :-1].contiguous() for page in pages[1]]
     elif kind == "vector-length":
         plan[1] = plan[1][:-1]
     elif kind.startswith("tail-"):
@@ -360,7 +298,10 @@ def check_rejected(kind, operator, pages, plan, options):
         if kind in ("tail-key", "tail-decay"):
             pages[group] = [page[..., :1].expand_as(page) for page in pages[group]]
         else:
-            pages[group] = [page.as_strided(page.shape, (*page.stride()[:-1], 2)) for page in pages[group]]
+            pages[group] = [
+                torch.empty((*page.shape[:-1], page.shape[-1] * 2), dtype=page.dtype, device=page.device)[..., ::2]
+                for page in pages[group]
+            ]
     elif kind == "mixed-dtype":
         pages[1][1] = state.flatten().bfloat16().view(state.shape)
     elif kind == "key-dtype":
@@ -372,7 +313,7 @@ def check_rejected(kind, operator, pages, plan, options):
     elif kind == "state-rank":
         pages[1] = [page[0] for page in pages[1]]
     elif kind == "head-ratio":
-        pages[1] = [page[:, :3] for page in pages[1]]
+        pages[1] = [page[:, :3].contiguous() for page in pages[1]]
     elif kind == "missing-boundary":
         options["align_mode"] = True
     elif kind == "vector-rank":
@@ -382,14 +323,17 @@ def check_rejected(kind, operator, pages, plan, options):
     elif kind == "record-count":
         pages[3] = [page[:4] for page in pages[3]]
     elif kind == "history":
-        pages[0] = [page[..., :2] for page in pages[0]]
+        pages[0] = [page[..., :2].contiguous() for page in pages[0]]
     else:
         raise ValueError(f"Unknown negative fixture: {kind}")
     try:
         operator(*pages, *plan, **options)
     except RuntimeError as exc:
-        if f"GetWorkspaceSize failed: {status}" not in str(exc):
-            raise AssertionError(f"{kind}: unexpected ACLNN rejection") from exc
+        msg = str(exc)
+        if f"GetWorkspaceSize failed: {status}" not in msg:
+            raise AssertionError(f"{kind}: unexpected ACLNN rejection: {msg}") from exc
+        if status == 561002 and "Error message:" not in msg:
+            raise AssertionError(f"{kind}: missing structured DFX error message: {msg}") from exc
     else:
         raise AssertionError(f"{kind}: ACLNN accepted invalid input")
 
@@ -406,9 +350,15 @@ class FunctionApi(BaseApi):
         self.accuracy_case = None
         self.negative = None
         dtype, conv_dtype = DTYPES[state], DTYPES[conv]
+        self.fixture = fixture
         self.reference = device.type == "cpu"
+        is_golden_task = bool(getattr(self.task_result, "is_benchmark_task", False))
+        if device.type == "cpu":
+            self.role = "golden" if is_golden_task else "benchmark"
+        else:
+            self.role = "dut"
         if fixture in ("accuracy", "negative"):
-            profile = dict(PROFILES[layout]) if fixture == "accuracy" else dict(slots=3, layout="PCW")
+            profile = dict(PROFILES[layout]) if fixture == "accuracy" else dict(slots=3)
             slots = profile.pop("slots")
             aligned = profile.pop("aligned", False)
             self.accuracy_case = freeze_case(dtype, slots, aligned, conv_dtype, seed=int(seed), **profile)
@@ -423,7 +373,7 @@ class FunctionApi(BaseApi):
             self.conv_count = 1
         else:
             slots = {"ordinary": 3, "boundary": 17, "empty": 0}[kind]
-            case = freeze_case(dtype, slots, kind != "ordinary", conv_dtype, layout=layout.upper())
+            case = freeze_case(dtype, slots, kind != "ordinary", conv_dtype)
             self.pages, owners, self.plan = restore(case, device)
             self.owners = (*owners[0], *owners[1])
             self.options = dict(align_mode=kind != "ordinary", null_block_id=0)
@@ -447,19 +397,30 @@ class FunctionApi(BaseApi):
                 check_rejected(self.negative, self.operator, self.pages, self.plan, self.options)
             # A successful record means the DUT returned the expected ACLNN error.
             return torch.ones(1, dtype=torch.int32, device=self.plan[0].device)
+        fp64_states = None
         if self.reference:
-            golden(*self.pages, *self.plan, **self.options)
+            fp64_states = golden(
+                *self.pages, *self.plan, **self.options,
+                return_fp64_state=(self.role == "golden"),
+            )
         else:
             if self.task_result.mssanitizer:
-                # Drain fixture copies before registering ranges for this launch.
+                # Drain fixture copies before launching the sanitized kernel.
                 torch.npu.synchronize(self.plan[0].device)
-                with _report_strided_views(self.pages, self.plan):
-                    self.operator(*self.pages, *self.plan, **self.options)
-                    torch.npu.synchronize(self.plan[0].device)
+                self.operator(*self.pages, *self.plan, **self.options)
+                torch.npu.synchronize(self.plan[0].device)
                 return ()
             self.operator(*self.pages, *self.plan, **self.options)
         if self.accuracy_case and not self.reference:
             cpu, expected, plan = restore(self.accuracy_case, "cpu")
             golden(*cpu, *plan, **self.options)
             verify_case_outputs(self.accuracy_case, cpu, expected, self.page_owners)
-        return tuple(t.view(torch.int16) for t in self.owners[:self.conv_count]) + self.owners[self.conv_count:]
+        conv_outputs = tuple(t.view(torch.int16) for t in self.owners[:self.conv_count])
+        if self.role == "golden":
+            if self.fixture == "model":
+                state_outputs = (torch.stack(fp64_states, dim=0),)
+            else:
+                state_outputs = tuple(fp64_states)
+        else:
+            state_outputs = self.owners[self.conv_count:]
+        return conv_outputs + state_outputs
