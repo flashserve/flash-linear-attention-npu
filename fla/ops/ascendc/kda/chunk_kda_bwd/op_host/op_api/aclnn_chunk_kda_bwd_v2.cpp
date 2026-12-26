@@ -39,6 +39,16 @@ static aclnnStatus LaunchKdaBwdScan(const aclTensor *qg, const aclTensor *kg, co
     return ADD_TO_LAUNCHER_LIST_AICORE(KdaBwdScan, OP_INPUT(qg, kg, w, aqk, dO, gk, cu),
                                        OP_OUTPUT(dh, dv), OP_ATTR(scale));
 }
+
+OP_TYPE_REGISTER(KdaParamGrad);
+static aclnnStatus LaunchKdaParamGrad(const aclTensor *q, const aclTensor *k, const aclTensor *v,
+    const aclTensor *dO, const aclTensor *beta, const aclTensor *g, const aclTensor *aLog,
+    const aclTensor *bias, const aclTensor *cu, float scale, float lower, bool qkMajor, bool vMajor,
+    const aclTensor *db, const aclTensor *dg, const aclTensor *da, const aclTensor *dBias, aclOpExecutor *executor)
+{
+    return ADD_TO_LAUNCHER_LIST_AICORE(KdaParamGrad, OP_INPUT(q, k, v, dO, beta, g, aLog, bias, db, dg, da, dBias, cu),
+        OP_OUTPUT(db, dg, da, dBias), OP_ATTR(scale, lower, qkMajor, vMajor));
+}
 } // namespace l0op
 
 static constexpr const char *OP_NAME = "aclnnChunkKdaBwdV2";
@@ -684,6 +694,28 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "value",
                 "internal stage execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    if (!isA6) {
+        // Finalize is authoritative on non-expanding heads. Replay from model
+        // inputs only when the rank-one transition can amplify cache errors.
+        auto asFloat = [ex](const aclTensor *x) {
+            return x->GetDataType() == DataType::DT_FLOAT ? x : l0op::Cast(x, DataType::DT_FLOAT, ex);
+        };
+        const auto *beta32 = asFloat(beta);
+        const auto *g32 = asFloat(rawGOptional);
+        const auto *db32 = asFloat(dbFinal);
+        const auto *dg32 = asFloat(dgOut);
+        const auto *seq = variable ? ex->ConvertToTensor(cuSeqlensOptional, DataType::DT_INT64) : nullptr;
+        const auto *do4 = BatchView(dO, packed, ex);
+        if (!beta32 || !g32 || !db32 || !dg32 || !do4 || (variable && !seq)) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        const auto status = l0op::LaunchKdaParamGrad(q, k, v, do4, beta32, g32, aLog, dtBias, seq,
+            static_cast<float>(scale), static_cast<float>(lowerBound), inputTokenMajor && !qRstdOptional,
+            inputTokenMajor, db32, dg32, dA, dBias, ex);
+        if (status != ACLNN_SUCCESS || !CopyGradient(db32, dbOut, ex) || !CopyGradient(dg32, dgOut, ex)) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }

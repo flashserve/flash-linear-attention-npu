@@ -433,6 +433,7 @@ class HeaderKindGateTest(unittest.TestCase):
         ("kda_gate_bwd_post", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
         ("kda_gate_bwd_post_varlen", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
         ("kda_bwd_scan", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
+        ("kda_param_grad", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
     )
 
     def test_header_kinds_are_recognised(self) -> None:
