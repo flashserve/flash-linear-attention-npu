@@ -320,11 +320,11 @@ template <typename T, bool IsVarlen, bool HasTail>
 		uint64_t is_varlen_, uint64_t cu_base_, uint64_t epsilon_bits_,
 		uint64_t gate_flags_)
 	{
-		coreid = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
-		subid = AscendC::GetSubBlockIdx() & 1;
 		// GVA(issue #829):一核一 value head,q/k 头按组映射 qk_head = head / (HV/H);
 		// qk_group_=1 时退化为 H==HV 原契约。batch 拍平后 fh/qk_group 恰为
 		// batch*H + qk 头(HV = H*qk_group 整除),见 BindTask。
+		coreid = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+		subid = AscendC::GetSubBlockIdx() & 1;
 		qk_group = (uint32_t)qk_group_;
 		task_count = task_count_;
 		hv_real = hv_real_;
@@ -748,7 +748,6 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 					RegTensor<T> vreg_g1, vreg_g2, vreg_q1, vreg_q2, vreg_k1, vreg_k2;
 					RegTensor<float> vreg_gg1, vreg_gg2, vreg_gg3, vreg_gg4,
 						vreg_qq1, vreg_qq2, vreg_qq3, vreg_qq4, vreg_kk1, vreg_kk2, vreg_kk3, vreg_kk4;
-					// DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_g1, vreg_g2, (__ubuf__ T *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
 					if constexpr (gate_f32) {
 						DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_gg1, vreg_gg2, (__ubuf__ float *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
 						DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_gg3, vreg_gg4, (__ubuf__ float *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim) + key_dim);
@@ -756,10 +755,6 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 						DataCopy(vreg_g1, (__ubuf__ T *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
 						DataCopy(vreg_g2, (__ubuf__ T *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim) + key_dim);
 					}
-					// DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_dt1, (__ubuf__ float *)dt_ub[id] + i*2 + offset_id*16*4);
-					// DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_dt2, (__ubuf__ float *)dt_ub[id] + i*2 + offset_id*16*4 + 1);
-					// DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_q1, vreg_q2, (__ubuf__ T *)q_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
-					// DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_k1, vreg_k2, (__ubuf__ T *)k_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
 					DataCopy(vreg_q1, (__ubuf__ T *)q_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
 					DataCopy(vreg_q2, (__ubuf__ T *)q_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim) + key_dim);
 					DataCopy(vreg_k1, (__ubuf__ T *)k_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
@@ -857,8 +852,6 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 				DataCopy((__ubuf__ float *)tmp_ub[id] + 2*tmp_slot_elems, vreg_gamma1, preg_all);
 				DataCopy((__ubuf__ float *)tmp_ub[id] + 3*tmp_slot_elems, vreg_gamma2, preg_all);
 
-				// vstas(ureg_q, (__ubuf__ float *&)q_sq_sum, 0, POST_UPDATE);
-				// vstas(ureg_k, (__ubuf__ float *&)k_sq_sum, 0, POST_UPDATE);
 
 				offset_id = 1;
 
@@ -866,7 +859,6 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 					RegTensor<T> vreg_g1, vreg_g2, vreg_q1, vreg_q2, vreg_k1, vreg_k2;
 					RegTensor<float> vreg_gg1, vreg_gg2, vreg_gg3, vreg_gg4,
 						vreg_qq1, vreg_qq2, vreg_qq3, vreg_qq4, vreg_kk1, vreg_kk2, vreg_kk3, vreg_kk4;
-					// DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_g1, vreg_g2, (__ubuf__ T *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
 					if constexpr (gate_f32) {
 						DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_gg1, vreg_gg2, (__ubuf__ float *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
 						DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_gg3, vreg_gg4, (__ubuf__ float *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim) + key_dim);
@@ -874,10 +866,6 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 						DataCopy(vreg_g1, (__ubuf__ T *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
 						DataCopy(vreg_g2, (__ubuf__ T *)g_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim) + key_dim);
 					}
-					// DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_dt1, (__ubuf__ float *)dt_ub[id] + i*2 + offset_id*16);
-					// DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_dt2, (__ubuf__ float *)dt_ub[id] + i*2 + offset_id*16 + 1);
-					// DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_q1, vreg_q2, (__ubuf__ T *)q_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
-					// DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_k1, vreg_k2, (__ubuf__ T *)k_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
 					DataCopy(vreg_q1, (__ubuf__ T *)q_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
 					DataCopy(vreg_q2, (__ubuf__ T *)q_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim) + key_dim);
 					DataCopy(vreg_k1, (__ubuf__ T *)k_ub[id] + i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim));
@@ -1013,18 +1001,14 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
             for (uint16_t i = 0; i < (uint16_t)(chunk_size / row_pair); i++) {
 					RegTensor<float> vreg_kk1, vreg_kk2, vreg_kk3, vreg_kk4, vreg_qq1, vreg_qq2, vreg_qq3, vreg_qq4;
 					RegTensor<float> vreg_kn1, vreg_kn2, vreg_qn1, vreg_qn2;
-					//DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_qq1, vreg_qq2, (__ubuf__ float *)q_ub[id] + i*(row_pair*half_channels));
 					DataCopy(vreg_qq1, (__ubuf__ float *)q_ub[id] + i*(row_pair*half_channels));
 					DataCopy(vreg_qq3, (__ubuf__ float *)q_ub[id] + i*(row_pair*half_channels) + half_channels);
 					DataCopy(vreg_qq2, (__ubuf__ float *)qq2_ub + i*(row_pair*half_channels));
 					DataCopy(vreg_qq4, (__ubuf__ float *)qq2_ub + i*(row_pair*half_channels) + half_channels);
-					//DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_qq3, vreg_qq4, (__ubuf__ float *)qq2_ub + i*(row_pair*half_channels));
-					//DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_kk1, vreg_kk2, (__ubuf__ float *)k_ub[id] + i*(row_pair*half_channels));
 					DataCopy(vreg_kk1, (__ubuf__ float *)k_ub[id] + i*(row_pair*half_channels));
 					DataCopy(vreg_kk3, (__ubuf__ float *)k_ub[id] + i*(row_pair*half_channels) + half_channels);
 					DataCopy(vreg_kk2, (__ubuf__ float *)kk2_ub + i*(row_pair*half_channels));
 					DataCopy(vreg_kk4, (__ubuf__ float *)kk2_ub + i*(row_pair*half_channels) + half_channels);
-					//DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_kk3, vreg_kk4, (__ubuf__ float *)kk2_ub + i*(row_pair*half_channels));
 
 					DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_qn1, (__ubuf__ float *)q_sq_sum2 + i*row_pair);
 					DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_qn2, (__ubuf__ float *)q_sq_sum2 + i*row_pair + 1);
@@ -1144,8 +1128,6 @@ template <uint32_t id, bool ExportNd>
 
 				Add(vreg_gs1, vreg_gg1, vreg_gs1, preg_all);
 				Add(vreg_gs2, vreg_gg2, vreg_gs2, preg_all);
-				// Add(vreg_gs3, vreg_gg3, vreg_gs3, preg_all);
-				// Add(vreg_gs4, vreg_gg4, vreg_gs4, preg_all);
 				Add(vreg_gss3, vreg_gg3, vreg_gss3, preg_all);
 				Add(vreg_gss4, vreg_gg4, vreg_gss4, preg_all);
 
@@ -1155,8 +1137,6 @@ template <uint32_t id, bool ExportNd>
 				FusedExpSub(vreg_ngss4_exp, vreg_zero, vreg_gss4, preg_all);
 				Exp(vreg_gs1_exp, vreg_gs1, preg_all);
 				Exp(vreg_gs2_exp, vreg_gs2, preg_all);
-				//Exp(vreg_gs3, vreg_gs3, preg_all);
-				//Exp(vreg_gs4, vreg_gs4, preg_all);
 				Exp(vreg_gss3_exp, vreg_gss3, preg_all);
 				Exp(vreg_gss4_exp, vreg_gss4, preg_all);
 
@@ -1340,10 +1320,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 			int16_t i = 0;
 			{
 				RegTensor<T> vreg_qk34;
-				// RegTensor<float> vreg_kk3, vreg_kk4;
 				Duplicate((RegTensor<uint16_t> &)vreg_qk34, (uint16_t)0);
-				// Duplicate(vreg_kk3, (float)0.0);
-				// Duplicate(vreg_kk4, (float)0.0);
             for (uint16_t j = 0; j < 2; j++) {
 					RegTensor<float> vreg_tril_mask1, vreg_tril_mask2;
 					RegTensor<float> vreg_identity1, vreg_identity2;
@@ -1374,8 +1351,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 					Add(vreg_tril_mask1, vreg_tril_mask1, vreg_identity1, preg_all);
 					Add(vreg_tril_mask2, vreg_tril_mask2, vreg_identity2, preg_all);
 
-					// Add(vreg_kk1, vreg_kk1, vreg_identity1, preg_all);
-					// Add(vreg_kk2, vreg_kk2, vreg_identity2, preg_all);
 
 					Mul(vreg_qk1, vreg_qk1, vreg_tril_mask1, preg_all);
 					Mul(vreg_qk2, vreg_qk2, vreg_tril_mask2, preg_all);
@@ -1385,8 +1360,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 					DataCopy((__ubuf__ float *)l_ub + i*(3*fractal_elems) + j*(8*fractal_len), vreg_kk1, preg_all);
 					DataCopy((__ubuf__ float *)l_ub + i*(3*fractal_elems) + j*(8*fractal_len) + 4*fractal_len, vreg_kk2, preg_all);
-					// DataCopy((__ubuf__ float *)l_ub + i*(3*fractal_elems) + 2*fractal_elems + j*(8*fractal_len), vreg_kk3, preg_all);
-					// DataCopy((__ubuf__ float *)l_ub + i*(3*fractal_elems) + 2*fractal_elems + j*(8*fractal_len) + 4*fractal_len, vreg_kk4, preg_all);
 					DataCopy<uint32_t, StoreDist::DIST_PACK_B32>((__ubuf__ uint32_t *)((__ubuf__ T *)masked_qk_ub + i*(3*fractal_elems) + j*(8*fractal_len)), (RegTensor<uint32_t> &)vreg_qk1, preg_all);
 					DataCopy<uint32_t, StoreDist::DIST_PACK_B32>((__ubuf__ uint32_t *)((__ubuf__ T *)masked_qk_ub + i*(3*fractal_elems) + j*(8*fractal_len) + 4*fractal_len), (RegTensor<uint32_t> &)vreg_qk2, preg_all);
 					DataCopy((__ubuf__ T *)masked_qk_ub + 2*fractal_elems + j*(8*fractal_len), vreg_qk34, preg_all);
@@ -1415,8 +1388,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 				DataCopy(vreg_qk3, (__ubuf__ float *)qplus_kminus_ub + i*16*16*1 + j*(8*fractal_len));
 				DataCopy(vreg_qk4, (__ubuf__ float *)qplus_kminus_ub + i*16*16*1 + j*(8*fractal_len) + 4*fractal_len);
 
-				//Muls(vreg_kkk1, vreg_kkk1, (float)-1.0, preg_all);
-				//Muls(vreg_kkk2, vreg_kkk2, (float)-1.0, preg_all);
 
 				Mul(vreg_kk1, vreg_kk1, vreg_beta1, preg_all);
 				Mul(vreg_kk2, vreg_kk2, vreg_beta2, preg_all);
@@ -1435,8 +1406,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 				Add(vreg_tril_mask1, vreg_tril_mask1, vreg_identity1, preg_all);
 				Add(vreg_tril_mask2, vreg_tril_mask2, vreg_identity2, preg_all);
 
-				// Add(vreg_kk1, vreg_kk1, vreg_identity1, preg_all);
-				// Add(vreg_kk2, vreg_kk2, vreg_identity2, preg_all);
 
 				Mul(vreg_qk1, vreg_qk1, vreg_tril_mask1, preg_all);
 				Mul(vreg_qk2, vreg_qk2, vreg_tril_mask2, preg_all);
@@ -1561,7 +1530,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s2, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s3, preg_val);
 
-			//vcvt((vector_bf16 &)vreg1, vreg1, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg1, fractal_len, preg_val);
 
 			// // line 3
@@ -1620,7 +1588,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s1, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s2, preg_val);
 
-			//vcvt((vector_bf16 &)vreg2, vreg2, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg2, fractal_len, preg_val);
 
 			// // line 4
@@ -1676,7 +1643,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s1, preg_val);
 
-			//vcvt((vector_bf16 &)vreg3, vreg3, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg3, fractal_len, preg_val);
 
 			// // line 5
@@ -1726,7 +1692,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s3, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s4, preg_val);
 
-			//vcvt((vector_bf16 &)vreg4, vreg4, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg4, fractal_len, preg_val);
 
 			// // line 6
@@ -1773,7 +1738,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s2, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s3, preg_val);
 
-			//vcvt((vector_bf16 &)vreg5, vreg5, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg5, fractal_len, preg_val);
 
 			// // line 7
@@ -1817,7 +1781,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s1, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s2, preg_val);
 
-			//vcvt((vector_bf16 &)vreg6, vreg6, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg6, fractal_len, preg_val);
 
 			// // line 8
@@ -1858,7 +1821,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s1, preg_val);
 
-			//vcvt((vector_bf16 &)vreg7, vreg7, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg7, fractal_len, preg_val);
 
 			// // line 9
@@ -1893,7 +1855,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s3, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s4, preg_val);
 
-			//vcvt((vector_bf16 &)vreg8, vreg8, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg8, fractal_len, preg_val);
 
 			// // line 10
@@ -1925,7 +1886,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s2, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s3, preg_val);
 
-			//vcvt((vector_bf16 &)vreg9, vreg9, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg9, fractal_len, preg_val);
 
 			// // line 11
@@ -1954,7 +1914,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s1, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s2, preg_val);
 
-			//vcvt((vector_bf16 &)vreg10, vreg10, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg10, fractal_len, preg_val);
 
 			// // line 12
@@ -1980,7 +1939,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s1, preg_val);
 
-			//vcvt((vector_bf16 &)vreg11, vreg11, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg11, fractal_len, preg_val);
 
 			// // line 13
@@ -2000,7 +1958,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s3, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s4, preg_val);
 
-			//vcvt((vector_bf16 &)vreg12, vreg12, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg12, fractal_len, preg_val);
 
 			// // line 14
@@ -2017,7 +1974,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s2, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s3, preg_val);
 
-			//vcvt((vector_bf16 &)vreg13, vreg13, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg13, fractal_len, preg_val);
 
 			// // line 15
@@ -2031,7 +1987,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::Reg::Sub(vreg15, vreg15, vreg_s1, preg_val);
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s2, preg_val);
 
-			//vcvt((vector_bf16 &)vreg14, vreg14, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg14, fractal_len, preg_val);
 
 			// // line 16
@@ -2042,10 +1997,8 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 			AscendC::Reg::Sub(vreg16, vreg16, vreg_s1, preg_val);
 
-			//vcvt((vector_bf16 &)vreg15, vreg15, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg15, fractal_len, preg_val);
 
-			//vcvt((vector_bf16 &)vreg16, vreg16, preg_val, ROUND_R, RS_DISABLE, PART_EVEN, MODE_ZEROING);
 			AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE, AscendC::Reg::StoreDist::DIST_NORM_B32>(m_ub1, (AscendC::Reg::RegTensor<uint32_t> &)vreg16, fractal_len, preg_val);
 		}
 
@@ -2808,7 +2761,6 @@ template <uint16_t unroll_id, uint16_t iter_id, bool varlen, bool tail>
             RegTensor<T> vreg_b16;
             DataCopy(vreg_b32, (__ubuf__ float *)beta_ub);
             Cast<T, float, f2bfZero>(vreg_b16, vreg_b32, preg_all);
-            //DataCopy((__ubuf__ T *)beta_ub, vreg_b16, preg_all);
             DataCopy<uint32_t, StoreDist::DIST_PACK_B32>((__ubuf__ uint32_t *)beta_ub, (RegTensor<uint32_t> &)vreg_b16, preg_all);
             LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
         }
@@ -3001,7 +2953,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 		vec_tril_inv1((__ubuf__ void *)m1_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
 
-		//vec_tril_cast((__ubuf__ void *)m_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
 
 		vec_tril_inv2((__ubuf__ void *)m_ub_addr.GetPhyAddr(), (__ubuf__ void *)m1_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
 		asc_vf_call<ChunkKda32ScoreNzToNdVf<T>>(

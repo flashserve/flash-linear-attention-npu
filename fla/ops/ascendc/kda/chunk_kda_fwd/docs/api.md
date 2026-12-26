@@ -80,7 +80,7 @@ outputs = chunk_kda_fwd(
 - q/k/v 为 BF16，`K=V=128`；g/beta 各自可为 BF16 或 FP32，任一为 FP32 时 host 将两者
   统一上转 FP32；`A_log`、`dt_bias` 和 state 为 FP32。
 - `T>0`，kernel 处理非 128 对齐尾块；支持 dense batch、varlen，以及 `HV` 为 `H` 正整数倍的 GVA。
-  varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD；最多 1024 个序列并允许空序列。
+  varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD，允许空序列。
 - 支持可选 `initial_state` 和 `output_final_state`；`state_v_first=true` 由 host 转置适配。
 - 必须 `safe_gate=true`、`use_gate_in_kernel=true` 并提供 `A_log`；`dt_bias=None` 等价于零偏置。
   gate 语义为 `lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`。
@@ -270,8 +270,9 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 - `initialStateOptional/finalStateOut` 可独立为空；请求 state IO 时 L2 要求
   `stateVFirst=false`，shape 为 `[N,HV,128,128]`、dtype FP32。未请求 `finalStateOut` 时，
   host 传 `[1,1,1]` 占位，tiling 将其识别为“不写出”。
-- `gkOut/qgOut/kgOut/vNewOut/hOut` 可独立为空，非空时导出对应结果；`wOut/uOut`
-  以及 V2 的 5 个反向保存值指针必须全部为 `nullptr`，任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
+- 可请求整组 `gkOut/qgOut/kgOut/vNewOut/hOut` 或单独请求 `hOut`。`wOut/uOut` 必须为空。
+- V2 可分别传入 `q_hat/k_hat/q_rstd/k_rstd/beta_eff` 输出。前四项按 query head 排列，
+  `beta_eff` 按 value head 排列，均要求连续。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
   为 `[HV,T_total,32]`，公开输出必须连续。`Aqk` 必选；`Akk` 可选。
 - `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
@@ -286,10 +287,10 @@ Python/stable 包装层会在发起 aclnn 前以自身异常拒绝不符合 chun
 非 Ascend950 SoC（chunk32 单 kernel 只在 DAV_3510 编译）。直接调用
 `aclnnChunkKdaFwdGetWorkspaceSize` 或 V2 时，fused guard 覆盖：非 Ascend950 平台；
 必需指针缺失；非法 layout、rank/shape/dtype；`T<=0`、`H/HV>128`、`K!=128` 或 `V!=128`、
-非 GVA；非递减 varlen 元数据或 canonical `chunkIndices` 不满足、序列数超过 1024、
+非 GVA；非递减 varlen 元数据或 canonical `chunkIndices` 不满足、
 rank-4 varlen `B!=1`；非 `1e-6` 的 `epsilon`；`lowerBound` 非有限或不在
 `[-5, 0)`；`safeGate/useGateInKernel` 未打开或缺少 `A_log/dt_bias`；L2 state V-first；以及
-上述不支持的中间输出/反向保存值。V2 还要求 `useQkL2normInKernel=true`、
+不支持的中间输出或非法反向保存值布局。V2 还要求 `useQkL2normInKernel=true`、
 `useBetaSigmoidInKernel=true`、`allowNegEigval=false`、`useExp2=true`。
 
 guard 的参数校验失败返回 `ACLNN_ERR_PARAM_NULLPTR` 或 `ACLNN_ERR_PARAM_INVALID`

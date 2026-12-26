@@ -1,6 +1,5 @@
 """Reusable smoke evidence. The runtime fingerprint is calculated once after the OPP is configured."""
 import gzip
-import hashlib
 from importlib import metadata, util
 import json
 import os
@@ -12,17 +11,7 @@ import sys
 import tempfile
 import zlib
 
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-
-
-def file_hash(path):
-    with path.open("rb") as f:
-        h = hashlib.sha256()
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+from smoke_digest import digest, file_hash, source_digest
 
 
 def runtime_fingerprint():
@@ -68,9 +57,11 @@ def runtime_fingerprint():
                 add(p)
             elif not (p.is_relative_to(opp) or p.is_relative_to(package)):
                 scan(p)
-    for directory in ("ci/model_cases", "tests/atk/smoke", "examples", "fla"):
-        for p in (root / directory).rglob("*.py"):
-            add(p)
+    for p in (root / "fla").rglob("*.py"):
+        add(p)
+    for name in ("tests/atk/smoke/executor.py", "tests/atk/smoke/run.py", "ci/run_checks.sh",
+                 "ci/run_ci_container.sh", "ci/smoke_digest.py"):
+        add(root / name)
     add(Path(__file__).resolve())
     add(Path("/usr/local/Ascend/driver/version.info"))
     versions = {name: metadata.version(name) for name in ("atk", "torch", "torch_npu")}
@@ -117,12 +108,16 @@ class ResultCache:
             print(f"[smoke-cache] Ignoring invalid {key[:12]}: {exc}", file=sys.stderr)
             return None
 
+    @staticmethod
+    def origin():
+        return {k: os.environ.get(v) for k, v in (
+            ("head_sha", "CI_ACCURACY_HEAD_SHA"), ("run_id", "CI_ACCURACY_RUN_ID"),
+            ("attempt", "CI_ACCURACY_RUN_ATTEMPT"))}
+
     def put(self, key, value):
         if self.root is None:
             return False
-        origin = {k: os.environ.get(v) for k, v in (
-            ("head_sha", "CI_ACCURACY_HEAD_SHA"), ("run_id", "CI_ACCURACY_RUN_ID"),
-            ("attempt", "CI_ACCURACY_RUN_ATTEMPT"))}
+        origin = self.origin()
         tmp = None
         try:
             entry = dict(key=key, value=value, origin=origin, checksum=digest([key, origin, value]))

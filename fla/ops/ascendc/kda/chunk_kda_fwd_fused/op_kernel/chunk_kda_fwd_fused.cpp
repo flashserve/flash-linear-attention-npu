@@ -23,7 +23,7 @@ extern "C" __global__ __aicore__ void chunk_kda_fwd_fused(
         const KdaForward::Chunk32::ExportBuffers exports{
             aqk, akk, gk, qg, kg, v_new, h, q_hat, k_hat, q_rstd, k_rstd, beta_eff};
         KdaForward::Chunk32::RunExport(q, k, v, g, beta, a_log, dt_bias, initial_state,
-                                       attn_out, final_state, exports, tiling);
+                                       cu_seqlens, attn_out, final_state, exports, tiling);
     } else if (TILING_KEY_IS(0)) {
         KERNEL_TASK_TYPE(0, KERNEL_TYPE_MIX_AIC_1_2);
         KdaForward::Chunk32::Run(

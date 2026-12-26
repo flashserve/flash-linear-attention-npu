@@ -59,10 +59,25 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd -npu_device_id=0 -scope=determi
 ```
 
 chunk32 负向回归已合并到父目录的 `negative_chunk32_guards.py`，覆盖零 head、head/lowerBound
-上限、七项 V2 守卫和 V1 对 chunk32 的拒绝：
+上限、V2 参数守卫、q_hat 形状及 beta_eff 类型校验和 V1 对 chunk32 的拒绝：
 
 ```bash
 python3 tests/atk/chunk_kda_fwd/negative_chunk32_guards.py
 ```
 
 性能、确定性、mssanitizer 和用例生成均通过统一脚本的对应 `-scope` 执行。
+
+### Chunk32 导出路径的内核仿真
+
+CANN 9.2.0，Ascend 950 npusim，直接指定 block 数验证调度。下列 4 组均按独立 CPU 参考逐元素比较
+`attn_out/final_state/Aqk/Akk/gk/qg_scaled/kg/v_new/h`；开启保存值时同时检查
+`q_hat/k_hat/q_rstd/k_rstd/beta_eff`。抽测容差为 `rtol=0.02, atol=0.003`。
+
+| 调度 | 输入 | H / HV | g / beta | 保存值 | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| H2U1 | dense，T=65 | 2 / 2 | FP32 / FP32 | 开 | 通过 |
+| H2U1 + H1U2 | NTD，序列长度 1、0、33 | 1 / 3 | BF16 / BF16 | 开 | 通过 |
+| H2U1 | dense，B=2，T=17 | 1 / 2 | BF16 / FP32 | 开 | 通过 |
+| H1U2 | dense，T=129 | 1 / 1 | FP32 / BF16 | 关 | 通过 |
+
+以上仅覆盖 kernel，公开接口仍需通过实机 ATK 验收。

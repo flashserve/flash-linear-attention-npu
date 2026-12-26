@@ -9,7 +9,7 @@
 // (尾块核内钳制);HV % H == 0;dense batch 使用单启动任务循环;
 // 原始 g + a_log(fp32 [H]) + dt_bias(fp32 [H*K]);beta 核内 sigmoid、q/k 核内 L2 归一;
 // 产出 attn_out + 可选 final_state;可选 initial_state(fp32 [1,H,128,128],state_v_first=false);
-// varlen 支持 TND/NTD 及 B=1 的 BNSD(squeeze 为 NTD);不导出其它中间态。
+// varlen 支持 TND/NTD 及 B=1 的 BNSD(squeeze 为 NTD)。
 aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor *executor,
                                         const KdaShapeInfo &info);
 
@@ -17,6 +17,11 @@ const aclTensor *ChunkKdaFwd32OutputOrPlaceholder(aclOpExecutor *executor, const
                                                   DataType dtype)
 {
     return output == nullptr ? AllocTensor(executor, MakeShape({1, 1, 1}), dtype) : output;
+}
+
+bool NeedsChunk32Saved(const ChunkKdaFwdParams &params)
+{
+    return params.qHatOut || params.kHatOut || params.qRstdOut || params.kRstdOut || params.betaEffOut;
 }
 
 struct ChunkKdaFwd32SavedCompute {
@@ -32,9 +37,7 @@ ChunkKdaFwd32SavedCompute MakeChunkKdaFwd32SavedCompute(
     const ChunkKdaFwdParams &params, const KdaShapeInfo &info, aclOpExecutor *executor)
 {
     ChunkKdaFwd32SavedCompute out;
-    const bool anySaved = params.qHatOut != nullptr || params.kHatOut != nullptr ||
-                          params.qRstdOut != nullptr || params.kRstdOut != nullptr ||
-                          params.betaEffOut != nullptr;
+    const bool anySaved = NeedsChunk32Saved(params);
     auto prepare = [&](const aclTensor *publicOut, const op::Shape &shape, DataType dtype) {
         if (publicOut != nullptr) return publicOut;
         return anySaved ? AllocTensor(executor, shape, dtype)
@@ -212,10 +215,6 @@ aclnnStatus CheckChunkKdaFwd32Metadata(const ChunkKdaFwdParams &params, KdaShape
             }
         }
         info.seqNum = static_cast<int64_t>(cu->Size()) - 1;
-        if (info.seqNum > MAX_KDA_VARLEN_SEQUENCES) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "varlen sequence count", std::to_string(info.seqNum), "<=1024");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
     }
     info.totalChunks = CountChunks(cu, info.seqlen, params.chunkSize);
     const aclIntArray *indices = params.chunkIndicesOptional;
@@ -289,6 +288,23 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
     if (params.attnOut->GetDataType() != params.q->GetDataType()) {
         OP_LOGE_FOR_INVALID_DTYPE("aclnnChunkKdaFwd", "attnOut", ge::TypeUtils::DataTypeToSerialString(params.attnOut->GetDataType()), "same as q (BF16)");
         return ACLNN_ERR_PARAM_INVALID;
+    }
+    const aclTensor *saved[] = {params.qHatOut, params.kHatOut, params.qRstdOut, params.kRstdOut, params.betaEffOut};
+    const char *savedNames[] = {"q_hat", "k_hat", "q_rstd", "k_rstd", "beta_eff"};
+    for (size_t i = 0; i < 5; ++i) {
+        const auto *out = saved[i];
+        if (!out) continue;
+        const int64_t heads = i == 4 ? info.hvNum : info.hNum;
+        const bool valid = i < 2
+            ? (info.isRank3 ? HasShape(out, {heads, info.seqlen, info.kDim})
+                            : HasShape(out, {info.batch, heads, info.seqlen, info.kDim}))
+            : (info.isRank3 ? HasShape(out, {heads, info.seqlen})
+                            : HasShape(out, {info.batch, heads, info.seqlen}));
+        if (!valid || !IsContiguous(out) || out->GetDataType() != (i < 2 ? DataType::DT_BF16 : DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", savedNames[i], "invalid saved tensor",
+                                      "contiguous head-major BF16 matrix or FP32 scalar per token");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
     }
     const aclTensor *matrices[] = {params.qgOut, params.kgOut, params.vNewOut, params.aqkOut, params.akkOut};
     const char *names[] = {"qg", "kg", "v_new", "Aqk", "Akk"};
@@ -466,7 +482,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         const int64_t cuVals[] = {0, info.seqlen};
         aclIntArray *cuArr = aclCreateIntArray(cuVals, 2);
         if (!(cuArr != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: cuArr != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "cuSeqlens",
+                "tensor creation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         params.cuSeqlensOptional = cuArr;
@@ -479,14 +497,17 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     // cu=[0,T,2T,...],[B,S,H,*] 连续视图零成本压成 packed [B*S,H,*],走 varlen
     // 核内直读路径,省掉 q/k/v/g 的 host 大转置(实测占端到端 ~28%)与回拷。
     // B=1 同样成立(cu=[0,T]);BNSD 本就头连续零转置,均不受此影响。
-    if (!info.isRank3 && layout == KdaFwdLayout::BSND) {
+    // Saved outputs use [B,H,T,...]. Keep the batch axis outside the heads.
+    if (!info.isRank3 && layout == KdaFwdLayout::BSND && !NeedsChunk32Saved(params)) {
         std::vector<int64_t> cuVals(info.batch + 1);
         for (int64_t b = 0; b <= info.batch; ++b) {
             cuVals[b] = b * info.seqlen;
         }
         aclIntArray *cuArr = aclCreateIntArray(cuVals.data(), cuVals.size());
         if (!(cuArr != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: cuArr != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "cuSeqlens",
+                "tensor creation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         ChunkKdaFwdParams ps = params;
@@ -588,7 +609,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (!(qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr && betaNtd != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr && betaNtd != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         if (!info.isRank3) {
@@ -600,7 +623,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             gNtd = l0op::Reshape(gNtd, MakeShape({info.batch * info.hvNum, info.seqlen, info.kDim}), executor);
             betaNtd = l0op::Reshape(betaNtd, MakeShape({info.batch * info.hvNum, info.seqlen}), executor);
             if (!(qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr && betaNtd != nullptr)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr && betaNtd != nullptr failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "Reshape",
+                    "L0 interface execution failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
         }
@@ -615,14 +640,18 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     if (gNtd->GetDataType() != gateDt) {
         gNtd = l0op::Cast(gNtd, gateDt, executor);
         if (!(gNtd != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: gNtd != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (betaNtd->GetDataType() != gateDt) {
         betaNtd = l0op::Cast(betaNtd, gateDt, executor);
         if (!(betaNtd != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: betaNtd != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -637,7 +666,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         initialStateHead = l0op::Reshape(params.initialStateOptional,
                                          MakeShape({stateHeads, info.kDim, info.vDim}), executor);
         if (!(initialStateHead != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: initialStateHead != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -646,7 +677,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         finalStateTmp = AllocTensor(executor, MakeShape({stateHeads, info.kDim, info.vDim}),
                                     DataType::DT_FLOAT);
         if (!(finalStateTmp != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateTmp != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "finalStateOut",
+                "tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     } else {
@@ -655,15 +688,16 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         // [1,1,1] 在 tiling 侧按"未请求"处理(ShapeSize==1),kernel 不会写它。
         finalStateTmp = AllocTensor(executor, MakeShape({1, 1, 1}), DataType::DT_FLOAT);
         if (!(finalStateTmp != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateTmp != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "finalStateOut",
+                "tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
 
     const bool hOnlyExport = params.hOut != nullptr && params.gkOut == nullptr &&
                              params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
-    const bool anySaved = params.qHatOut != nullptr || params.kHatOut != nullptr ||
-                          params.qRstdOut != nullptr || params.kRstdOut != nullptr || params.betaEffOut != nullptr;
+    const bool anySaved = NeedsChunk32Saved(params);
     const bool savedOnlyExport = anySaved && params.hOut == nullptr && params.gkOut == nullptr &&
                                  params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
     const bool allocateRecomputeScratch = hOnlyExport || savedOnlyExport;
@@ -719,7 +753,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         savedCompute.qHat, savedCompute.kHat, savedCompute.qRstd, savedCompute.kRstd,
         savedCompute.betaEff, nullptr /* dense 无 cu_seqlens */, executor, "BSND");
     if (!(fused != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "KdaChunkForwardFused",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.hOut != nullptr && hCompute != params.hOut) {
@@ -733,12 +769,16 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         const aclTensor *fsBack = l0op::Reshape(
             finalStateTmp, MakeShape({info.seqNum, info.hvNum, info.kDim, info.vDim}), executor);
         if (!(fsBack != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fsBack != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         auto fsCopied = l0op::ViewCopy(fsBack, params.finalStateOut, executor);
         if (!(fsCopied != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fsCopied != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ViewCopy",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -789,7 +829,9 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         betaTok = l0op::Reshape(params.beta, betaShape, executor);
         oTok = l0op::Reshape(params.attnOut, MakeShape({info.seqlen, info.hvNum, info.vDim}), executor);
         if (!(qTok != nullptr && kTok != nullptr && vTok != nullptr && gTok != nullptr && betaTok != nullptr && oTok != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qTok != nullptr && kTok != nullptr && vTok != nullptr && gTok != nullptr && betaTok != nullptr && oTok != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -800,14 +842,18 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     if (gTok->GetDataType() != gateDt) {
         gTok = l0op::Cast(gTok, gateDt, executor);
         if (!(gTok != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: gTok != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (betaTok->GetDataType() != gateDt) {
         betaTok = l0op::Cast(betaTok, gateDt, executor);
         if (!(betaTok != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: betaTok != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -815,8 +861,7 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
                              params.vNewOut != nullptr && params.hOut != nullptr;
     const bool hOnlyExport = params.hOut != nullptr && params.gkOut == nullptr &&
                              params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
-    const bool anySaved = params.qHatOut != nullptr || params.kHatOut != nullptr ||
-                          params.qRstdOut != nullptr || params.kRstdOut != nullptr || params.betaEffOut != nullptr;
+    const bool anySaved = NeedsChunk32Saved(params);
     const bool savedOnlyExport = anySaved && params.hOut == nullptr && params.gkOut == nullptr &&
                                  params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
     const bool allocateRecomputeScratch = hOnlyExport || savedOnlyExport;
@@ -835,7 +880,9 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     if (!bnsdVarlen && std::strcmp(params.layout, "NTD") != 0) {
         betaTok = Transpose(betaTok, {1, 0}, executor);
         if (!(betaTok != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: betaTok != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -847,7 +894,9 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         initialStateHead = l0op::Reshape(params.initialStateOptional,
                                          MakeShape({stateHeads, info.kDim, info.vDim}), executor);
         if (!(initialStateHead != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: initialStateHead != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -858,7 +907,9 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         finalStateTmp = l0op::Reshape(params.finalStateOut,
                                       MakeShape({stateHeads, info.kDim, info.vDim}), executor);
         if (!(finalStateTmp != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateTmp != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         if (initialStateHead != nullptr) {
@@ -866,14 +917,18 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
             // ViewCopy 的 dst 不能是 workspace 张量,故预填直接落在调用方输出上
             auto pre = l0op::ViewCopy(params.initialStateOptional, params.finalStateOut, executor);
             if (!(pre != nullptr)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: pre != nullptr failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "ViewCopy",
+                    "L0 interface execution failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
         }
     } else {
         finalStateTmp = AllocTensor(executor, MakeShape({1, 1, 1}), DataType::DT_FLOAT);
         if (!(finalStateTmp != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateTmp != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ViewCopy",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -933,7 +988,9 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         savedCompute.betaEff, params.cuSeqlensOptional, executor,
         scheduledExports ? "NTD" : ((bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND"));
     if (!(fused != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "KdaChunkForwardFused",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.hOut != nullptr && hCompute != params.hOut) {

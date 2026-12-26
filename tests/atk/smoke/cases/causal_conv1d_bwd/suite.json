@@ -1,0 +1,15 @@
+{
+  "source_root": "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd",
+  "platforms": {
+    "A2": true,
+    "A5": true
+  },
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "causal_conv1d_bwd"
+  ],
+  "kernel_arch_dirs": [
+    "arch35",
+    "arch92"
+  ]
+}

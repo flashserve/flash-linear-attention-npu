@@ -27,7 +27,7 @@ namespace Chunk32 {
 __aicore__ inline void RunExport(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
     GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
-    GM_ADDR attnOut, GM_ADDR finalState, const ExportBuffers &exports, GM_ADDR tiling)
+    GM_ADDR cuSeqlens, GM_ADDR attnOut, GM_ADDR finalState, const ExportBuffers &exports, GM_ADDR tiling)
 {
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
     uint32_t block = AscendC::GetBlockIdx();
@@ -44,7 +44,7 @@ __aicore__ inline void RunExport(
     uint64_t length = td->seqLen;
     uint64_t chunkBegin = seq * ((length + 31) / 32);
     if (td->varlenMode) {
-        const auto cu = td->cuData;
+        const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
         chunkBegin = 0;
         for (uint32_t i = 0; i < seq; ++i) {
             chunkBegin += (cu[i + 1] - cu[i] + 31) / 32;

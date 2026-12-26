@@ -114,13 +114,6 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
         (std::strcmp(qkvLayout, "BSND") == 0 || std::strcmp(qkvLayout, "TND") == 0)
             ? GDN::DhuLayout::BSND : GDN::DhuLayout::BNSD;
 
-    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201 &&
-        layoutValue == GDN::DhuLayout::BSND) {
-        OP_LOGE_WITH_INVALID_ATTR(context->GetNodeName(), "layout", qkvLayout,
-                                  "BNSD or NTD on DAV_9201");
-        return ge::GRAPH_FAILED;
-    }
-
     uint64_t ubSize = 0;
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
 

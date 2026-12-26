@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Chunk32 negative regressions via aclnnChunkKdaFwd / aclnnChunkKdaFwdV2.
 
-覆盖零 head、head/lowerBound 上限、七项 V2 守卫，以及 V1 对 chunk32 的拒绝。
+覆盖零 head、head/lowerBound 上限、V2 参数与保存值守卫，以及 V1 对 chunk32 的拒绝。
 """
 from __future__ import annotations
 
@@ -148,7 +148,7 @@ def _base_tensors(k_dim: int = DIM, q_dtype: torch.dtype = torch.bfloat16,
 
 def _call_v2(label: str, *, safe_gate=True, a_log="real", dt_bias="real",
              k_dim=DIM, q_dtype=torch.bfloat16, layout="BSND", varlen=False,
-             gk_out=None, batch=1) -> str | None:
+             gk_out=None, q_hat=None, beta_eff=None, batch=1) -> str | None:
     q, k, v, g, beta, a_log_t, dt_bias_t, attn_out, aqk, cu = _base_tensors(
         k_dim=k_dim, q_dtype=q_dtype, layout=layout, varlen=varlen, batch=batch)
     layout_buffer = ctypes.create_string_buffer(layout.encode("utf-8"))
@@ -171,11 +171,11 @@ def _call_v2(label: str, *, safe_gate=True, a_log="real", dt_bias="real",
                 ctx.tensor(gk_out, "gk"), ctx.tensor(aqk, "Aqk"), ctx.tensor(None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
-                ctx.tensor(None, "q_hat"), ctx.tensor(None, "k_hat"),
+                ctx.tensor(q_hat, "q_hat"), ctx.tensor(None, "k_hat"),
                 ctx.tensor(None, "q_rstd"), ctx.tensor(None, "k_rstd"),
-                ctx.tensor(None, "beta_eff"),
+                ctx.tensor(beta_eff, "beta_eff"),
             ],
-            (attn_out,) + ((gk_out,) if gk_out is not None else ()),
+            tuple(t for t in (attn_out, gk_out, q_hat, beta_eff) if t is not None),
         )
     except RuntimeError as exc:
         return str(exc)
@@ -261,7 +261,11 @@ def main() -> int:
     gk = torch.zeros((1, SEQLEN, HEADS, DIM), dtype=torch.float32, device="npu")
     _expect_guard("gkOut invalid shape", _call_v2("gk", gk_out=gk),
                   "Parameter gkOut of aclnnChunkKdaFwd", "shape")
-    print("PASS: all 7 chunk32 guards reject via aclnnChunkKdaFwdV2 with parameter context")
+    q_hat = torch.empty((1, HEADS, SEQLEN, DIM - 1), dtype=torch.bfloat16, device="npu")
+    beta_eff = torch.empty((1, HEADS, SEQLEN), dtype=torch.bfloat16, device="npu")
+    _expect_guard("q_hat shape", _call_v2("q_hat", q_hat=q_hat), "Parameter q_hat of aclnnChunkKdaFwd")
+    _expect_guard("beta_eff dtype", _call_v2("beta_eff", beta_eff=beta_eff), "Parameter beta_eff of aclnnChunkKdaFwd")
+    print("PASS: chunk32 guards reject via aclnnChunkKdaFwdV2 with parameter context")
 
     _check_v1_rejects_chunk32()
     print("PASS: aclnnChunkKdaFwd rejects chunk_size=32 and points to aclnnChunkKdaFwdV2")

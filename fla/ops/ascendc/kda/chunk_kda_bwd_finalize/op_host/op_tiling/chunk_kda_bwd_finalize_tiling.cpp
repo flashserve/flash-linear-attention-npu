@@ -1,3 +1,4 @@
+#include "op_common/log/log.h"
 #include "chunk_kda_bwd_finalize_tiling.h"
 
 #include <cmath>
@@ -497,7 +498,8 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
         context->GetOptionalInputShape(INPUT_CHUNK_INDICES),
         *scale, *lowerBound, *chunkSize, *safeGate, *useGate, *useExp2, *stateVFirst,
         aicCoreNum,
-        static_cast<size_t>(platform.GetLibApiWorkSpaceSize())};
+        static_cast<size_t>(platform.GetLibApiWorkSpaceSize()),
+        platform.GetCurNpuArch() == NpuArch::DAV_9201};
     auto fail = [&]() { return ge::GRAPH_FAILED; };
     // Check dimensions before the shared shape processor multiplies them.
     if (!ctx.k || !ctx.h) return fail();

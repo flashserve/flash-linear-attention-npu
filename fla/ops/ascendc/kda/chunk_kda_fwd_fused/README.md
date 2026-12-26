@@ -12,8 +12,8 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 - 形状：q/k 头连续 [H,T,K]，v [HV,T,V]，g [HV,T,K]，beta [HV,T]；K=V=128；
   HV % H == 0；a_log [HV_real] 且 HV % HV_real == 0；T > 0 任意（尾块核内钳制）。
 - 布局：dense 由路由侧统一转置到头连续后传入；varlen 支持 BSND（`B=1`）、
-  BNSD（`B=1`）、TND、NTD，经 cu_seqlens（int64，host ValueDepend 进 tiling）驱动，（int64，host ValueDepend 进 tiling）驱动，
-  序列数 1..1024，允许空序列。
+  BNSD（`B=1`）、TND、NTD，经 cu_seqlens（int64，host ValueDepend 进 tiling）驱动，
+  序列数由输入元数据决定，允许空序列；kernel 直接从 GM 读取 `cu_seqlens` 和每个任务的边界。
 - 语义固定：chunk_size=32、核内 q/k L2 归一（epsilon 固定 1e-6，由 tiling 写入）、
   核内 beta sigmoid、safe_gate（lower_bound 经 sigmoid 下界）、exp2 gate。
 - 状态：可选 initial_state / final_state（FP32，[任务头数,128,128] 拍平视图，
@@ -31,14 +31,16 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 | kg | BF16，可选 | 核内归一化 k 乘 chunk 末到当前 token 的反向累积 gate，头连续 [HV,T,K] |
 | v_new | BF16，可选 | `u-w@previous_state`，由 y1/y2 L0C 随路 NZ2ND 导出，头连续 [HV,T,V] |
 | h | BF16，可选 | 每个 chunk 更新前的状态，dense 为 [B,N_c,HV,K,V]，packed varlen 为 [N_c,HV,K,V] |
+| q_hat / k_hat | BF16，可选 | 归一化的 q/k，按 query head 排列 [H,T,K] |
+| q_rstd / k_rstd | FP32，可选 | 每行归一化因子 [H,T] |
+| beta_eff | FP32，可选 | sigmoid(beta)，按 value head 排列 [HV,T] |
 
-`gk/qg/kg/v_new/h` 的 L0 参数和 output mask 均保留；当前 `gk/qg_scaled/kg/v_new/h` 实际导出。
-不提供 w/u 等中间量导出；V2 的反向保存值出口
-（q_hat/k_hat/q_rstd/k_rstd/beta_eff）在本算子无意义，路由侧显式拒绝。
+key 0 处理常规前向。key 1 使用 H2U1 和 H1U2 混合调度，导出重计算中间量或反向保存值。
+两条路径均写出 `Aqk/Akk`，不导出 `w/u`。
 
 ## 源码位置
 
-- `op_host/chunk_kda_fwd_fused_def.cpp`：窄接口原型（默认 TilingKey）。
+- `op_host/chunk_kda_fwd_fused_def.cpp`：算子原型。
 - `op_host/chunk_kda_fwd_fused_tiling.cpp`：契约校验与 TilingData 填充。
 - `op_host/op_api/chunk_kda_fwd_fused.cpp`：`l0op::KdaChunkForwardFused`
   （Exp(a_log) 预处理 + cu_seqlens 转 tensor + 发射）。

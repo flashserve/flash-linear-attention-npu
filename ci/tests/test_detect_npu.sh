@@ -83,9 +83,12 @@ assert_contains_line "NPU_SOC=ascend950" "$a5_env" "A5 SOC"
 assert_equal "ascend950" "$(run_detect "$tmp_dir/a5.txt" --soc)" "A5 SOC mode"
 assert_equal "0" "$(run_detect "$tmp_dir/a5.txt" --candidates)" "A5 candidates"
 
-if NPU_SMI_STATUS=1 run_detect "$tmp_dir/a5.txt" --healthy; then
-    echo "[FAIL] Failed device query returned a partial healthy set" >&2
-    exit 1
-fi
+assert_equal "0" "$(run_detect "$tmp_dir/a5.txt" --idle-healthy)" "A5 idle and healthy candidates"
+for mode in --healthy --idle-healthy; do
+    if NPU_SMI_STATUS=1 run_detect "$tmp_dir/a5.txt" "$mode"; then
+        echo "[FAIL] Failed device query returned a partial set for $mode" >&2
+        exit 1
+    fi
+done
 
 echo "detect_npu A2/A5 parser tests passed"

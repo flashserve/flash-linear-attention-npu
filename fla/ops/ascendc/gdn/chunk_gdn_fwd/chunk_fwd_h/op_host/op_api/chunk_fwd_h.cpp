@@ -74,8 +74,10 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
     if (cuSeqlensOptional) {
         actualCuSeqlens = executor->ConvertToTensor(cuSeqlensOptional, DataType::DT_INT64);
         if (actualCuSeqlens == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "Convert cuSeqlens to tensor failed.");
-            return {nullptr, nullptr, nullptr};
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkFwdH", "Convert cuSeqlens to tensor",
+                "internal stage execution failed");
+                return {nullptr, nullptr, nullptr};
         }
         const_cast<aclTensor *>(actualCuSeqlens)->SetStorageFormat(Format::FORMAT_ND);
         const_cast<aclTensor *>(actualCuSeqlens)->SetViewFormat(Format::FORMAT_ND);
@@ -88,8 +90,10 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
     if (chunkIndicesOptional) {
         actualChunkIndices = executor->ConvertToTensor(chunkIndicesOptional, DataType::DT_INT64);
         if (actualChunkIndices == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "Convert chunkIndices to tensor failed.");
-            return {nullptr, nullptr, nullptr};
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkFwdH", "Convert chunkIndices to tensor",
+                "internal stage execution failed");
+                return {nullptr, nullptr, nullptr};
         }
         const_cast<aclTensor *>(actualChunkIndices)->SetStorageFormat(Format::FORMAT_ND);
         const_cast<aclTensor *>(actualChunkIndices)->SetViewFormat(Format::FORMAT_ND);
@@ -117,7 +121,9 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
                                        : initialStateOptional->GetDataType();
         finalStateOutKernel = executor->AllocTensor(MakeShape({0}), stateType, Format::FORMAT_ND);
         if (finalStateOutKernel == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "Alloc finalStateOut placeholder failed.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkFwdH", "finalStateOut",
+                "tensor allocation failed");
             return {nullptr, nullptr, nullptr};
         }
     }
@@ -147,7 +153,9 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
                 logicalKHeads, logicalVHeads, logicalKDim, logicalVDim, seqChunkCountsAttr,
                 layout));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkFwdH", "Kernel Launch",
+            "kernel launch failed");
         return {nullptr, nullptr, nullptr};
     }
     return {hOut, vNewOut, finalStateOut};

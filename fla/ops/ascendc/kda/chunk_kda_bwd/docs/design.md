@@ -1,5 +1,34 @@
 # KDA 反向优化设计
 
+## A6 V2 组合接入
+
+方案设计规则版本：V2。公开契约见 [api.md](api.md)。A6 Recompute 的
+[输入搬运](../../chunk_kda_bwd_recompute/docs/design.md#a6-输入搬运与任务映射)
+复用 A5 的内部布局属性。五个 L0 的公式、tile、分核、UB/L1 规划和事件协议保持不变。
+
+保存模式为 Prepare → Dhu → Finalize；重算模式前置 Recompute → FwdH。
+FwdH 和 Dhu 各自在 L0 内完成顺序状态扫描，executor 保持生产者到消费者的执行依赖。
+整体按 `CHUNK_DEPENDENT V1` 开发参考组织；本次不重新实现子 kernel。
+
+| 数据 | A6 L2 适配及消费者 | 生命周期 |
+| --- | --- | --- |
+| do | 总是 Transpose+Contiguous 为 head-major，Prepare/Dhu 共用 | 转置写入后到 Dhu 最后读取 |
+| beta | 沿用总接口已有 head-major betaHead，Recompute/Finalize 共用 | 转置写入后到 Finalize 最后读取 |
+| q/k | 无 rstd 时按模型布局，有 rstd 时按 head-major 读取 q_hat/k_hat | 原始输入由 Recompute/Finalize 共用 |
+| v | 按模型布局直接读取 | 同上 |
+| raw_g | 按 token-major 直接读取，保留 BF16/FP32 dtype | 同上 |
+| h/v_new/gk/w/qg/kg | 保存时直接复用；重算时复用现有分配和 FwdH 输出 | 生产后至各后续 L0 最后读取 |
+
+A5/A6 的 Recompute 均传公开 layout 与 qkHeadMajor。有 rstd 时不重复归一化。
+Finalize 仍传公开 layout 作为 outputLayout/modelLayout，直写公开梯度。
+packed Recompute/Dhu 沿用 BatchView，四维 varlen Prepare 去掉 B=1 view。
+
+令 E=B×H×T×128，packed 的 B=1。A6 重算移除的转置临时张量逻辑容量为
+raw_g 的 sizeof(raw_g 元素)×E 字节，模型为 token-major 时再加 v 的 2E 字节，
+若同时无 rstd 则再加 q/k 共 4E 字节。doHead 的 2E 字节和 betaHead 保留。
+Recompute 用户 workspace 前后均为 0，另加 SDK 系统 workspace。整链申请量
+须用相同输入实测 GetWorkspaceSize，executor 会按生命周期复用内存。
+
 ## A2/A3 输出直写
 
 设计规则版本：V2。本轮调整 Finalize 输出寻址及总接口的输出适配，Stage、tiling、workspace

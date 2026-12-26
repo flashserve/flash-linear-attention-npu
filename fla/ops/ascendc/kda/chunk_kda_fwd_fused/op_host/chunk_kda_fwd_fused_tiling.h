@@ -28,7 +28,6 @@ TILING_DATA_FIELD_DEF(uint64_t, outputH);
 TILING_DATA_FIELD_DEF(uint64_t, exportSavedValues);
 TILING_DATA_FIELD_DEF(uint64_t, epsilonBits);
 TILING_DATA_FIELD_DEF(uint64_t, gateFlags);
-TILING_DATA_FIELD_DEF_ARR(uint64_t, 1025, cuData);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwdFused, ChunkKdaFwdFusedTilingData)
