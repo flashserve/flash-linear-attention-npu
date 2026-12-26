@@ -2,7 +2,7 @@
 
 #include "chunk_kda_fwd_32_common.h"
 
-// 唯一的 chunk32 算子类；C/V 仅提供该类在不同执行单元上的成员函数实现。
+// 通用 chunk32 算子类；C/V 仅提供该类在不同执行单元上的成员函数实现。
 template <typename T, bool IsVarlen = false, bool HasTail = false>
 class Kernel
 {
@@ -1010,6 +1010,20 @@ public:
 #include "chunk_kda_fwd_32_vec.h"
 #endif
 
+#include "h1u2/layout.h"
+#include "h2u1/layout.h"
+#include "schedule_sync.h"
+#if defined(__DAV_C310_CUBE__)
+#include "cube_ops.h"
+#include "h1u2/cube_schedule.h"
+#include "h2u1/cube_schedule.h"
+#elif defined(__DAV_C310_VEC__)
+#include "resident_head.h"
+#include "vector_ops.h"
+#include "h1u2/vector_schedule.h"
+#include "h2u1/vector_schedule.h"
+#endif
+
 namespace KdaForward {
 namespace Chunk32 {
 
@@ -1025,54 +1039,56 @@ __aicore__ inline void Run(
     (void)w; (void)u; (void)qg; (void)kg; (void)vNew; (void)h;
     (void)qgScaled; (void)uSeed;
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
-#if defined(__DAV_C310_CUBE__)
-    (void)q; (void)k; (void)v; (void)g; (void)beta; (void)aLog; (void)dtBias;
-    (void)attnOut; (void)initialState; (void)finalState;
-    Kernel<bfloat16_t> kda;
-    kda.tmp_gm = workspace;
-    kda.task_count = td->taskCount;
-    kda.block_num = td->blockNum;
-    kda.is_varlen = td->varlenMode;
-    kda.hv_real = td->hvNumReal;
-    kda.cu_base = (uint64_t)cuSeqlens;
-    kda.Init();
-    kda.Process((int)td->nChunks);
-#elif defined(__DAV_C310_VEC__)
-    if (td->varlenMode == 0 && td->seqLen % tokens_per_group == 0) {
-        Kernel<bfloat16_t, false, false> kda;
-        kda.Init(td->nChunks, td->scaleBf16, td->gateScaleBits,
-                        aLog, g, q, k, v, beta, dtBias, workspace, attnOut,
-                        initialState, finalState, td->hasInitialState, td->outputFinalState,
-                        td->seqLen, td->qkGroup, td->taskCount, td->hvNumReal, td->blockNum,
-                        td->varlenMode,
-                        (uint64_t)cuSeqlens,
-                        td->epsilonBits, td->gateFlags);
-        kda.out_token_major = td->outTokenMajor;
-        kda.Process((int)td->nChunks);
-    } else if (td->varlenMode == 0) {
-        Kernel<bfloat16_t, false, true> kda;
-        kda.Init(td->nChunks, td->scaleBf16, td->gateScaleBits,
-                        aLog, g, q, k, v, beta, dtBias, workspace, attnOut,
-                        initialState, finalState, td->hasInitialState, td->outputFinalState,
-                        td->seqLen, td->qkGroup, td->taskCount, td->hvNumReal, td->blockNum,
-                        td->varlenMode,
-                        (uint64_t)cuSeqlens,
-                        td->epsilonBits, td->gateFlags);
-        kda.out_token_major = td->outTokenMajor;
-        kda.Process((int)td->nChunks);
-    } else {
-        Kernel<bfloat16_t, true, true> kda;
-        kda.Init(td->nChunks, td->scaleBf16, td->gateScaleBits,
-                        aLog, g, q, k, v, beta, dtBias, workspace, attnOut,
-                        initialState, finalState, td->hasInitialState, td->outputFinalState,
-                        td->seqLen, td->qkGroup, td->taskCount, td->hvNumReal, td->blockNum,
-                        td->varlenMode,
-                        (uint64_t)cuSeqlens,
-                        td->epsilonBits, td->gateFlags);
-        kda.out_token_major = td->outTokenMajor;
-        kda.Process((int)td->nChunks);
-    }
+    uint32_t block = AscendC::GetBlockIdx();
+#if defined(__DAV_C310_VEC__)
+    block /= AscendC::GetSubBlockNum();
 #endif
+    // Each sequence starts with two-head blocks and ends with single-head blocks.
+    const uint32_t blocksPerSeq = td->blockNum / (td->taskCount / td->hvNumReal);
+    const uint32_t seq = block / blocksPerSeq;
+    const uint32_t local = block % blocksPerSeq;
+    const uint32_t pairs = td->hvNumReal - blocksPerSeq;
+    const uint32_t task = seq * td->hvNumReal + local + (local < pairs ? local : pairs);
+    uint64_t start = 0;
+    uint64_t length = td->seqLen;
+    if (td->varlenMode) {
+        const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
+        start = cu[seq];
+        length = cu[seq + 1] - start;
+    }
+    if (local < pairs) {
+        const int steps = static_cast<int>((length + 63) / 64);
+#if defined(__DAV_C310_CUBE__)
+        if (steps) {
+            H2U1::CubeSchedule schedule;
+            schedule.Init();
+            schedule.RunPairs(steps);
+        }
+#elif defined(__DAV_C310_VEC__)
+        H2U1::VectorSchedule schedule;
+        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                               task, 0, start, length);
+        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                               task, 1, start, length);
+        schedule.RunPairs(steps);
+#endif
+    } else {
+        const int steps = static_cast<int>((length + 127) / 128);
+#if defined(__DAV_C310_CUBE__)
+        if (steps) {
+            H1U2::CubeSchedule schedule;
+            schedule.Init();
+            schedule.RunPairs(steps);
+        }
+#elif defined(__DAV_C310_VEC__)
+        H1U2::VectorSchedule schedule;
+        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                               task, 0, start, length);
+        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                               task, 0, start, length);
+        schedule.RunPairs(steps);
+#endif
+    }
 }
 
 } // namespace Chunk32
