@@ -142,8 +142,7 @@ __global__ __aicore__ void chunk_fwd_h(
     args.vNew = v_new;
     args.finalState = final_state;
     args.workspace = AscendC::GetUserWorkspace(workspace);
-    __gm__ const ChunkFwdHTilingData *tilingData =
-        reinterpret_cast<__gm__ const ChunkFwdHTilingData *>(tiling);
+    GET_TILING_DATA_PTR_WITH_STRUCT(ChunkFwdHTilingData, tilingData, tiling);
     args.tiling.batch = static_cast<uint32_t>(tilingData->batch);
     args.tiling.seqlen = static_cast<uint32_t>(tilingData->seqlen);
     args.tiling.kNumHead = static_cast<uint32_t>(tilingData->kNumHead);
@@ -165,7 +164,12 @@ __global__ __aicore__ void chunk_fwd_h(
     if (args.tiling.coreBoundCount > GDN::FWD_H_MAX_CORE_BOUNDS) {
         args.tiling.coreBoundCount = 0; // malformed table — uniform partition fallback
     }
-    args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
+    if (args.tiling.coreBoundCount > 0) {
+        args.tiling.coreBoundsGm = reinterpret_cast<const __gm__ int64_t *>(
+            reinterpret_cast<uintptr_t>(tilingData->coreTaskBounds));
+    } else {
+        args.tiling.coreBoundsGm = nullptr;
+    }
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
     if constexpr (USE_CP) {
         args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
