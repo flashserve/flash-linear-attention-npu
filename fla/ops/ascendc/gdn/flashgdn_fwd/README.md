@@ -15,6 +15,8 @@
 
 - `O`：BF16，定长为 `[B,T,Hv,128]`，packed 为 `[T,Hv,128]`。
 - `HT`：FP32 `[N,Hv,128,128]` 末状态。
+- 扩展模式沿用三段式十元组返回契约，按参数返回 `g_cumsum`、`A`、`beta_eff`、`h`、
+  `q_hat`、`k_hat`、`q_rstd` 和 `k_rstd`。
 
 ## 属性
 
@@ -32,5 +34,9 @@
 
 - 当前实现面向 A2/A3 的 arch22 路径，其他 SoC 不在本算子支持范围内。
 - layout、shape、dtype 和属性错误由 ACLNN/L2/tiling 统一返回结构化参数错误。
+
+Python 入口对齐 A2/A3 三段式扩展参数。Q/K L2Norm、beta sigmoid、gate-in-kernel、
+`allow_neg_eigval`、`stateVFirst` 和中间状态输出均可通过扩展参数请求。默认固定模式使用
+Stream32 融合流水，扩展模式使用三段式兼容执行路径。
 
 示例和验证矩阵见 [docs/api.md](docs/api.md)、[docs/design.md](docs/design.md) 及 `tests/atk/flashgdn_fwd/`。

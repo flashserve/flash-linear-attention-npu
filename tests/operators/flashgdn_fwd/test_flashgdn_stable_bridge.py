@@ -59,6 +59,36 @@ class FlashGdnWrapperTest(unittest.TestCase):
             self.assertIs(caught.exception, backend_error)
             self.assertIs(resolve.return_value.call_args.args[5], metadata)
 
+    def test_extended_features_route_to_three_stage_contract(self):
+        sentinel = tuple(object() for _ in range(10))
+        inputs = tuple(object() for _ in range(5))
+        with mock.patch.object(self.stable, "npu_chunk_gated_delta_rule_fwd",
+                               return_value=sentinel) as reference, \
+                mock.patch.object(self.stable, "_op") as resolve:
+            actual = self.stable.npu_flashgdn_fwd(
+                *inputs, layout="BSND", use_qk_l2norm_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True, return_intermediate_states=True)
+        self.assertIs(actual, sentinel)
+        resolve.assert_not_called()
+        self.assertEqual(reference.call_args.kwargs["chunk_size"], 64)
+        self.assertTrue(reference.call_args.kwargs["use_qk_l2norm_in_kernel"])
+        self.assertTrue(reference.call_args.kwargs["use_beta_sigmoid_in_kernel"])
+        self.assertTrue(reference.call_args.kwargs["return_intermediate_states"])
+
+    def test_gate_inputs_are_forwarded_to_three_stage_adapter(self):
+        inputs = tuple(object() for _ in range(5))
+        a_log, dt_bias = object(), object()
+        with mock.patch.object(self.stable, "_op") as resolve, \
+                mock.patch.object(self.stable, "_host_ints", return_value=None), \
+                mock.patch.object(self.stable, "_char_code", return_value=0), \
+                mock.patch.object(self.stable, "_current_stream_ptr", return_value=0):
+            self.stable.npu_chunk_gated_delta_rule_fwd(
+                *inputs, scale=0.5, chunk_size=64, use_gate_in_kernel=True,
+                a_log=a_log, dt_bias=dt_bias)
+        args = resolve.return_value.call_args.args
+        self.assertIs(args[5], a_log)
+        self.assertIs(args[6], dt_bias)
+
     @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
     def test_explicit_layout_preserves_values_storage_and_gate_contract(self):
         for layout in ("BSND", "BNSD", "TND", "NTD"):

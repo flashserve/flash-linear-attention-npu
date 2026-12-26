@@ -53,12 +53,11 @@ constexpr const char* kGdnFwdLayoutNames[] = {"BSND", "BNSD", "TND", "NTD"};
 // beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)`, with None in the slots a flag
 // switched off.  `q_hat`/`k_hat` alias the caller's own q/k when the kernel is
 // not asked to normalise them, and both rstd slots are null in that case --
-// exactly what the reference hands back.  Gate-in-kernel is still unsupported,
-// so `a_log`/`dt_bias` are always null here; the wrapper refuses them, as the
-// reference does, before the launch.
+// exactly what the reference hands back.  Gate-in-kernel inputs are forwarded
+// when the caller requests the A2/A3 feature path.
 constexpr const char* kSchema_chunk_gated_delta_rule_fwd =
     "npu_chunk_gated_delta_rule_fwd(Tensor q, Tensor k, Tensor v, Tensor g, "
-    "Tensor beta, Tensor? initial_state, Tensor? cu_seqlens, "
+    "Tensor beta, Tensor? a_log, Tensor? dt_bias, Tensor? initial_state, Tensor? cu_seqlens, "
     "Tensor? chunk_indices, int layout, float scale, int chunk_size, "
     "bool use_exp2, bool use_qk_l2norm_in_kernel, "
     "bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, "
@@ -73,6 +72,7 @@ std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>,
            std::optional<Tensor>, std::optional<Tensor>>
 run_npu_chunk_gated_delta_rule_fwd(
     Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta,
+    std::optional<Tensor> a_log, std::optional<Tensor> dt_bias,
     std::optional<Tensor> initial_state,
     std::optional<Tensor> cu_seqlens, std::optional<Tensor> chunk_indices,
     int64_t layout, double scale, int64_t chunk_size, bool use_exp2,
@@ -160,8 +160,8 @@ run_npu_chunk_gated_delta_rule_fwd(
       "aclnnChunkGatedDeltaRuleFwd", q_meta, stream, tensor(q_meta),
       tensor(k_meta), tensor(v_meta), tensor(meta_of(g)),
       tensor(meta_of(beta)),
-      /*a_log=*/optional_tensor(std::nullopt),
-      /*dt_bias=*/optional_tensor(std::nullopt),
+      optional_tensor(a_log),
+      optional_tensor(dt_bias),
       optional_tensor(initial_state), int_array(cu), int_array(ci),
       cstr(kGdnFwdLayoutNames, layout), scalar(scale), scalar(chunk_size),
       scalar(use_exp2), scalar(use_qk_l2norm_in_kernel),

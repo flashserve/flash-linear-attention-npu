@@ -7,6 +7,12 @@ npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None,
                 initial_state=None, scale=None, layout=None)
 ```
 
+Python 入口同时接受与 A2/A3 三段式一致的扩展参数，包括 `chunk_size`、`use_exp2`、
+`use_qk_l2norm_in_kernel`、`use_gate_in_kernel`、`use_beta_sigmoid_in_kernel`、
+`allow_neg_eigval`、`disable_recompute`、`return_intermediate_states`、
+`state_v_first`、`a_log` 和 `dt_bias`。默认固定模式继续调用 FlashGdnFwd Stream32。
+启用扩展特性时，入口使用三段式兼容执行路径，保持同一组参数和可选输出语义。
+
 | layout | Q/K/V | g/beta | cu_seqlens | O |
 | --- | --- | --- | --- | --- |
 | `None` | 沿用 BSND/TND 调用 | 沿用原调用 | 可选 | 沿用原调用 |
