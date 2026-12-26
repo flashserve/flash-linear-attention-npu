@@ -29,7 +29,7 @@ class FlashGdnWrapperTest(unittest.TestCase):
 
     def test_none_and_omitted_scale_use_default_without_repacking_inputs(self):
         inputs = tuple(object() for _ in range(5))
-        initial, metadata, host_metadata = object(), object(), object()
+        initial, metadata, host_metadata = None, object(), object()
         for kwargs in ({}, {"scale": None}, {"scale": 0.125}, {"scale": 0.0}):
             with self.subTest(kwargs=kwargs), \
                     mock.patch.object(self.stable, "_op") as resolve, \
@@ -74,6 +74,20 @@ class FlashGdnWrapperTest(unittest.TestCase):
         self.assertTrue(reference.call_args.kwargs["use_qk_l2norm_in_kernel"])
         self.assertTrue(reference.call_args.kwargs["use_beta_sigmoid_in_kernel"])
         self.assertTrue(reference.call_args.kwargs["return_intermediate_states"])
+
+    def test_initial_state_routes_to_three_stage_contract(self):
+        sentinel = tuple(object() for _ in range(10))
+        inputs = tuple(object() for _ in range(5))
+        initial_state = object()
+        with mock.patch.object(self.stable, "npu_chunk_gated_delta_rule_fwd",
+                               return_value=sentinel) as reference, \
+                mock.patch.object(self.stable, "_op") as resolve:
+            actual = self.stable.npu_flashgdn_fwd(
+                *inputs, initial_state=initial_state, layout="BSND")
+        self.assertIs(actual, sentinel)
+        resolve.assert_not_called()
+        self.assertIs(reference.call_args.kwargs["initial_state"], initial_state)
+        self.assertEqual(reference.call_args.kwargs["chunk_size"], 64)
 
     def test_extended_varlen_route_generates_canonical_chunk_indices(self):
         sentinel = tuple(object() for _ in range(2))

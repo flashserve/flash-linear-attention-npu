@@ -1113,7 +1113,8 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
                     bool(use_qk_l2norm_in_kernel) or bool(use_gate_in_kernel) or
                     bool(use_beta_sigmoid_in_kernel) or bool(allow_neg_eigval) or
                     bool(disable_recompute) or bool(return_intermediate_states) or
-                    bool(state_v_first) or a_log is not None or dt_bias is not None)
+                    bool(state_v_first) or initial_state is not None or
+                    a_log is not None or dt_bias is not None)
     if feature_mode:
         # A2/A3 feature semantics already exist in the three-stage public
         # operator. Keep the default FlashGdnFwd call on Stream32, and use the
