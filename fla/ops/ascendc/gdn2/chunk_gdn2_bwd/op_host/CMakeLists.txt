@@ -1,0 +1,10 @@
+add_op_to_compiled_list()
+if(BUILD_OPEN_PROJECT)
+    target_sources(op_host_aclnnExc PRIVATE chunk_gdn2_bwd_def.cpp)
+    if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend910_93")
+        target_compile_definitions(op_host_aclnnExc PRIVATE GDN2_BWD_NATIVE_BF16_A3)
+    endif()
+endif()
+add_modules_sources(OPTYPE chunk_gdn2_bwd ACLNNTYPE aclnn_exclude)
+add_ops_compile_options(OP_NAME ChunkGdn2Bwd OPTIONS
+    --cce-auto-sync=off -Wno-deprecated-declarations)

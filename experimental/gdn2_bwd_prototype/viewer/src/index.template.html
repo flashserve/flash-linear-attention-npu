@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>C/V 流水工作台</title>
+  <style>/*__STYLES__*/</style>
+</head>
+<body>
+<main id="app">
+  <header>
+    <div class="eyebrow">GDN2 · 算子方案工作台 <span>离线版 · 2.1.1</span></div>
+    <h1 id="plan-title">正在载入方案…</h1>
+    <p id="plan-description"></p>
+    <div class="toolbar">
+      <button id="import-plan" type="button">导入方案 JSON</button>
+      <button id="export-plan" type="button">导出方案 JSON</button>
+      <button id="export-html" type="button">保存当前独立程序</button>
+      <input id="plan-file" type="file" accept=".json,application/json" hidden>
+    </div>
+    <p id="status" class="status" role="status"></p>
+    <div id="errors" class="errors" role="alert" hidden></div>
+  </header>
+  <section aria-label="流水查看器">
+    <div class="selectors">
+      <label>场景<select id="scene-select"></select></label>
+      <label>查看运算或搬运<select id="event-select"></select></label>
+      <label>显示范围<select id="zoom-select"><option value="auto">自适应</option><option value="detail">放大细节</option><option value="all">整个场景</option></select></label>
+    </div>
+    <p id="scope" class="secondary"></p>
+    <div id="pipeline-guide" hidden>
+      <p id="pipeline-caption" class="secondary"></p>
+      <div id="work-nav" class="dependency-links"></div>
+    </div>
+    <div class="legend"><span><i class="cube"></i>Cube 计算</span><span><i class="vector"></i>Vector 计算</span><span><i class="dma"></i>DMA</span><span>◆ READY：可读</span><span>■ FREE：对应缓冲可覆盖</span></div>
+    <label class="window-label" for="time-window">时间窗口 <output id="time-range"></output></label>
+    <input id="time-window" type="range" min="0" max="1" step="0.1" value="0">
+    <div class="selection" aria-live="polite">
+      <div id="selected-title"></div>
+      <div id="selected-meta" class="secondary"></div>
+      <div id="selected-deps" class="dependency-links"></div>
+      <div id="selected-sync" class="sync-contract" hidden></div>
+    </div>
+    <div id="timeline"></div>
+    <p id="scene-notes" class="secondary"></p>
+  </section>
+  <section id="design-panel" class="design-section" aria-label="架构资源与 Stage">
+    <h2 id="design-caption"></h2>
+    <p id="design-validation" class="secondary"></p>
+    <div id="resource-metrics" class="metrics"></div>
+    <p class="secondary">Stage 导航：当前场景涉及的阶段可点击；完整流程中可查看 S0–S22。S22 仅用于 RAW 参数归约。</p>
+    <div id="stage-catalog" class="stage-catalog"></div>
+    <details><summary>片上容量与 GM bank 地址</summary><div class="table-grid"><div id="capacity-table" class="table-wrap"></div><div id="bank-table" class="table-wrap"></div></div></details>
+    <details id="direct-details"><summary>A5 六条直传边与 UB 分区</summary>
+      <p class="secondary">每 chunk 共 240 KiB 直传载荷，减少 480 KiB GM 接口请求；不等于 HBM 流量或时间节省。V→C、X/D 和负号后的 dY 保留 GM 路径。</p>
+      <div class="table-grid"><div id="direct-table" class="table-wrap"></div><div id="ub-table" class="table-wrap"></div></div>
+      <p class="secondary">S21：每个 AIV 32 次 pair VF + 4 次 final + 1 次 state-tail；AIV0 再执行 scan/RAW，共 38 / 37 次。目标 24 个向量寄存器、4 个 mask；32 KiB spill 为预算，尚无编译结果。</p>
+    </details>
+  </section>
+  <section id="model-panel" class="design-section" aria-label="参数化性能模型">
+    <h2 id="model-caption"></h2>
+    <p class="secondary">架构与 PHASE / SEQ 跟随上方场景。未填写设备参数时只展示工作量与内存；P=1 是容量示例，不代表芯片核数。速率应对应填写的驻留 cluster 数。</p>
+    <div class="model-selectors">
+      <label>模型用例<select id="model-case"></select></label>
+      <label>驻留 cluster 数 P<input id="model-clusters" type="number" min="1" step="1" value="1"></label>
+      <label class="check-label"><input id="model-raw" type="checkbox">RAW 共享参数梯度</label>
+    </div>
+    <p id="case-notes" class="secondary"></p>
+    <details id="rate-editor"><summary>输入设备参数与 H200 基线</summary>
+      <div id="rate-fields" class="edit-grid"></div>
+      <div class="model-selectors rate-extra">
+        <label>当前 case 的 H200 完整反向耗时 / µs<input id="model-h200" type="number" min="0" step="any" placeholder="待输入逐 case 基线"></label>
+        <label>参数来源 / 设备 / CANN<input id="model-source" placeholder="记录速率和基线的测量来源"></label>
+      </div>
+      <button id="clear-rates" type="button">清空当前架构参数</button>
+    </details>
+    <p id="model-error" class="model-error" role="alert"></p>
+    <div id="model-result" class="metrics" aria-live="polite"></div>
+    <details><summary>工作量与各项时间约束</summary><div id="constraint-table" class="table-wrap"></div></details>
+    <p class="secondary">模型使用有效速率估算，遗漏的向量非 exp 指令、细粒度 DAG、cache miss、spill 和 RAW 归约均可能增加耗时。目标落在模型范围内只表示尚未被排除，不能作为性能达标证明。</p>
+  </section>
+  <section class="editors" aria-label="方案编辑">
+    <details id="task-editor">
+      <summary>编辑所选任务</summary>
+      <form id="event-form">
+        <div class="edit-grid">
+          <label>任务 id（只读）<input id="edit-id" readonly></label>
+          <label>所在泳道<select id="edit-lane"></select></label>
+          <label>开始时间<input id="edit-start" type="number" min="0" step="any" required></label>
+          <label>结束时间<input id="edit-end" type="number" min="0" step="any" required></label>
+          <label>标签第一行<input id="edit-label-1" required></label>
+          <label>标签第二行<input id="edit-label-2"></label>
+          <label>信号种类<select id="edit-signal-kind"><option value="">无信号</option><option value="ready">READY：可读</option><option value="free">FREE：可覆盖</option></select></label>
+          <label>信号名称<input id="edit-signal-name" placeholder="例如 OP_READY[0]"></label>
+        </div>
+        <label>公式与说明<textarea id="edit-formula" rows="2" required></textarea></label>
+        <label>依赖任务 id（用英文逗号分隔）<input id="edit-deps" placeholder="例如 fw0, fe0"></label>
+        <div class="toolbar"><button type="submit" class="primary">检查并应用任务修改</button><button id="reset-event" type="button">撤回未应用修改</button></div>
+        <p class="secondary">修改时间后，请同时调整相关依赖和缓冲区间。程序不会自动改动其他任务的排程。</p>
+      </form>
+    </details>
+    <details id="json-editor">
+      <summary>编辑完整方案 JSON（新增场景、泳道、任务或缓冲）</summary>
+      <label for="json-source">完整方案</label>
+      <textarea id="json-source" rows="18" spellcheck="false"></textarea>
+      <div class="toolbar"><button id="apply-json" type="button" class="primary">检查并应用 JSON</button><button id="reset-json" type="button">从当前图重新载入</button></div>
+    </details>
+  </section>
+  <footer>校验范围：已声明的依赖、独占泳道时间冲突、同一 GM / UB 槽占用冲突。缓冲与任务时间需共同维护；校验通过不代表硬件时序、容量或数值正确性已验证。修改与模型参数保存在本浏览器草稿，导出 JSON 或独立程序可保存到文件。时间线与性能模型相互独立，示意刻度不会换算成设备耗时。</footer>
+</main>
+<script id="initial-plan" type="application/json">/*__PLAN__*/</script>
+<script>/*__MODEL__*/</script>
+<script>/*__PERFORMANCE__*/</script>
+<script>/*__DESIGN_PANEL__*/</script>
+<script>/*__APP__*/</script>
+</body>
+</html>
