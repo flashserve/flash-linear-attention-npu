@@ -128,23 +128,51 @@ constexpr CastTrait DOWN = {
 constexpr CastTrait UP = {
     RegLayout::ZERO, SatMode::UNKNOWN, MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
 
-template <typename T, bool SaveState>
-static __simd_vf__ inline void Pack(__ubuf__ float *src, __ubuf__ T *high, __ubuf__ T *low,
-                                    __ubuf__ T *rounded, uint16_t rows)
+template <typename T, bool SaveState, bool ScalarGate, bool KeyGate, bool Update>
+static __simd_vf__ inline void Pack(__ubuf__ float *src, __ubuf__ T *high,
+                                    __ubuf__ T *rounded, __ubuf__ float *product, __ubuf__ float *gate,
+                                    __ubuf__ float *keyGate, uint16_t rows, uint16_t valid)
 {
     MaskReg full = CreateMask<float, MaskPattern::ALL>();
-    MaskReg indexMask = CreateMask<half, MaskPattern::ALL>();
-    uint32_t count = 64;
-    MaskReg strip = UpdateMask<T>(count);
-    RegTensor<uint16_t> column, block, offset;
-    Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-    ShiftRights(block, column, int16_t(4), indexMask);
-    Muls(block, block, static_cast<uint16_t>((rows - 1) * 16), indexMask);
-    Add(offset, column, block, indexMask);
+    MaskReg blocks = CreateMask<T, MaskPattern::ALL>();
     RegTensor<float> x, reconstructed, residual;
     RegTensor<T> hi, lo, packed, unused;
+    RegTensor<float> last, coeff, y;
+    if constexpr (ScalarGate && (!SaveState || Update)) {
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(last, gate + valid - 1);
+    } else {
+        Duplicate(last, 0.0f, full);
+    }
+    if constexpr (Update && !KeyGate) {
+        Exp(last, last, full);
+    }
     for (uint16_t i = 0; i < rows; ++i) {
         LoadAlign(x, src + i * 64);
+        if constexpr (Update) {
+            if constexpr (KeyGate) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, keyGate + i);
+                Add(coeff, coeff, last, full);
+                Exp(coeff, coeff, full);
+                Mul(x, x, coeff, full);
+            } else {
+                Mul(x, x, last, full);
+            }
+            LoadAlign(y, product + i * 64);
+            Add(x, x, y, full);
+            StoreAlign(src + i * 64, x, full);
+        }
+        if constexpr (!SaveState) {
+            LoadAlign(y, product + i * 64);
+            Sub(x, x, y, full);
+            Cast<T, float, DOWN>(hi, x, full);
+            StoreAlign<T, StoreDist::DIST_PACK_B32>(rounded + i * 64, hi, full);
+            if constexpr (ScalarGate) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, gate + i);
+                Sub(coeff, last, coeff, full);
+                Exp(coeff, coeff, full);
+                Mul(x, x, coeff, full);
+            }
+        }
         Cast<T, float, DOWN>(hi, x, full);
         Cast<float, T, UP>(reconstructed, hi, full);
         Sub(residual, x, reconstructed, full);
@@ -152,10 +180,10 @@ static __simd_vf__ inline void Pack(__ubuf__ float *src, __ubuf__ T *high, __ubu
         if constexpr (SaveState) {
             StoreAlign<T, StoreDist::DIST_PACK_B32>(rounded + i * 64, hi, full);
         }
-        DeInterleave(packed, unused, hi, hi);
-        Scatter(high + i * 16, packed, offset, strip);
-        DeInterleave(packed, unused, lo, lo);
-        Scatter(low + i * 16, packed, offset, strip);
+        // The even lanes hold 64 high values followed by 64 residuals.
+        // Store eight C0 blocks at NZ row stride, keeping both planes adjacent.
+        DeInterleave(packed, unused, hi, lo);
+        StoreAlign<T, DataCopyMode::DATA_BLOCK_COPY>(high + i * 16, packed, static_cast<uint32_t>(rows), blocks);
     }
 }
 } // namespace StateStrip
@@ -679,26 +707,36 @@ public:
     // A pair of AIVs owns the two 64-column strips of one Cube tile.
     // L1 holds disjoint high and residual operands, followed by W or K.
     // UB (KiB): state 0, value 32, Cube result 64, U 96, gate staging 112,
-    // NZ high/low 128/144, rounded export 160, scalar/key gates 176/177.
+    // adjacent NZ high/low 128..160, rounded export 160, scalar/key gates 176/177.
     // The VF fallback reuses 64..128 for weights without an in-flight Cube.
     static constexpr uint32_t PAGE = 32 * 1024;
     static constexpr AscendC::FixpipeConfig STATE_FIX_UB = {AscendC::CO2Layout::ROW_MAJOR, true};
     using DT = INPUT_TYPE;
 
-    template <bool SaveState>
+    template <bool SaveState, bool Update = false>
     __aicore__ inline void SendOperand(AscendC::TPipe &pipe, AscendC::LocalTensor<float> x,
-                                       uint32_t rows, uint32_t aligned, AscendC::GlobalTensor<DT> output)
+                                       uint32_t rows, uint32_t aligned, AscendC::GlobalTensor<DT> output,
+                                       uint32_t previousRows = 0)
     {
         auto hi = resource.ubBuf.template GetBufferByByte<DT>(4 * PAGE);
-        auto lo = hi[128 * 64];
+        auto lo = hi[aligned * 64];
         auto rounded = resource.ubBuf.template GetBufferByByte<DT>(5 * PAGE);
         auto l1 = resource.l1Buf.template GetBufferByByte<DT>(0);
         if (aligned > rows) {
+            // Produce exact zero operands for padded rows.
+            auto tail = resource.ubBuf.template GetBufferByByte<float>(2 * PAGE);
             AscendC::Duplicate(x[rows * 64], 0.0f, (aligned - rows) * 64);
+            AscendC::Duplicate(tail[rows * 64], 0.0f, (aligned - rows) * 64);
             AscendC::PipeBarrier<PIPE_V>();
         }
-        StateStrip::Pack<DT, SaveState>((__ubuf__ float *)x.GetPhyAddr(), (__ubuf__ DT *)hi.GetPhyAddr(),
-            (__ubuf__ DT *)lo.GetPhyAddr(), (__ubuf__ DT *)rounded.GetPhyAddr(), aligned);
+        auto product = resource.ubBuf.template GetBufferByByte<float>(2 * PAGE);
+        auto gate = resource.ubBuf.template GetBufferByByte<float>(176 * 1024);
+        auto keyGate = resource.ubBuf.template GetBufferByByte<float>(177 * 1024);
+        StateStrip::Pack<DT, SaveState, scalarGated, kGated, Update>(
+            (__ubuf__ float *)x.GetPhyAddr(), (__ubuf__ DT *)hi.GetPhyAddr(),
+            (__ubuf__ DT *)rounded.GetPhyAddr(),
+            (__ubuf__ float *)product.GetPhyAddr(), (__ubuf__ float *)gate.GetPhyAddr(),
+            (__ubuf__ float *)keyGate.GetPhyAddr(), aligned, Update ? previousRows : rows);
         SyncStrip<AscendC::HardEvent::V_MTE3>(pipe);
         const uint32_t off = AscendC::GetSubBlockIdx() * aligned * 64;
         AscendC::DataCopy(l1[off], hi, aligned * 64);
@@ -850,16 +888,27 @@ public:
                                              head / (vNumHead / kNumHead)) * tokens + pos;
                     const uint64_t hIdx = (static_cast<uint64_t>(chunk) * vNumHead + head) * kHeadDim * vHeadDim;
                     const bool useCube = paired && rows >= 16;
+                    // U uses an independent staging buffer. Overlap its load with the NZ pack.
+                    SyncStrip<AscendC::HardEvent::V_MTE2>(pipe);
+                    AscendC::DataCopy(raw, gmU[idx * vHeadDim + col], StripCopy<ElementU>(rows, true));
                     if (useCube) {
-                        SendOperand<true>(pipe, state, kHeadDim, kHeadDim, gmH[hIdx + col]);
+                        // Only a complete previous chunk defers its carry to this pack.
+                        if (pos == start) {
+                            SendOperand<true>(pipe, state, kHeadDim, kHeadDim, gmH[hIdx + col]);
+                        } else {
+                            SendOperand<true, true>(pipe, state, kHeadDim, kHeadDim, gmH[hIdx + col], chunkSize);
+                        }
                     } else {
                         ExportStrip(pipe, gmH[hIdx + col], state, kHeadDim);
                     }
-                    SyncStrip<AscendC::HardEvent::V_MTE2>(pipe);
-                    AscendC::DataCopy(raw, gmU[idx * vHeadDim + col], StripCopy<ElementU>(rows, true));
                     SyncStrip<AscendC::HardEvent::MTE2_V>(pipe);
                     AscendC::Cast(value, raw, AscendC::RoundMode::CAST_NONE, rows * 64);
                     if constexpr (scalarGated) {
+                        if (useCube && rows % 16 != 0) {
+                            // Clear from the aligned base before loading a short gate.
+                            AscendC::Duplicate(gate, 0.0f, 128);
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
                         LoadFloat(pipe, gate, gmG[idx], rows);
                     } else {
                         AscendC::Duplicate(gate, 0.0f, rows);
@@ -879,30 +928,22 @@ public:
                     AscendC::PipeBarrier<PIPE_V>();
                     if (useCube) {
                         Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[0]);
-                        AscendC::Sub(value, value, weights, rows * 64);
+                        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
+                        SendOperand<false>(pipe, value, rows, (rows + 15) / 16 * 16, gmV[idx * vHeadDim + col]);
+                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[0]);
+                        if (end - pos - rows < 16) {
+                            FwdHCarry(hPtr, wPtr, gPtr, gkPtr, rows, kHeadDim);
+                        }
+                        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
                     } else {
                         LoadFloat(pipe, weights, gmW[idx * kHeadDim], rows * kHeadDim);
                         FwdHResidual(vPtr, wPtr, hPtr, rows, kHeadDim);
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-                    if (useCube) {
-                        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
-                        auto rounded = resource.ubBuf.template GetBufferByByte<DT>(5 * PAGE);
-                        AscendC::Cast(rounded, value, AscendC::RoundMode::CAST_RINT, rows * 64);
                         AscendC::PipeBarrier<PIPE_V>();
-                    } else {
                         ExportStrip(pipe, gmV[idx * vHeadDim + col], value, rows);
-                    }
-                    if constexpr (scalarGated) {
-                        FwdHScale(vPtr, gPtr, rows);
-                        AscendC::PipeBarrier<PIPE_V>();
-                    }
-                    if (useCube) {
-                        SendOperand<false>(pipe, value, rows, (rows + 15) / 16 * 16, gmV[idx * vHeadDim + col]);
-                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[0]);
-                        FwdHCarry(hPtr, wPtr, gPtr, gkPtr, rows, kHeadDim);
-                        SyncStrip<AscendC::HardEvent::MTE3_V>(pipe);
-                    } else {
+                        if constexpr (scalarGated) {
+                            FwdHScale(vPtr, gPtr, rows);
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
                         LoadFloat(pipe, weights, gmK[keyIdx * kHeadDim], rows * kHeadDim);
                         FwdHAccumulate(hPtr, wPtr, vPtr, gPtr, gkPtr, rows, kHeadDim);
                     }

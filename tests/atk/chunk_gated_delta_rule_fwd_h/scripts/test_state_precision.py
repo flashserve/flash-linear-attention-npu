@@ -25,7 +25,11 @@ class TestStatePrecision(unittest.TestCase):
 
     def test_nonzero_state_and_decay(self):
         for dtype in (torch.bfloat16, torch.float16):
-            for rows, width, chunk in ((1, 128, 64), (63, 128, 64), (129, 256, 128), (1024, 128, 64)):
+            # After a full chunk, 15 tail rows use the vector path and 16 use Cube.
+            for rows, width, chunk in (
+                (1, 128, 64), (63, 128, 64), (79, 128, 64), (80, 128, 64),
+                (127, 256, 64), (129, 256, 128), (1024, 128, 64), (2048, 128, 128),
+            ):
                 with self.subTest(dtype=dtype, rows=rows, width=width, chunk=chunk):
                     self.check_sequence(dtype, rows, width, chunk)
 
