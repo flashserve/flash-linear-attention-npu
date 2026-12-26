@@ -106,13 +106,14 @@ Kda32ShapeInfo ValidateInputs(
                 "chunk_kda_fwd_direct (Ascend950): chunk_kda_fwd_fused requires safe_gate=True");
     TORCH_CHECK(useGateInKernel,
                 "chunk_kda_fwd_direct (Ascend950): chunk_kda_fwd_fused requires use_gate_in_kernel=True");
+    TORCH_CHECK(useQkL2normInKernel && useBetaSigmoidInKernel,
+                "chunk_kda_fwd_direct (Ascend950): chunk_kda_fwd_fused requires "
+                "use_qk_l2norm_in_kernel=True and use_beta_sigmoid_in_kernel=True");
     TORCH_CHECK(!returnIntermediateStates && !disableRecompute,
                 "chunk_kda_fwd_direct (Ascend950): chunk_kda_fwd_fused does not export intermediate states "
                 "(requires return_intermediate_states=False and disable_recompute=False)");
     TORCH_CHECK(!(stateVFirst && (initialState.has_value() || outputFinalState)),
                 "chunk_kda_fwd_direct (Ascend950): chunk_kda_fwd_fused requires state_v_first=False");
-    (void)useQkL2normInKernel;
-    (void)useBetaSigmoidInKernel;
     const float epsFp32 = static_cast<float>(epsilon);
     TORCH_CHECK(std::isfinite(epsFp32) && epsFp32 == KDA_FD32_FIXED_EPSILON,
                 "chunk_kda_fwd_direct (Ascend950): chunk_kda_fwd_fused requires epsilon=1e-6");
@@ -309,14 +310,14 @@ DirectReturn ChunkKdaFwdDirectNpu(
     at::Tensor vCont = v.contiguous();
     at::Tensor gCont = g.contiguous();
     at::Tensor betaCont = beta.contiguous();
-    at::Tensor aLogExp = aLog->to(at::kFloat).exp().contiguous();
+    at::Tensor aLogExp = aLog->exp();
     at::Tensor dtBiasCont = dtBias->contiguous().reshape({info.hvNum * info.kDim});
 
     // If either g or beta is fp32, promote both to fp32 (matches aclnn route contract).
     const bool gateFp32 = (gCont.scalar_type() == at::kFloat) || (betaCont.scalar_type() == at::kFloat);
     if (gateFp32) {
-        if (gCont.scalar_type() != at::kFloat) gCont = gCont.to(at::kFloat).contiguous();
-        if (betaCont.scalar_type() != at::kFloat) betaCont = betaCont.to(at::kFloat).contiguous();
+        if (gCont.scalar_type() != at::kFloat) gCont = gCont.to(at::kFloat);
+        if (betaCont.scalar_type() != at::kFloat) betaCont = betaCont.to(at::kFloat);
     }
 
     at::Tensor attnOut = info.isRank3
@@ -343,7 +344,7 @@ DirectReturn ChunkKdaFwdDirectNpu(
     }
 
     // Prepare kernel inputs & tiling according to dense BNSD vs varlen (TND/NTD/BSND).
-    at::Tensor qK, kK, vK, gK, bK, oK, cuDev;
+    at::Tensor qK, kK, vK, gK, bK, oK;
     uint64_t headNum = 0;
     uint64_t hvNum = 0;
     uint64_t seqLenK = 0;
@@ -352,8 +353,8 @@ DirectReturn ChunkKdaFwdDirectNpu(
     uint64_t taskCount = static_cast<uint64_t>(stateHeads);
 
     const bool useVarlenPath = info.isVarlen || info.isRank3 || layout == "BSND";
+    std::vector<int64_t> cuVec;
     if (useVarlenPath) {
-        std::vector<int64_t> cuVec;
         if (info.isVarlen) {
             cuVec.assign(cuSeqlens->begin(), cuSeqlens->end());
         } else if (info.isRank3) {
@@ -365,8 +366,6 @@ DirectReturn ChunkKdaFwdDirectNpu(
                 cuVec[b] = b * info.seqlen;
             }
         }
-        cuDev = at::tensor(cuVec, at::TensorOptions().dtype(at::kLong).device(at::kCPU))
-                    .to(qCont.device(), /*non_blocking=*/false);
 
         const bool isHeadMajorVarlen = (layout == "NTD" || layout == "BNSD");
         if (isHeadMajorVarlen) {
@@ -428,25 +427,36 @@ DirectReturn ChunkKdaFwdDirectNpu(
     td.gateFlags = (gK.scalar_type() == at::kFloat ? 1ULL : 0ULL) |
                    (bK.scalar_type() == at::kFloat ? 2ULL : 0ULL);
 
-    at::Tensor tilingCpu = at::empty({static_cast<int64_t>(sizeof(td))},
-                                     at::TensorOptions().dtype(at::kByte).device(at::kCPU));
-    std::memcpy(tilingCpu.data_ptr(), &td, sizeof(td));
-    at::Tensor tilingDev = tilingCpu.to(qCont.device(), /*non_blocking=*/false);
-    at::Tensor dummyWs = at::empty({16}, qCont.options().dtype(at::kByte));
+    // Pack tiling struct (+ optional cu_seqlens) into a single pinned async H2D transfer.
+    const size_t tilingBytes = (sizeof(td) + 63) & ~size_t(63);
+    const size_t cuBytes = cuVec.size() * sizeof(int64_t);
+    const int64_t metaBytes = static_cast<int64_t>(tilingBytes + cuBytes + 64);
+    at::Tensor metaCpu = at::empty(
+        {metaBytes}, at::TensorOptions().dtype(at::kByte).device(at::kCPU).pinned_memory(true));
+    uint8_t *metaHostPtr = metaCpu.data_ptr<uint8_t>();
+    std::memcpy(metaHostPtr, &td, sizeof(td));
+    if (cuBytes > 0) {
+        std::memcpy(metaHostPtr + tilingBytes, cuVec.data(), cuBytes);
+    }
+    at::Tensor metaDev = metaCpu.to(qCont.device(), /*non_blocking=*/true);
 
     auto ptr = [](const at::Tensor &t) -> GM_ADDR {
         return t.defined() ? (GM_ADDR)t.data_ptr() : nullptr;
     };
+    GM_ADDR metaDevPtr = (GM_ADDR)metaDev.data_ptr();
+    GM_ADDR cuDevPtr = cuBytes > 0 ? (metaDevPtr + tilingBytes) : nullptr;
+    GM_ADDR dummyWsPtr = metaDevPtr + tilingBytes + cuBytes;
 
     const uint32_t blockDim = static_cast<uint32_t>(td.blockNum);
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     auto launch = [blockDim, stream, qK, kK, vK, gK, bK, aLogExp, dtBiasCont,
-                   initialHead, cuDev, oK, finalBuf, dummyWs, tilingDev, ptr]() -> int {
+                   initialHead, oK, finalBuf, metaDev, metaDevPtr, cuDevPtr,
+                   dummyWsPtr, ptr]() -> int {
         ChunkKdaFwdFusedDirectKernel<<<blockDim, nullptr, stream>>>(
             ptr(qK), ptr(kK), ptr(vK), ptr(gK), ptr(bK),
             ptr(aLogExp), ptr(dtBiasCont), ptr(initialHead),
-            ptr(cuDev), ptr(oK), ptr(finalBuf),
-            ptr(dummyWs), ptr(tilingDev));
+            cuDevPtr, ptr(oK), ptr(finalBuf),
+            dummyWsPtr, metaDevPtr);
         return 0;
     };
     at_npu::native::OpCommand::RunOpApi("ChunkKdaFwdFusedDirect", launch);

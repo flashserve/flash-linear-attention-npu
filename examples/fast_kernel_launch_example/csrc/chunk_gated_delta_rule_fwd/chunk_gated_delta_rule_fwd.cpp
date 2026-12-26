@@ -181,16 +181,17 @@ Tensor EmptyLike(const Tensor &like, at::IntArrayRef shape)
 {
     return at::empty(shape, like.options());
 }
-Tensor DeviceMetadata(const Tensor &like, const Tensor &host)
+Tensor DeviceMetadata(const Tensor &like, const std::vector<int64_t> &values)
 {
-    TORCH_CHECK(host.device().is_cpu(), "cu_seqlens and chunk_indices must be CPU tensors");
-    return host.to(like.device(), at::kLong, true, true);
+    auto host = at::empty({static_cast<int64_t>(values.size())},
+                          at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    std::copy(values.begin(), values.end(), host.data_ptr<int64_t>());
+    return host.to(like.device(), at::kLong, /*non_blocking=*/false);
 }
 
 struct PreparedPlan {
     RawPlan raw;
-    Tensor hostTiling;
-    Tensor deviceTiling;
+    void *deviceTiling = nullptr;
 };
 struct PlanCache {
     std::mutex mutex;
@@ -198,13 +199,20 @@ struct PlanCache {
 };
 PlanCache &Cache()
 {
-    static PlanCache cache;
-    return cache;
+    // Process-lifetime cache avoids running NPU destructors during Python/ACL finalization.
+    static auto *cache = new PlanCache();
+    return *cache;
 }
 void ClearCache()
 {
     auto &cache = Cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
+    for (auto &entry : cache.plans) {
+        if (entry.second && entry.second->deviceTiling) {
+            aclrtFree(entry.second->deviceTiling);
+            entry.second->deviceTiling = nullptr;
+        }
+    }
     cache.plans.clear();
 }
 
@@ -269,32 +277,38 @@ std::shared_ptr<PreparedPlan> Plan(Stage stage, const Tensor &like,
     auto result = std::make_shared<PreparedPlan>();
     result->raw = TileHost(stage, Describe(inputs), Describe(outputs), attrs, 65536);
     const auto padded = (result->raw.data.size() + 31) / 32 * 32;
-    result->hostTiling = at::empty({static_cast<int64_t>(padded)}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
-    std::memcpy(result->hostTiling.data_ptr(), result->raw.data.data(), result->raw.data.size());
-    result->deviceTiling = result->hostTiling.to(like.device(), at::kByte, true, true);
-    if (cache.plans.size() >= 128) cache.plans.clear();
+    TORCH_CHECK(aclrtMalloc(&result->deviceTiling, padded, ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS,
+                "direct GDN tiling device allocation failed");
+    TORCH_CHECK(aclrtMemcpy(result->deviceTiling, padded,
+                            result->raw.data.data(), result->raw.data.size(),
+                            ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS,
+                "direct GDN tiling H2D copy failed");
+    if (cache.plans.size() >= 128) {
+        for (auto &entry : cache.plans) {
+            if (entry.second && entry.second->deviceTiling) {
+                aclrtFree(entry.second->deviceTiling);
+                entry.second->deviceTiling = nullptr;
+            }
+        }
+        cache.plans.clear();
+    }
     cache.plans.emplace(std::move(key), result);
     return result;
 }
 
 void Run(Stage stage, const Tensor &like, const Tensors &inputs, const Tensors &outputs,
-         const std::vector<Attribute> &attrs, LaunchFunction launch)
+         const std::vector<Attribute> &attrs, LaunchFunction launch, aclrtStream stream)
 {
     auto prepared = Plan(stage, like, inputs, outputs, attrs);
     auto workspace = at::empty({static_cast<int64_t>(prepared->raw.workspaceBytes)}, like.options().dtype(at::kByte));
-    LaunchArguments args{prepared->raw.blocks, prepared->raw.key,
-                         c10_npu::getCurrentNPUStream().stream(false)};
+    LaunchArguments args{prepared->raw.blocks, prepared->raw.key, stream};
     size_t position = 0;
     TORCH_CHECK(inputs.size() + outputs.size() + 2 <= 32, "too many direct GDN launch arguments");
     for (const auto &input : inputs) args.pointers[position++] = TensorPtr(input);
     for (const auto &output : outputs) args.pointers[position++] = TensorPtr(output);
     args.pointers[position++] = TensorPtr(workspace);
-    args.pointers[position] = TensorPtr(prepared->deviceTiling);
-    auto call = [args, launch, inputs, outputs, workspace, prepared]() -> int {
-        launch(args);
-        return 0;
-    };
-    call();
+    args.pointers[position] = static_cast<uint8_t *>(prepared->deviceTiling);
+    launch(args);
 }
 
 void Check(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const Tensor &beta,
@@ -303,12 +317,14 @@ void Check(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, c
     TORCH_CHECK(q.device().type() == c10::DeviceType::PrivateUse1, "inputs must be NPU tensors");
     TORCH_CHECK(layout == "BSND" || layout == "BNSD" || layout == "TND" || layout == "NTD",
                 "layout must be BSND, BNSD, TND or NTD");
-    const bool packed = layout == "TND" || layout == "NTD";
-    TORCH_CHECK(q.dim() == (packed ? 3 : 4) && k.dim() == (packed ? 3 : 4) &&
-                v.dim() == (packed ? 3 : 4) && g.dim() == (packed ? 2 : 3) &&
-                beta.dim() == (packed ? 2 : 3),
-                "batched layouts require rank-4 Q/K/V and rank-3 g/beta, "
-                "packed layouts require rank-3 Q/K/V and rank-2 g/beta");
+    const bool packedLayout = layout == "TND" || layout == "NTD";
+    const bool rank3 = packedLayout && q.dim() == 3;
+    const int64_t expectedQkvRank = rank3 ? 3 : 4;
+    const int64_t expectedGbRank = rank3 ? 2 : 3;
+    TORCH_CHECK(q.dim() == expectedQkvRank && k.dim() == expectedQkvRank &&
+                v.dim() == expectedQkvRank && g.dim() == expectedGbRank &&
+                beta.dim() == expectedGbRank,
+                "invalid tensor ranks for layout ", layout);
     for (const auto *item : {&q, &k, &v, &g, &beta}) {
         TORCH_CHECK(item->is_contiguous(), "direct GDN inputs must be contiguous");
         TORCH_CHECK(item->device() == q.device(), "all inputs must be on the same NPU");
@@ -319,17 +335,17 @@ void Check(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, c
                 (beta.scalar_type() == at::kBFloat16 || beta.scalar_type() == at::kFloat),
                 "g/beta only support bfloat16 or float32");
     const bool seqMajor = layout == "BSND" || layout == "TND";
-    const int64_t b = (layout == "TND" || layout == "NTD") ? 1 : q.size(0);
-    const int64_t t = layout == "TND" ? q.size(0) :
-        (layout == "NTD" ? q.size(1) : (seqMajor ? q.size(1) : q.size(2)));
-    const int64_t hk = layout == "TND" ? q.size(1) :
-        (layout == "NTD" ? q.size(0) : (seqMajor ? q.size(2) : q.size(1)));
-    const int64_t hv = layout == "TND" ? v.size(1) :
-        (layout == "NTD" ? v.size(0) : (seqMajor ? v.size(2) : v.size(1)));
+    const int64_t b = rank3 ? 1 : q.size(0);
+    if (packedLayout && !rank3) {
+        TORCH_CHECK(b == 1, "rank-4 TND/NTD requires B=1");
+    }
+    const int64_t t = rank3 ? (seqMajor ? q.size(0) : q.size(1)) : (seqMajor ? q.size(1) : q.size(2));
+    const int64_t hk = rank3 ? (seqMajor ? q.size(1) : q.size(0)) : (seqMajor ? q.size(2) : q.size(1));
+    const int64_t hv = rank3 ? (seqMajor ? v.size(1) : v.size(0)) : (seqMajor ? v.size(2) : v.size(1));
     TORCH_CHECK(k.sizes() == q.sizes(), "q/k shape mismatch");
     TORCH_CHECK(q.size(q.dim() - 1) == 128 && v.size(v.dim() - 1) == 128, "K/V must be 128");
     TORCH_CHECK(hk > 0 && hv >= hk && hv <= 16 * hk && hv % hk == 0, "HV/HK must be an integer in [1,16]");
-    TORCH_CHECK((layout == "TND" || layout == "NTD") ?
+    TORCH_CHECK(rank3 ?
                 (g.size(0) == t && g.size(1) == hv && beta.sizes() == g.sizes()) :
                 (g.size(0) == b && g.size(1) == t && g.size(2) == hv && beta.sizes() == g.sizes()),
                 "g/beta shape does not match layout");
@@ -338,17 +354,11 @@ void Check(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, c
 
 Tensor HeadMajor(const Tensor &x, const std::string &layout)
 {
-    if (layout == "BSND") return x.transpose(1, 2).contiguous();
-    if (layout == "TND") return x.transpose(0, 1).unsqueeze(0).contiguous();
-    if (layout == "NTD") return x.unsqueeze(0).contiguous();
-    return x.contiguous();
-}
-Tensor TokenMajorOutput(const Tensor &x, const std::string &layout)
-{
-    if (layout == "BSND") return x.transpose(1, 2).contiguous();
-    if (layout == "TND") return x.squeeze(0).transpose(0, 1).contiguous();
-    if (layout == "NTD") return x.squeeze(0).contiguous();
-    return x.contiguous();
+    const bool seqMajor = layout == "BSND" || layout == "TND";
+    if (x.dim() == 3) {
+        return seqMajor ? x.transpose(0, 1).unsqueeze(0).contiguous() : x.unsqueeze(0);
+    }
+    return seqMajor ? x.transpose(1, 2).contiguous() : x;
 }
 
 std::tuple<Tensor, OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor,
@@ -358,24 +368,23 @@ Direct(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const
        OptionalInts indices, double scale, bool useExp2, bool useNorm, bool useBetaSigmoid,
        bool allowNeg, bool disableRecompute, bool returnStates, bool stateVFirst, const std::string &layout)
 {
+    const c10::OptionalDeviceGuard guard(q.device());
     Check(q, k, v, g, beta, chunk, layout);
     TORCH_CHECK(!useNorm && !useBetaSigmoid && !allowNeg && !useExp2 && !stateVFirst,
                 "direct GDN V2 supports only the disabled normalization, sigmoid, negative-eigenvalue, "
                 "exp2 and state_v_first options");
     TORCH_CHECK(!initial.has_value(), "direct GDN V2 currently requires initial_state=None");
-    const bool packed = layout == "TND" || layout == "NTD";
-    auto qh = HeadMajor(q, layout), kh = HeadMajor(k, layout), vh = HeadMajor(v, layout);
-    // The production Prepare kernel uses one GateDtype template for both g and
-    // beta.  A mixed public pair therefore uses the FP32 template and both
-    // inputs are promoted before the launch.
-    // A2's standalone Prepare tiling accepts FP32 gate and beta storage.  Use
-    // the common FP32 path on both architectures so the direct wrapper has one
-    // valid contract for mixed and BF16 public gate inputs.
+    const bool rank3 = q.dim() == 3;
+    const bool seqMajor = layout == "BSND" || layout == "TND";
+    auto qh = HeadMajor(q, layout);
+    auto kh = HeadMajor(k, layout);
+    auto vh = HeadMajor(v, layout);
+    // A2's standalone Prepare tiling accepts FP32 gate and beta storage.
     const auto gateKernelType = at::kFloat;
-    auto gh = packed ? g.to(gateKernelType).transpose(0, 1).unsqueeze(0).contiguous()
-                     : g.to(gateKernelType).transpose(1, 2).contiguous();
-    auto bh = packed ? beta.to(gateKernelType).transpose(0, 1).unsqueeze(0).contiguous()
-                     : beta.to(gateKernelType).transpose(1, 2).contiguous();
+    auto gh = rank3 ? g.to(gateKernelType).transpose(0, 1).unsqueeze(0).contiguous()
+                    : g.to(gateKernelType).transpose(1, 2).contiguous();
+    auto bh = rank3 ? beta.to(gateKernelType).transpose(0, 1).unsqueeze(0).contiguous()
+                    : beta.to(gateKernelType).transpose(1, 2).contiguous();
     Tensor cuTensor, indexTensor;
     std::vector<int64_t> generatedIndices;
     if (cu.has_value()) {
@@ -395,58 +404,86 @@ Direct(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const
             }
             indices = c10::make_optional<c10::ArrayRef<int64_t>>(generatedIndices);
         }
-        auto cuHost = at::tensor(std::vector<int64_t>(cu->begin(), cu->end()), at::TensorOptions().dtype(at::kLong).device(at::kCPU));
-        auto indexHost = at::tensor(std::vector<int64_t>(indices->begin(), indices->end()), at::TensorOptions().dtype(at::kLong).device(at::kCPU));
-        cuTensor = DeviceMetadata(q, cuHost);
-        indexTensor = DeviceMetadata(q, indexHost);
+        cuTensor = DeviceMetadata(q, std::vector<int64_t>(cu->begin(), cu->end()));
+        indexTensor = DeviceMetadata(q, std::vector<int64_t>(indices->begin(), indices->end()));
     } else {
         TORCH_CHECK(!indices.has_value(), "chunk_indices requires cu_seqlens");
     }
     const int64_t b = qh.size(0), hk = qh.size(1), t = qh.size(2), hv = vh.size(1);
-    const int64_t chunks = cu.has_value() ? static_cast<int64_t>(indices->size() / 2) : (t + chunk - 1) / chunk * b;
+    const int64_t chunks = cu.has_value() ? static_cast<int64_t>(indices->size() / 2) : (t + chunk - 1) / chunk;
     auto gc = EmptyLike(q, {b, hv, t}, at::kFloat);
     auto w = EmptyLike(q, {b, hv, t, 128});
     auto u = EmptyLike(v, {b, hv, t, 128});
-    auto a = EmptyLike(q, {b, hv, t, chunk});
-    auto qhat = EmptyLike(qh, qh.sizes());
-    auto khat = EmptyLike(kh, kh.sizes());
-    auto qrstd = EmptyLike(q, {b, hk, t}, at::kFloat);
-    auto krstd = EmptyLike(q, {b, hk, t}, at::kFloat);
-    auto betaEff = EmptyLike(q, {b, hv, t}, at::kFloat);
+    auto a = disableRecompute ? EmptyLike(q, {b, hv, t, chunk}) : EmptyLike(q, {1});
+    // Unused optional outputs receive 1-element placeholders (Prepare skips writing them when flags are false).
+    auto dummyBf16 = EmptyLike(q, {1});
+    auto dummyFp32 = EmptyLike(q, {1}, at::kFloat);
+    // Drain torch_npu's async task queue once so prior ATen casts/transposes are on stream.
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream(true);
     Tensors prepIn{qh, kh, vh, gh, bh, Tensor{}, Tensor{}, cuTensor, indexTensor};
-    Tensors prepOut{gc, w, u, a, qhat, khat, qrstd, krstd, betaEff};
+    Tensors prepOut{gc, w, u, a, dummyBf16, dummyBf16, dummyFp32, dummyFp32, dummyFp32};
     Run(Stage::GdnPrepare, q, prepIn, prepOut,
         {{"chunk_size", chunk}, {"allow_neg_eigval", false}, {"use_exp2", false},
          {"use_qk_l2norm", false}, {"use_gate_in_kernel", false},
          {"use_beta_sigmoid", false}, {"output_a", disableRecompute}},
-        gateKernelType == at::kBFloat16 ? LaunchGdnPrepareBf16 : LaunchGdnPrepareFp32);
+        LaunchGdnPrepareFp32, stream);
+    // Release dead Stage-1 inputs back to the same-stream allocator before Stage-2 allocates h and vnew.
+    prepIn.clear();
+    prepOut.clear();
+    gh.reset();
+    bh.reset();
+    if (seqMajor) {
+        vh.reset();
+    }
+
     const int64_t seqCount = cu.has_value() ? static_cast<int64_t>(cu->size() - 1) : b;
     auto h = EmptyLike(q, {b, chunks, hv, 128, 128});
-    auto vnew = EmptyLike(vh, vh.sizes());
-    auto finalState = EmptyLike(q, {seqCount, hv, 128, 128}, at::kFloat);
+    auto vnew = EmptyLike(q, {b, hv, t, 128});
+    auto finalState = outputFinal ? EmptyLike(q, {seqCount, hv, 128, 128}, at::kFloat) : dummyFp32;
     Tensors hIn{kh, w, u, gc, Tensor{}, Tensor{}, cuTensor, indexTensor};
     Tensors hOut{h, vnew, finalState};
     std::vector<int64_t> counts;
-    if (cu.has_value()) for (size_t i = 1; i < cu->size(); ++i) counts.push_back(((*cu)[i] - (*cu)[i-1] + chunk - 1) / chunk);
+    if (cu.has_value()) for (size_t i = 1; i < cu->size(); ++i) counts.push_back(((*cu)[i] - (*cu)[i - 1] + chunk - 1) / chunk);
     Run(Stage::FwdH, q, hIn, hOut,
         {{"output_final_state", outputFinal}, {"chunk_size", chunk}, {"save_new_value", true},
          {"use_exp2", false}, {"state_v_first", false}, {"logical_batch", b},
          {"logical_seqlen", t}, {"logical_k_heads", hk}, {"logical_v_heads", hv},
          {"logical_k_dim", 128}, {"logical_v_dim", 128}, {"seq_chunk_counts", counts}, {"layout", "BNSD"}},
-        LaunchFwdH);
-    auto outHead = EmptyLike(vh, vh.sizes());
+        LaunchFwdH, stream);
+    // Release dead w and u before allocating oOut so oOut reuses their HBM blocks.
+    hIn.clear();
+    hOut.clear();
+    w.reset();
+    u.reset();
+
+    // ChunkFwdO writes BSND [B, T, HV, 128] directly on-chip (matching fla_npu public output contract).
+    auto oOut = EmptyLike(q, {b, t, hv, 128});
     Tensors oIn{qh, kh, vnew, h, gc, cuTensor, indexTensor};
-    Tensors oOut{outHead};
-    Run(Stage::FwdO, q, oIn, oOut,
+    Tensors oOutVec{oOut};
+    Run(Stage::FwdO, q, oIn, oOutVec,
         {{"scale", scale}, {"chunk_size", chunk}, {"use_exp2", false},
-         {"state_v_first", false}, {"output_layout", "BNSD"}}, LaunchFwdO);
+         {"state_v_first", false}, {"output_layout", "BSND_A2_FUSED"}}, LaunchFwdO, stream);
+    oIn.clear();
+    oOutVec.clear();
+    vnew.reset();
+    if (!returnStates) {
+        h.reset();
+    }
+    if (seqMajor) {
+        qh.reset();
+        kh.reset();
+    }
+
+    Tensor oPublic = rank3 ? oOut.squeeze(0) : oOut;
     OptionalTensor final = outputFinal ? OptionalTensor(finalState) : c10::nullopt;
-    OptionalTensor gcOut = disableRecompute ? OptionalTensor(gc.transpose(1, 2).contiguous()) : c10::nullopt;
-    OptionalTensor aOut = disableRecompute ? OptionalTensor(a) : c10::nullopt;
+    OptionalTensor gcOut = disableRecompute
+        ? OptionalTensor(rank3 ? gc.transpose(1, 2).contiguous().squeeze(0) : gc.transpose(1, 2).contiguous())
+        : c10::nullopt;
+    OptionalTensor aOut = disableRecompute ? OptionalTensor(rank3 ? a.squeeze(0) : a) : c10::nullopt;
     OptionalTensor hOutPublic = returnStates ? OptionalTensor(h) : c10::nullopt;
     OptionalTensor qOut = disableRecompute ? OptionalTensor(q) : c10::nullopt;
     OptionalTensor kOut = disableRecompute ? OptionalTensor(k) : c10::nullopt;
-    return {TokenMajorOutput(outHead, layout), final, gcOut, aOut, c10::nullopt, hOutPublic,
+    return {oPublic, final, gcOut, aOut, c10::nullopt, hOutPublic,
             qOut, kOut, c10::nullopt, c10::nullopt};
 }
 } // namespace

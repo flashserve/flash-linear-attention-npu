@@ -32,27 +32,28 @@ Result ChunkKdaBwdDirect(
     TORCH_CHECK(!cu || !cu->empty(), "cu_seqlens must contain at least two entries");
     TORCH_CHECK(!indices || !indices->empty(), "chunk_indices must contain the canonical chunk pairs");
     auto batch = [packed](const Tensor &x) { return packed ? x.unsqueeze(0) : x; };
-    const auto model = batch(v);
     const auto qInput = batch(q);
     const auto kInput = batch(k);
-    const auto qHead = qRstd ? qInput : (tm ? qInput.transpose(1, 2).contiguous() : qInput);
-    const auto kHead = qRstd ? kInput : (tm ? kInput.transpose(1, 2).contiguous() : kInput);
-    const auto vHead = tm ? model.transpose(1, 2).contiguous() : model;
-    Shape s(qHead, vHead, chunk, cu, indices, false);
+    const auto vInput = batch(v);
+    // Zero-copy shape views for Shape validation (handles mixed head-major q with token-major v when q_rstd is set).
+    const bool shapeTm = tm && !qRstd;
+    const auto vForShape = (tm && qRstd) ? vInput.transpose(1, 2) : vInput;
+    Shape s(qInput, vForShape, chunk, cu, indices, shapeTm);
     // Validate metadata first, then drop empty sequences and renumber the
     // remaining chunks as in the Python entry point.
     if (std::find(s.counts.begin(), s.counts.end(), 0) != s.counts.end()) {
         std::vector<int64_t> compact(cu->begin(), cu->end());
         compact.erase(std::unique(compact.begin(), compact.end()), compact.end());
-        s = Shape(qHead, vHead, chunk, at::IntArrayRef(compact), c10::nullopt, false);
+        s = Shape(qInput, vForShape, chunk, at::IntArrayRef(compact), c10::nullopt, shapeTm);
     }
-    // The production Finalize stage consumes one q/k head per value head.  For
+    // The production Finalize stage consumes one q/k head per value head. For
     // GVA inputs, run one equal-head slice per value-head group and reduce the
-    // shared q/k gradients.  Recompute, Prepare and DHU already support GVA,
+    // shared q/k gradients. Recompute, Prepare and DHU already support GVA,
     // while this adapter keeps their existing contracts unchanged.
     if (s.hv > s.hk) {
         TORCH_CHECK(s.hv % s.hk == 0 && s.hv / s.hk <= 16,
                     "HV must be an integer multiple of HK in [1,16]");
+        TORCH_CHECK(rawG.has_value(), "raw_g is required");
         const int64_t groups = s.hv / s.hk;
         const int64_t publicAxis = packed ? (tm ? 1 : 0) : (tm ? 2 : 1);
         const int64_t tokenAxis = packed ? 1 : 2;
@@ -121,9 +122,11 @@ Result ChunkKdaBwdDirect(
     const auto head = at::IntArrayRef(heads).slice(packed);
     const auto token = at::IntArrayRef(tokens).slice(packed);
     const auto scalar = head.slice(0, head.size() - 1);
-    Require(q, q, qRstd ? qHead.sizes() : q.sizes(), at::kBFloat16, "q");
-    Require(k, q, qRstd ? kHead.sizes() : k.sizes(), at::kBFloat16, "k");
-    Require(v, q, v.sizes(), at::kBFloat16, "v");
+    const auto qExpected = qRstd ? head : (tm ? token : head);
+    const auto vExpected = tm ? token : head;
+    Require(q, q, qExpected, at::kBFloat16, "q");
+    Require(k, q, qExpected, at::kBFloat16, "k");
+    Require(v, q, vExpected, at::kBFloat16, "v");
     Require(dO, q, token, at::kBFloat16, "d_o");
     Require(aqk, q, at::IntArrayRef(matrix).slice(packed), at::kBFloat16, "Aqk");
     Require(akk, q, aqk.sizes(), at::kBFloat16, "Akk");
@@ -166,107 +169,128 @@ Result ChunkKdaBwdDirect(
     const auto dkDims = dqDims;
     const auto dvDims = outputTokenMajor ? std::vector<int64_t>{s.b, s.t, s.hv, 128}
                            : std::vector<int64_t>{s.b, s.hv, s.t, 128};
-    const auto dbDims = outputTokenMajor ? std::vector<int64_t>{s.b, s.t, s.hv}
-                           : std::vector<int64_t>{s.b, s.hv, s.t};
-    const auto dgDims = outputTokenMajor ? std::vector<int64_t>{s.b, s.t, s.hv, 128}
-                           : std::vector<int64_t>{s.b, s.hv, s.t, 128};
-    Gradients out{empty(dqDims, at::kBFloat16), empty(dkDims, at::kBFloat16),
-                  empty(dvDims, at::kBFloat16), empty(dbDims, beta.scalar_type()),
-                  empty(dgDims, rawG->scalar_type()), empty({s.hv}, at::kFloat),
-                  empty(dtBias ? dtBias->sizes() : at::IntArrayRef({s.hv, 128}), at::kFloat)};
-    if (!q.is_meta()) {
-        const Platform p;
-        if (p.arch22) {
-            TORCH_CHECK(s.counts.size() <= 1024, "A2/A3 supports up to 1024 sequences");
-        } else {
-            TORCH_CHECK(implementation != "legacy" && !sigmoid,
-                        "A5 requires auto/optimized and no beta sigmoid");
-            TORCH_CHECK(saved || (s.hv <= 256 && s.hv % 8 == 0),
-                        "A5 recompute requires H<=256 divisible by 8");
-            TORCH_CHECK(v.numel() / 128 <= UINT32_MAX, "A5 token indexing exceeds uint32");
-        }
-        const Layout modelLayout{false, false, qRstd.has_value(), false};
-        const auto bias = dtBias ? dtBias->view({s.hv, 128}) : at::zeros({s.hv, 128}, aLog->options());
-        const auto betaHead = sigmoid ? batch(*betaEff) : batch(beta).transpose(1, 2).contiguous();
-        const auto rawHead = batch(*rawG).transpose(1, 2).contiguous();
+    // Finalize writes dBeta and dG directly in public token-major layout when mixed=true.
+    const std::vector<int64_t> dbDims{s.b, s.t, s.hv};
+    const std::vector<int64_t> dgDims{s.b, s.t, s.hv, 128};
 
-        const auto grad = batch(dO).transpose(1, 2).contiguous();
-        // DHU's A5 token-major mode is only needed for dense BSND inputs.
-        // Packed NTD inputs already have the same token/head order as the
-        // prepare output, so normalize both tensors to [1,H,T,V] there.
-        const auto fp32 = q.options().dtype(at::kFloat);
-        const auto tokenHead = at::IntArrayRef(heads).slice(packed);
-        const auto stateHead = at::IntArrayRef(state).slice(packed);
-        const std::vector<int64_t> internalHeadDims = packed
-            ? std::vector<int64_t>{s.b, s.hv, s.t, 128}
-            : std::vector<int64_t>(tokenHead.begin(), tokenHead.end());
-        const std::vector<int64_t> internalStateDims = packed
-            ? std::vector<int64_t>{s.b, s.chunks, s.hv, 128, 128}
-            : std::vector<int64_t>(stateHead.begin(), stateHead.end());
-        const at::IntArrayRef internalHead(internalHeadDims);
-        const at::IntArrayRef internalState(internalStateDims);
-        Prepared prep{empty(at::IntArrayRef(matrix).slice(packed), at::kFloat),
-                      empty(tokenHead, at::kBFloat16), empty(tokenHead, at::kFloat)};
-        Tensor values, states;
-        Recomputed cache;
-        std::vector<Stage> stages;
-        if (saved) {
-            // Saved caches are produced in head-major layout even when the public
-            // packed tensors are token-major. Keep them head-major for the fused
-            // backward stages.
-            cache = {batch(*gk), batch(*w), Tensor{}, batch(*qg), batch(*kg)};
-            values = batch(*vNew);
-            states = batch(*h);
-        } else {
-            cache.gk = empty(internalHead, at::kFloat);
-            cache.w = empty(internalHead, at::kBFloat16);
-            cache.u = empty(internalHead, at::kBFloat16);
-            cache.qg = empty(internalHead, at::kBFloat16);
-            cache.kg = empty(internalHead, at::kBFloat16);
-            values = empty(internalHead, at::kBFloat16);
-            states = empty(internalState, at::kBFloat16);
-            stages.push_back(Recompute(s, p, qHead, kHead, vHead, rawHead, betaHead, batch(akk),
-                                       *aLog, bias, cache, lowerBound, useGate, useExp2, modelLayout));
-            stages.push_back(gdn::FwdH(s, p, cache.kg, cache.w, cache.u, cache.gk, {}, states,
-                                       values, {}, useExp2, stateVFirst));
+    if (q.is_meta()) {
+        Gradients out{empty(dqDims, at::kBFloat16), empty(dkDims, at::kBFloat16),
+                      empty(dvDims, at::kBFloat16), empty(dbDims, beta.scalar_type()),
+                      empty(dgDims, rawG->scalar_type()), empty({s.hv}, at::kFloat),
+                      empty(dtBias ? dtBias->sizes() : at::IntArrayRef({s.hv, 128}), at::kFloat)};
+        if (packed) {
+            return {out.dq.squeeze(0), out.dk.squeeze(0), out.dv.squeeze(0),
+                    out.dBeta.squeeze(0), out.dG.squeeze(0), c10::nullopt, out.dA,
+                    dtBias ? OptionalTensor(out.dBias) : c10::nullopt};
         }
-        const bool ntd = packed || (!p.arch22 && !s.counts.empty());
-        auto view = [ntd](const Tensor &x) { return ntd ? x.squeeze(0) : x; };
-        const auto prepareValues = (packed && tm && p.arch22) ? values.transpose(1, 2).contiguous() : values;
-        const auto prepareD = packed ? ((p.arch22 && !tm) ? batch(dO).transpose(1, 2).contiguous() : batch(dO)) : grad;
-        const char *prepareLayout = !p.arch22 && !s.counts.empty()
-            ? "NTD" : (packed ? (tm ? "TND" : "NTD") : "BNSD");
-        stages.push_back(Prepare(s, p, view(batch(aqk)), view(prepareValues), view(prepareD), view(states), prep,
-                                 scale, prepareLayout, stateVFirst));
-        // Packed public tensors omit B, while the shared device stages always
-        // consume the internal B-prefixed state and head-major scan buffers.
-        Tensor dh = empty(internalState, at::kBFloat16);
-        Tensor scan = empty(internalHead, at::kBFloat16);
-        const auto dhuGrad = packed && p.arch22 ? batch(dO).transpose(1, 2).contiguous()
-            : ((packed || tm) && !p.arch22 ? batch(dO) : grad);
-        const auto dhuDv = packed ? prep.dv.unsqueeze(0) : prep.dv;
-        stages.push_back(gdn::Dhu(s, p, cache.qg, cache.kg, cache.w, dhuGrad, dhuDv, cache.gk, {}, dh, {}, scan,
-                                  scale, useExp2, stateVFirst));
-        const Tensor finalQ = qRstd ? qHead : qInput;
-        const Tensor finalK = qRstd ? kHead : kInput;
-
-        FinalizeInputs in{qHead, kHead, vHead, cache.gk, rawHead, betaHead, *aLog, bias,
-                          batch(akk), values, states, dh, scan, prep.dAqk, prep.dqRaw,
-                          qRstd ? batch(*qRstd) : Tensor{}, kRstd ? batch(*kRstd) : Tensor{}};
-        stages.push_back(Finalize(s, p, in, out, scale, lowerBound, sigmoid, allowNeg,
-                                  Layout{false, false, qRstd.has_value(), false}, outputTokenMajor));
-        Run("ChunkKdaBwdDirect", q, s, std::move(stages));
-    }
-    Tensor dBeta = outputTokenMajor ? out.dBeta : out.dBeta.transpose(1, 2).contiguous();
-    Tensor dG = outputTokenMajor ? out.dG : out.dG.transpose(1, 2).contiguous();
-    if (packed) {
-        Tensor dq = out.dq.squeeze(0);
-        Tensor dk = out.dk.squeeze(0);
-        Tensor dv = out.dv.squeeze(0);
-        return {dq, dk, dv, dBeta.squeeze(0), dG.squeeze(0), c10::nullopt, out.dA,
+        return {out.dq, out.dk, out.dv, out.dBeta, out.dG, c10::nullopt, out.dA,
                 dtBias ? OptionalTensor(out.dBias) : c10::nullopt};
     }
-    return {out.dq, out.dk, out.dv, dBeta, dG, c10::nullopt, out.dA,
+
+    const Platform p;
+    if (p.arch22) {
+        TORCH_CHECK(s.counts.size() <= 1024, "A2/A3 supports up to 1024 sequences");
+    } else {
+        TORCH_CHECK(implementation != "legacy" && !sigmoid,
+                    "A5 requires auto/optimized and no beta sigmoid");
+        TORCH_CHECK(saved || (s.hv <= 256 && s.hv % 8 == 0),
+                    "A5 recompute requires H<=256 divisible by 8");
+        TORCH_CHECK(v.numel() / 128 <= UINT32_MAX, "A5 token indexing exceeds uint32");
+    }
+
+    // Native mixed-layout flags: Recompute and Finalize read q/k/v in their public
+    // layout and raw_g in token-major layout on-chip, and Finalize writes dBeta/dG
+    // directly in token-major layout without host-side transposes.
+    const Layout modelLayout{/*mixed=*/true, /*tokenMajor=*/tm,
+                             /*qkHead=*/qRstd.has_value(), /*rawTokenMajor=*/true};
+    const auto bias = dtBias ? dtBias->view({s.hv, 128}) : at::zeros({s.hv, 128}, aLog->options());
+    const auto betaHead = sigmoid ? batch(*betaEff) : batch(beta).transpose(1, 2).contiguous();
+
+    const auto tokenHead = at::IntArrayRef(heads).slice(packed);
+    const std::vector<int64_t> internalHeadDims{s.b, s.hv, s.t, 128};
+    const std::vector<int64_t> internalStateDims{s.b, s.chunks, s.hv, 128, 128};
+    const at::IntArrayRef internalHead(internalHeadDims);
+    const at::IntArrayRef internalState(internalStateDims);
+
+    Tensor values, states;
+    Recomputed cache;
+    std::vector<Stage> stages;
+    stages.reserve(5);
+    if (saved) {
+        cache = {batch(*gk), batch(*w), Tensor{}, batch(*qg), batch(*kg)};
+        values = batch(*vNew);
+        states = batch(*h);
+    } else {
+        cache.gk = empty(internalHead, at::kFloat);
+        cache.w = empty(internalHead, at::kBFloat16);
+        cache.u = empty(internalHead, at::kBFloat16);
+        cache.qg = empty(internalHead, at::kBFloat16);
+        cache.kg = empty(internalHead, at::kBFloat16);
+        values = empty(internalHead, at::kBFloat16);
+        states = empty(internalState, at::kBFloat16);
+        stages.push_back(Recompute(s, p, qInput, kInput, vInput, batch(*rawG), betaHead, batch(akk),
+                                   *aLog, bias, cache, lowerBound, useGate, useExp2, modelLayout));
+        stages.push_back(gdn::FwdH(s, p, cache.kg, cache.w, cache.u, cache.gk, {}, states,
+                                   values, {}, useExp2, stateVFirst));
+    }
+
+    // Reuse cache.u as prep.dv in recompute mode: FwdH finishes reading cache.u
+    // on the same FIFO stream before Prepare writes prep.dv.
+    Tensor prepDv = saved ? empty(tokenHead, at::kBFloat16)
+                          : (packed ? cache.u.squeeze(0) : cache.u);
+    Prepared prep{empty(at::IntArrayRef(matrix).slice(packed), at::kFloat),
+                  prepDv, empty(tokenHead, at::kFloat)};
+
+    // A2 Prepare/Dhu share one head-major dO copy with layout NTD (packed) or BNSD (4D).
+    // A5 Prepare/Dhu read token-major dO natively except for square shapes (T == H).
+    const bool needDoTranspose = p.arch22 || (s.t == s.hv);
+    const Tensor dOInput = needDoTranspose ? batch(dO).transpose(1, 2).contiguous() : batch(dO);
+    const bool prepareRank3 = packed || (!p.arch22 && !s.counts.empty());
+    auto prepareView = [prepareRank3](const Tensor &x) { return prepareRank3 ? x.squeeze(0) : x; };
+    const char *prepareLayout = prepareRank3 ? "NTD" : "BNSD";
+    stages.push_back(Prepare(s, p, prepareView(batch(aqk)), prepareView(values),
+                             prepareView(dOInput), prepareView(states), prep,
+                             scale, prepareLayout, stateVFirst));
+
+    Tensor dh = empty(internalState, at::kBFloat16);
+    Tensor scan = empty(internalHead, at::kBFloat16);
+    const auto dhuDv = packed ? prep.dv.unsqueeze(0) : prep.dv;
+    stages.push_back(gdn::Dhu(s, p, cache.qg, cache.kg, cache.w, dOInput, dhuDv, cache.gk, {},
+                              dh, {}, scan, scale, useExp2, stateVFirst));
+
+    // After Dhu finishes on the FIFO stream, cache.qg/kg/w (and A2's dOInput) are dead
+    // and never read by Finalize. Reuse their storage directly for the output gradients
+    // in recompute mode to avoid allocating duplicate multi-GB buffers.
+    Tensor outDq = saved ? empty(dqDims, at::kBFloat16) : cache.qg.view(dqDims);
+    Tensor outDk = saved ? empty(dkDims, at::kBFloat16) : cache.kg.view(dkDims);
+    Tensor outDv = saved ? empty(dvDims, at::kBFloat16) : cache.w.view(dvDims);
+    Tensor outDg = (needDoTranspose && dOInput.data_ptr() != dO.data_ptr() &&
+                    rawG->scalar_type() == at::kBFloat16)
+        ? dOInput.view(dgDims) : empty(dgDims, rawG->scalar_type());
+    Gradients out{outDq, outDk, outDv, empty(dbDims, beta.scalar_type()),
+                  outDg, empty({s.hv}, at::kFloat),
+                  empty(dtBias ? dtBias->sizes() : at::IntArrayRef({s.hv, 128}), at::kFloat)};
+
+    // Finalize's tiling processor validates head-major StorageShapes against gk while
+    // the kernel uses modelLayout flags (qkTokenMajor/vTokenMajor/rawTokenMajor) to
+    // index the physical memory layout directly. Zero-copy views satisfy both.
+    const Tensor qFin = qInput.view(internalHead);
+    const Tensor kFin = kInput.view(internalHead);
+    const Tensor vFin = vInput.view(internalHead);
+    const Tensor rawFin = batch(*rawG).view(internalHead);
+    FinalizeInputs in{qFin, kFin, vFin, cache.gk, rawFin, betaHead, *aLog, bias,
+                      batch(akk), values, states, dh, scan, prep.dAqk, prep.dqRaw,
+                      qRstd ? batch(*qRstd) : Tensor{}, kRstd ? batch(*kRstd) : Tensor{}};
+    stages.push_back(Finalize(s, p, in, out, scale, lowerBound, sigmoid, allowNeg,
+                              modelLayout, outputTokenMajor));
+    Run("ChunkKdaBwdDirect", q, s, std::move(stages));
+
+    if (packed) {
+        return {out.dq.squeeze(0), out.dk.squeeze(0), out.dv.squeeze(0),
+                out.dBeta.squeeze(0), out.dG.squeeze(0), c10::nullopt, out.dA,
+                dtBias ? OptionalTensor(out.dBias) : c10::nullopt};
+    }
+    return {out.dq, out.dk, out.dv, out.dBeta, out.dG, c10::nullopt, out.dA,
             dtBias ? OptionalTensor(out.dBias) : c10::nullopt};
 }
 } // namespace
