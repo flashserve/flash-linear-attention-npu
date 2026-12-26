@@ -1156,9 +1156,10 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, s
             # The compatibility backend consumes a physical B=1 view. Keep
             # FlashGdnFwd's packed O contract as [T, Hv, V] for callers.
             result = (result[0].squeeze(0), *result[1:])
-        if return_intermediate_states or disable_recompute:
-            return result
-        return result[0], result[1]
+        # Once an extension flag selects the three-stage contract, preserve
+        # its fixed ten-slot return tuple even when a particular optional
+        # output is None. The default Stream32 path below remains two-slot.
+        return result
     layout_code = -1 if layout is None else layout_codes.get(layout, -2) \
         if isinstance(layout, str) else -2
     if layout in ("BNSD", "NTD"):
