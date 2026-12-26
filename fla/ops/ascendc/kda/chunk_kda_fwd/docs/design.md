@@ -1,5 +1,13 @@
 # ChunkKdaFwd 设计
 
+## chunk64 V2 空序列处理
+
+组合入口将原始 `cu_seqlens` 和 `chunk_indices` 直接传给 Prepare、ChunkFwdH 和 Finalize。
+空序列保留原始序列编号和状态槽位，不占用 chunk。Finalize 的 tiling 按非递减边界计算
+各序列的 chunk 数，按原始编号校验索引。
+仅在存在空序列且请求最终状态时，用初始状态或零预填输出，非空序列再写回计算结果。
+零值广播视图先转为连续张量，再通过 ViewCopy 写入。
+
 ## 目标
 
 1. 顶层接口对齐非 CP 的 FLA `chunk_kda_fwd`。
