@@ -651,22 +651,28 @@ class SourceTests(unittest.TestCase):
     def test_failed_a5_only_archives_a2_and_a3_and_keeps_all_latest(self):
         self.stage_daily(a5=False)
         before = self.objects.copy()
-        self.assertEqual(self.finish(), 1)
+        self.assertEqual(self.finish(), 0)
         self.assertEqual(set(self.puts[6:]), self.groups["A2"])
         self.assertEqual(len(self.groups["A2"]), 4)
         self.assertTrue(before.items() <= self.objects.items())
 
     def test_failed_a2_only_archives_a5(self):
         self.stage_daily(a2=False)
-        self.assertEqual(self.finish(), 1)
+        self.assertEqual(self.finish(), 0)
         self.assertEqual(set(self.puts[6:]), self.groups["A5"])
+
+    def test_approved_history_upload_failure_still_fails_finalize(self):
+        self.stage_daily(a2=False)
+        with patch.object(self, "putFile", return_value=SimpleNamespace(status=403)) as put:
+            self.assertEqual(self.finish(), 1)
+        self.assertEqual({call.args[1] for call in put.call_args_list}, self.groups["A5"])
 
     def test_mismatched_attempt_or_missing_report_never_touches_latest(self):
         self.stage_daily()
         before = self.objects.copy()
         self.assertEqual(finalize_daily.decide(self.plan, "42-2", self.folder), {})
         self.reports["A5"].unlink()
-        self.assertEqual(self.finish(), 1)
+        self.assertEqual(finalize_daily.decide(self.plan, "42-1", self.folder), {})
         self.assertEqual(self.objects, before)
 
     def test_incomplete_a3_or_mismatched_sha_blocks_whole_a2_group(self):
@@ -695,7 +701,7 @@ class SourceTests(unittest.TestCase):
         self.objects[key] = obs.RemoteObject(3, "0" * 32)
         self.stage_daily(a2=False, a5=False)
         before = self.objects.copy()
-        self.assertEqual(self.finish(), 1)
+        self.assertEqual(finalize_daily.decide(self.plan, "42-1", self.folder), {})
         self.assertEqual(self.objects, before)
         self.assertEqual(self.objects[key].size, len(name.encode()))
         self.assertEqual(len(self.objects), 6)

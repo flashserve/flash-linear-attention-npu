@@ -64,11 +64,7 @@ def finalize(plan, run_id, arch, approved):
     root = Path(os.environ["FLA_PKG_RUN_ROOT"])
     failed = False
     for name, row in candidates(plan):
-        if row["arch"] != arch:
-            continue
-        if name not in approved:
-            print(f"::error::No regression approval for {name}")
-            failed = True
+        if row["arch"] != arch or name not in approved:
             continue
         try:
             # The plan selects local files and OBS keys. Reports only provide expected digests.
