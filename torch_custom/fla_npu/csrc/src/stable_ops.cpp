@@ -52,6 +52,7 @@
 #include "stable_recompute_w_u_fwd.cpp"
 #include "stable_recurrent_gated_delta_rule.cpp"
 #include "stable_recurrent_kda.cpp"
+#include "stable_recurrent_gdn2.cpp"
 #include "stable_solve_tri.cpp"
 
 // Build stamp: the md5 of the adapter sources this library was compiled from,
@@ -106,6 +107,7 @@ static void register_schemas(StableLibrary& m) {
         "Tensor? boundary_recovery_lens, bool align_mode, int null_block_id, int stream) -> ()");
   m.def(kSchemaRecurrentGdr);
   m.def(kSchemaRecurrentKda);
+  m.def(kSchemaRecurrentGdn2);
   m.def(kSchema_npu_fast_gelu_custom);
   m.def(kSchema_npu_fast_gelu_custom_backward);
   m.def(kSchema_kda_gate_cumsum);
@@ -154,6 +156,8 @@ static void register_implementations(StableLibrary& m) {
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
+  m.impl("npu_recurrent_gdn2",
+         &fla_npu_stable::stable::boxed_adapter<run_recurrent_gdn2>);
   m.impl("npu_fast_gelu_custom",
          &fla_npu_stable::stable::boxed_adapter<run_npu_fast_gelu_custom>);
   m.impl("npu_fast_gelu_custom_backward",
