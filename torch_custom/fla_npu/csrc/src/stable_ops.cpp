@@ -39,6 +39,7 @@
 #include "stable_chunk_kda_fwd.cpp"
 #include "stable_chunk_kda_fwd_finalize.cpp"
 #include "stable_chunk_kda_fwd_prepare.cpp"
+#include "stable_flash_kda_fwd.cpp"
 #include "stable_chunk_local_cumsum.cpp"
 #include "stable_chunk_scaled_dot_kkt.cpp"
 #include "stable_fast_gelu_custom.cpp"
@@ -98,6 +99,17 @@ int64_t fla_npu_stable_last_launch_stream() {
 // them by position).
 static void register_schemas(StableLibrary& m) {
   m.def(kSchema_kda_recoverssm_commit_compact_fused);
+  m.def("_flash_kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
+        "Tensor? initial_state, Tensor? a_log, Tensor? dt_bias, "
+        "Tensor? cu_seqlens, Tensor? seqused, float scale, float epsilon, "
+        "bool use_qk_l2norm_in_kernel, bool use_gate_in_kernel, "
+        "bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, "
+        "bool has_lower_bound, float lower_bound, bool state_v_first, int layout, "
+        "Tensor(a!) attn, Tensor(b!)? final_state, Tensor(c!)? chunk_states, "
+        "Tensor(d!)? aqk, Tensor(e!)? akk, Tensor(f!)? w, Tensor(g!)? u, "
+        "Tensor(h!)? qg, Tensor(i!)? kg, Tensor(j!)? v_new, Tensor(k!)? g_cumsum, "
+        "Tensor(l!)? q_norm, Tensor(m!)? q_rstd, Tensor(n!)? k_norm, "
+        "Tensor(o!)? k_rstd, Tensor(p!)? beta_activated, int stream) -> ()");
   m.def("_kda_collect_layer(Tensor anchor, int call, Tensor? conv, Tensor? state, Tensor? correction, "
         "Tensor? key, Tensor? decay) -> ()");
   m.def("_kda_discard_layers(Tensor anchor, int call) -> ()");
@@ -148,6 +160,7 @@ static void register_schemas(StableLibrary& m) {
 }
 
 static void register_implementations(StableLibrary& m) {
+  m.impl("_flash_kda_fwd", &fla_npu_stable::stable::boxed_adapter<run_flash_kda_fwd>);
   m.impl("_kda_collect_layer", &fla_npu_stable::stable::boxed_adapter<kda_collect_layer>);
   m.impl("_kda_discard_layers", &fla_npu_stable::stable::boxed_adapter<kda_discard_layers>);
   m.impl("_kda_launch_layers", &fla_npu_stable::stable::boxed_adapter<kda_launch_layers>);
