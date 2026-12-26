@@ -224,7 +224,7 @@ public:
             }
         }
 
-        FinalizePipeline();
+        FinalizePipeline(vdoSlotUsed, lastVdoFlag);
     }
 
 private:
@@ -304,8 +304,16 @@ private:
         AscendC::Mutex::Unlock<PIPE_V>(rawInitMutex_);
     }
 
-    __aicore__ inline void FinalizePipeline()
+    __aicore__ inline void FinalizePipeline(
+        const bool (&vdoSlotUsed)[INTRA_VDO_TRACK_SLOTS],
+        const uint32_t (&lastVdoFlag)[INTRA_VDO_TRACK_SLOTS])
     {
+        // 排空最后一个 work 在 Stage 2 末尾归还的 stage1_free 跨核信号，闭合双向握手。
+        for (uint32_t slot = 0; slot < INTRA_VDO_TRACK_SLOTS; ++slot) {
+            if (vdoSlotUsed[slot]) {
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(lastVdoFlag[slot]);
+            }
+        }
         // 等待最后一批异步消费者结束，再归还对应 Mutex ID。
         for (uint32_t slot = 0; slot < INTRA_CG_MAX; ++slot) {
             AscendC::Mutex::Lock<PIPE_V>(inputMutex_[slot]);
@@ -364,8 +372,7 @@ private:
             if (vdoSlotUsed[vdoSlot]) {
                 // 共享 L1 的 v/d_o 只有 ping/pong 两槽，覆盖前等待 AIC 完成上一轮 MTE1 读取。
                 AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(
-                    lastVdoFlag[vdoSlot] +
-                    static_cast<uint32_t>(part_) * INTRA_SUBBLOCK_FLAG_OFFSET);
+                    lastVdoFlag[vdoSlot]);
             }
             lastVdoFlag[vdoSlot] =
                 INTRA_WORKSPACE_READY_FLAG + static_cast<uint32_t>(r);
@@ -542,8 +549,7 @@ private:
         int64_t rows = meta.validTokens - rowBegin;
         rows = rows < 0 ? 0 : (rows > PART_ROWS ? PART_ROWS : rows);
         const uint32_t workspaceFlag = INTRA_WORKSPACE_READY_FLAG +
-            static_cast<uint32_t>(r) +
-            static_cast<uint32_t>(part_) * INTRA_SUBBLOCK_FLAG_OFFSET;
+            static_cast<uint32_t>(r);
 
         if (rows > 0) {
             auto aLocal = resource_.ubBuf.template GetBufferByByte<MainT>(

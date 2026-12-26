@@ -11,7 +11,7 @@
 namespace GDN {
 
 constexpr uint32_t INTRA_CG_MAX = 4;
-// AIV1 使用同一组逻辑 flag 加 16 的编号，AIV0 使用基础编号。
+// 仅 AIC 侧面向 AIV1 时在逻辑 flag 基础上加 16（16..31）；AIV0/AIV1 自身均使用基础编号（0..15）。
 constexpr uint32_t INTRA_SUBBLOCK_FLAG_OFFSET = 16;
 // Score 和 Stage 1 record 都采用 ready -> wait -> free -> wait 的双向握手；
 // 一次 Wait 消耗当前信号后，反向通知复用同一个 flag ID。
