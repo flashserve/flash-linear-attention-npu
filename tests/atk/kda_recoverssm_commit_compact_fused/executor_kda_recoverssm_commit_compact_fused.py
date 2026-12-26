@@ -82,7 +82,7 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
                     raise ValueError("Invalid boundary snapshot")
                 boundary, cut = index, length
             elif aligned != 0:
-                raise ValueError("Invalid ordinary/boundary length partition")
+                raise ValueError("Invalid boundary commit length")
         plan.append((b, src, steps, dst, boundary, cut))
     fp64_states = [s.double().clone() for s in state_layers] if return_fp64_state else None
     calc_dtype = torch.float64 if return_fp64_state else torch.float32
