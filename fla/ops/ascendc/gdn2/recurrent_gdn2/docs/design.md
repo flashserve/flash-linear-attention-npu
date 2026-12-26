@@ -89,12 +89,14 @@ Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区按 **512 B（0.5 KB�
 
 ## 2 实现补充（与当前 kernel 对齐）
 
-- **实现形态**：`op_kernel/recurrent_gdn2.cpp`（薄入口，`KERNEL_TYPE_AIV_ONLY`）+ `op_kernel/arch35/recurrent_gdn2.h`（kernel 主体）。
-- **任务映射**：一个 task =（sequence, value head），`taskCount = N × HV`；每核按 `taskIdx += vectorCoreNum` 轮转。`vectorCoreNum = ceil(taskCount / ceil(taskCount / aiv))`。
-- **状态驻留 UB**：整个 128×128 状态常驻 UB（FP32 64 KiB）。BF16 状态先用 `Cast(CAST_NONE)` 升档到 FP32 计算，写回时 `Cast(CAST_RINT)` 一次舍入。
-- **单 token 执行顺序**：q/k/v、g、b、w 单行 DMA → 预处理 VF（q/k L2Norm + `scale`、gate 的 softplus 或 lower_bound sigmoid、b/w sigmoid（`allow_neg_eigval` 只对 b 乘 2）、`e = b⊙k`（K-first 时再乘 `d`）、`z = w⊙v`）→ K-first 或 V-first RegBase FMA VF（原地更新状态并直接产生 `o`）→ `Cast` 写回 BF16 输出。
-- **状态布局**：`state_v_first` 选择 V-first（行 V、列 K）或 K-first（行 K、列 V）FMA；`stateStrides`/`stateOutStrides`/`finalStateStrides` 分别来自输入、in-place 输出与 `final_state` 的输出描述符；内层 2D 矩阵要求 dense（`stride[-1]==1 && stride[-2]==dim[-1]`）。
-- **门/写通道**：`g`（K 维）执行 `d = exp(g')`，`g'` 为 softplus（`lower_bound==0`，`-exp(A_log)·softplus(g+dt_bias)`）或 `lower_bound·sigmoid(exp(A_log)·(g+dt_bias))`（`lower_bound ∈ [-5,0)`）；`b`、`w` 分别作用擦除/写入，均为逐元素。
-- **状态池与 2D MTP**：无 `ssm_state_indices` 时 slot=seq；1D 索引取 `sidx[n]`；2D（MTP）在有 `num_accepted_tokens` 时初态取 `sidx[n, accepted-1]`，并在每个 token 后把新状态写入 `sidx[n, s]`（s 为序列内 token 位置）；1D/无索引在任务末写一次终态（`inplace_final_state` 写回 `initial_state` 输出，否则写 `final_state`）。
+- **实现形态**：`op_kernel/recurrent_gdn2.cpp`（薄入口，`KERNEL_TYPE_AIV_ONLY`）+ `op_kernel/arch35/recurrent_gdn2.h`（kernel 主体），全程**零转置**。
+- **连续分核与 GQA 复用**：一个 task =（sequence, value head），`taskCount = N × HV`，`vectorCoreNum = ceil(taskCount / ceil(taskCount / aiv))`；每核按连续区间 `[tStart, tEnd)` 领取任务（最大负载偏差 ≤ 1），使同 `(batch, qkHead)` 的连续值头落在同一核内，在单块短序列（`T ≤ BT = 4`）下复用 `wq / wk` 及 L2Norm 结果。
+- **3-Bank 异步状态环 + `BT = 4` 双缓冲流水**：
+  - FP32 状态在 UB 内分配 3 个 64 KB Bank（`stateBanks_[0..2]`，共 192 KB），常规/1D 序列采用跨任务异步 `MTE3` 写回重叠，2D MTP 采用逐帧 `curBank → nxtBank` 3-Bank 异步快照写回（`SetFlag/WaitFlag` 替代 `PipeBarrier<PIPE_ALL>()`）；内层按 `BT = 4` 双缓冲重叠 `MTE2 ∥ VEC ∥ MTE3`。
+  - BF16 状态分配 32 KB IO + 64 KB FP32 计算缓冲，`Cast(CAST_NONE)` 升档计算、`Cast(CAST_RINT)` 写回。
+- **零 `SLDI` / 零转置 RegBase FMA 内核**：
+  - `K-first`（`state_v_first = false`）：`Gdn2FmaKFirstVselrFusedVf` / `Gdn2FmaKFirstVselrStepVf` 以 `LoadAlign` 整块加载 `w_a/w_k/w_q/w_e` 至向量寄存器，用 `Gather`（`VSELR.b32`）纯向量广播替代 `SLDI.b32` 标量 UB 读，全部算术走纯向量 `Mul / MulAddDst`；多帧原地递推进一步融合 `Pass2(t) + Pass1(t+1)`，省去 `(cur_bt - 1)` 遍 `H` 读取。
+  - `V-first`（`state_v_first = true`）：`Gdn2FmaVFirstVselrVf` 采用 2 行交错展开 + `LoadAlign(vz)` + `Gather(VSELR.b32)` + 纯向量 `Add`，彻底消除 `w_z[j]` 的 `SLDI.b32` 停顿。
+- **门/写通道与状态池**：`g`（K 维）支持 softplus（`lower_bound == 0`）或 `lower_bound` sigmoid（`lower_bound ∈ [-5, 0)`）；`b / w` 支持可选 sigmoid（`allow_neg_eigval` 仅对 `b` 乘 2）；1D/无索引任务末写回 1 次终态，2D MTP 逐帧异步写回 `ssm_state_indices[n, s]`。
 - **TilingKey**：`KERNEL_MODE = (stateFp32 << 2) | (gFp32 << 1) | (bwFp32 << 0)`，共 8 档；`op_kernel/recurrent_gdn2_tiling_key.h` 以 `ASCENDC_TPL_ARGS_DECL/SEL` 声明。
-- **UB 预算**：BF16 状态 32 KiB（IO）+ 64 KiB（FP32 计算）；FP32 状态 64 KiB（IO 兼计算）；另有单 token 输入输出缓冲、`bias`、`wq/wk/wa/we/wz`、`oF32` 等约 8 KiB；host tiling 按实际 dtype 计算并校验 ≤ UB − 4 KiB。
+- **UB 预算**：FP32 状态 3-Bank 192 KiB + `BT = 4` 双缓冲输入/输出与工作区约 33 KiB（合计 ≤ 225 KiB）；BF16 状态 96 KiB + 工作区约 33 KiB；host tiling `ComputeUb()` 按实际 dtype 512 B 对齐精确核算并校验 `≤ UB − 4 KiB`。

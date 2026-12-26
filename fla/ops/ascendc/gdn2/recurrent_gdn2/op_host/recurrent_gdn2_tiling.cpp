@@ -733,14 +733,23 @@ ge::graphStatus RecurrentGdn2Tiling::ComputeUb()
     const bool stateFp32 = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT;
     const bool gateFp32 = context_->GetInputDesc(G_INDEX)->GetDataType() == ge::DT_FLOAT;
     const bool bwFp32 = context_->GetInputDesc(B_INDEX)->GetDataType() == ge::DT_FLOAT;
-    const uint64_t stateIo = static_cast<uint64_t>(GDN2_STATE_ELEMS) * (stateFp32 ? 4u : 2u);
-    const uint64_t stateCompute = stateFp32 ? 0u : static_cast<uint64_t>(GDN2_STATE_ELEMS) * 4u;
-    const uint64_t tokenBytes =
-        3u * GDN2_DIM * 2u + static_cast<uint64_t>(GDN2_DIM) * (gateFp32 ? 4u : 2u) +
-        2u * static_cast<uint64_t>(GDN2_DIM) * (bwFp32 ? 4u : 2u) +
-        static_cast<uint64_t>(GDN2_DIM) * 2u; // q,k,v + g + b,w + oBf16
-    const uint64_t workBytes = static_cast<uint64_t>(GDN2_DIM) * 4u * 9u; // bias,wq..wz,oF32,biasRaw
-    const uint64_t total = stateIo + stateCompute + tokenBytes + workBytes;
+    constexpr uint64_t bt = 4u;
+    constexpr uint64_t stateBanks = 3u;
+    auto align512 = [](uint64_t x) -> uint64_t { return (x + 511u) & ~511u; };
+    const uint64_t stateBytes = stateFp32
+        ? (stateBanks * static_cast<uint64_t>(GDN2_STATE_ELEMS) * 4u)
+        : (static_cast<uint64_t>(GDN2_STATE_ELEMS) * (2u + 4u));
+    const uint64_t btElems = bt * static_cast<uint64_t>(GDN2_DIM);
+    const uint64_t oneSlotIo =
+        3u * align512(btElems * 2u) +
+        align512(btElems * (gateFp32 ? 4u : 2u)) +
+        2u * align512(btElems * (bwFp32 ? 4u : 2u)) +
+        align512(btElems * 2u); // q,k,v + g + b,w + oBf16
+    const uint64_t workBytes =
+        align512(static_cast<uint64_t>(GDN2_DIM) * 4u) +
+        align512(static_cast<uint64_t>(GDN2_DIM) * 2u) +
+        6u * align512(btElems * 4u); // biasLocal, biasRaw, wq..wz, oF32
+    const uint64_t total = stateBytes + 2u * oneSlotIo + workBytes;
     constexpr uint64_t ubGuard = 4u * 1024u;
     if (total + ubGuard > compileInfo_.ubSize) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
