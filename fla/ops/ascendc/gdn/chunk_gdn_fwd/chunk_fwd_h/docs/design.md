@@ -300,8 +300,8 @@ scratch 链分别回收，不能用互斥分支漏掉其中一条。
 不会与上一 unit 的未完成写回交叠。A2/A3 用 mode2 collective 完成同等的收口。
 
 Host 将 `(sequence, value_head)` 展平为连续 head task。设有效 sequence 数为 `N`、物理 AIC
-核数为 `C`，则 `totalHeadTasks=N*HV`、`headsPerCore=ceil(totalHeadTasks/C)`，均匀分配的候选核数为
-`blockDim=ceil(totalHeadTasks/headsPerCore)`。采用均匀分配时，第 `coreIdx` 个 AIC 处理连续区间
+核数为 `C`，则 `totalHeadTasks=N*HV`、`headsPerCore=ceil(totalHeadTasks/C)`，实际启动核数为
+`blockDim=ceil(totalHeadTasks/headsPerCore)`。第 `coreIdx` 个 AIC 处理连续区间
 `[coreIdx*headsPerCore, min((coreIdx+1)*headsPerCore, totalHeadTasks))`，不再把同一 sequence
 的全部 head round 绑定到一个核。核内区间跨越 sequence 边界时必须拆分 work unit；同一
 sequence 内也按连续 value head 每四个一组拆分，因此每个 unit 最多四个 head。每个 head
@@ -321,12 +321,6 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 区间跨 sequence 时按边界拆为独立 work unit；同一 sequence 的不同 value head 也可分配到
 不同核。state/final_state 的首维是 sequence 数，H 的 chunk 维使用全局 chunk 前缀，各 head
 的 GM 输出区间互不重叠。
-
-在 A2/A3 上，若 KEY_GK 有有效的分段权重且总头任务数达到物理核数的两倍，
-Host 将同一序列的连续头对作为分区单位，奇数头的最后一头独立。每个单位的权重为
-序列块数乘以头数。Host 在物理核数及分区表容量允许的范围内二分最小峰值负载，
-仅在达到该峰值需要更多核时增加 `blockDim`，并按最终核数计算各 workspace 段。
-每核按 `coreTaskBounds` 处理连续区间。短链、dense、缺少权重和 gated 引擎沿用原调度。
 
 ## 8. TilingData
 
