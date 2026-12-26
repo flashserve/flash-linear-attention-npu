@@ -19,6 +19,12 @@ struct KdaFd32TilingData {
     uint64_t blockNum;
     uint64_t varlenMode;
     uint64_t outTokenMajor;
+    uint64_t outputGk;
+    uint64_t outputQg;
+    uint64_t outputKg;
+    uint64_t outputVNew;
+    uint64_t outputH;
+    uint64_t exportSavedValues;
     uint64_t epsilonBits;
     uint64_t gateFlags;
 };

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "chunk_kda_fwd_fused_tiling.h"
 
 #include <cstdint>
@@ -21,6 +22,16 @@ constexpr size_t INPUT_INITIAL_STATE_IDX = 7;
 constexpr size_t INPUT_CU_SEQLENS_IDX = 8;
 
 constexpr size_t OUTPUT_FINAL_STATE_IDX = 1;
+constexpr size_t OUTPUT_GK_IDX = 4;
+constexpr size_t OUTPUT_QG_IDX = 5;
+constexpr size_t OUTPUT_KG_IDX = 6;
+constexpr size_t OUTPUT_V_NEW_IDX = 7;
+constexpr size_t OUTPUT_H_IDX = 8;
+constexpr size_t OUTPUT_Q_HAT_IDX = 9;
+constexpr size_t OUTPUT_K_HAT_IDX = 10;
+constexpr size_t OUTPUT_Q_RSTD_IDX = 11;
+constexpr size_t OUTPUT_K_RSTD_IDX = 12;
+constexpr size_t OUTPUT_BETA_EFF_IDX = 13;
 
 constexpr size_t ATTR_LAYOUT_IDX = 0;
 constexpr size_t ATTR_SCALE_IDX = 1;
@@ -42,6 +53,16 @@ uint64_t Fp32Bits(float value)
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     return static_cast<uint64_t>(bits);
+}
+
+bool OutputRequested(gert::TilingContext *context, size_t index)
+{
+    const auto info = context->GetIrOutputInstanceInfo(index);
+    if (info == nullptr || info->GetInstanceNum() == 0) {
+        return false;
+    }
+    const auto shape = context->GetOutputShape(info->GetInstanceStart());
+    return shape != nullptr && shape->GetStorageShape().GetShapeSize() != 1;
 }
 } // namespace
 
@@ -168,14 +189,13 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
 
     // 每个 block 只处理一个 task；超出物理核数的 block 由 runtime 调度，
     // 避免软件多 task 共享同步状态时发生死锁。
-    const uint64_t blockNum = taskCount;
-    context->SetBlockDim(static_cast<uint32_t>(blockNum));
+    const uint64_t groupCount = (seqLen + KDA_FD32_CHUNK_TOKENS - 1) / KDA_FD32_CHUNK_TOKENS;
     if (context->GetWorkspaceSizes(1) != nullptr) {
         context->GetWorkspaceSizes(1)[0] = 0;
     }
 
     ChunkKdaFwdFusedTilingData tiling;
-    tiling.set_nChunks((seqLen + KDA_FD32_CHUNK_TOKENS - 1) / KDA_FD32_CHUNK_TOKENS);
+    tiling.set_nChunks(groupCount);
     tiling.set_scaleBf16(Fp32BitsToBf16Pattern(scale));
     tiling.set_gateScaleBits(Fp32Bits(lowerBound));
     tiling.set_headNum(headNum);
@@ -185,9 +205,47 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_qkGroup(hvNum / headNum);
     tiling.set_taskCount(taskCount);
     tiling.set_hvNumReal(hvReal);
-    tiling.set_blockNum(blockNum);
     tiling.set_varlenMode(headMajorVarlen ? 2 : (isVarlen ? 1 : 0));
     tiling.set_outTokenMajor(!isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0 ? 1 : 0);
+    const bool outputGk = OutputRequested(context, OUTPUT_GK_IDX);
+    const bool outputQg = OutputRequested(context, OUTPUT_QG_IDX);
+    const bool outputKg = OutputRequested(context, OUTPUT_KG_IDX);
+    const bool outputVNew = OutputRequested(context, OUTPUT_V_NEW_IDX);
+    const bool outputH = OutputRequested(context, OUTPUT_H_IDX);
+    tiling.set_outputGk(outputGk ? 1 : 0);
+    tiling.set_outputQg(outputQg ? 1 : 0);
+    tiling.set_outputKg(outputKg ? 1 : 0);
+    tiling.set_outputVNew(outputVNew ? 1 : 0);
+    tiling.set_outputH(outputH ? 1 : 0);
+    const bool fullExports = outputGk && outputQg && outputKg && outputVNew && outputH;
+    const bool anyRecompute = outputGk || outputQg || outputKg || outputVNew;
+    if (anyRecompute && !fullExports) {
+        OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "chunk32 recompute outputs",
+            "partial", "gk/qg/kg/v_new/h must be requested together");
+        return ge::GRAPH_FAILED;
+    }
+    uint64_t blockNum = taskCount;
+    if (fullExports) {
+        const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+        const uint64_t sequences = taskCount / hvReal;
+        const uint64_t available = platform.GetCoreNumAic() / sequences;
+        uint64_t blocksPerSeq = (hvReal + 1) / 2;
+        if (available != 0) {
+            // Pack full waves in pairs and spread the last wave across available cores.
+            const uint64_t tail = hvReal % (2 * available);
+            blocksPerSeq = (hvReal - tail) / 2 + std::min(tail, available);
+        }
+        blockNum = sequences * blocksPerSeq;
+    }
+    context->SetBlockDim(static_cast<uint32_t>(blockNum));
+    tiling.set_blockNum(blockNum);
+    context->SetTilingKey(fullExports ? 1 : 0);
+    const bool exportSavedValues = OutputRequested(context, OUTPUT_Q_HAT_IDX) ||
+                                   OutputRequested(context, OUTPUT_K_HAT_IDX) ||
+                                   OutputRequested(context, OUTPUT_Q_RSTD_IDX) ||
+                                   OutputRequested(context, OUTPUT_K_RSTD_IDX) ||
+                                   OutputRequested(context, OUTPUT_BETA_EFF_IDX);
+    tiling.set_exportSavedValues(exportSavedValues ? 1 : 0);
     tiling.set_epsilonBits(Fp32Bits(KDA_FD32_EPSILON));
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
