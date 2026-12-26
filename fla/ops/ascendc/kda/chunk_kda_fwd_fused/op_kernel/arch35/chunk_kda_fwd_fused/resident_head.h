@@ -176,7 +176,6 @@ public:
         o_gm = (__gm__ bfloat16_t *)o_gm_ + outRow * 128;
         a = *((__gm__ float *)a_gm + head);
         a = a == 0.0F ? -1.17549435e-38F : -a;
-        // H3 shares one input slot and overlaps the masks with unused scratch.
         // H1 and H2 prefetch into two slots. V always uses two 16-row slots.
         constexpr uint32_t slots = Layout::InputSlots;
         uint32_t addr = Layout::InputBase * 512;

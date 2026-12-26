@@ -21,15 +21,15 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 
 ## Ascend950 调度
 
-一个 block 处理同一序列的 1、2 或 3 个 value head。H1U2 对单头连续展开两步，
-H2U1 和 H3U1 交错处理相邻 head。每头在 UB 常驻独立的 FP32 state。
+一个 block 处理同一序列的 1 或 2 个 value head。H1U2 对单头连续展开两步，
+H2U1 交错处理两个相邻 head。每头在 UB 常驻独立的 FP32 state。
 支持 dense、变长、尾块、GVA、BF16/FP32 门控和可选的 FP32 状态读写。
 详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
 
 ### 调度代码组织
 
 在 [chunk32 目录](op_kernel/arch35/chunk_kda_fwd_fused/) 中，`chunk_kda_fwd_32.h` 按每个 block 分到的 head 数选择调度。
-三种调度共用以下子任务，编译时通过 `Slots` 绑定各自的地址表。
+两种调度共用以下子任务，编译时通过 `Slots` 绑定各自的地址表。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -38,7 +38,7 @@ H2U1 和 H3U1 交错处理相邻 head。每头在 UB 常驻独立的 FP32 state�
 | `data_move.h` | Vector 侧 UB 到 L1 和 GM 的搬运 |
 | `schedule_sync.h` | 跨核等待和事件相位切换 |
 
-`h1u2/`、`h2u1/`、`h3u1/` 各自维护三份文件。`layout.h` 定义 UB、L1 和 L0 槽位，
+`h1u2/`、`h2u1/` 各自维护三份文件。`layout.h` 定义 UB、L1 和 L0 槽位，
 `cube_schedule.h` 和 `vector_schedule.h` 中的 `Step()` 决定子任务、预取和同步的顺序。
 例如 H1U2 可将 QD、KD 提前搬到 L0A，等 state 就绪后再搬到 L0B。
 

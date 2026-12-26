@@ -1012,19 +1012,16 @@ public:
 
 #include "h1u2/layout.h"
 #include "h2u1/layout.h"
-#include "h3u1/layout.h"
 #include "schedule_sync.h"
 #if defined(__DAV_C310_CUBE__)
 #include "cube_ops.h"
 #include "h1u2/cube_schedule.h"
 #include "h2u1/cube_schedule.h"
-#include "h3u1/cube_schedule.h"
 #elif defined(__DAV_C310_VEC__)
 #include "resident_head.h"
 #include "vector_ops.h"
 #include "h1u2/vector_schedule.h"
 #include "h2u1/vector_schedule.h"
-#include "h3u1/vector_schedule.h"
 #endif
 
 namespace KdaForward {
@@ -1046,19 +1043,20 @@ __aicore__ inline void Run(
 #if defined(__DAV_C310_VEC__)
     block /= AscendC::GetSubBlockNum();
 #endif
-    // Equal block counts per sequence keep both boundaries within the same sequence.
-    const uint32_t task = block * td->taskCount / td->blockNum;
-    const uint32_t end = (block + 1ULL) * td->taskCount / td->blockNum;
-    const uint32_t heads = end - task;
+    // Each sequence starts with two-head blocks and ends with single-head blocks.
+    const uint32_t blocksPerSeq = td->blockNum / (td->taskCount / td->hvNumReal);
+    const uint32_t seq = block / blocksPerSeq;
+    const uint32_t local = block % blocksPerSeq;
+    const uint32_t pairs = td->hvNumReal - blocksPerSeq;
+    const uint32_t task = seq * td->hvNumReal + local + (local < pairs ? local : pairs);
     uint64_t start = 0;
     uint64_t length = td->seqLen;
     if (td->varlenMode) {
-        const uint32_t seq = task / td->hvNumReal;
         const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
         start = cu[seq];
         length = cu[seq + 1] - start;
     }
-    if (heads == 2) {
+    if (local < pairs) {
         const int steps = static_cast<int>((length + 63) / 64);
 #if defined(__DAV_C310_CUBE__)
         if (steps) {
@@ -1074,9 +1072,7 @@ __aicore__ inline void Run(
                                task, 1, start, length);
         schedule.RunPairs(steps);
 #endif
-        return;
-    }
-    if (heads == 1) {
+    } else {
         const int steps = static_cast<int>((length + 127) / 128);
 #if defined(__DAV_C310_CUBE__)
         if (steps) {
@@ -1092,27 +1088,6 @@ __aicore__ inline void Run(
                                task, 0, start, length);
         schedule.RunPairs(steps);
 #endif
-        return;
-    }
-    if (heads == 3) {
-        const int steps = static_cast<int>((length + 63) / 64);
-#if defined(__DAV_C310_CUBE__)
-        if (steps) {
-            H3U1::CubeSchedule schedule;
-            schedule.Init();
-            schedule.RunPairs(steps);
-        }
-#elif defined(__DAV_C310_VEC__)
-        H3U1::VectorSchedule schedule;
-        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 0, start, length);
-        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 1, start, length);
-        schedule.kdaImp2.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 2, start, length);
-        schedule.RunPairs(steps);
-#endif
-        return;
     }
 }
 

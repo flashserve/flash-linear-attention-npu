@@ -284,7 +284,7 @@ protected:
         CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
 
-    // H2U1 writes each AIV separately. H1U2 and H3U1 use one paired Fixpipe transfer.
+    // H2U1 writes each AIV separately. H1U2 uses one paired Fixpipe transfer.
     template <bool Paired> __aicore__ inline void l0c_to_ub_bf16_pair(uint32_t kds1_ub, uint32_t kds1_c)
     {
         auto kds_l0c_addr1 = L0c<float>(Layout::addrL0C[kds1_c] * 1024);

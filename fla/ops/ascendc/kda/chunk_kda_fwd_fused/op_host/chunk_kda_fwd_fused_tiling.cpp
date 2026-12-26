@@ -170,11 +170,15 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
     const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
-    // Balance each sequence across one wave when possible. Otherwise use pairs plus an odd tail.
+    // Fill complete waves with pairs, then spread the remaining heads over the last wave.
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const uint64_t sequences = taskCount / hvReal;
     const uint64_t available = platform.GetCoreNumAic() / sequences;
-    const uint64_t blocksPerSeq = available * 3 >= hvReal ? std::min(available, hvReal) : (hvReal + 1) / 2;
+    uint64_t blocksPerSeq = (hvReal + 1) / 2;
+    if (available != 0) {
+        const uint64_t tail = hvReal % (2 * available);
+        blocksPerSeq = (hvReal - tail) / 2 + std::min(tail, available);
+    }
     const uint64_t blockNum = sequences * blocksPerSeq;
     context->SetBlockDim(static_cast<uint32_t>(blockNum));
     if (context->GetWorkspaceSizes(1) != nullptr) {

@@ -187,19 +187,19 @@ kernel 常量 `chunk_size=32`、`tokens_per_group=4*chunk_size=128`：一个流�
 - state 按 K 维分成两个 64 行半幅，每个 subcore 独立持有和更新 `64x128`。
 
 每个 value head 对应一个任务，dense 共 `B × HV` 个任务，varlen 共 `nSeq × HV` 个任务。
-每条序列分配相同数量的 block。若一波能处理完，每条序列使用最多可分配的核数，
-上限为 HV。否则每条序列分配 `ceil(HV / 2)` 个 block，奇数时留一个单头组。
+每条序列按 `C = floor(AIC 核数 / 序列数)` 个核规划。每满 `2C` 个 head 就分配 C 个双头 block。
+剩余 R 个 head 分配 `min(R, C)` 个 block，优先用满剩余一波的核。C 为零时每条序列按相邻双头分组，奇数尾头单独处理。
 
-将任务按序列排好，第 i 个 block 的起点为 `floor(i × taskCount / blockNum)`，
-终点为下一 block 的起点。每组包含同一序列的 1～3 个相邻 head。
-例如单序列、32 核时，HV=40 使用 24 组 H1 和 8 组 H2，HV=80 使用 16 组 H2 和 16 组 H3。
+设每条序列分到 B 个 block，其中双头 block 数为 `P = HV - B`。序列内第 i 个 block
+从 `i + min(i, P)` 号 head 开始，前 P 个 block 各处理两个 head，其余各处理一个。
+例如单序列、32 核时，HV=40 使用 8 组 H2 和 24 组 H1，HV=80 使用 32 组 H2 和 16 组 H1，
+HV=96 使用 32 组 H2 和 32 组 H1。
 组内编号选择 UB 槽，全局任务号用于定位输入输出和 state。
 
 | 调度 | 每轮处理 | 每个 AIV 的 FP32 state | Q/K/G/beta 槽数 |
 | --- | --- | --- | --- |
 | H1U2 | 同一头连续两步，共享 state | 32 KiB | 2 |
 | H2U1 | 交错推进两头 | 64 KiB | 2 |
-| H3U1 | 交错推进三头 | 96 KiB | 1 |
 
 每步推进 64 行，两个 AIV 各准备 32 行，按 16 行半块写回。GVA 按各自的 value head 选取 Q/K。
 
@@ -224,7 +224,7 @@ NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 
 ### 原单头调度的 AIC/AIV Stage 职责
 
-以下记录原调度供对照。当前三个调度共用 resident_head.h 的向量计算，各自维护槽位表和同步顺序。
+以下记录原调度供对照。当前两种调度共用 resident_head.h 的向量计算，各自维护槽位表和同步顺序。
 
 `chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录
 `op_kernel/arch35/chunk_kda_fwd_fused/`，分别按 CUBE/VEC pass 编译实现。
@@ -282,7 +282,7 @@ UB 中按奇偶列拆分 FP32 state，按 16 列收集和写回 ND 数据。转�
 | `VtoFIX_UBRelease` (6) | AIV V → AIC FIX | AIV 已消费 fixpipe UB，可复用。 |
 | `VtoMTE1_UBRelease` (8) | AIV V → AIC MTE1 | gamma/beta UB 已消费。 |
 | `MTE3toMTE1_L1Ready` (9) | AIV MTE3 → AIC MTE1 | q/k 派生量、state、v_corr 等 UB→L1 已完成。 |
-| `MTE3toMTE1_UBRelease` (11) | AIV MTE3 → AIC MTE1 | H1U2 和 H3U1 在搬运结束后释放可复用的 beta 或 gamma 槽。 |
+| `MTE3toMTE1_UBRelease` (11) | AIV MTE3 → AIC MTE1 | H1U2 在搬运结束后释放可复用的 beta 或 gamma 槽。 |
 | `MTE1toMTE3_L1Release` (12) | AIC MTE1 → AIV MTE3 | L0 装载已消费 L1 tile，AIV 可覆盖。 |
 | `MTE3toFIX_UBRelease` (14) | AIV MTE3 → AIC FIX | out UB 已写 GM，可复用。 |
 
