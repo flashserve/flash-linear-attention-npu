@@ -42,6 +42,7 @@ constexpr uint32_t GDN2_FLAG_SIDX_INT64 = 1u << 14;    // ssm_state_indices is i
 constexpr uint32_t GDN2_FLAG_CU_INT64 = 1u << 15;      // cu_seqlens is int64.
 constexpr uint32_t GDN2_FLAG_ACCEPTED_INT64 = 1u << 16; // num_accepted_tokens is int64.
 constexpr uint32_t GDN2_FLAG_DT_BIAS_BF16 = 1u << 17;  // dt_bias is bfloat16.
+constexpr uint32_t GDN2_FLAG_HAS_INIT_STATE = 1u << 18; // initial_state provided (else zero init in UB).
 
 struct RecurrentGdn2TilingData {
     uint32_t batchSize;      // number of sequences (N).

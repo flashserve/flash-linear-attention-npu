@@ -613,6 +613,8 @@ public:
         varlen_ = (flags_ & GDN2_FLAG_VARLEN) != 0u;
         hasSidx_ = (flags_ & GDN2_FLAG_HAS_SIDX) != 0u;
         hasAccepted_ = (flags_ & GDN2_FLAG_HAS_ACCEPTED) != 0u;
+        hasInitState_ = (flags_ & GDN2_FLAG_HAS_INIT_STATE) != 0u;
+        hasDtBias_ = ((flags_ & GDN2_FLAG_GATE) != 0u) && ((flags_ & GDN2_FLAG_HAS_DT_BIAS) != 0u);
         stateVFirst_ = (flags_ & GDN2_FLAG_STATE_V_FIRST) != 0u;
         is2dSidx_ = sidxWidth_ > 0u;
         storeFinal_ = ((flags_ & GDN2_FLAG_OUTPUT_FINAL) != 0u) ||
@@ -676,10 +678,15 @@ private:
         return (slot == 0u) ? EVENT_ID3 : EVENT_ID4;
     }
 
-    // Fast FP32 state path: 3-Bank H_ub[0..2] async state ring + BT=4 double-buffered token pipeline
+    __aicore__ inline static event_t BiasEvt(uint32_t slot)
+    {
+        return (slot == 0u) ? EVENT_ID5 : EVENT_ID6;
+    }
+
+    // Fast FP32 state path: 3-Bank H_ub[0..2] async state ring + biasLocal_[2] DB + BT=4 double-buffered pipeline
     __aicore__ inline void ProcessFp32Pipelined(uint64_t tStart, uint64_t tEnd)
     {
-        // Pre-arm all bank and double-buffer availability flags
+        // Pre-arm all bank, input/output double-buffer, and dt_bias double-buffer flags
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
@@ -690,10 +697,13 @@ private:
         SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID5);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID6);
 
         uint32_t curBank = 0u;
         uint32_t inSlot = 0u;
         uint32_t outSlot = 0u;
+        uint32_t biasSlot = 0u;
         int64_t prevBatchQk = -1;
 
         for (uint64_t taskIdx = tStart; taskIdx < tEnd; ++taskIdx) {
@@ -702,22 +712,49 @@ private:
             const uint64_t qkHead = hv / (valueHeads_ / keyHeads_);
             UpdateSeq(batch);
             if (seqStart_ >= seqEnd_) {
+                if (storeFinal_ && ((flags_ & GDN2_FLAG_INPLACE_FINAL) == 0u)) {
+                    const uint64_t slotIn = ResolveInitialSlot(batch);
+                    WaitFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
+                    WaitFlag<HardEvent::MTE3_V>(BankEvt(curBank));
+                    if (hasInitState_) {
+                        LoadStateFp32Async(stateBanks_[curBank], slotIn, hv);
+                        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    } else {
+                        Duplicate(stateBanks_[curBank], 0.0f, GDN2_STATE_ELEMS);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    StoreStateFp32Async(stateBanks_[curBank], slotIn, hv);
+                    SetFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
+                    SetFlag<HardEvent::MTE3_V>(BankEvt(curBank));
+                    curBank = (curBank + 1u) % GDN2_STATE_BANKS;
+                }
                 continue;
             }
             const uint64_t tokenCount = static_cast<uint64_t>(seqEnd_ - seqStart_);
             const uint64_t slotIn = ResolveInitialSlot(batch);
             const float aLog = ReadALog(hv);
-            LoadBias(hv);
+
+            // Double-buffered dt_bias DMA (protects previous task's PIPE_V read via V_MTE2)
+            if (hasDtBias_) {
+                WaitFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
+                LoadBiasAsync(biasSlot, hv);
+                SetFlag<HardEvent::MTE2_V>(BiasEvt(biasSlot));
+            }
 
             const uint64_t numBlks = (tokenCount + GDN2_BT - 1) / GDN2_BT;
             const int64_t curBatchQk = static_cast<int64_t>(batch * keyHeads_ + qkHead);
             const bool reuseQk = (numBlks == 1u) && (curBatchQk == prevBatchQk);
 
-            // Wait for curBank MTE3 writeback from an earlier task before loading initial state
+            // Wait for curBank MTE3 writeback from an earlier task before loading/zeroing initial state
             WaitFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
             WaitFlag<HardEvent::MTE3_V>(BankEvt(curBank));
-            LoadStateFp32Async(stateBanks_[curBank], slotIn, hv);
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            if (hasInitState_) {
+                LoadStateFp32Async(stateBanks_[curBank], slotIn, hv);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            }
 
             // Prologue: load block 0 inputs into inSlot
             const uint32_t bt0 = static_cast<uint32_t>(
@@ -726,13 +763,24 @@ private:
             LoadBlockInputs(inSlot, batch, 0, bt0, qkHead, hv, reuseQk);
             SetFlag<HardEvent::MTE2_V>(BufEvt(inSlot));
 
-            // Wait for initial state load once before first recurrence
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            if (is2dSidx_) {
-                // Initial state bank will only be read by V (never overwritten in-place); release MTE3 flags
-                SetFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
-                SetFlag<HardEvent::MTE3_V>(BankEvt(curBank));
+            // Finish dt_bias wait (+ bf16->fp32 cast on PIPE_V if needed) once per task
+            if (hasDtBias_) {
+                WaitFlag<HardEvent::MTE2_V>(BiasEvt(biasSlot));
+                if ((flags_ & GDN2_FLAG_DT_BIAS_BF16) != 0u) {
+                    Cast(biasLocal_[biasSlot], biasRaw_[biasSlot], RoundMode::CAST_NONE, GDN2_DIM);
+                    PipeBarrier<PIPE_V>();
+                }
             }
+
+            // Wait for initial state load (or zero-initialize directly in UB when initial_state is nullptr)
+            if (hasInitState_) {
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            } else {
+                Duplicate(stateBanks_[curBank], 0.0f, GDN2_STATE_ELEMS);
+                PipeBarrier<PIPE_V>();
+            }
+            const uint32_t initBank = curBank;
+            bool initBankReleased = false;
 
             for (uint64_t blk = 0; blk < numBlks; ++blk) {
                 const uint32_t curSlot = inSlot;
@@ -767,11 +815,15 @@ private:
                         (__ubuf__ GateType *)gLocal_[curSlot].GetPhyAddr() + off,
                         (__ubuf__ BwType *)bLocal_[curSlot].GetPhyAddr() + off,
                         (__ubuf__ BwType *)wLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ float *)biasLocal_.GetPhyAddr(),
+                        (__ubuf__ float *)biasLocal_[biasSlot].GetPhyAddr(),
                         scale_, aLog, lowerBound_, flags_, reuseQk);
                 }
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(BufEvt(curSlot));
+                if (hasDtBias_ && blk + 1 == numBlks) {
+                    // Release biasSlot right after the last Gdn2PrepVf finishes reading biasLocal_[biasSlot]
+                    SetFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
+                }
 
                 // Recurrence
                 if (!is2dSidx_) {
@@ -842,11 +894,17 @@ private:
                         }
                         PipeBarrier<PIPE_V>();
 
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                         if (storeFinal_) {
-                            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                             const uint64_t slotOut = ReadSidx(batch, blkStart + bi);
                             StoreStateFp32Async(stateBanks_[nxtBank], slotOut, hv);
+                        }
+                        if (!initBankReleased) {
+                            // Now PIPE_V has finished reading initBank (bi == 0); safe to release initBank
+                            SetFlag<HardEvent::MTE3_MTE2>(BankEvt(initBank));
+                            SetFlag<HardEvent::MTE3_V>(BankEvt(initBank));
+                            initBankReleased = true;
                         }
                         SetFlag<HardEvent::MTE3_V>(BankEvt(nxtBank));
                         SetFlag<HardEvent::MTE3_MTE2>(BankEvt(nxtBank));
@@ -873,11 +931,14 @@ private:
             }
 
             prevBatchQk = (numBlks == 1u) ? curBatchQk : -1;
+            if (hasDtBias_) {
+                biasSlot ^= 1u;
+            }
 
             if (!is2dSidx_) {
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 if (storeFinal_) {
-                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     StoreStateFp32Async(stateBanks_[curBank], slotIn, hv);
                 }
                 SetFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
@@ -897,6 +958,8 @@ private:
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID6);
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -909,13 +972,35 @@ private:
             const uint64_t qkHead = hv / (valueHeads_ / keyHeads_);
             UpdateSeq(batch);
             if (seqStart_ >= seqEnd_) {
+                if (storeFinal_ && ((flags_ & GDN2_FLAG_INPLACE_FINAL) == 0u)) {
+                    const uint64_t slotIn = ResolveInitialSlot(batch);
+                    if (hasInitState_) {
+                        LoadStateBf16(slotIn, hv);
+                    } else {
+                        Duplicate(stateFp32_, 0.0f, GDN2_STATE_ELEMS);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    StoreStateBf16(slotIn, hv);
+                }
                 continue;
             }
             const uint64_t tokenCount = static_cast<uint64_t>(seqEnd_ - seqStart_);
             const uint64_t slotIn = ResolveInitialSlot(batch);
             const float aLog = ReadALog(hv);
-            LoadBias(hv);
-            LoadStateBf16(slotIn, hv);
+            if (hasDtBias_) {
+                LoadBiasAsync(0u, hv);
+                PipeBarrier<PIPE_ALL>();
+                if ((flags_ & GDN2_FLAG_DT_BIAS_BF16) != 0u) {
+                    Cast(biasLocal_[0], biasRaw_[0], RoundMode::CAST_NONE, GDN2_DIM);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            if (hasInitState_) {
+                LoadStateBf16(slotIn, hv);
+            } else {
+                Duplicate(stateFp32_, 0.0f, GDN2_STATE_ELEMS);
+                PipeBarrier<PIPE_V>();
+            }
 
             __ubuf__ float *stateAddr = (__ubuf__ float *)stateFp32_.GetPhyAddr();
             const uint64_t numBlks = (tokenCount + GDN2_BT - 1) / GDN2_BT;
@@ -940,7 +1025,7 @@ private:
                         (__ubuf__ GateType *)gLocal_[0].GetPhyAddr() + off,
                         (__ubuf__ BwType *)bLocal_[0].GetPhyAddr() + off,
                         (__ubuf__ BwType *)wLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ float *)biasLocal_.GetPhyAddr(),
+                        (__ubuf__ float *)biasLocal_[0].GetPhyAddr(),
                         scale_, aLog, lowerBound_, flags_, false);
                 }
                 PipeBarrier<PIPE_V>();
@@ -1073,10 +1158,12 @@ private:
             oBf16_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, btElems);
             offset = Align512(offset + btElems * sizeof(bfloat16_t));
         }
-        biasLocal_ = LocalTensor<float>(TPosition::VECCALC, offset, GDN2_DIM);
-        offset = Align512(offset + GDN2_DIM * sizeof(float));
-        biasRaw_ = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, GDN2_DIM);
-        offset = Align512(offset + GDN2_DIM * sizeof(bfloat16_t));
+        for (uint32_t s = 0; s < 2; ++s) {
+            biasLocal_[s] = LocalTensor<float>(TPosition::VECCALC, offset, GDN2_DIM);
+            offset = Align512(offset + GDN2_DIM * sizeof(float));
+            biasRaw_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, GDN2_DIM);
+            offset = Align512(offset + GDN2_DIM * sizeof(bfloat16_t));
+        }
         wq_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
         offset = Align512(offset + btElems * sizeof(float));
         wk_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
@@ -1166,30 +1253,21 @@ private:
         return aLogGm_.GetValue(hv);
     }
 
-    __aicore__ inline void LoadBias(uint64_t hv)
+    __aicore__ inline void LoadBiasAsync(uint32_t slot, uint64_t hv)
     {
-        if ((flags_ & GDN2_FLAG_HAS_DT_BIAS) == 0u) {
-            return;
-        }
         const uint64_t off = hv * GDN2_DIM;
         if ((flags_ & GDN2_FLAG_DT_BIAS_BF16) != 0u) {
             GlobalTensor<bfloat16_t> biasBf16;
             biasBf16.SetGlobalBuffer((__gm__ bfloat16_t *)dtBiasAddr_);
-            DataCopyPad(biasRaw_, biasBf16[off],
+            DataCopyPad(biasRaw_[slot], biasBf16[off],
                         DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0},
                         DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
-            Cast(biasLocal_, biasRaw_, RoundMode::CAST_NONE, GDN2_DIM);
-            PipeBarrier<PIPE_V>();
         } else {
             GlobalTensor<float> biasF32;
             biasF32.SetGlobalBuffer((__gm__ float *)dtBiasAddr_);
-            DataCopyPad(biasLocal_, biasF32[off],
+            DataCopyPad(biasLocal_[slot], biasF32[off],
                         DataCopyExtParams{1, GDN2_DIM * sizeof(float), 0, 0, 0},
                         DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
         }
     }
 
@@ -1323,8 +1401,8 @@ private:
     LocalTensor<BwType> bLocal_[2];
     LocalTensor<BwType> wLocal_[2];
     LocalTensor<bfloat16_t> oBf16_[2];
-    LocalTensor<float> biasLocal_;
-    LocalTensor<bfloat16_t> biasRaw_;
+    LocalTensor<float> biasLocal_[2];
+    LocalTensor<bfloat16_t> biasRaw_[2];
     LocalTensor<float> wq_;
     LocalTensor<float> wk_;
     LocalTensor<float> wa_;
@@ -1356,6 +1434,8 @@ private:
     bool varlen_;
     bool hasSidx_;
     bool hasAccepted_;
+    bool hasInitState_;
+    bool hasDtBias_;
     bool stateVFirst_;
     bool is2dSidx_;
     bool storeFinal_;

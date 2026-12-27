@@ -50,7 +50,27 @@ bool HasOptionalTensor(gert::TilingContext *context, size_t index)
 {
     const auto *shape = context->GetOptionalInputShape(index);
     return context->GetOptionalInputDesc(index) != nullptr && shape != nullptr &&
+           shape->GetOriginShape().GetDimNum() != 0 &&
            shape->GetOriginShape().GetShapeSize() != 0;
+}
+
+bool HasOptionalOutput(gert::TilingContext *context, size_t index)
+{
+    const auto *shape = context->GetOutputShape(index);
+    return context->GetOutputDesc(index) != nullptr && shape != nullptr &&
+           shape->GetOriginShape().GetDimNum() != 0 &&
+           shape->GetOriginShape().GetShapeSize() != 0;
+}
+
+ge::DataType ResolveEffectiveStateDtype(gert::TilingContext *context)
+{
+    if (HasOptionalTensor(context, STATE_INDEX)) {
+        return context->GetOptionalInputDesc(STATE_INDEX)->GetDataType();
+    }
+    if (HasOptionalOutput(context, FINAL_STATE_INDEX)) {
+        return context->GetOutputDesc(FINAL_STATE_INDEX)->GetDataType();
+    }
+    return ge::DT_FLOAT;
 }
 
 std::string ShapeText(const gert::Shape &shape)
@@ -113,9 +133,8 @@ void RecurrentGdn2Tiling::InitCompileInfo()
 ge::graphStatus RecurrentGdn2Tiling::CheckContext()
 {
     const std::pair<size_t, const char *> inputs[] = {
-        {QUERY_INDEX, "query"},     {KEY_INDEX, "key"},     {VALUE_INDEX, "value"},
-        {G_INDEX, "g"},             {B_INDEX, "b"},         {W_INDEX, "w"},
-        {STATE_INDEX, "initial_state"}};
+        {QUERY_INDEX, "query"}, {KEY_INDEX, "key"}, {VALUE_INDEX, "value"},
+        {G_INDEX, "g"},         {B_INDEX, "b"},     {W_INDEX, "w"}};
     for (const auto &input : inputs) {
         if (context_->GetInputShape(input.first) == nullptr ||
             context_->GetInputDesc(input.first) == nullptr) {
@@ -123,6 +142,12 @@ ge::graphStatus RecurrentGdn2Tiling::CheckContext()
                                                     "input argument must not be nullptr");
             return ge::GRAPH_FAILED;
         }
+    }
+    if (context_->GetOutputShape(OUT_INDEX) == nullptr ||
+        context_->GetOutputDesc(OUT_INDEX) == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "attn_out",
+                                                "output argument must not be nullptr");
+        return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -144,7 +169,7 @@ ge::graphStatus RecurrentGdn2Tiling::CheckDtypes()
         {G_INDEX, "g", ge::DT_BF16, ge::DT_FLOAT, "[bfloat16,float32]", false},
         {B_INDEX, "b", ge::DT_BF16, ge::DT_FLOAT, "[bfloat16,float32]", false},
         {W_INDEX, "w", ge::DT_BF16, ge::DT_FLOAT, "[bfloat16,float32]", false},
-        {STATE_INDEX, "initial_state", ge::DT_BF16, ge::DT_FLOAT, "[bfloat16,float32]", false},
+        {STATE_INDEX, "initial_state", ge::DT_BF16, ge::DT_FLOAT, "[bfloat16,float32]", true},
         {CU_INDEX, "cu_seqlens", ge::DT_INT32, ge::DT_INT64, "[int32,int64]", true},
         {SIDX_INDEX, "ssm_state_indices", ge::DT_INT32, ge::DT_INT64, "[int32,int64]", true},
         {ALOG_INDEX, "A_log", ge::DT_FLOAT, ge::DT_FLOAT, "[float32]", true},
@@ -161,6 +186,9 @@ ge::graphStatus RecurrentGdn2Tiling::CheckDtypes()
             OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), rule.name,
                                       ge::TypeUtils::DataTypeToSerialString(dtype), rule.expected);
             return ge::GRAPH_FAILED;
+        }
+        if (rule.index == STATE_INDEX) {
+            tilingData_.flags |= GDN2_FLAG_HAS_INIT_STATE;
         }
         if (rule.index == CU_INDEX && dtype == ge::DT_INT64) {
             tilingData_.flags |= GDN2_FLAG_CU_INT64;
@@ -183,6 +211,37 @@ ge::graphStatus RecurrentGdn2Tiling::CheckDtypes()
             "b and w must share one dtype; b=" + ge::TypeUtils::DataTypeToSerialString(bDtype) +
                 ", w=" + ge::TypeUtils::DataTypeToSerialString(wDtype));
         return ge::GRAPH_FAILED;
+    }
+    const bool hasInitState = HasOptionalTensor(context_, STATE_INDEX);
+    const bool hasStateOut = HasOptionalOutput(context_, STATE_OUT_INDEX);
+    const bool hasFinalState = HasOptionalOutput(context_, FINAL_STATE_INDEX);
+    if (hasStateOut) {
+        const auto soDtype = context_->GetOutputDesc(STATE_OUT_INDEX)->GetDataType();
+        if (soDtype != ge::DT_BF16 && soDtype != ge::DT_FLOAT) {
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "initial_state_out",
+                                      ge::TypeUtils::DataTypeToSerialString(soDtype), "[bfloat16,float32]");
+            return ge::GRAPH_FAILED;
+        }
+        if (hasInitState && soDtype != context_->GetOptionalInputDesc(STATE_INDEX)->GetDataType()) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "initial_state_out",
+                "initial_state_out dtype must match initial_state");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    if (hasFinalState) {
+        const auto fsDtype = context_->GetOutputDesc(FINAL_STATE_INDEX)->GetDataType();
+        if (fsDtype != ge::DT_BF16 && fsDtype != ge::DT_FLOAT) {
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), "final_state",
+                                      ge::TypeUtils::DataTypeToSerialString(fsDtype), "[bfloat16,float32]");
+            return ge::GRAPH_FAILED;
+        }
+        if (hasInitState && fsDtype != context_->GetOptionalInputDesc(STATE_INDEX)->GetDataType()) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "final_state",
+                "final_state dtype must match initial_state");
+            return ge::GRAPH_FAILED;
+        }
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -256,7 +315,24 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
     const auto &g = context_->GetInputShape(G_INDEX)->GetOriginShape();
     const auto &b = context_->GetInputShape(B_INDEX)->GetOriginShape();
     const auto &w = context_->GetInputShape(W_INDEX)->GetOriginShape();
-    const auto &state = context_->GetInputShape(STATE_INDEX)->GetOriginShape();
+    const bool hasInitState = HasOptionalTensor(context_, STATE_INDEX);
+    const bool hasStateOut = HasOptionalOutput(context_, STATE_OUT_INDEX);
+    const bool hasFinalState = HasOptionalOutput(context_, FINAL_STATE_INDEX);
+    const bool inplaceFinal = (tilingData_.flags & GDN2_FLAG_INPLACE_FINAL) != 0u;
+    const bool outputFinal = (tilingData_.flags & GDN2_FLAG_OUTPUT_FINAL) != 0u;
+
+    if (inplaceFinal && (!hasInitState || !hasStateOut)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "initial_state",
+            "inplace_final_state=true requires non-null initial_state and initial_state_out");
+        return ge::GRAPH_FAILED;
+    }
+    if (outputFinal && !inplaceFinal && !hasFinalState) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "final_state",
+            "output_final_state=true with inplace_final_state=false requires non-null final_state");
+        return ge::GRAPH_FAILED;
+    }
 
     const size_t rank = q.GetDimNum();
     if (rank != 3 && rank != 4) {
@@ -271,9 +347,10 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
             return ge::GRAPH_FAILED;
         }
     }
-    if (state.GetDimNum() != 4) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(context_->GetNodeName(), "initial_state",
-                                    std::to_string(state.GetDimNum()), "4");
+    if (hasInitState && context_->GetOptionalInputShape(STATE_INDEX)->GetOriginShape().GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(
+            context_->GetNodeName(), "initial_state",
+            std::to_string(context_->GetOptionalInputShape(STATE_INDEX)->GetOriginShape().GetDimNum()), "4");
         return ge::GRAPH_FAILED;
     }
     const bool hasCu = HasOptionalTensor(context_, CU_INDEX);
@@ -350,42 +427,64 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
         const auto &s = *fullShapes[i];
         const int64_t headDim = (rank == 3) ? 1 : 2;
         const int64_t lastDim = (rank == 3) ? 2 : 3;
-        if (s.GetDim(headDim) != expectedHead[i] || s.GetDim(lastDim) != expectedLast[i] ||
-            (rank == 4 && (s.GetDim(0) != (varlen ? 1 : batchSize) ||
-                           s.GetDim(1) != ((varlen && hasCu && rank == 4) ? totalTokens : fixedSeqLen)))) {
+        const bool dim0Mismatch = (rank == 3)
+            ? (s.GetDim(0) != totalTokens)
+            : (s.GetDim(0) != (varlen ? 1 : batchSize) ||
+               s.GetDim(1) != ((varlen && hasCu && rank == 4) ? totalTokens : fixedSeqLen));
+        if (dim0Mismatch || s.GetDim(headDim) != expectedHead[i] || s.GetDim(lastDim) != expectedLast[i]) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 context_->GetNodeName(), names[i],
                 "inconsistent shape " + ShapeText(s) + " for query " + ShapeText(q));
             return ge::GRAPH_FAILED;
         }
     }
-    if (state.GetDim(0) < 1 || state.GetDim(1) != hv || state.GetDim(2) != GDN2_DIM ||
-        state.GetDim(3) != GDN2_DIM) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context_->GetNodeName(), "initial_state",
-            "expected [S, HV, V, K] (state_v_first) or [S, HV, K, V], got " + ShapeText(state));
-        return ge::GRAPH_FAILED;
+    int64_t stateSlots = batchSize;
+    if (hasInitState) {
+        const auto &state = context_->GetOptionalInputShape(STATE_INDEX)->GetOriginShape();
+        if (state.GetDim(0) < 1 || state.GetDim(1) != hv || state.GetDim(2) != GDN2_DIM ||
+            state.GetDim(3) != GDN2_DIM) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "initial_state",
+                "expected [S, HV, V, K] (state_v_first) or [S, HV, K, V], got " + ShapeText(state));
+            return ge::GRAPH_FAILED;
+        }
+        stateSlots = state.GetDim(0);
+    }
+    if (inplaceFinal) {
+        const auto &state = context_->GetOptionalInputShape(STATE_INDEX)->GetOriginShape();
+        const auto &stateOutShape = context_->GetOutputShape(STATE_OUT_INDEX)->GetOriginShape();
+        if (stateOutShape.GetDimNum() != 4 || stateOutShape.GetDim(0) != state.GetDim(0) ||
+            stateOutShape.GetDim(1) != state.GetDim(1) || stateOutShape.GetDim(2) != state.GetDim(2) ||
+            stateOutShape.GetDim(3) != state.GetDim(3)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state_out",
+                                                    "shape must equal initial_state input " +
+                                                        ShapeText(state));
+            return ge::GRAPH_FAILED;
+        }
+    }
+    if (outputFinal && !inplaceFinal) {
+        const auto &finalShape = context_->GetOutputShape(FINAL_STATE_INDEX)->GetOriginShape();
+        if (finalShape.GetDimNum() != 4 || finalShape.GetDim(0) < 1 || finalShape.GetDim(1) != hv ||
+            finalShape.GetDim(2) != GDN2_DIM || finalShape.GetDim(3) != GDN2_DIM) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "final_state",
+                "expected [S, HV, 128, 128], got " + ShapeText(finalShape));
+            return ge::GRAPH_FAILED;
+        }
+        if (hasInitState && finalShape.GetDim(0) != stateSlots) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "final_state",
+                "final_state slot count must equal initial_state, got " + ShapeText(finalShape));
+            return ge::GRAPH_FAILED;
+        }
+        stateSlots = finalShape.GetDim(0);
     }
     const auto &outShape = context_->GetOutputShape(OUT_INDEX)->GetOriginShape();
-    const auto &stateOutShape = context_->GetOutputShape(STATE_OUT_INDEX)->GetOriginShape();
-    const auto &finalShape = context_->GetOutputShape(FINAL_STATE_INDEX)->GetOriginShape();
-    if (stateOutShape.GetDimNum() != 4 || stateOutShape.GetDim(0) != state.GetDim(0) ||
-        stateOutShape.GetDim(1) != state.GetDim(1) || stateOutShape.GetDim(2) != state.GetDim(2) ||
-        stateOutShape.GetDim(3) != state.GetDim(3)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state output",
-                                                "shape must equal initial_state input " +
-                                                    ShapeText(state));
-        return ge::GRAPH_FAILED;
-    }
-    if (finalShape.GetDimNum() != 4 || finalShape.GetDim(0) != state.GetDim(0) ||
-        finalShape.GetDim(1) != state.GetDim(1) || finalShape.GetDim(2) != state.GetDim(2) ||
-        finalShape.GetDim(3) != state.GetDim(3)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "final_state",
-                                                "shape must equal initial_state input " +
-                                                    ShapeText(state));
-        return ge::GRAPH_FAILED;
-    }
-    if (outShape.GetDimNum() != rank ||
+    const bool outPrefixMismatch = (rank == 3)
+        ? (outShape.GetDim(0) != totalTokens)
+        : (outShape.GetDim(0) != (varlen ? 1 : batchSize) ||
+           outShape.GetDim(1) != ((varlen && hasCu && rank == 4) ? totalTokens : fixedSeqLen));
+    if (outShape.GetDimNum() != rank || outPrefixMismatch ||
         outShape.GetDim(rank == 3 ? 1 : 2) != hv ||
         outShape.GetDim(rank == 3 ? 2 : 3) != GDN2_DIM) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "attn_out",
@@ -398,7 +497,7 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
     tilingData_.fixedSeqLen = static_cast<uint32_t>(fixedSeqLen);
     tilingData_.keyHeads = static_cast<uint32_t>(hk);
     tilingData_.valueHeads = static_cast<uint32_t>(hv);
-    tilingData_.stateSlots = static_cast<uint32_t>(state.GetDim(0));
+    tilingData_.stateSlots = static_cast<uint32_t>(stateSlots);
     if (varlen) {
         tilingData_.flags |= GDN2_FLAG_VARLEN;
     }
@@ -460,72 +559,85 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeStrides()
         }
     }
 
-    const auto &state = context_->GetInputShape(STATE_INDEX)->GetOriginShape();
-    uint64_t stateIn[4] = {0, 0, 0, 0};
-    if (!ReadStrides(context_, STATE_INDEX, 4, stateIn, false)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state",
-                                                "strides must be positive with rank 4");
-        return ge::GRAPH_FAILED;
-    }
-    if (stateIn[3] != 1 || stateIn[2] != static_cast<uint64_t>(state.GetDim(3))) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state",
-                                                "the inner 2D state matrix must be dense");
-        return ge::GRAPH_FAILED;
-    }
     for (size_t i = 0; i < 4; ++i) {
-        tilingData_.stateStrides[i] = stateIn[i];
+        tilingData_.stateStrides[i] = 0;
+        tilingData_.stateOutStrides[i] = 0;
+        tilingData_.finalStateStrides[i] = 0;
+    }
+    const bool hasInitState = (tilingData_.flags & GDN2_FLAG_HAS_INIT_STATE) != 0u;
+    const bool inplaceFinal = (tilingData_.flags & GDN2_FLAG_INPLACE_FINAL) != 0u;
+    const bool outputFinal = (tilingData_.flags & GDN2_FLAG_OUTPUT_FINAL) != 0u;
+
+    if (hasInitState) {
+        uint64_t stateIn[4] = {0, 0, 0, 0};
+        if (!ReadStrides(context_, STATE_INDEX, 4, stateIn, false)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state",
+                                                    "strides must be positive with rank 4");
+            return ge::GRAPH_FAILED;
+        }
+        if (stateIn[3] != 1 || stateIn[2] != GDN2_DIM) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state",
+                                                    "the inner 2D state matrix must be dense");
+            return ge::GRAPH_FAILED;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            tilingData_.stateStrides[i] = stateIn[i];
+        }
     }
 
-    uint64_t stateOut[4] = {0, 0, 0, 0};
-    if (!ReadStrides(context_, STATE_OUT_INDEX, 4, stateOut, true)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state output",
-                                                "strides must be positive with rank 4");
-        return ge::GRAPH_FAILED;
-    }
-    if (stateOut[3] != 1 || stateOut[2] != static_cast<uint64_t>(state.GetDim(3))) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state output",
-                                                "the inner 2D state matrix must be dense");
-        return ge::GRAPH_FAILED;
-    }
-    for (size_t i = 0; i < 4; ++i) {
-        tilingData_.stateOutStrides[i] = stateOut[i];
-    }
-
-    uint64_t finalState[4] = {0, 0, 0, 0};
-    if (!ReadStrides(context_, FINAL_STATE_INDEX, 4, finalState, true)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "final_state",
-                                                "strides must be positive with rank 4");
-        return ge::GRAPH_FAILED;
-    }
-    if (finalState[3] != 1 || finalState[2] != static_cast<uint64_t>(state.GetDim(3))) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "final_state",
-                                                "the inner 2D state matrix must be dense");
-        return ge::GRAPH_FAILED;
-    }
-    for (size_t i = 0; i < 4; ++i) {
-        tilingData_.finalStateStrides[i] = finalState[i];
+    if (inplaceFinal) {
+        uint64_t stateOut[4] = {0, 0, 0, 0};
+        if (!ReadStrides(context_, STATE_OUT_INDEX, 4, stateOut, true)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state_out",
+                                                    "strides must be positive with rank 4");
+            return ge::GRAPH_FAILED;
+        }
+        if (stateOut[3] != 1 || stateOut[2] != GDN2_DIM) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state_out",
+                                                    "the inner 2D state matrix must be dense");
+            return ge::GRAPH_FAILED;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            tilingData_.stateOutStrides[i] = stateOut[i];
+        }
     }
 
-    // attn_out is produced by the adapter as a contiguous tensor.
+    if (outputFinal && !inplaceFinal) {
+        uint64_t finalState[4] = {0, 0, 0, 0};
+        if (!ReadStrides(context_, FINAL_STATE_INDEX, 4, finalState, true)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "final_state",
+                                                    "strides must be positive with rank 4");
+            return ge::GRAPH_FAILED;
+        }
+        if (finalState[3] != 1 || finalState[2] != GDN2_DIM) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "final_state",
+                                                    "the inner 2D state matrix must be dense");
+            return ge::GRAPH_FAILED;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            tilingData_.finalStateStrides[i] = finalState[i];
+        }
+    }
+
+    // attn_out must be fully contiguous across all dimensions.
+    const auto &outShape = context_->GetOutputShape(OUT_INDEX)->GetOriginShape();
     uint64_t outStrides[4] = {0, 0, 0, 0};
     if (!ReadStrides(context_, OUT_INDEX, rank, outStrides, true)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "attn_out",
                                                 "strides must be positive with the declared rank");
         return ge::GRAPH_FAILED;
     }
-    if (outStrides[rank - 1] != 1) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "attn_out",
-                                                "the last dimension must be contiguous (stride 1)");
-        return ge::GRAPH_FAILED;
-    }
-
-    const uint64_t rowGapBytes =
-        (tilingData_.stateStrides[2] - GDN2_DIM) *
-        (context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT ? 4u : 2u);
-    if (rowGapBytes > std::numeric_limits<uint32_t>::max()) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "initial_state",
-                                                "state row gap exceeds the DMA stride range");
-        return ge::GRAPH_FAILED;
+    uint64_t expectedDense = 1;
+    for (size_t i = rank; i > 0; --i) {
+        if (outStrides[i - 1] != expectedDense) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "attn_out",
+                "attn_out must be fully contiguous; dim " + std::to_string(i - 1) +
+                    " stride=" + std::to_string(outStrides[i - 1]) +
+                    ", expected=" + std::to_string(expectedDense));
+            return ge::GRAPH_FAILED;
+        }
+        expectedDense *= static_cast<uint64_t>(outShape.GetDim(i - 1));
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -606,7 +718,9 @@ ge::graphStatus RecurrentGdn2Tiling::CheckOptionalInputs()
     }
     if (!hasSidx) {
         tilingData_.sidxWidth = 0;
-        if (tilingData_.stateSlots != tilingData_.batchSize) {
+        const bool hasAnyState = ((tilingData_.flags & GDN2_FLAG_HAS_INIT_STATE) != 0u) ||
+                                 ((tilingData_.flags & GDN2_FLAG_OUTPUT_FINAL) != 0u);
+        if (hasAnyState && tilingData_.stateSlots != tilingData_.batchSize) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 context_->GetNodeName(), "initial_state",
                 "without ssm_state_indices the state pool must have N slots, got S=" +
@@ -682,7 +796,7 @@ ge::graphStatus RecurrentGdn2Tiling::DoOpTiling()
 
 ge::graphStatus RecurrentGdn2Tiling::DoLibApiTiling()
 {
-    const auto stateDtype = context_->GetInputDesc(STATE_INDEX)->GetDataType();
+    const auto stateDtype = ResolveEffectiveStateDtype(context_);
     const auto gateDtype = context_->GetInputDesc(G_INDEX)->GetDataType();
     const auto bwDtype = context_->GetInputDesc(B_INDEX)->GetDataType();
     uint64_t mode = 0;
@@ -730,7 +844,7 @@ ge::graphStatus RecurrentGdn2Tiling::PostTiling()
 
 ge::graphStatus RecurrentGdn2Tiling::ComputeUb()
 {
-    const bool stateFp32 = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT;
+    const bool stateFp32 = ResolveEffectiveStateDtype(context_) == ge::DT_FLOAT;
     const bool gateFp32 = context_->GetInputDesc(G_INDEX)->GetDataType() == ge::DT_FLOAT;
     const bool bwFp32 = context_->GetInputDesc(B_INDEX)->GetDataType() == ge::DT_FLOAT;
     constexpr uint64_t bt = 4u;
@@ -746,9 +860,9 @@ ge::graphStatus RecurrentGdn2Tiling::ComputeUb()
         2u * align512(btElems * (bwFp32 ? 4u : 2u)) +
         align512(btElems * 2u); // q,k,v + g + b,w + oBf16
     const uint64_t workBytes =
-        align512(static_cast<uint64_t>(GDN2_DIM) * 4u) +
-        align512(static_cast<uint64_t>(GDN2_DIM) * 2u) +
-        6u * align512(btElems * 4u); // biasLocal, biasRaw, wq..wz, oF32
+        2u * align512(static_cast<uint64_t>(GDN2_DIM) * 4u) +
+        2u * align512(static_cast<uint64_t>(GDN2_DIM) * 2u) +
+        6u * align512(btElems * 4u); // biasLocal[2], biasRaw[2], wq..wz, oF32
     const uint64_t total = stateBytes + 2u * oneSlotIo + workBytes;
     constexpr uint64_t ubGuard = 4u * 1024u;
     if (total + ubGuard > compileInfo_.ubSize) {

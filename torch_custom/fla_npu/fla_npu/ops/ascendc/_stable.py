@@ -746,9 +746,9 @@ def npu_kda_recoverssm_commit_compact_fused(
 
 
 def npu_recurrent_gdn2(
-    query,
-    key,
-    value,
+    q,
+    k,
+    v,
     g,
     b,
     w,
@@ -768,11 +768,12 @@ def npu_recurrent_gdn2(
     allow_neg_eigval=False,
     lower_bound=None,
     state_v_first=False,
+    out=None,
 ):
     """GDN-2 recurrent forward via the Stable-ABI launcher (Ascend 950).
 
-    ``initial_state=None`` allocates a zero state pool (N slots, or
-    ``max(ssm_state_indices)+1`` when indices are supplied). The state tensor is
+    ``initial_state=None`` passes nullptr to ACLNN so the kernel zero-initializes
+    the state directly in UB with 0 B extra HBM allocation. ``initial_state`` is
     mutated in place only when ``inplace_final_state`` is true.
     """
     import math as _math
@@ -790,21 +791,33 @@ def npu_recurrent_gdn2(
             raise ValueError(
                 "A_log is required when use_gate_in_kernel=True and lower_bound is None")
 
-    if initial_state is None:
-        if inplace_final_state:
-            raise ValueError("initial_state cannot be None when inplace_final_state=True")
-        hv = int(value.shape[-2])
+    if initial_state is None and inplace_final_state:
+        raise ValueError("initial_state cannot be None when inplace_final_state=True")
+    if q.ndim == 3 and cu_seqlens is None:
+        raise ValueError("cu_seqlens is required for 3D (TND) input")
+
+    if out is not None:
+        if tuple(out.shape) != tuple(v.shape):
+            raise ValueError(f"out shape must match v shape {tuple(v.shape)}, got {tuple(out.shape)}")
+        if out.dtype != v.dtype:
+            raise ValueError(f"out dtype must match v dtype {v.dtype}, got {out.dtype}")
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
+
+    final_state_prealloc = None
+    if initial_state is None and output_final_state and not inplace_final_state:
+        hv = int(v.shape[-2])
         if ssm_state_indices is not None:
             n_state = int(ssm_state_indices.max().item()) + 1
-        elif query.ndim == 4:
-            n_state = int(query.shape[0])
-        else:
+        elif cu_seqlens is not None:
             n_state = int(cu_seqlens.numel()) - 1
-        if state_v_first:
-            state_shape = (n_state, hv, 128, 128)
+        elif q.ndim == 4:
+            n_state = int(q.shape[0])
         else:
-            state_shape = (n_state, hv, 128, 128)
-        initial_state = torch.zeros(state_shape, dtype=torch.float32, device=query.device)
+            raise ValueError("cu_seqlens is required for 3D (TND) input")
+        final_state_prealloc = torch.empty(
+            (n_state, hv, 128, 128), dtype=torch.float32, device=q.device
+        )
 
     scale_value = (128.0 ** -0.5) if scale is None else float(scale)
     lower = 0.0 if lower_bound is None else float(lower_bound)
@@ -813,10 +826,10 @@ def npu_recurrent_gdn2(
     op = _OP_CACHE.get("npu_recurrent_gdn2")
     if op is None:
         op = _op("npu_recurrent_gdn2")
-    out, final_state = op(
-        query,
-        key,
-        value,
+    out_tensor, final_state = op(
+        q,
+        k,
+        v,
         g,
         b,
         w,
@@ -835,6 +848,8 @@ def npu_recurrent_gdn2(
         bool(allow_neg_eigval),
         lower,
         bool(state_v_first),
+        out,
+        final_state_prealloc,
         stream,
     )
     if inplace_final_state and initial_state is not None:
@@ -844,7 +859,7 @@ def npu_recurrent_gdn2(
         bump((initial_state,))
     if inplace_final_state and output_final_state:
         final_state = initial_state
-    return out, final_state
+    return out_tensor, final_state
 
 
 # ---------------------------------------------------------------------------

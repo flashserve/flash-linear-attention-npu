@@ -27,6 +27,7 @@ namespace {
 constexpr size_t QUERY_INDEX = 0;
 constexpr size_t VALUE_INDEX = 2;
 constexpr size_t STATE_INDEX = 6;
+constexpr size_t CU_INDEX = 7;
 constexpr size_t OUT_INDEX = 0;
 constexpr size_t STATE_OUT_INDEX = 1;
 constexpr size_t FINAL_STATE_INDEX = 2;
@@ -40,14 +41,10 @@ ge::graphStatus InferShapeRecurrentGdn2(InferShapeContext *context)
     const char *opName = context->GetNodeName();
     auto queryShape = context->GetInputShape(QUERY_INDEX);
     auto valueShape = context->GetInputShape(VALUE_INDEX);
-    auto stateShape = context->GetInputShape(STATE_INDEX);
     auto outShape = context->GetOutputShape(OUT_INDEX);
-    auto stateOutShape = context->GetOutputShape(STATE_OUT_INDEX);
-    auto finalStateShape = context->GetOutputShape(FINAL_STATE_INDEX);
-    if (queryShape == nullptr || valueShape == nullptr || stateShape == nullptr ||
-        outShape == nullptr || stateOutShape == nullptr || finalStateShape == nullptr) {
+    if (queryShape == nullptr || valueShape == nullptr || outShape == nullptr) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(opName, "shapes",
-                                                "input and output shapes must not be nullptr");
+                                                "required input/output shapes must not be nullptr");
         return ge::GRAPH_FAILED;
     }
     const size_t rank = queryShape->GetDimNum();
@@ -64,16 +61,37 @@ ge::graphStatus InferShapeRecurrentGdn2(InferShapeContext *context)
     outShape->SetDim(headDim, valueShape->GetDim(headDim));
     outShape->SetDim(lastDim, valueShape->GetDim(lastDim));
 
-    if (stateShape->GetDimNum() != 4) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(opName, "initial_state",
-                                    std::to_string(stateShape->GetDimNum()), "4");
-        return ge::GRAPH_FAILED;
-    }
-    stateOutShape->SetDimNum(4);
-    finalStateShape->SetDimNum(4);
-    for (size_t i = 0; i < 4; ++i) {
-        stateOutShape->SetDim(i, stateShape->GetDim(i));
-        finalStateShape->SetDim(i, stateShape->GetDim(i));
+    auto stateShape = context->GetOptionalInputShape(STATE_INDEX);
+    auto stateOutShape = context->GetOutputShape(STATE_OUT_INDEX);
+    auto finalStateShape = context->GetOutputShape(FINAL_STATE_INDEX);
+    if (stateShape != nullptr && stateShape->GetDimNum() != 0) {
+        if (stateShape->GetDimNum() != 4) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM(opName, "initial_state",
+                                        std::to_string(stateShape->GetDimNum()), "4");
+            return ge::GRAPH_FAILED;
+        }
+        if (stateOutShape != nullptr) {
+            stateOutShape->SetDimNum(4);
+            for (size_t i = 0; i < 4; ++i) {
+                stateOutShape->SetDim(i, stateShape->GetDim(i));
+            }
+        }
+        if (finalStateShape != nullptr) {
+            finalStateShape->SetDimNum(4);
+            for (size_t i = 0; i < 4; ++i) {
+                finalStateShape->SetDim(i, stateShape->GetDim(i));
+            }
+        }
+    } else if (finalStateShape != nullptr) {
+        auto cuShape = context->GetOptionalInputShape(CU_INDEX);
+        int64_t nSlots = (cuShape != nullptr && cuShape->GetDimNum() == 1 && cuShape->GetDim(0) >= 2)
+            ? (cuShape->GetDim(0) - 1)
+            : (rank == 4 ? queryShape->GetDim(0) : 1);
+        finalStateShape->SetDimNum(4);
+        finalStateShape->SetDim(0, nSlots);
+        finalStateShape->SetDim(1, valueShape->GetDim(headDim));
+        finalStateShape->SetDim(2, 128);
+        finalStateShape->SetDim(3, 128);
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -85,8 +103,12 @@ ge::graphStatus InferDataTypeRecurrentGdn2(InferDataTypeContext *context)
         return ge::GRAPH_FAILED;
     }
     context->SetOutputDataType(OUT_INDEX, ge::DT_BF16);
-    context->SetOutputDataType(STATE_OUT_INDEX, context->GetInputDataType(STATE_INDEX));
-    context->SetOutputDataType(FINAL_STATE_INDEX, context->GetInputDataType(STATE_INDEX));
+    ge::DataType stateDtype = context->GetOptionalInputDataType(STATE_INDEX);
+    if (stateDtype == ge::DT_UNDEFINED) {
+        stateDtype = ge::DT_FLOAT;
+    }
+    context->SetOutputDataType(STATE_OUT_INDEX, stateDtype);
+    context->SetOutputDataType(FINAL_STATE_INDEX, stateDtype);
     return ge::GRAPH_SUCCESS;
 }
 } // namespace

@@ -18,39 +18,49 @@ except ModuleNotFoundError as exc:
 
 OP_NAME = "recurrent_gdn2"
 PROFILES = [
-  {
-    "name": "bsnd_gqa_vfirst",
-    "dtype": "bf16",
-    "B": 2,
-    "T": 8,
-    "H": 2,
-    "HV": 4,
-    "K": 128,
-    "V": 128,
-    "state_v_first": true
-  },
-  {
-    "name": "bsnd_gqa_kfirst",
-    "dtype": "bf16",
-    "B": 1,
-    "T": 16,
-    "H": 2,
-    "HV": 2,
-    "K": 128,
-    "V": 128,
-    "state_v_first": false
-  },
-  {
-    "name": "bsnd_gva_vfirst",
-    "dtype": "bf16",
-    "B": 1,
-    "T": 4,
-    "H": 2,
-    "HV": 8,
-    "K": 128,
-    "V": 128,
-    "state_v_first": true
-  }
+    {
+        "name": "bsnd_gqa_vfirst_mode0",
+        "dtype": "bf16", "state_dtype": "bf16", "g_dtype": "bf16", "bw_dtype": "bf16",
+        "B": 2, "T": 8, "H": 2, "HV": 4, "K": 128, "V": 128, "state_v_first": True,
+    },
+    {
+        "name": "bsnd_gqa_kfirst_mode4",
+        "dtype": "bf16", "state_dtype": "fp32", "g_dtype": "bf16", "bw_dtype": "bf16",
+        "B": 2, "T": 8, "H": 2, "HV": 4, "K": 128, "V": 128, "state_v_first": False,
+        "use_qk_l2norm_in_kernel": True, "use_gate_in_kernel": True, "use_bw_sigmoid_in_kernel": True,
+    },
+    {
+        "name": "bsnd_decode_kfirst_mode6_dtbias",
+        "dtype": "bf16", "state_dtype": "fp32", "g_dtype": "fp32", "bw_dtype": "bf16",
+        "B": 4, "T": 4, "H": 2, "HV": 8, "K": 128, "V": 128, "state_v_first": False,
+        "use_qk_l2norm_in_kernel": True, "use_gate_in_kernel": True,
+        "use_bw_sigmoid_in_kernel": True, "allow_neg_eigval": True,
+    },
+    {
+        "name": "bsnd_gva_vfirst_mode6_dtbias",
+        "dtype": "bf16", "state_dtype": "fp32", "g_dtype": "fp32", "bw_dtype": "bf16",
+        "B": 2, "T": 8, "H": 2, "HV": 8, "K": 128, "V": 128, "state_v_first": True,
+        "use_qk_l2norm_in_kernel": True, "use_gate_in_kernel": True,
+        "use_bw_sigmoid_in_kernel": True, "lower_bound": -5.0,
+    },
+    {
+        "name": "tnd_varlen_empty_mode7",
+        "dtype": "bf16", "state_dtype": "fp32", "g_dtype": "fp32", "bw_dtype": "fp32",
+        "B": 3, "T": 4, "H": 2, "HV": 4, "K": 128, "V": 128, "state_v_first": False,
+        "varlen": True, "use_qk_l2norm_in_kernel": True, "use_gate_in_kernel": True,
+    },
+    {
+        "name": "mtp_2d_3bank_mode7",
+        "dtype": "bf16", "state_dtype": "fp32", "g_dtype": "fp32", "bw_dtype": "fp32",
+        "B": 2, "T": 4, "H": 2, "HV": 4, "K": 128, "V": 128, "state_v_first": False,
+        "mtp_2d": True, "inplace_final_state": True, "use_qk_l2norm_in_kernel": True,
+    },
+    {
+        "name": "null_init_zero_hbm_mode7",
+        "dtype": "bf16", "state_dtype": "fp32", "g_dtype": "fp32", "bw_dtype": "fp32",
+        "B": 2, "T": 4, "H": 2, "HV": 4, "K": 128, "V": 128, "state_v_first": False,
+        "null_init": True, "output_final_state": False, "use_qk_l2norm_in_kernel": True,
+    },
 ]
 
 

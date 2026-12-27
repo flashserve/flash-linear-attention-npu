@@ -19,26 +19,20 @@ class RecurrentGdn2 : public OpDef {
 public:
     explicit RecurrentGdn2(const char *name) : OpDef(name)
     {
-        // Combination order == KERNEL_MODE: (stateFp32 << 2) | (gFp32 << 1) | (bwFp32 << 0).
-        // Every Input/Output of the fused arithmetic lists one entry per combination.
+        // Required arithmetic inputs cover the 4 (g, b/w) dtype combinations;
+        // initial_state / initial_state_out / final_state are OPTIONAL (nullptr -> zero init / no writeback).
         const std::initializer_list<ge::DataType> bf16 = {
-            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
             ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16};
         const std::initializer_list<ge::DataType> gateTypes = {
-            ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT,
             ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> bwTypes = {
-            ge::DT_BF16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT,
             ge::DT_BF16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT};
-        const std::initializer_list<ge::DataType> stateTypes = {
-            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
-            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> indexTypes = {ge::DT_INT32, ge::DT_INT64};
         const std::initializer_list<ge::DataType> fp32 = {ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> bf16OrFp32 = {ge::DT_BF16, ge::DT_FLOAT};
         const std::initializer_list<ge::Format> formats = {
-            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
             ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+        const std::initializer_list<ge::Format> formatNd = {ge::FORMAT_ND};
 
         this->Input("query").ParamType(REQUIRED).DataType(bf16).Format(formats).IgnoreContiguous();
         this->Input("key").ParamType(REQUIRED).DataType(bf16).Format(formats).IgnoreContiguous();
@@ -47,34 +41,34 @@ public:
         this->Input("b").ParamType(REQUIRED).DataType(bwTypes).Format(formats).IgnoreContiguous();
         this->Input("w").ParamType(REQUIRED).DataType(bwTypes).Format(formats).IgnoreContiguous();
         this->Input("initial_state")
-            .ParamType(REQUIRED)
-            .DataType(stateTypes)
-            .Format(formats)
+            .ParamType(OPTIONAL)
+            .DataTypeList(bf16OrFp32)
+            .FormatList(formatNd)
             .IgnoreContiguous();
         this->Input("cu_seqlens")
             .ParamType(OPTIONAL)
             .DataTypeList(indexTypes)
-            .FormatList(formats);
+            .FormatList(formatNd);
         this->Input("ssm_state_indices")
             .ParamType(OPTIONAL)
             .DataTypeList(indexTypes)
-            .FormatList(formats);
-        this->Input("A_log").ParamType(OPTIONAL).DataTypeList(fp32).FormatList(formats);
-        this->Input("dt_bias").ParamType(OPTIONAL).DataTypeList(bf16OrFp32).FormatList(formats);
+            .FormatList(formatNd);
+        this->Input("A_log").ParamType(OPTIONAL).DataTypeList(fp32).FormatList(formatNd);
+        this->Input("dt_bias").ParamType(OPTIONAL).DataTypeList(bf16OrFp32).FormatList(formatNd);
         this->Input("num_accepted_tokens")
             .ParamType(OPTIONAL)
             .DataTypeList(indexTypes)
-            .FormatList(formats);
+            .FormatList(formatNd);
         this->Output("attn_out").ParamType(REQUIRED).DataType(bf16).Format(formats);
         this->Output("initial_state_out")
-            .ParamType(REQUIRED)
-            .DataType(stateTypes)
-            .Format(formats)
+            .ParamType(OPTIONAL)
+            .DataTypeList(bf16OrFp32)
+            .FormatList(formatNd)
             .IgnoreContiguous();
         this->Output("final_state")
-            .ParamType(REQUIRED)
-            .DataType(stateTypes)
-            .Format(formats)
+            .ParamType(OPTIONAL)
+            .DataTypeList(bf16OrFp32)
+            .FormatList(formatNd)
             .IgnoreContiguous();
 
         this->Attr("scale").AttrType(OPTIONAL).Float(1.0);
