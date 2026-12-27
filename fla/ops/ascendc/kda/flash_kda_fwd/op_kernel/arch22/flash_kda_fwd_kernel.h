@@ -69,6 +69,10 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
         (SaveKey == 0U) && (GateKey == 0U) && (t.hasInitialState == 0U) &&
         ((t.outputMask & kOutBitChunkStates) == 0U) &&
         (((t.outputMask & kOutBitFinalState) == 0U) || (t.finalStateIsFp32 != 0U && t.stateVFirst == 0U));
+    GM_ADDR aicSlots0[5] = {SlotPtr(coreBase, 0U, 0U), SlotPtr(coreBase, 0U, 1U), SlotPtr(coreBase, 0U, 2U),
+                            SlotPtr(coreBase, 0U, 3U), SlotPtr(coreBase, 0U, 4U)};
+    GM_ADDR aicSlots1[5] = {SlotPtr(coreBase, 1U, 0U), SlotPtr(coreBase, 1U, 1U), SlotPtr(coreBase, 1U, 2U),
+                            SlotPtr(coreBase, 1U, 3U), SlotPtr(coreBase, 1U, 4U)};
     bool aicLinkedIn = false;
     uint32_t aicCur = 0U, aicNxt = 1U, aicNxt3 = 3U, aicBank = 0U;
 
@@ -123,11 +127,11 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     cube.RunFwdH_Core(sC0, sC0, attnOut, attnOff0, attnOff0, validM0, hvStrideElems, false,
                                       kFlagP2DeltaReady, (c0 == 0U && t.hasInitialState == 0U), 0U, hasC1, false,
                                       nullptr, nullptr, hasC1, sC1, sC1, false, -1, false, false, kFlagP2Delta1Ready,
-                                      hasC1, (c0 > 0U));
+                                      hasC1, (c0 > 0U), true);
                     tokBaseOff += chunkOffStep;
 
                     if (hasC1) {
-                        cube.RunPreFwdH_Preloaded(1U, false);
+                        cube.RunPreFwdH_Preloaded(1U, false, true);
                         cube.EmitDeferredAttn(attnOut, attnOff0, attnOff0, validM0, hvStrideElems, false, true);
                         AscendC::CrossCoreWaitFlag(kFlagP2HReady);
                         const uint32_t rem1 = seqLen - c1 * kChunk;
@@ -142,15 +146,15 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         cube.RunFwdH_Core(sC1, sC1, attnOut, attnOff1, attnOff1, validM1, hvStrideElems, false,
                                           kFlagP2DeltaReady, false, 1U, (hasNext3Pair || hasNextPair), hasNext3Pair,
                                           s1A, s1B, hasNextPair, preN, preN, true, hasN3C1 ? 1 : 0, false, false,
-                                          kFlagP2Delta1Ready, hasNextPair, true);
+                                          kFlagP2Delta1Ready, hasNextPair, true, true);
                         tokBaseOff += chunkOffStep;
 
                         if (hasNext3Pair) {
-                            cube.RunS1_Fused32_Preloaded(s1A, s1B, hasN3C1);
+                            cube.RunS1_Fused32_Preloaded(s1A, s1B, hasN3C1, 28672U);
                             AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
                         }
                         if (hasNextPair) {
-                            cube.RunPreFwdH_Preloaded(0U, false);
+                            cube.RunPreFwdH_Preloaded(0U, false, true);
                             cube.EmitDeferredAttn(attnOut, attnOff1, attnOff1, validM1, hvStrideElems, false, true);
                         }
                     }
@@ -269,12 +273,12 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     const bool hasNext3 = (c + 3U < numChunks) || linkOut;
                     const uint32_t rem = seqLen - c * kChunk;
                     const uint32_t validM = (rem > kChunk) ? kChunk : rem;
-                    GM_ADDR cur0 = SlotPtr(coreBase, 0U, aicCur);
-                    GM_ADDR cur1 = SlotPtr(coreBase, 1U, aicCur);
-                    GM_ADDR s1Slot0 = hasNext3 ? SlotPtr(coreBase, 0U, aicNxt3) : cur0;
-                    GM_ADDR s1Slot1 = hasNext3 ? SlotPtr(coreBase, 1U, aicNxt3) : cur1;
-                    GM_ADDR preSlot0 = hasNext ? SlotPtr(coreBase, 0U, aicNxt) : cur0;
-                    GM_ADDR preSlot1 = hasNext ? SlotPtr(coreBase, 1U, aicNxt) : cur1;
+                    GM_ADDR cur0 = aicSlots0[aicCur];
+                    GM_ADDR cur1 = aicSlots1[aicCur];
+                    GM_ADDR s1Slot0 = hasNext3 ? aicSlots0[aicNxt3] : cur0;
+                    GM_ADDR s1Slot1 = hasNext3 ? aicSlots1[aicNxt3] : cur1;
+                    GM_ADDR preSlot0 = hasNext ? aicSlots0[aicNxt] : cur0;
+                    GM_ADDR preSlot1 = hasNext ? aicSlots1[aicNxt] : cur1;
 
                     const uint64_t attnOff0 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                     const uint64_t attnOff1 = isDual ? (tokBaseOff + uint64_t(hv1) * kHeadDim) : attnOff0;
@@ -690,6 +694,9 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     }
                 }
 
+                GM_ADDR mySlots[5] = {SlotPtr(coreBase, myS, 0U), SlotPtr(coreBase, myS, 1U),
+                                      SlotPtr(coreBase, myS, 2U), SlotPtr(coreBase, myS, 3U),
+                                      SlotPtr(coreBase, myS, 4U)};
                 if (!vecLinkedIn) {
                     vCur = 0U;
                     vNxt = 1U;
@@ -734,8 +741,8 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     const uint32_t tok = tokStart + c * kChunk;
                     const uint32_t rem = seqLen - c * kChunk;
                     const uint32_t validM = (rem > kChunk) ? kChunk : rem;
-                    GM_ADDR curSlot = SlotPtr(coreBase, myS, vCur);
-                    GM_ADDR nxtSlot = SlotPtr(coreBase, myS, vNxt);
+                    GM_ADDR curSlot = mySlots[vCur];
+                    GM_ADDR nxtSlot = mySlots[vNxt];
 
                     if (active && (t.outputMask & kOutBitChunkStates)) {
                         vec.StoreChunkState(chunkBase + c, myHv, t, ptrs);
@@ -765,10 +772,10 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                             pValidM = (nSeqLen > kChunk) ? kChunk : nSeqLen;
                         }
                         if (active) {
-                            vec.template RunS0_Chunk32<0, 0>(
-                                vNxt4, seqId, n4Tok, n4ValidM, myHk, myHv, myEmitPub, SlotPtr(coreBase, myS, vNxt4), t,
-                                ptrs, doPrefetch, pTok, pValidM, true, vNxt2, n2ValidM, SlotPtr(coreBase, myS, vNxt2),
-                                false, pSeq, pHv, true, true);
+                            vec.template RunS0_Chunk32<0, 0>(vNxt4, seqId, n4Tok, n4ValidM, myHk, myHv, myEmitPub,
+                                                             mySlots[vNxt4], t, ptrs, doPrefetch, pTok, pValidM, true,
+                                                             vNxt2, n2ValidM, mySlots[vNxt2], false, pSeq, pHv, true,
+                                                             true);
                         } else {
                             AscendC::CrossCoreWaitFlag(kFlagP1S1);
                             AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
@@ -795,10 +802,9 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                             const uint32_t n2Rem = nSeqLen - (kLink - 2U) * kChunk;
                             s2ValidM = (n2Rem > kChunk) ? kChunk : n2Rem;
                         }
-                        vec.template RunS0_Chunk32<0, 0>(
-                            vNxt4, nSeqId, lnTok, lnValidM, nMyHk, nMyHv, nMyEmitPub, SlotPtr(coreBase, myS, vNxt4), t,
-                            ptrs, true, lnpTok, lnpValidM, true, vNxt2, s2ValidM, SlotPtr(coreBase, myS, vNxt2), false,
-                            nSeqId, nMyHv, true, true);
+                        vec.template RunS0_Chunk32<0, 0>(vNxt4, nSeqId, lnTok, lnValidM, nMyHk, nMyHv, nMyEmitPub,
+                                                         mySlots[vNxt4], t, ptrs, true, lnpTok, lnpValidM, true, vNxt2,
+                                                         s2ValidM, mySlots[vNxt2], false, nSeqId, nMyHv, true, true);
                     } else if (hasNext2) {
                         const uint32_t n2Tok = tok + 2U * kChunk;
                         const uint32_t n2Rem = rem - 2U * kChunk;

@@ -238,7 +238,7 @@ public:
 
     // S1 (GateKey == 0) fast path: consumes MTE2-preloaded l1_[168..216) (EVENT_ID4/5) and uses free l0c_[8192..12288)
     // (100% disjoint from FwdH_Core's gDh1_bot [0..8192) and gAttn0/1 [24576..32768) -> ZERO FIX_M stall!).
-    __aicore__ inline void RunS1_Fused32_Preloaded(GM_ADDR slot0, GM_ADDR slot1, bool isDual)
+    __aicore__ inline void RunS1_Fused32_Preloaded(GM_ADDR slot0, GM_ADDR slot1, bool isDual, uint32_t l0cBase = 8192U)
     {
         auto l1A0 = l1_[168 * kKiB / 2];
         auto l1B0 = l1_[184 * kKiB / 2];
@@ -261,9 +261,9 @@ public:
         LoadL0A_NoTrans<64, 128>(l0a_, l1A0);
         LoadL0B_Trans<32, 128>(l0b_, l1B0);
         SyncCube<AscendC::HardEvent::MTE1_M>();
-        IssueMad(l0c_[8192], l0a_, l0b_, mm);
+        IssueMad(l0c_[l0cBase], l0a_, l0b_, mm);
         SyncCube<AscendC::HardEvent::M_FIX>();
-        StoreNd<float>(out0, l0c_[8192], fix);
+        StoreNd<float>(out0, l0c_[l0cBase], fix);
 
         if (isDual) {
             AscendC::GlobalTensor<float> out1;
@@ -273,9 +273,9 @@ public:
             LoadL0A_NoTrans<64, 128>(l0a_, l1A1);
             LoadL0B_Trans<32, 128>(l0b_, l1B1);
             SyncCube<AscendC::HardEvent::MTE1_M>();
-            IssueMad(l0c_[10240], l0a_, l0b_, mm);
+            IssueMad(l0c_[l0cBase + 2048U], l0a_, l0b_, mm);
             SyncCube<AscendC::HardEvent::M_FIX>();
-            StoreNd<float>(out1, l0c_[10240], fix);
+            StoreNd<float>(out1, l0c_[l0cBase + 2048U], fix);
         }
     }
 
@@ -352,15 +352,15 @@ public:
     // Triggered ONLY for streams with ||M||_inf <= 0.50F (mathematically guarantees ||(I-M)^{-1} - P8||_inf <= 3.05e-5
     // << BF16 ULP 3.9e-3!). Streams with invMask bit == 0 already hold exact FP32 Akk_inv in l1Akk.
     __aicore__ __attribute__((noinline)) void InvertAkk32InPlace(uint32_t numS, uint32_t bank, uint32_t invMask,
-                                                                 bool skipFixM = false)
+                                                                 bool skipFixM = false, bool singleDisjoint = false)
     {
         if (__builtin_expect(invMask == 0U, false)) {
             return;
         }
         const uint32_t bankOff = bank * (256U * kKiB / 2U);
-        constexpr uint32_t kCStage1 = 12288U;
-        constexpr uint32_t kCPing = 0U;
-        constexpr uint32_t kCPong = 4096U;
+        const uint32_t kCStage1 = singleDisjoint ? 20480U : 12288U;
+        const uint32_t kCPing = singleDisjoint ? 22528U : 0U;
+        const uint32_t kCPong = singleDisjoint ? 20480U : 4096U;
 
         auto l1Eye = l1_[240 * kKiB / 2];
         auto l1P1Base = l1_[(240 * kKiB + 512U) / 2];
@@ -448,7 +448,7 @@ public:
             LoadL0B_NoTrans<32, 32>(l0b_[aOff + 2048U], l1M2s);
         }
         SyncCube<AscendC::HardEvent::MTE1_M>();
-        if (skipFixM) {
+        if (skipFixM && !singleDisjoint) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
         }
         for (uint32_t s = 0; s < numS; ++s) {
@@ -546,9 +546,8 @@ public:
     }
 
     // RunPreFwdH_Preloaded: consumes MTE2-preloaded bank (EVENT_ID0=Akk/P1, EVENT_ID2=Kbg/Vb, EVENT_ID6=Qg/Kg/Aqk).
-    // Runs adaptive L1-closed 4-stage C_Inv for streams with preInvMask_ bit set (||M||_inf <= 0.50); skips for
-    // FP32-exact!
-    __aicore__ inline void RunPreFwdH_Preloaded(uint32_t bank, bool isDual)
+    // When singleDisjoint==true (!isDual), runs C_Inv & w in free l0c_[20480..24576) -> ZERO FIX_M wait on gDh0!
+    __aicore__ inline void RunPreFwdH_Preloaded(uint32_t bank, bool isDual, bool singleDisjoint = false)
     {
         const uint32_t numS = isDual ? 2U : 1U;
         const uint32_t bankOff = bank * (256U * kKiB / 2U);
@@ -564,11 +563,12 @@ public:
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         if (__builtin_expect(preInvMask_ != 0U, true)) {
-            InvertAkk32InPlace(numS, bank, preInvMask_, true);
-        } else {
+            InvertAkk32InPlace(numS, bank, preInvMask_, true, singleDisjoint);
+        } else if (!singleDisjoint) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+        const uint32_t wL0cBase = singleDisjoint ? 20480U : 0U;
         for (uint32_t s = 0; s < numS; ++s) {
             const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
             auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
@@ -581,9 +581,9 @@ public:
             LoadL0B_NoTrans<32, 128>(l0b_[0], l1Kbg);
             LoadL0B_NoTrans<32, 128>(l0b_[4096], l1Vb);
             SyncCube<AscendC::HardEvent::MTE1_M>();
-            IssueMad(l0c_[s * 4096U], l0a_, l0b_[0], mm32x128x32);
+            IssueMad(l0c_[wL0cBase + s * 4096U], l0a_, l0b_[0], mm32x128x32);
             SyncCube<AscendC::HardEvent::M_FIX>();
-            StoreNz(l1W, l0c_[s * 4096U], fixNz32x128);
+            StoreNz(l1W, l0c_[wL0cBase + s * 4096U], fixNz32x128);
             IssueMad(l0c_[16384U + s * 4096U], l0a_, l0b_[4096], mm32x128x32);
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
@@ -794,13 +794,15 @@ public:
         }
     }
 
-    __aicore__ inline void
-    RunFwdH_Core(GM_ADDR slot0, GM_ADDR slot1, GM_ADDR attnOutBase, uint64_t attnOff0, uint64_t attnOff1,
-                 uint32_t validM, uint32_t hvStrideElems, bool isDual, uint16_t deltaReadyFlag, bool zeroH = false,
-                 uint32_t bank = 0U, bool prefetchNext = false, bool hasS1 = false, GM_ADDR s1Slot0 = nullptr,
-                 GM_ADDR s1Slot1 = nullptr, bool hasPre = false, GM_ADDR preSlot0 = nullptr, GM_ADDR preSlot1 = nullptr,
-                 bool waitPreFlag = true, int32_t s1DualOverride = -1, bool splitDual = false, bool waitH1Flag = false,
-                 uint16_t delta1ReadyFlag = kFlagP2Delta1Ready, bool deferAttn = false, bool waitDeferredAttn = false)
+    __aicore__ inline void RunFwdH_Core(GM_ADDR slot0, GM_ADDR slot1, GM_ADDR attnOutBase, uint64_t attnOff0,
+                                        uint64_t attnOff1, uint32_t validM, uint32_t hvStrideElems, bool isDual,
+                                        uint16_t deltaReadyFlag, bool zeroH = false, uint32_t bank = 0U,
+                                        bool prefetchNext = false, bool hasS1 = false, GM_ADDR s1Slot0 = nullptr,
+                                        GM_ADDR s1Slot1 = nullptr, bool hasPre = false, GM_ADDR preSlot0 = nullptr,
+                                        GM_ADDR preSlot1 = nullptr, bool waitPreFlag = true,
+                                        int32_t s1DualOverride = -1, bool splitDual = false, bool waitH1Flag = false,
+                                        uint16_t delta1ReadyFlag = kFlagP2Delta1Ready, bool deferAttn = false,
+                                        bool waitDeferredAttn = false, bool singleDisjoint = false)
     {
         const uint32_t bankOff = bank * (256U * kKiB / 2U);
         auto l1H0 = l1_[bankOff + 0 * kKiB / 2];
@@ -971,7 +973,9 @@ public:
                 LoadL0A_NoTrans<32, 128>(l0a_[0], l1W0);
                 LoadL0A_NoTrans<32, 128>(l0a_[4096], l1Qg0);
                 SyncCube<AscendC::HardEvent::MTE1_M>();
-                SyncCube<AscendC::HardEvent::FIX_M>();
+                if (!singleDisjoint) {
+                    SyncCube<AscendC::HardEvent::FIX_M>();
+                }
                 mm32x128x128.cmatrixInitVal = false;
                 IssueMad(l0c_[16384], l0a_[0], l0b_, mm32x128x128);
                 SyncCube<AscendC::HardEvent::M_FIX>();
@@ -1006,6 +1010,9 @@ public:
             LoadL0A_Trans<32, 128>(l0a_[0], l1Kg0);
             LoadL0A_NoTrans<32, 32>(l0a_[4096], l1Aqk0);
             SyncCube<AscendC::HardEvent::MTE1_M>();
+            if (singleDisjoint && waitDeferredAttn) {
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            }
             IssueMad(l0c_[0], l0a_[0], l0b_, mm128x128x32);
             SyncCube<AscendC::HardEvent::M_FIX>();
             AscendC::GlobalTensor<float> gDh0;
@@ -1039,10 +1046,12 @@ public:
                 AscendC::CrossCoreSetFlag<2, PIPE_FIX>(splitDual ? delta1ReadyFlag : deltaReadyFlag);
                 IssueMad(l0c_[28672], l0a_[4096], l0b_, mm32x128x32);
             } else {
-                if (prefetchNext && hasPre) {
+                if (prefetchNext && hasPre && !singleDisjoint) {
                     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
                 }
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                if (!singleDisjoint || !deferAttn) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                }
             }
         }
 

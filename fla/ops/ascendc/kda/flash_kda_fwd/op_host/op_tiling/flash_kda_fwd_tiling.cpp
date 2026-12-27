@@ -261,7 +261,10 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
                             totalStreams64 < uint64_t(activeAic / 2U) && maxSeqChunks >= 16U;
     if (canSmallBh) {
         const uint32_t totalStreams = static_cast<uint32_t>(totalStreams64);
-        const bool allowTimeSplit = (t.lowerBound <= -3.0F) && (minSeqChunks >= 256U);
+        const bool allowTimeSplit = (t.lowerBound <= -3.0F) && (minSeqChunks >= 96U);
+        const uint32_t warmupChunks = (minSeqChunks >= 256U) ?
+                                          kSmallWarmupChunks :
+                                          std::min(kSmallWarmupChunks, std::max(12U, minSeqChunks / 10U));
         constexpr uint32_t kCandVBands[4] = {1U, 2U, 4U, 8U};
         // Silicon-calibrated DAV_2201 per-chunk costs + fixed L2/ring startup overhead (in 0.01 us units)
         // for vCols={128,64,32,16}:
@@ -271,7 +274,7 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
         constexpr uint64_t kConsFixed01Us[4] = {60000ULL, 15000ULL, 12000ULL, 11000ULL};
         constexpr uint64_t kConsCost1Aiv[4] = {315ULL, 214ULL, 158ULL, 142ULL};
         constexpr uint64_t kConsCost2Aiv[4] = {270ULL, 185ULL, 155ULL, 140ULL};
-        constexpr uint64_t kProdCost01Us = 340ULL;
+        constexpr uint64_t kProdCost01Us = 480ULL;
         constexpr uint64_t kScoreCost01Us = 55ULL;
 
         uint32_t bestP = 0U;
@@ -288,7 +291,7 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
                 }
                 const uint32_t maxPByCores = (activeAic - 1U) / (totalStreams * vb);
                 const uint32_t maxPBySegs = kSmallMaxSegs / totalStreams;
-                const uint32_t maxPByLen = allowTimeSplit ? std::max(1U, minSeqChunks / 128U) : 1U;
+                const uint32_t maxPByLen = allowTimeSplit ? std::max(1U, minSeqChunks / 64U) : 1U;
                 const uint32_t maxP = std::min(maxPByCores, std::min(maxPBySegs, maxPByLen));
                 for (uint32_t p = 1U; p <= maxP; ++p) {
                     const uint32_t numSegs = totalStreams * p;
@@ -305,7 +308,7 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
                     if (totalWs > 200ULL * kKiB * kKiB) {
                         continue;
                     }
-                    const uint32_t extraWarm = (p > 1U) ? kSmallWarmupChunks : 0U;
+                    const uint32_t extraWarm = (p > 1U) ? warmupChunks : 0U;
                     const uint32_t segChunks = (maxSeqChunks + p - 1U) / p + extraWarm;
                     const uint64_t runChunksAll = totalBaseChunks + uint64_t(totalStreams) * (p - 1U) * extraWarm;
                     const uint64_t consUnit = (twoAiv != 0U) ? kConsCost2Aiv[vi] : kConsCost1Aiv[vi];
@@ -344,7 +347,7 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
                     for (uint32_t p = 0; p < bestP; ++p) {
                         const uint32_t cBegin = static_cast<uint32_t>((uint64_t(seqChunks) * p) / bestP);
                         const uint32_t cEnd = static_cast<uint32_t>((uint64_t(seqChunks) * (p + 1U)) / bestP);
-                        const uint32_t warm = (p > 0U) ? std::min(kSmallWarmupChunks, cBegin) : 0U;
+                        const uint32_t warm = (p > 0U) ? std::min(warmupChunks, cBegin) : 0U;
                         const uint32_t runBegin = cBegin - warm;
                         const uint32_t runTokStart = spans[seq].start + runBegin * kChunk;
                         const uint32_t segEndTok = std::min(spans[seq].length, cEnd * kChunk);

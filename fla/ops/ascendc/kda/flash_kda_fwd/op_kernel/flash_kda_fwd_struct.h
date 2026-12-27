@@ -113,6 +113,8 @@ constexpr uint32_t kSmallConsHSpecOff =
     96U * kKiB; // [128, vCols] FP32 <= 64 KiB (reused as 84K repair slot if needed!)
 constexpr uint32_t kSmallConsVoteOff =
     184U * kKiB; // 128B-aligned Phase 2 AIV1 repair vote flag (inside unused [180,192)K!)
+constexpr uint32_t kSmallConsEye16Off =
+    185U * kKiB; // 512B-aligned BF16 I_16 identity matrix constant for Path B Consumer AIC C_Inv
 constexpr uint32_t kSmallConsHEndOff = 192U * kKiB; // [128, vCols] FP32 <= 64 KiB
 constexpr uint32_t kSmallConsBytes = 256U * kKiB;
 constexpr uint32_t kSmallSlotFlagStride =
@@ -123,7 +125,8 @@ constexpr uint32_t kSmallSegFlagFirst = 1U << 1; // Segment reads initial_state
 static_assert(kSmallSlotBytes % 512U == 0U);
 static_assert(kSmallSlotFlagStride % 128U == 0U);
 static_assert(kSmallConsFlagStride % 128U == 0U);
-static_assert(kSmallConsHSpecOff + kSmallSlotBytes <= kSmallConsHEndOff);
+static_assert(kSmallConsHSpecOff + kSmallSlotBytes <= kSmallConsVoteOff);
+static_assert(kSmallConsEye16Off + 512U <= kSmallConsHEndOff);
 static_assert(kSmallConsHEndOff + 64U * kKiB == kSmallConsBytes);
 
 #if defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__)

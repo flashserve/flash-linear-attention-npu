@@ -267,6 +267,9 @@ public:
         kGap_ = static_cast<uint16_t>(((t.kStrideT - kHeadDim) * 2ULL) >> 5);
         vGap_ = static_cast<uint16_t>(((t.vStrideT - kHeadDim) * 2ULL) >> 5);
         const uint64_t gStrideT = (t.layout == kLayoutNTD) ? uint64_t(kHeadDim) : uint64_t(t.HV) * kHeadDim;
+        gStrideT_ = gStrideT;
+        gStrideB_ = uint64_t(t.S) * gStrideT;
+        betaStrideB_ = uint64_t(t.S) * t.HV;
         gGapOk_ = (((gStrideT - kHeadDim) * 4ULL) & 31ULL) == 0ULL && (((gStrideT - kHeadDim) * 4ULL) >> 5) <= 65535ULL;
         gGap_ = static_cast<uint16_t>(((gStrideT - kHeadDim) * 4ULL) >> 5);
         // 192 KiB total UB:
@@ -342,6 +345,9 @@ public:
         gateBetaPrefetched_ = false;
         betaPrefetched_ = false;
         lastHv_ = kInvalidHead;
+        cachedSeqId_ = kInvalidHead;
+        cachedHk_ = kInvalidHead;
+        cachedHv_ = kInvalidHead;
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
@@ -473,6 +479,7 @@ public:
             s6MidMte3Pending_ = false;
         }
         if (s6HighMte3Pending_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             s6HighMte3Pending_ = false;
         }
@@ -492,6 +499,29 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
             s0Mte3Pending_ = false;
         }
+    }
+
+    __aicore__ inline void EnsureStreamBase(uint32_t seqId, uint32_t hk, uint32_t hv, const FlashKdaFwdTiling &t,
+                                            const FlashKdaFwdPtrs &ptrs)
+    {
+        if (__builtin_expect(seqId == cachedSeqId_ && hk == cachedHk_ && hv == cachedHv_, true)) {
+            return;
+        }
+        cachedSeqId_ = seqId;
+        cachedHk_ = hk;
+        cachedHv_ = hv;
+        const bool isBshd = (t.layout < kLayoutTND);
+        qHeadBase_ = reinterpret_cast<__gm__ bfloat16_t *>(ptrs.q) + (isBshd ? uint64_t(seqId) * t.qStrideB : 0ULL) +
+                     uint64_t(hk) * t.qStrideH;
+        kHeadBase_ = reinterpret_cast<__gm__ bfloat16_t *>(ptrs.k) + (isBshd ? uint64_t(seqId) * t.kStrideB : 0ULL) +
+                     uint64_t(hk) * t.kStrideH;
+        vHeadBase_ = reinterpret_cast<__gm__ bfloat16_t *>(ptrs.v) + (isBshd ? uint64_t(seqId) * t.vStrideB : 0ULL) +
+                     uint64_t(hv) * t.vStrideH;
+        const uint64_t gHeadOff = (t.layout == kLayoutNTD) ?
+                                      (uint64_t(hv) * t.T * kHeadDim) :
+                                      ((isBshd ? uint64_t(seqId) * gStrideB_ : 0ULL) + uint64_t(hv) * kHeadDim);
+        gHeadBase_ = reinterpret_cast<__gm__ float *>(ptrs.g) + gHeadOff;
+        betaHeadBase_ = reinterpret_cast<__gm__ float *>(ptrs.beta) + (isBshd ? uint64_t(seqId) * betaStrideB_ : 0ULL);
     }
 
     __aicore__ inline void LoadHeadParamsCached(uint32_t hv, const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
@@ -1688,8 +1718,9 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID5);
     }
 
-    // Path B exact FP32 S2 on Producer AIV: uses UB [0, 46) KiB (disjoint from gCum [74, 90) & betaRawPad [99, 100)!).
-    __aicore__ __attribute__((noinline)) void RunS2_SolveExact32_SmallBh(uint32_t slot, uint32_t validM,
+    // Path B ||M||_inf-gated S2 on Producer AIV: uses UB [0, 48.03) KiB (disjoint from gCum [74, 90) & betaRawPad
+    // [99, 100)!). Offloads 32x32 inversion to Consumer AIC when ||M||_inf <= 0.50F; exact FP32 fallback otherwise!
+    __aicore__ __attribute__((noinline)) void RunS2_SolveGated32_SmallBh(uint32_t slot, uint32_t validM,
                                                                          GM_ADDR slotBase)
     {
         auto inverse = ubF32_[0 * kKiB / 4];               // [32, 40] FP32 =  5 KiB (BG0) -> [0, 5)
@@ -1699,7 +1730,7 @@ public:
         auto coefficients = ubF32_[(16 * kKiB + 256) / 4]; // [496*8]  FP32 = 15.5 KiB (BG1) -> [16.25, 31.75)
         auto score = ubF32_[32 * kKiB / 4];                // [64, 32] FP32 =  8 KiB (BG0) -> [32, 40)
         auto negBeta = ubF32_[40 * kKiB / 4];              // [32]     FP32 = 128 B
-        auto aqkOut = ubBf16_[42 * kKiB / 2];              // [64, 32] BF16 =  4 KiB (Aqk + Akk contiguous!)
+        auto aqkOut = ubBf16_[42 * kKiB / 2];              // Aqk(2K)+M/Akk(2K)+P1(2K)+InvMode(32B) -> [42, 48.03)
         auto brcb = Brcb32Ub();                            // [32, 8]  FP32 =  1 KiB (BG3)
 
         CopyGmToUb32B(score, reinterpret_cast<__gm__ float *>(slotBase + kWsScoreF32Off), 1, 256);
@@ -1708,18 +1739,15 @@ public:
         SetMask32();
         VMuls(negBeta, BetaEffUb(slot), -1.0F, 1U);
         SetMask64();
-        VDupF32(coefficients, 0.0F, 20U);
-        SetCmpMaskDirect(Ones8Ub());
         AscendC::PipeBarrier<PIPE_V>();
         VBrcb(brcb, negBeta, 4U);
-        VSelScalar(inverse, coefficients, NonDiag40U8Ub(), 20U);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
         AscendC::PipeBarrier<PIPE_V>();
-        Solve32Exact_Body<false>(score, brcb, inverse, mF32, tmpA, gathered, coefficients, aqkOut, validM);
+        Solve32Gated_Body(score, brcb, inverse, mF32, tmpA, gathered, coefficients, aqkOut, validM);
 
         SyncVecPipe<AscendC::HardEvent::V_MTE3>();
-        CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAqkBf16Off), aqkOut, 1, 128);
+        CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAqkBf16Off), aqkOut, 1, 193);
         SyncVecPipe<AscendC::HardEvent::MTE3_S>();
         SyncVecPipe<AscendC::HardEvent::MTE3_V>();
         SyncVecPipe<AscendC::HardEvent::V_MTE2>();
@@ -2224,39 +2252,44 @@ public:
         SyncVecPipe<AscendC::HardEvent::V_MTE2>();
     }
 
-    // 2-AIV Single-Stream S6 Mid-S0 (called between safe_gate+S2 and Cumsum+Norm!):
-    //   Preserves gCum [74,90), rawQ32/rawK32 [100.25,116.25) (EVENT_ID1), S2 MTE3 [186,192) (EVENT_ID2).
-    //   Uses free [32, 48) KiB for hBf MTE3 -> 100% disjoint from ALL S0 buffers (ZERO s6Mte3Pending_ wait in S0)!
+    // 2-AIV Single-Stream S6 Mid-S0 (called at balanced midpoint of fast32 S0 after VExp+Norm, or before Slow path!):
+    //   Preserves gCum/betaRawPad (EVENT_ID6), vBf16 (EVENT_ID3), expPlus/qF32_32/kF32_32, S2 MTE3 [185.5,191.5).
+    //   Uses [32,48) hBf (EVENT_ID3), [48,64) dhB (EVENT_ID0), [133.75,149.75) dhA (BG3), [183.25,185.5) gLast+brcb0!
     __aicore__ __attribute__((noinline)) void RunS6_UpdateStateHalf_Mid(bool writeNextH, GM_ADDR curSlotBase,
                                                                         GM_ADDR nextSlotBase)
     {
-        auto hUb = StateUb();                           // [0, 32) KiB (BG0)
-        auto hBfA = ubBf16_[32 * kKiB / 2];             // [32, 40) KiB (BG0) - disjoint from S0 & c1's [48, 64)!
-        auto hBfB = ubBf16_[40 * kKiB / 2];             // [40, 48) KiB (BG0)
-        auto gLastHalf = ubF32_[(90 * kKiB + 256) / 4]; // [90.25, 90.5) (BG1)
-        auto brcb0 = ubF32_[(90 * kKiB + 768) / 4];     // [90.75, 92.75) (BG3)
-        auto dhA = ubF32_[(141 * kKiB + 256) / 4];      // [141.25, 157.25) (BG1) - disjoint from gCum/Q/K/S2!
-        auto dhB = ubF32_[(157 * kKiB + 512) / 4];      // [157.5, 173.5) (BG2)   - disjoint from gCum/Q/K/S2!
+        auto hUb = StateUb();                            // [0, 32) KiB (BG0)
+        auto hBfA = ubBf16_[32 * kKiB / 2];              // [32, 40) KiB (BG0) - disjoint from S0 & c1's [48, 64)!
+        auto hBfB = ubBf16_[40 * kKiB / 2];              // [40, 48) KiB (BG0)
+        auto dhB = ubF32_[48 * kKiB / 4];                // [48, 64) KiB (BG0) - reuses c1's finished highBank!
+        auto dhA = ubF32_[(133 * kKiB + 768) / 4];       // [133.75, 149.75) (BG3) - free before VRec(expMinus)!
+        auto gLastHalf = ubF32_[(183 * kKiB + 256) / 4]; // [183.25, 183.5) (BG1) - disjoint from S0 & S2!
+        auto brcb0 = ubF32_[(183 * kKiB + 512) / 4];     // [183.5, 185.5) (BG2) - ends exactly at 185.5!
 
         const uint32_t kHalf = subIdx_;
         auto gLastGm = reinterpret_cast<__gm__ float *>(curSlotBase + kWsQTopOff) + kHalf * 64U;
         auto dhGm = reinterpret_cast<__gm__ float *>(curSlotBase + kWsDeltaHF32Off) + kHalf * 8192U;
         auto hWsGm = reinterpret_cast<__gm__ bfloat16_t *>(nextSlotBase + kWsHBf16Off) + kHalf * 8192U;
 
-        // Wait previous c0's [32, 48) MTE3 if any (2 full chunks old -> 0 ns wait!)
+        // Wait previous c0's [32, 48) and c1's [48, 64) MTE3 if any (already >1.5us old -> 0 ns wait!)
         if (__builtin_expect(s6MidMte3Pending_, false)) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
             s6MidMte3Pending_ = false;
         }
+        if (__builtin_expect(s6HighMte3Pending_, false)) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            s6HighMte3Pending_ = false;
+        }
         SyncVecPipe<AscendC::HardEvent::V_MTE2>();
         CopyGmToUb32B(gLastHalf, gLastGm, 1, 8);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         CopyGmToUb32B(dhA, dhGm, 1, 512);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
         CopyGmToUb32B(dhB, dhGm + 4096U, 1, 512);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
 
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         SetMask64();
         VBrcb(brcb0, gLastHalf, 8U);
         AscendC::PipeBarrier<PIPE_V>();
@@ -2320,6 +2353,7 @@ public:
             s6Mte3Pending_ = false;
         }
         if (__builtin_expect(useHighBank && s6HighMte3Pending_, false)) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             s6HighMte3Pending_ = false;
         }
@@ -2336,6 +2370,7 @@ public:
             SyncVecPipe<AscendC::HardEvent::V_MTE3>();
             CopyUbToGm32B(hWsGm, hBfA, 1, 512); // Single contiguous 16 KiB async burst!
             if (useHighBank) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
                 s6HighMte3Pending_ = true;
             } else {
@@ -2487,6 +2522,7 @@ private:
                      uint32_t nextHv = 0U, bool signalP1S0aEarly = false, bool p1S1ReadyEarly = false,
                      GM_ADDR midS6CurSlot = nullptr, GM_ADDR midS6NxtSlot = nullptr, bool midS6WriteNext = false)
     {
+        EnsureStreamBase(seqId, hk, hv, t, ptrs);
         auto gCum = ubF32_[74 * kKiB / 4];            // [32, 128] = 16 KiB (BG0) -> [74, 90) EXCLUSIVE to S0!
         auto betaRawPad = ubF32_[99 * kKiB / 4];      // [32, 8]   =  1 KiB (BG0) -> [99, 100) EXCLUSIVE to betaMode==2!
         auto rawQ0 = ubBf16_[(100 * kKiB + 256) / 2]; // [16, 128] =  4 KiB (BG1) -> [100.25, 104.25)
@@ -2517,17 +2553,11 @@ private:
         betaPrefetched_ = false;
         if (__builtin_expect(!wasPrefetched, false)) {
             if (__builtin_expect(t.gIsFp32 != 0U && gGapOk_, true)) {
-                const uint64_t gStrideT = (t.layout == kLayoutNTD) ? uint64_t(kHeadDim) : uint64_t(t.HV) * kHeadDim;
-                const uint64_t gOff = (t.layout == kLayoutNTD) ?
-                                          ((uint64_t(hv) * t.T + tok0) * kHeadDim) :
-                                          (((t.layout < kLayoutTND) ? uint64_t(seqId) * t.S * gStrideT : 0ULL) +
-                                           uint64_t(tok0) * gStrideT + uint64_t(hv) * kHeadDim);
+                auto *gPtr = gHeadBase_ + uint64_t(tok0) * gStrideT_;
                 if (gGap_ == 0U) {
-                    CopyGmToUb32B(gCum, reinterpret_cast<__gm__ float *>(ptrs.g) + gOff, 1,
-                                  static_cast<uint16_t>(validM * 16U));
+                    CopyGmToUb32B(gCum, gPtr, 1, static_cast<uint16_t>(validM * 16U));
                 } else {
-                    CopyGmToUb32B(gCum, reinterpret_cast<__gm__ float *>(ptrs.g) + gOff, static_cast<uint16_t>(validM),
-                                  16, gGap_, 0);
+                    CopyGmToUb32B(gCum, gPtr, static_cast<uint16_t>(validM), 16, gGap_, 0);
                 }
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
             } else {
@@ -2543,19 +2573,16 @@ private:
         if (__builtin_expect(wasBetaPrefetched, false)) {
             betaAsyncMode = 4U;
         } else if (__builtin_expect(betaMode_ != 0U && validM == kChunk, true)) {
-            const uint64_t row0 =
-                ((t.layout < kLayoutTND) ? uint64_t(seqId) * t.S * t.HV : 0ULL) + uint64_t(tok0) * t.HV;
-            if (__builtin_expect(betaMode_ == 1U && ((row0 & 7ULL) == 0ULL), true)) {
-                CopyGmToUb32B(betaRaw, reinterpret_cast<__gm__ float *>(ptrs.beta) + row0, 1,
-                              static_cast<uint16_t>(4U * t.HV));
+            auto *betaRowPtr = betaHeadBase_ + uint64_t(tok0) * t.HV;
+            if (__builtin_expect(betaMode_ == 1U && ((reinterpret_cast<uint64_t>(betaRowPtr) & 31ULL) == 0ULL), true)) {
+                CopyGmToUb32B(betaRaw, betaRowPtr, 1, static_cast<uint16_t>(4U * t.HV));
                 betaAsyncMode = 1U;
             } else if (betaMode_ == 2U) {
-                CopyGmToUb32B(betaRawPad, reinterpret_cast<__gm__ float *>(ptrs.beta) + row0 + betaHvAlign_, kChunk, 1,
-                              betaGap_, 0);
+                CopyGmToUb32B(betaRawPad, betaRowPtr + betaHvAlign_, kChunk, 1, betaGap_, 0);
                 betaAsyncMode = 2U;
             } else {
                 AscendC::GlobalTensor<float> gm;
-                gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ptrs.beta) + row0 + hv);
+                gm.SetGlobalBuffer(betaRowPtr + hv);
                 AscendC::DataCopyExtParams ext{static_cast<uint16_t>(kChunk), 4U,
                                                static_cast<uint32_t>((uint64_t(t.HV) - 1ULL) * 4ULL), 0U, 0U};
                 AscendC::DataCopyPad(betaRawPad, gm, ext, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0F});
@@ -2572,12 +2599,8 @@ private:
         const uint32_t rows0 = (validM > 16U) ? 16U : validM;
         const uint32_t rows1 = (validM > 16U) ? (validM - 16U) : 0U;
         const bool fast32 = (SaveKey == 0U) && (validM == kChunk) && (t.useQkL2norm != 0U);
-        const uint64_t qBase = ((t.layout < kLayoutTND) ? uint64_t(seqId) * t.qStrideB : 0ULL) +
-                               uint64_t(tok0) * t.qStrideT + uint64_t(hk) * t.qStrideH;
-        const uint64_t kBase = ((t.layout < kLayoutTND) ? uint64_t(seqId) * t.kStrideB : 0ULL) +
-                               uint64_t(tok0) * t.kStrideT + uint64_t(hk) * t.kStrideH;
-        auto *qPtr = reinterpret_cast<__gm__ bfloat16_t *>(ptrs.q) + qBase;
-        auto *kPtr = reinterpret_cast<__gm__ bfloat16_t *>(ptrs.k) + kBase;
+        auto *qPtr = qHeadBase_ + uint64_t(tok0) * t.qStrideT;
+        auto *kPtr = kHeadBase_ + uint64_t(tok0) * t.kStrideT;
 
         // When !p1S1ReadyEarly, queue Q/K before VAdd; when p1S1ReadyEarly (5-slot!), launch VAdd(gCum) FIRST,
         // then queue 8 KiB contiguous scoreGm AHEAD of 64 strided Q/K bursts so S2 score arrives in ~80ns!
@@ -2808,10 +2831,9 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
         }
 
-        // Wave-3 Mid-S0 S6_Half(c0) hook: S0 Part 1 (~1.1us) just hid FwdH_Core(c0) -> fire P2HReady(c1) NOW
-        // so S0 Part 2 (~1.9us) hides FwdH_Core(c1) + S1(p+3) + PreFwdH(p+1) completely!
+        // For !fast32 tail path, fire Mid-S0 S6_Half(c0) before Slow path; for fast32, defer to balanced midpoint!
         if constexpr (SaveKey == 0) {
-            if (__builtin_expect(midS6CurSlot != nullptr, false)) {
+            if (__builtin_expect(!fast32 && midS6CurSlot != nullptr, false)) {
                 AscendC::CrossCoreWaitFlag(kFlagP2DeltaReady);
                 RunS6_UpdateStateHalf_Mid(midS6WriteNext, midS6CurSlot, midS6NxtSlot);
                 if (midS6WriteNext) {
@@ -2864,9 +2886,7 @@ private:
 
                 // rawQ32 is DEAD -> launch V[32,128] MTE2 ~150ns EARLIER!
                 SyncVecPipe<AscendC::HardEvent::V_MTE2>();
-                const uint64_t vOff = ((t.layout < kLayoutTND) ? uint64_t(seqId) * t.vStrideB : 0ULL) +
-                                      uint64_t(tok0) * t.vStrideT + uint64_t(hv) * t.vStrideH;
-                auto *vPtr = reinterpret_cast<__gm__ bfloat16_t *>(ptrs.v) + vOff;
+                auto *vPtr = vHeadBase_ + uint64_t(tok0) * t.vStrideT;
                 if (__builtin_expect(vGapOk_, true)) {
                     CopyGmToUb32B(vBf16, vPtr, static_cast<uint16_t>(kChunk), 8, vGap_, 0);
                 } else {
@@ -2924,52 +2944,67 @@ private:
                 SetMask64();
                 AscendC::PipeBarrier<PIPE_V>();
 
-                // Overlap expAnchor + kbgBrcb + brcbQK + RowVecSub(expPlus, expMinus) in ONE barrier!
+                // Overlap expAnchor + kbgBrcb + brcbQK + single RowVecSub(expPlus); expMinus = VRec(expPlus) saves 64
+                // VSub + 64 VExp!
                 VExp(expAnchor, anchor, 2U);
                 VBrcb(kbgBrcb, kbgBeta, 4U);
                 VBrcb(brcbQK, rstdQK, 8U);
                 RowVecSub32x128<false>(expPlus, gCum, anchor); // BG1 = BG0 - BG2
-                RowVecSub32x128<true>(expMinus, gCum, anchor); // BG3 = BG2 - BG0
                 AscendC::PipeBarrier<PIPE_V>();
 
                 // gCum [74, 90) is now DEAD -> fire next-chunk gCum (+ betaMode==2) prefetch ~3us early!
                 if (hasNextPrefetch && nextValidM == kChunk && t.gIsFp32 != 0U && gGapOk_) {
                     SyncVecPipe<AscendC::HardEvent::V_MTE2>();
-                    const uint64_t gStrideT = (t.layout == kLayoutNTD) ? uint64_t(kHeadDim) : uint64_t(t.HV) * kHeadDim;
-                    const uint64_t nextGOff =
-                        (t.layout == kLayoutNTD) ?
-                            ((uint64_t(nextHv) * t.T + nextTok0) * kHeadDim) :
-                            (((t.layout < kLayoutTND) ? uint64_t(nextSeqId) * t.S * gStrideT : 0ULL) +
-                             uint64_t(nextTok0) * gStrideT + uint64_t(nextHv) * kHeadDim);
-                    if (gGap_ == 0U) {
-                        CopyGmToUb32B(gCum, reinterpret_cast<__gm__ float *>(ptrs.g) + nextGOff, 1,
-                                      static_cast<uint16_t>(kChunk * 16U));
+                    __gm__ float *nextGPtr = nullptr;
+                    if (__builtin_expect(nextSeqId == seqId && nextHv == hv, true)) {
+                        nextGPtr = gHeadBase_ + uint64_t(nextTok0) * gStrideT_;
                     } else {
-                        CopyGmToUb32B(gCum, reinterpret_cast<__gm__ float *>(ptrs.g) + nextGOff,
-                                      static_cast<uint16_t>(kChunk), 16, gGap_, 0);
+                        const uint64_t nextGOff =
+                            (t.layout == kLayoutNTD) ?
+                                ((uint64_t(nextHv) * t.T + nextTok0) * kHeadDim) :
+                                (((t.layout < kLayoutTND) ? uint64_t(nextSeqId) * gStrideB_ : 0ULL) +
+                                 uint64_t(nextTok0) * gStrideT_ + uint64_t(nextHv) * kHeadDim);
+                        nextGPtr = reinterpret_cast<__gm__ float *>(ptrs.g) + nextGOff;
+                    }
+                    if (gGap_ == 0U) {
+                        CopyGmToUb32B(gCum, nextGPtr, 1, static_cast<uint16_t>(kChunk * 16U));
+                    } else {
+                        CopyGmToUb32B(gCum, nextGPtr, static_cast<uint16_t>(kChunk), 16, gGap_, 0);
                     }
                     if (__builtin_expect(betaMode_ == 2U && nextHv == hv, false)) {
-                        const uint64_t nextRow0 = ((t.layout < kLayoutTND) ? uint64_t(nextSeqId) * t.S * t.HV : 0ULL) +
-                                                  uint64_t(nextTok0) * t.HV;
-                        CopyGmToUb32B(betaRawPad, reinterpret_cast<__gm__ float *>(ptrs.beta) + nextRow0 + betaHvAlign_,
-                                      kChunk, 1, betaGap_, 0);
+                        __gm__ float *nextBetaPtr =
+                            (__builtin_expect(nextSeqId == seqId, true)) ?
+                                (betaHeadBase_ + uint64_t(nextTok0) * t.HV + betaHvAlign_) :
+                                (reinterpret_cast<__gm__ float *>(ptrs.beta) +
+                                 ((t.layout < kLayoutTND) ? uint64_t(nextSeqId) * betaStrideB_ : 0ULL) +
+                                 uint64_t(nextTok0) * t.HV + betaHvAlign_);
+                        CopyGmToUb32B(betaRawPad, nextBetaPtr, kChunk, 1, betaGap_, 0);
                         betaPrefetched_ = true;
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
                     gateBetaPrefetched_ = true;
                 }
 
-                // Compute gLast, expAnchorB, BOTH Exps, AND Normalize Q/K in ONE barrier!
+                // Compute gLast, expAnchorB, single VExp(expPlus), AND Normalize Q/K in ONE barrier!
                 VMul(gLastUb, expAnchor, expAnchor, 2U);
                 VCopyU32(expAnchorB, expAnchor, 2U);
                 VExp(expPlus, expPlus, 64U);
-                VExp(expMinus, expMinus, 64U);
 
                 VMul(qF32_32, qF32_32, brcbQK[0], 32U, 1, 1, 0, 16, 16, 1);
                 VMul(qF32_32[64], qF32_32[64], brcbQK[0], 32U, 1, 1, 0, 16, 16, 1);
                 VMul(kF32_32, kF32_32, brcbQK[256], 32U, 1, 1, 0, 16, 16, 1);
                 VMul(kF32_32[64], kF32_32[64], brcbQK[256], 32U, 1, 1, 0, 16, 16, 1);
                 AscendC::PipeBarrier<PIPE_V>();
+
+                // Balanced Mid-S0 S6_Half(c0) hook: Part 1 (~1.55us) matched FwdH(c0), Part 2 (~1.15us) matches
+                // FwdH(c1)!
+                if (__builtin_expect(midS6CurSlot != nullptr, false)) {
+                    AscendC::CrossCoreWaitFlag(kFlagP2DeltaReady);
+                    RunS6_UpdateStateHalf_Mid(midS6WriteNext, midS6CurSlot, midS6NxtSlot);
+                    if (midS6WriteNext) {
+                        AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2HReady);
+                    }
+                }
 
                 // Full 32-row 6-factor build (64-repeat ops, 6 contiguous 8 KiB MTE3 bursts, zero BG clash!)
                 auto bfA = ubBf16_[(108 * kKiB + 256) / 2]; // [108.25, 116.25) BG1 (reuses dead rawK32)
@@ -2979,13 +3014,15 @@ private:
                     ubBf16_[(174 * kKiB + 512) / 2]; // [174.5, 182.5)   BG2 (reuses dead kF32_32, disjoint from S6!)
                 auto bfD = ubBf16_[158 * kKiB / 2];  // [158.0, 166.0)   BG0 (reuses dead qF32_32, disjoint from S6!)
 
-                // Sub-batch 1: qScore -> qF32_32(BG0), kScoreMinus -> expMinus(BG3)
+                // Sub-batch 1: expMinus = 1 / expPlus (BG3 <- BG1), qScore -> qF32_32(BG0)
+                VRec(expMinus, expPlus, 64U);
                 VMul(qF32_32, qF32_32, expPlus, 64U);
-                VMul(expMinus, kF32_32, expMinus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                // Sub-batch 2: Cast(fQScore -> bfA), kScorePlus -> expPlus(BG1) -> kF32_32 is now DEAD!
+                // Sub-batch 2: Cast(fQScore -> bfA), kScoreMinus -> expMinus(BG3), kScorePlus -> expPlus(BG1) -> kF32
+                // DEAD!
                 VCastF32ToBf(bfA, qF32_32, 64U);
+                VMul(expMinus, kF32_32, expMinus, 64U);
                 VMul(expPlus, kF32_32, expPlus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
 
@@ -4063,7 +4100,18 @@ private:
 
     uint32_t subIdx_ = 0;
     uint32_t lastHv_ = kInvalidHead;
+    uint32_t cachedSeqId_ = kInvalidHead;
+    uint32_t cachedHk_ = kInvalidHead;
+    uint32_t cachedHv_ = kInvalidHead;
     float expALog_ = 1.0F;
+    uint64_t gStrideT_ = 0ULL;
+    uint64_t gStrideB_ = 0ULL;
+    uint64_t betaStrideB_ = 0ULL;
+    __gm__ bfloat16_t *qHeadBase_ = nullptr;
+    __gm__ bfloat16_t *kHeadBase_ = nullptr;
+    __gm__ bfloat16_t *vHeadBase_ = nullptr;
+    __gm__ float *gHeadBase_ = nullptr;
+    __gm__ float *betaHeadBase_ = nullptr;
     bool s0Mte3Pending_ = false;
     bool s2Mte3Pending_ = false;
     bool s6Mte3Pending_ = false;

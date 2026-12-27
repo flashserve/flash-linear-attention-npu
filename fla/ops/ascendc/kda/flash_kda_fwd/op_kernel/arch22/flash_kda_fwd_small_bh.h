@@ -149,6 +149,120 @@ constexpr uint16_t kSmallFlagPhase2A = 2U;   // Consumer AIV0 & AIV1 -> AIC (Pha
 constexpr uint16_t kSmallFlagPhase2B = 3U;   // Consumer AIC -> AIV0 & AIV1 (Phase 2 sync)
 
 #if defined(__DAV_C220_CUBE__)
+// L1-closed 4-stage 32x32 Euler inversion P8 = (I+M)(I+M^2)(I+M^4)(I+M^8) on Path B Consumer AIC.
+// Runs in disjoint l0c[20480..24576) -> ZERO FIX_M stall on deltaH [0..16384), u [16384..20480), or attn
+// [24576..28672)!
+static __aicore__ __attribute__((noinline)) void
+InvertSmallBhAkk32InPlace(AscendC::LocalTensor<bfloat16_t> l1Akk, AscendC::LocalTensor<bfloat16_t> l1P1,
+                          AscendC::LocalTensor<bfloat16_t> l1Eye, AscendC::LocalTensor<bfloat16_t> l1InvScr,
+                          AscendC::LocalTensor<bfloat16_t> l0a, AscendC::LocalTensor<bfloat16_t> l0b,
+                          AscendC::LocalTensor<float> l0c)
+{
+    constexpr uint32_t kCStage1 = 20480U;
+    constexpr uint32_t kCPing = 22528U;
+    constexpr uint32_t kCPong = 20480U;
+
+    auto l1M2 = l1InvScr[0U];
+    auto l1P2 = l1InvScr[1024U];
+    auto l1M4 = l1InvScr[2048U];
+    auto l1P4 = l1InvScr[3072U];
+    auto l1M8 = l1InvScr[4096U];
+    auto l1Zero = l1Akk[512U]; // Upper-right 16x16 block of strictly lower-triangular M is guaranteed zero!
+
+    AscendC::LoadData2DParams ldA1{};
+    ldA1.repeatTimes = 1;
+    ldA1.srcStride = 1;
+    ldA1.dstGap = 0;
+    ldA1.ifTranspose = false;
+
+    AscendC::LoadData2DParams ldA2{};
+    ldA2.repeatTimes = 2;
+    ldA2.srcStride = 2;
+    ldA2.dstGap = 0;
+    ldA2.ifTranspose = false;
+
+    AscendC::MmadParams mm32{};
+    mm32.m = 32;
+    mm32.n = 32;
+    mm32.k = 32;
+    mm32.cmatrixInitVal = true;
+
+    AscendC::MmadParams mm32k64{};
+    mm32k64.m = 32;
+    mm32k64.n = 32;
+    mm32k64.k = 64;
+    mm32k64.cmatrixInitVal = true;
+
+    auto fixNz32 = AscendC::FixpipeParamsV220(32, 32, 32, 32, false);
+    fixNz32.quantPre = QuantMode_t::F322BF16;
+
+    // Stage 1: M2 = M @ M
+    SyncCube<AscendC::HardEvent::M_MTE1>();
+    LoadL0A_NoTrans<32, 32>(l0a[0], l1Akk);
+    LoadL0B_NoTrans<32, 32>(l0b[0], l1Akk);
+    SyncCube<AscendC::HardEvent::MTE1_M>();
+    IssueMad(l0c[kCStage1], l0a[0], l0b[0], mm32);
+    SyncCube<AscendC::HardEvent::M_FIX>();
+    StoreNz(l1M2, l0c[kCStage1], fixNz32);
+
+    // Stage 2: P2 = [I32, M2] @ [P1; P1] AND M4 = M2 @ M2
+    SyncCube<AscendC::HardEvent::FIX_MTE1>();
+    SyncCube<AscendC::HardEvent::M_MTE1>();
+    AscendC::LoadData(l0a[0U], l1Eye, ldA1);
+    AscendC::LoadData(l0a[256U], l1Zero, ldA1);
+    AscendC::LoadData(l0a[512U], l1M2[0U], ldA2);
+    AscendC::LoadData(l0a[1024U], l1Zero, ldA1);
+    AscendC::LoadData(l0a[1280U], l1Eye, ldA1);
+    AscendC::LoadData(l0a[1536U], l1M2[256U], ldA2);
+    LoadL0B_NoTrans<32, 32>(l0b[0U], l1P1);
+    LoadL0B_NoTrans<32, 32>(l0b[1024U], l1P1);
+    LoadL0A_NoTrans<32, 32>(l0a[2048U], l1M2);
+    LoadL0B_NoTrans<32, 32>(l0b[2048U], l1M2);
+    SyncCube<AscendC::HardEvent::MTE1_M>();
+    IssueMad(l0c[kCPing], l0a[0], l0b[0], mm32k64);
+    IssueMad(l0c[kCPing + 1024U], l0a[2048U], l0b[2048U], mm32);
+    SyncCube<AscendC::HardEvent::M_FIX>();
+    StoreNz(l1P2, l0c[kCPing], fixNz32);
+    StoreNz(l1M4, l0c[kCPing + 1024U], fixNz32);
+
+    // Stage 3: P4 = [I32, M4] @ [P2; P2] AND M8 = M4 @ M4
+    SyncCube<AscendC::HardEvent::FIX_MTE1>();
+    SyncCube<AscendC::HardEvent::M_MTE1>();
+    AscendC::LoadData(l0a[0U], l1Eye, ldA1);
+    AscendC::LoadData(l0a[256U], l1Zero, ldA1);
+    AscendC::LoadData(l0a[512U], l1M4[0U], ldA2);
+    AscendC::LoadData(l0a[1024U], l1Zero, ldA1);
+    AscendC::LoadData(l0a[1280U], l1Eye, ldA1);
+    AscendC::LoadData(l0a[1536U], l1M4[256U], ldA2);
+    LoadL0B_NoTrans<32, 32>(l0b[0U], l1P2);
+    LoadL0B_NoTrans<32, 32>(l0b[1024U], l1P2);
+    LoadL0A_NoTrans<32, 32>(l0a[2048U], l1M4);
+    LoadL0B_NoTrans<32, 32>(l0b[2048U], l1M4);
+    SyncCube<AscendC::HardEvent::MTE1_M>();
+    IssueMad(l0c[kCPong], l0a[0], l0b[0], mm32k64);
+    IssueMad(l0c[kCPong + 1024U], l0a[2048U], l0b[2048U], mm32);
+    SyncCube<AscendC::HardEvent::M_FIX>();
+    StoreNz(l1P4, l0c[kCPong], fixNz32);
+    StoreNz(l1M8, l0c[kCPong + 1024U], fixNz32);
+
+    // Stage 4: P8 = [I32, M8] @ [P4; P4] -> l1Akk
+    SyncCube<AscendC::HardEvent::FIX_MTE1>();
+    SyncCube<AscendC::HardEvent::M_MTE1>();
+    AscendC::LoadData(l0a[0U], l1Eye, ldA1);
+    AscendC::LoadData(l0a[256U], l1Zero, ldA1);
+    AscendC::LoadData(l0a[512U], l1M8[0U], ldA2);
+    AscendC::LoadData(l0a[1024U], l1Zero, ldA1);
+    AscendC::LoadData(l0a[1280U], l1Eye, ldA1);
+    AscendC::LoadData(l0a[1536U], l1M8[256U], ldA2);
+    LoadL0B_NoTrans<32, 32>(l0b[0U], l1P4);
+    LoadL0B_NoTrans<32, 32>(l0b[1024U], l1P4);
+    SyncCube<AscendC::HardEvent::MTE1_M>();
+    IssueMad(l0c[kCPing], l0a[0], l0b[0], mm32k64);
+    SyncCube<AscendC::HardEvent::M_FIX>();
+    StoreNz(l1Akk, l0c[kCPing], fixNz32);
+    SyncCube<AscendC::HardEvent::FIX_MTE1>();
+}
+
 template <uint32_t VCols, bool TwoAivCons>
 __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashKdaFwdTiling &t,
                                               const SmallBhSegInfo &st, uint32_t segIdx, uint32_t band,
@@ -159,7 +273,7 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
     AscendC::TBuf<AscendC::TPosition::A2> l0aBuf;
     AscendC::TBuf<AscendC::TPosition::B2> l0bBuf;
     AscendC::TBuf<AscendC::TPosition::CO1> l0cBuf;
-    pipe.InitBuffer(l1Buf, 160 * kKiB);
+    pipe.InitBuffer(l1Buf, 176 * kKiB);
     pipe.InitBuffer(l0aBuf, 32 * kKiB);
     pipe.InitBuffer(l0bBuf, 32 * kKiB);
     pipe.InitBuffer(l0cBuf, 128 * kKiB);
@@ -178,6 +292,9 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
     // Inline Score GEMM scratch for rare Phase 2 slow-decay exact repair [132, 156) KiB
     auto l1RepA = l1[132 * kKiB / 2]; // [64, 128] = 16 KiB
     auto l1RepB = l1[148 * kKiB / 2]; // [32, 128] =  8 KiB
+    // L1-closed C_Inv scratch [156, 166) KiB + BF16 I_16 identity constant [166, 166.5) KiB
+    auto l1InvScr = l1[156 * kKiB / 2]; // M2, P2, M4, P4, M8 (5 x 2 KiB = 10 KiB)
+    auto l1Eye = l1[166 * kKiB / 2];    // [16, 16] BF16 = 512 B (loaded once before chunk loop!)
 
     const uint32_t vColOff = band * VCols;
     const uint32_t hvStrideElems = t.HV * kHeadDim;
@@ -235,6 +352,15 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
     auto fixDh = AscendC::FixpipeParamsV220(VCols, 128, 128, VCols, false);
     fixDh.quantPre = QuantMode_t::NoQuant;
 
+    // Load 512 B BF16 I_16 identity constant ONCE into L1 before chunk loop
+    {
+        AscendC::GlobalTensor<bfloat16_t> gEye;
+        gEye.SetGlobalBuffer(
+            reinterpret_cast<__gm__ bfloat16_t *>(SmallConsPtr(ws, flagsBytes, numSegs, 0U) + kSmallConsEye16Off));
+        CopyGmToL1Nz<16, 16>(l1Eye, gEye, 16U);
+        SyncCube<AscendC::HardEvent::MTE2_MTE1>();
+    }
+
     const bool segHasInitH = (t.hasInitialState != 0U) && ((st.segFlags & kSmallSegFlagFirst) != 0U);
 
     bool bankPending[2] = {false, false};
@@ -246,7 +372,8 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
     for (uint32_t c = 0; c < st.numChunks; ++c) {
         const uint32_t bank = c & 1U;
         const uint32_t bOff = kBank0Off + bank * kBankStride;
-        auto l1Akk = l1[bOff + 0 * kKiB / 2]; // [32, 32] BF16 = 2 KiB (exact FP32-solved Akk from Producer AIV!)
+        auto l1Akk = l1[bOff + 0 * kKiB / 2]; // [32, 32] BF16 = 2 KiB (M if invMode==1, else exact FP32 Akk_inv)
+        auto l1P1 = l1[bOff + 2 * kKiB / 2];  // [32, 32] BF16 = 2 KiB (P1 = I + M for AIC C_Inv)
         auto l1Aqk = l1[bOff + 4 * kKiB / 2]; // [32, 32] BF16 = 2 KiB
         auto l1Kbg = l1[bOff + 6 * kKiB / 2]; // [32, 128] BF16 = 8 KiB
         auto l1Vb = l1[bOff + 14 * kKiB / 2]; // [32, VCols] BF16 <= 8 KiB
@@ -260,9 +387,12 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
 
         // Phase A (H-independent! Overlaps Consumer AIV's FP32 H_band update AND prev chunk's StoreNd(gAttn)!)
         SmallWaitEpoch(SmallSolveEpochPtr(ws, segIdx, slot), expectedEpoch);
+        const uint32_t invMode =
+            AscendC::ReadGmBypassDCache<uint32_t>(reinterpret_cast<__gm__ uint32_t *>(slotBase + kWsInvModeOff));
 
-        AscendC::GlobalTensor<bfloat16_t> gAkk, gAqk, gKbg, gVb, gQg, gKg;
+        AscendC::GlobalTensor<bfloat16_t> gAkk, gP1, gAqk, gKbg, gVb, gQg, gKg;
         gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAkkBf16Off));
+        gP1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsP1Bf16Off));
         gAqk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAqkBf16Off));
         gKbg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKbgOff));
         gVb.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsVbOff) + vColOff);
@@ -277,10 +407,16 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
             }
             bankPending[bank] = false;
         }
+        // Issue Akk (+ P1) FIRST so C_Inv runs in parallel with 34 KiB Kbg/Vb/Kg/Qg/Aqk MTE2!
         CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
+        if (__builtin_expect(invMode != 0U, true)) {
+            CopyGmToL1Nz<32, 32>(l1P1, gP1, kChunk);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+
         CopyGmToL1Nz<32, 128>(l1Kbg, gKbg, kHeadDim);
         CopyGmToL1Nz<32, VCols>(l1Vb, gVb, kHeadDim);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
 
         CopyGmToL1Nz<32, 128>(l1Kg, gKg, kHeadDim);
         if (__builtin_expect(emitAttn, true)) {
@@ -289,21 +425,20 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
 
-        // Compute w = Akk @ Kbg -> l1W AND u_band = Akk @ Vb_band -> l0c[16384] WITHOUT waiting on prev attn StoreNd!
+        // Adaptive L1-closed C_Inv + w in disjoint l0c[20480..24576) -> ZERO FIX_M wait on prev deltaH or attn!
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        if (__builtin_expect(invMode != 0U, true)) {
+            InvertSmallBhAkk32InPlace(l1Akk, l1P1, l1Eye, l1InvScr, l0a, l0b, l0c);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
         SyncCube<AscendC::HardEvent::M_MTE1>();
         LoadL0A_NoTrans<32, 32>(l0a, l1Akk);
         LoadL0B_NoTrans<32, 128>(l0b[0], l1Kbg);
         LoadL0B_NoTrans<32, VCols>(l0b[4096], l1Vb);
         SyncCube<AscendC::HardEvent::MTE1_M>();
-        if (dhFixPending) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID3);
-            dhFixPending = false;
-        }
-        IssueMad(l0c[0], l0a, l0b[0], mmW);
+        IssueMad(l0c[20480], l0a, l0b[0], mmW);
         SyncCube<AscendC::HardEvent::M_FIX>();
-        StoreNz(l1W, l0c[0], fixNzW);
-        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+        StoreNz(l1W, l0c[20480], fixNzW);
         AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID0);
         if (vnFixPending) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
@@ -381,7 +516,10 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
         }
         bankPending[bank] = true;
         SyncCube<AscendC::HardEvent::MTE1_M>();
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+        if (dhFixPending) {
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID3);
+            dhFixPending = false;
+        }
         if constexpr (!TwoAivCons && VCols == 128U) {
             // Split 128x128 deltaH into top/bot 64x128 halves so Consumer AIV starts top-half S6 while bot-half Fixpipe
             // runs!
@@ -673,6 +811,18 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
                 CopyUbToGm32B(reinterpret_cast<__gm__ float *>(workspace + uint64_t(bBegin + done) * 32ULL), zeroUb, 1,
                               static_cast<uint16_t>(chunk));
             }
+            SyncVecPipe<AscendC::HardEvent::MTE3_V>();
+            SyncVecPipe<AscendC::HardEvent::MTE3_S>();
+        }
+        if (coreIdx == 0U) {
+            SyncVecPipe<AscendC::HardEvent::V_S>();
+            auto eyeU16 = vec.StateUb().template ReinterpretCast<uint16_t>();
+            for (uint32_t i = 0; i < 256U; ++i) {
+                eyeU16.SetValue(i, ((i >> 4) == (i & 15U)) ? 0x3F80U : 0x0000U);
+            }
+            SyncVecPipe<AscendC::HardEvent::S_MTE3>();
+            GM_ADDR eyeGm = SmallConsPtr(workspace, flagsBytes, t.smallBhStreams, 0U) + kSmallConsEye16Off;
+            CopyUbToGm32B(reinterpret_cast<__gm__ uint16_t *>(eyeGm), eyeU16, 1, 16);
             SyncVecPipe<AscendC::HardEvent::MTE3_V>();
         }
         SyncVecPipe<AscendC::HardEvent::MTE3_S>();
@@ -1088,7 +1238,7 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
                 const uint32_t pSlot = prevC & kSmallSlotMask;
                 const int32_t pEp = static_cast<int32_t>(prevC / kSmallSlots) + 1;
                 SmallWaitEpoch(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
-                vec.RunS2_SolveExact32_SmallBh(prevUbSlot, prevValidM,
+                vec.RunS2_SolveGated32_SmallBh(prevUbSlot, prevValidM,
                                                SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot));
                 AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
                 AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), pEp);
@@ -1129,7 +1279,7 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
             const uint32_t pSlot = prevC & kSmallSlotMask;
             const int32_t pEp = static_cast<int32_t>(prevC / kSmallSlots) + 1;
             SmallWaitEpoch(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
-            vec.RunS2_SolveExact32_SmallBh(prevUbSlot, prevValidM,
+            vec.RunS2_SolveGated32_SmallBh(prevUbSlot, prevValidM,
                                            SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot));
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
             AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), pEp);
@@ -1152,7 +1302,7 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
         const uint32_t pSlot = prevC & kSmallSlotMask;
         const int32_t pEp = static_cast<int32_t>(prevC / kSmallSlots) + 1;
         SmallWaitEpoch(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
-        vec.RunS2_SolveExact32_SmallBh(prevUbSlot, prevValidM,
+        vec.RunS2_SolveGated32_SmallBh(prevUbSlot, prevValidM,
                                        SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot));
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), pEp);
