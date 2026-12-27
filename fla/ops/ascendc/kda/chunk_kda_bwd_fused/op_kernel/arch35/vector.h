@@ -1329,11 +1329,10 @@ public:
         const int64_t chunk = KdaChunk(loop_id, LANE);
         using T = typename std::conditional<Wide, float, bfloat16_t>::type;
         AscendC::GlobalTensor<T> dst;
-        dst.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(db_gm) + KdaGateOffset(chunk) / 128 +
-                            KdaSubBlock() * 16 * headNum);
+        // UB holds one scalar per 32-byte row. Pack those rows into adjacent tokens in GM.
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(db_gm) + KdaTokenOffset(chunk, 1) + KdaSubBlock() * 16);
         AscendC::DataCopyPad(dst, KdaUB<T>(fin_db, 512),
-                             AscendC::DataCopyExtParams{static_cast<uint16_t>(rows), sizeof(T), 0,
-                                                        static_cast<uint32_t>((headNum - 1) * sizeof(T)), 0});
+                             AscendC::DataCopyExtParams{static_cast<uint16_t>(rows), sizeof(T), 0, 0, 0});
     }
 
     template <int LANE>

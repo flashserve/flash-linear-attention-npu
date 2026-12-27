@@ -31,6 +31,9 @@ def invoke(tokens=64, heads=1, chunk_size=32, layout="BNSD", recompute=False,
     v = bf16(token_shape)
     beta = torch.full(scalar_gate, 0.5, dtype=beta_dtype, device=device)
     d_o = bf16(gate_shape, 0.1)
+    if heads == 2:
+        # Identical heads with opposite upstream gradients expose interleaved db writes.
+        d_o[..., 1, :].neg_()
     raw_g = torch.full(gate_shape, -1.0, dtype=raw_g_dtype, device=device)
     gk = torch.zeros(head_shape, dtype=torch.float32, device=device)
     aqk, akk = bf16(matrix_shape), bf16(matrix_shape)
@@ -92,6 +95,11 @@ def main():
         outputs = invoke(tokens=tokens, heads=2, layout=layout, raw_g_dtype=raw, beta_dtype=beta,
                          with_rstd=True, beta_sigmoid=True, device_index=args.device)
         assert outputs[3].dtype == beta and outputs[4].dtype == raw
+        packed = layout in ("NTD", "TND")
+        assert outputs[3].shape == ((tokens, 2) if packed else (1, tokens, 2))
+        assert outputs[3].stride() == ((1, tokens) if packed else (2 * tokens, 1, tokens))
+        db = outputs[3].cpu()
+        torch.testing.assert_close(db[..., 0], -db[..., 1])
         assert len(outputs) == 8 and outputs[5] is None
         assert all(x is None or torch.isfinite(x.float()).all().item() for x in outputs)
 

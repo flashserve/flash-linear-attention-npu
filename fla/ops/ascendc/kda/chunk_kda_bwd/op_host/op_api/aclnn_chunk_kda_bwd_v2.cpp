@@ -355,8 +355,14 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             "dq/dk must match the layout and q/k dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
+    // Accept the transposed head-major storage returned by the chunk32 Torch adapter.
+    const auto &dbStrides = dbOut->GetViewStrides();
+    const bool dbHeadMajor = fused && dbOut->GetViewShape() == gateScalar &&
+        dbOut->GetDataType() == beta->GetDataType() && dbStrides.size() == (packed ? 2U : 3U) &&
+        (packed || dbStrides[0] == H * T) && dbStrides[packed ? 0 : 1] == 1 &&
+        dbStrides[packed ? 1 : 2] == T;
     if (!(MatchesTensor(dvOut, outputToken, DataType::DT_BF16) &&
-          MatchesTensor(dbOut, gateScalar, beta->GetDataType()) &&
+          (dbHeadMajor || MatchesTensor(dbOut, gateScalar, beta->GetDataType())) &&
           MatchesTensor(dgOut, gateToken, rawGOptional ? rawGOptional->GetDataType() : DataType::DT_FLOAT))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "dv,db,dg",
@@ -643,7 +649,15 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         auto *dq = inputTokenMajor ? alloc(token, DataType::DT_BF16) : dqOut;
         auto *dk = inputTokenMajor ? alloc(token, DataType::DT_BF16) : dkOut;
         auto *dv = inputTokenMajor ? alloc(token, DataType::DT_BF16) : dvOut;
-        const auto *db = dbOut->GetDataType() == gateType ? dbOut : alloc(gateScalar, gateType);
+        // Contiguous ACLNN callers still receive token-major data in their own buffer.
+        const bool directDb = dbHeadMajor || H == 1 || T == 1;
+        const auto *dbTarget = directDb ? ex->CreateView(dbOut, scalar, dbOut->GetViewOffset()) : dbOut;
+        if (!dbTarget) return ACLNN_ERR_INNER_NULLPTR;
+        if (directDb) {
+            dbTarget->SetStorageShape(scalar);
+            dbTarget->SetOriginalShape(scalar);
+        }
+        const auto *db = directDb && dbOut->GetDataType() == gateType ? dbTarget : alloc(scalar, gateType);
         const auto *dg = dgOut->GetDataType() == gateType ? dgOut : alloc(gateToken, gateType);
         if (!values || !raw || !dq || !dk || !dv || !db || !dg) return ACLNN_ERR_INNER_NULLPTR;
         auto view = [&](const aclTensor *tensor) { return BatchView(tensor, packed, ex); };
@@ -662,7 +676,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
              (!CopyGradient(SwapHeadToken(dq, packed, ex), dqOut, ex) ||
               !CopyGradient(SwapHeadToken(dk, packed, ex), dkOut, ex) ||
               !CopyGradient(SwapHeadToken(dv, packed, ex), dvOut, ex))) ||
-            !CopyGradient(db, dbOut, ex) || !CopyGradient(dg, dgOut, ex)) {
+            !CopyGradient(directDb ? db : SwapHeadToken(db, packed, ex), dbTarget, ex) ||
+            !CopyGradient(dg, dgOut, ex)) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
