@@ -64,13 +64,20 @@ def main():
     with CASES_PATH.open() as file:
         base = json.loads(json.load(file)[0]["inputs"][3]["range_values"])
     cases = [
-        ("combined_H1_T64", 64, 1, True, True, 2026120603),
-        ("combined_H4_T256", 256, 4, True, True, 2026120606),
+        ("combined_H1_T64", 64, 1, 2026120603, {}),
+        ("combined_H4_T256", 256, 4, 2026120606, {}),
+        ("odd_chunks", 96, 1, 2026120610, {}),
+        ("tail_batch", 33, 1, 2026120611, dict(B=2)),
+        ("tail_bsnd", 47, 2, 2026120612, dict(layout="BSND", raw_g_dtype="fp32")),
+        ("packed_ntd", 82, 2, 2026120613, dict(layout="NTD", mode="varlen", seqlens=[17, 65],
+                                              beta_dtype="fp32")),
+        ("packed_tnd", 82, 2, 2026120614, dict(layout="TND", mode="varlen", seqlens=[17, 65],
+                                              metadata="explicit", raw_g_dtype="fp32", beta_dtype="fp32")),
     ]
     if args.long:
-        cases = [("combined_H4_T8192", 8192, 4, True, True, 2026120607)]
+        cases = [("combined_H4_T8192", 8192, 4, 2026120607, {})]
     marker = torch.empty(1, device=f"npu:{args.device}")
-    for name, tokens, heads, with_l2, sigmoid, seed in cases:
+    for name, tokens, heads, seed, options in cases:
         spec = dict(
             base,
             name=name,
@@ -78,10 +85,11 @@ def main():
             H=heads,
             seed=seed,
             case_id=seed,
-            with_l2=with_l2,
-            beta_mode="sigmoid" if sigmoid else "plain",
-            use_beta_sigmoid_in_kernel=sigmoid,
+            with_l2=True,
+            beta_mode="sigmoid",
+            use_beta_sigmoid_in_kernel=True,
             scale=0.173,
+            **options,
         )
         print(f"CASE {name}", flush=True)
         cpu = executor.build_inputs(spec)

@@ -16,7 +16,7 @@ ChunkKdaBwdFusedOutputs ChunkKdaBwdFused(
     const aclTensor *qg, const aclTensor *kg,
     const aclTensor *vNew, const aclTensor *h, const aclTensor *dO,
     const aclTensor *rawG, const aclTensor *aLog, const aclTensor *dtBias,
-    const aclTensor *qRstd, const aclTensor *kRstd,
+    const aclTensor *qRstd, const aclTensor *kRstd, const aclTensor *ranges,
     double scale, int64_t chunkSize, double lowerBound,
     const aclTensor *dq, const aclTensor *dk, const aclTensor *dv,
     const aclTensor *db, const aclTensor *dg,
@@ -24,13 +24,13 @@ ChunkKdaBwdFusedOutputs ChunkKdaBwdFused(
     aclOpExecutor *executor, const char *layout)
 {
     L0_DFX(ChunkKdaBwdFused, q, k, v, beta, gk, aqk, akk, qg, kg,
-           vNew, h, dO, rawG, aLog, dtBias, qRstd, kRstd, scale, chunkSize, lowerBound,
+           vNew, h, dO, rawG, aLog, dtBias, qRstd, kRstd, ranges, scale, chunkSize, lowerBound,
            dq, dk, dv, db, dg, dA, dBias);
 
     const auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkKdaBwdFused,
         OP_INPUT(q, k, v, beta, gk, aqk, akk, qg, kg, vNew, h, dO,
-                 rawG, aLog, dtBias, qRstd, kRstd),
+                 rawG, aLog, dtBias, qRstd, kRstd, ranges),
         OP_OUTPUT(dq, dk, dv, db, dg, dA, dBias),
         OP_ATTR(layout, scale, chunkSize, static_cast<float>(lowerBound)));
     if (ret != ACLNN_SUCCESS) {

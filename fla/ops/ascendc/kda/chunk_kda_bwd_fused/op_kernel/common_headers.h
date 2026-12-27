@@ -1,14 +1,5 @@
 #pragma once
 
-struct KdaFusedArgs {
-    uint64_t seqlen;
-    uint64_t chunkNum;
-    uint64_t headNum;
-    uint64_t scale;
-    uint64_t aqk, vNew, dO, h, qg, kg, w, gk;
-    uint64_t q, k, v, akk, rawG, beta, aLog, dtBias;
-    uint64_t dq, dk, dv, db, dg, dA, dBias;
-};
 
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"

@@ -10,9 +10,9 @@ from fla_npu.ops.ascendc import chunk_kda_bwd
 
 
 def invoke(tokens=64, heads=1, chunk_size=32, layout="BNSD", recompute=False,
-           raw_g_dtype=torch.bfloat16, with_rstd=False, beta_sigmoid=False, device_index=0):
+           raw_g_dtype=torch.bfloat16, beta_dtype=torch.bfloat16, with_rstd=False, beta_sigmoid=False, device_index=0):
     device = torch.device(f"npu:{device_index}")
-    packed = layout == "TND"
+    packed = layout in {"TND", "NTD"}
     token_major = layout in {"BSND", "TND"}
     token_shape = ((tokens, heads, 128) if packed else
                    (1, tokens, heads, 128) if token_major else (1, heads, tokens, 128))
@@ -21,14 +21,15 @@ def invoke(tokens=64, heads=1, chunk_size=32, layout="BNSD", recompute=False,
     scalar_head = (heads, tokens) if packed else (1, heads, tokens)
     scalar_gate = (tokens, heads) if packed else (1, tokens, heads)
     matrix_shape = (*head_shape[:-1], chunk_size)
-    chunks = tokens // chunk_size
+    chunks = (tokens + chunk_size - 1) // chunk_size
     state_shape = (chunks, heads, 128, 128) if packed else (1, chunks, heads, 128, 128)
 
     def bf16(shape, value=0.01):
         return torch.full(shape, value, dtype=torch.bfloat16, device=device)
 
-    q, k, v = (bf16(token_shape) for _ in range(3))
-    beta = bf16(scalar_gate, 0.5)
+    q, k = (bf16(head_shape if with_rstd else token_shape) for _ in range(2))
+    v = bf16(token_shape)
+    beta = torch.full(scalar_gate, 0.5, dtype=beta_dtype, device=device)
     d_o = bf16(gate_shape, 0.1)
     raw_g = torch.full(gate_shape, -1.0, dtype=raw_g_dtype, device=device)
     gk = torch.zeros(head_shape, dtype=torch.float32, device=device)
@@ -43,10 +44,7 @@ def invoke(tokens=64, heads=1, chunk_size=32, layout="BNSD", recompute=False,
     rstd = torch.ones(scalar_head, dtype=torch.float32, device=device) if with_rstd else None
     beta_eff = None
     if beta_sigmoid:
-        beta_eff = torch.sigmoid(beta.float())
-        if not packed:
-            beta_eff = beta_eff.transpose(1, 2)
-        beta_eff = beta_eff.contiguous()
+        beta_eff = torch.sigmoid(beta.float()).transpose(-2, -1).contiguous()
     w_route = None if chunk_size == 32 else w
     return chunk_kda_bwd(
         q, k, v, beta, gk, aqk, akk, w_route, qg_route, kg, v_new, h, d_o, 128 ** -0.5,
@@ -85,10 +83,17 @@ def main():
     expect_rejection("L2Norm only", with_rstd=True, device_index=args.device)
     expect_rejection("beta sigmoid only", beta_sigmoid=True, device_index=args.device)
     expect_rejection("recompute", recompute=True, with_rstd=True, beta_sigmoid=True, device_index=args.device)
-    expect_rejection("T not divisible by 64", tokens=96, with_rstd=True, beta_sigmoid=True, device_index=args.device)
-    expect_rejection("BSND", layout="BSND", with_rstd=True, beta_sigmoid=True, device_index=args.device)
-    expect_rejection("varlen", layout="TND", with_rstd=True, beta_sigmoid=True, device_index=args.device)
-    expect_rejection("FP32 raw_g", raw_g_dtype=torch.float32, with_rstd=True, beta_sigmoid=True, device_index=args.device)
+    for layout, tokens, raw, beta in (
+        ("BNSD", 96, torch.bfloat16, torch.bfloat16),
+        ("BSND", 47, torch.float32, torch.bfloat16),
+        ("NTD", 1, torch.bfloat16, torch.float32),
+        ("TND", 65, torch.float32, torch.float32),
+    ):
+        outputs = invoke(tokens=tokens, heads=2, layout=layout, raw_g_dtype=raw, beta_dtype=beta,
+                         with_rstd=True, beta_sigmoid=True, device_index=args.device)
+        assert outputs[3].dtype == beta and outputs[4].dtype == raw
+        assert len(outputs) == 8 and outputs[5] is None
+        assert all(x is None or torch.isfinite(x.float()).all().item() for x in outputs)
 
     regression = invoke(chunk_size=64, device_index=args.device)
     if len(regression) != 8 or any(

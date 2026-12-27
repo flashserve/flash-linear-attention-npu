@@ -390,8 +390,11 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         return ACLNN_ERR_PARAM_INVALID;
     }
             for (int64_t c = 0; c < (end - begin + chunkSize - 1) / chunkSize; ++c, ++nc) {
-                if (!(static_cast<size_t>(2*nc+1) < indices->Size() &&
-                      (*indices)[2*nc] == static_cast<int64_t>(seq) && (*indices)[2*nc+1] == c)) {
+                if (static_cast<size_t>(2 * nc + 1) >= indices->Size()) {
+                    OP_LOGE_WITHOUT_REPORT(OP_NAME, "chunkIndices is missing a sequence/chunk pair");
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+                if ((*indices)[2*nc] != static_cast<int64_t>(seq) || (*indices)[2*nc+1] != c) {
                     OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                         OP_NAME, "chunkIndices[2*nc],chunkIndices[2*nc+1]",
                         std::to_string((*indices)[2*nc]) + "," + std::to_string((*indices)[2*nc+1]),
@@ -451,15 +454,12 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         }
     }
     if (chunkSize == 32) {
-        const bool supportedFused = disableRecompute && !variable && !packed &&
-            layout && std::strcmp(layout, "BNSD") == 0 && B == 1 && T % 64 == 0 &&
-            qRstdOptional && kRstdOptional && useBetaSigmoidInKernel && betaEffOptional &&
-            rawGOptional && rawGOptional->GetDataType() == DataType::DT_BF16 &&
-            beta->GetDataType() == DataType::DT_BF16;
+        const bool supportedFused = disableRecompute && H <= 4096 && qRstdOptional && kRstdOptional &&
+            useBetaSigmoidInKernel && betaEffOptional && rawGOptional;
         if (!supportedFused) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "chunk32", "unsupported",
-                "fused chunk32 requires saved-cache BNSD B=1, T%64=0, q/k rstd, beta sigmoid and BF16 raw_g/beta");
+                "fused chunk32 requires saved caches, H <= 4096, q/k rstd, raw_g and beta sigmoid");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -544,7 +544,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         }
     }
     if (chunkSize == 32) {
-        const auto *hFused = l0op::Reshape(h, MakeShape({nc,H,128,128}), ex);
+        const auto *hFused = l0op::Reshape(h, MakeShape({B*nc,H,128,128}), ex);
         auto zeroTensor = [&](const op::Shape &shape, size_t count) -> const aclTensor * {
             const std::vector<int8_t> zeros(count, 0);
             const auto *flat = ex->ConvertToTensor(zeros.data(), zeros.size(), DataType::DT_INT8);
@@ -569,16 +569,49 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to zero fused chunk32 atomic outputs");
             return ACLNN_ERR_INNER_NULLPTR;
         }
+        // Each range carries its packed token offset, length and first saved state.
+        const aclTensor *ranges = nullptr;
+        if (variable) {
+            std::vector<int64_t> entries;
+            int64_t first = 0;
+            for (size_t i = 0; i + 1 < cuSeqlensOptional->Size(); ++i) {
+                const auto begin = (*cuSeqlensOptional)[i];
+                const auto length = (*cuSeqlensOptional)[i + 1] - begin;
+                entries.insert(entries.end(), {begin, length, first});
+                first += (length + 31) / 32;
+            }
+            ranges = ex->ConvertToTensor(entries.data(), entries.size(), DataType::DT_INT64);
+            if (!ranges) return ACLNN_ERR_INNER_NULLPTR;
+        }
+        const bool wide = rawGOptional->GetDataType() == DataType::DT_FLOAT ||
+                          beta->GetDataType() == DataType::DT_FLOAT;
+        const auto gateType = wide ? DataType::DT_FLOAT : DataType::DT_BF16;
+        const auto *raw = rawGOptional->GetDataType() == gateType ? rawGOptional : l0op::Cast(rawGOptional, gateType, ex);
+        const auto *values = inputTokenMajor ? SwapHeadToken(v, packed, ex) : v;
+        auto *dq = inputTokenMajor ? alloc(token, DataType::DT_BF16) : dqOut;
+        auto *dk = inputTokenMajor ? alloc(token, DataType::DT_BF16) : dkOut;
+        auto *dv = inputTokenMajor ? alloc(token, DataType::DT_BF16) : dvOut;
+        const auto *db = dbOut->GetDataType() == gateType ? dbOut : alloc(gateScalar, gateType);
+        const auto *dg = dgOut->GetDataType() == gateType ? dgOut : alloc(gateToken, gateType);
+        if (!values || !raw || !dq || !dk || !dv || !db || !dg) return ACLNN_ERR_INNER_NULLPTR;
+        auto view = [&](const aclTensor *tensor) { return BatchView(tensor, packed, ex); };
         const auto fused = l0op::ChunkKdaBwdFused(
-            q, k, v, betaHead, gk, aqk, akk, qg, kg, vNew, hFused,
-            dO, rawGOptional, aLog, dtBias, qRstd, kRstd,
-            scale, chunkSize, lowerBound,
-            dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout);
+            view(q), view(k), view(values), view(betaHead), view(gk), view(aqk), view(akk),
+            view(qg), view(kg), view(vNew), hFused, view(dO), view(raw), aLog, dtBias,
+            view(qRstd), view(kRstd), ranges, scale, chunkSize, lowerBound,
+            view(dq), view(dk), view(dv), view(db), view(dg), dA, dBias, ex, "BNSD");
         for (const auto *value : fused) {
             if (!(value)) {
                 OP_LOGE_WITHOUT_REPORT(OP_NAME, "ChunkKdaBwdFused launch failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
+        }
+        if ((inputTokenMajor &&
+             (!CopyGradient(SwapHeadToken(dq, packed, ex), dqOut, ex) ||
+              !CopyGradient(SwapHeadToken(dk, packed, ex), dkOut, ex) ||
+              !CopyGradient(SwapHeadToken(dv, packed, ex), dvOut, ex))) ||
+            !CopyGradient(db, dbOut, ex) || !CopyGradient(dg, dgOut, ex)) {
+            return ACLNN_ERR_INNER_NULLPTR;
         }
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);
