@@ -17,6 +17,8 @@
 #ifndef PREPARE_WY_REPR_BWD_VECTOR_H
 #define PREPARE_WY_REPR_BWD_VECTOR_H
 
+#include "../chunk_gated_delta_rule_bwd_finalize_struct.h"
+
 #include <type_traits>
 
 #include "prepare_wy_repr_bwd_common.h"
@@ -26,7 +28,7 @@
 using namespace AscendC;
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER = false>
+          bool ENABLE_MHA_OWNER = false, bool IS_BSND = false>
 class PrepareWyReprBwdVectorProcess {
 public:
     __aicore__ inline PrepareWyReprBwdVectorProcess(GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR g, GM_ADDR cuSeqlens,
@@ -203,6 +205,9 @@ private:
     __aicore__ inline uint32_t CopyInRows(AscendC::GlobalTensor<copyType> &inputTensor,
                                           AscendC::LocalTensor<copyType> dstTensor, uint64_t inputOffset,
                                           uint32_t elements);
+    __aicore__ inline uint32_t CopyPublicRowsIn(AscendC::GlobalTensor<kType> &inputTensor,
+                                                AscendC::LocalTensor<kType> dstTensor, uint64_t base,
+                                                uint64_t head, uint64_t heads, uint64_t dim, uint32_t rows);
     template <typename copyType>
     __aicore__ inline uint32_t CopyInBetaGRows(AscendC::GlobalTensor<copyType> &inputTensor,
                                                AscendC::LocalTensor<copyType> dstTensor, uint64_t inputOffset,
@@ -221,6 +226,9 @@ private:
     __aicore__ inline void CastOutputRows(AscendC::LocalTensor<float32_t> srcTensor, uint32_t elements);
     __aicore__ inline void CopyOutRows(AscendC::GlobalTensor<kType> &outTensor,
                                        AscendC::LocalTensor<kType> srcTensor, uint64_t outOffset, uint32_t elements);
+    __aicore__ inline void CopyPublicRowsOut(AscendC::GlobalTensor<kType> &outTensor,
+                                             AscendC::LocalTensor<kType> srcTensor, uint64_t base,
+                                             uint64_t head, uint64_t heads, uint64_t dim, uint32_t rows);
     __aicore__ inline void CopyOutBetaGRows(AscendC::GlobalTensor<gType> &outTensor,
                                             AscendC::LocalTensor<float32_t> srcTensor, uint64_t outOffset,
                                             uint32_t elements);
@@ -362,8 +370,8 @@ private:
 };
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::PrepareWyReprBwdVectorProcess(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::PrepareWyReprBwdVectorProcess(
     GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR g, GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR dk, GM_ADDR dv,
     GM_ADDR dbeta, GM_ADDR dg, GM_ADDR workspace)
     : k_(k), v_(v), beta_(beta), g_(g), cuSeqlens_(cuSeqlens), chunkIndices_(chunkIndices), dk_(dk), dv_(dv),
@@ -372,9 +380,9 @@ __aicore__ inline PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE,
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 __aicore__ inline void
-PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::Init(const GDN::PrepareWyReprBwdTilingData &tiling,
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::Init(const GDN::PrepareWyReprBwdTilingData &tiling,
                                                                      AscendC::TPipe *pipe, uint64_t seqNum, int64_t chunkDkBytes,
                                                                      uint32_t chunkDkSlots)
 {
@@ -482,8 +490,8 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::InitVectorEvents()
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::InitVectorEvents()
 {
     for (eventIdx_ = 0; eventIdx_ < PREPARE_WY_REPR_BWD_UB_PING_PONG_COUNT; ++eventIdx_) {
         mte2ToVEvent_[eventIdx_] = static_cast<event_t>(pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>());
@@ -499,8 +507,8 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::ReleaseVectorEvents()
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::ReleaseVectorEvents()
 {
     for (eventIdx_ = 0; eventIdx_ < PREPARE_WY_REPR_BWD_UB_PING_PONG_COUNT; ++eventIdx_) {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event_[eventIdx_]);
@@ -516,10 +524,10 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 template <typename copyType>
 __aicore__ inline uint32_t
-PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CopyInRows(AscendC::GlobalTensor<copyType> &inputTensor,
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CopyInRows(AscendC::GlobalTensor<copyType> &inputTensor,
                                                                            AscendC::LocalTensor<copyType> dstTensor,
                                                                            uint64_t inputOffset, uint32_t elements)
 {
@@ -532,8 +540,34 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CastInputRows(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline uint32_t
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CopyPublicRowsIn(
+    AscendC::GlobalTensor<kType> &inputTensor, AscendC::LocalTensor<kType> dstTensor,
+    uint64_t base, uint64_t head, uint64_t heads, uint64_t dim, uint32_t rows)
+{
+    inputIdx_ = curInputPingPong_;
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event_[inputIdx_]);
+    if constexpr (!IS_BSND) {
+        DataCopy(dstTensor, inputTensor[(head * tiling_.T + base) * dim], rows * dim);
+    } else {
+        const uint64_t headTokens = heads * tiling_.T;
+        const uint64_t batch = (cuSeqlens_ == nullptr) ? base / headTokens : 0;
+        const uint64_t token = (cuSeqlens_ == nullptr) ? base % headTokens : base;
+        const uint64_t offset = ((batch * tiling_.T + token) * heads + head) * dim;
+        DataCopyExtParams cp{static_cast<uint16_t>(rows), static_cast<uint32_t>(dim * sizeof(kType)),
+                             static_cast<uint32_t>((heads - 1) * dim * sizeof(kType)), 0, 0};
+        DataCopyPadExtParams<kType> pad{false, 0, 0, 0};
+        DataCopyPad(dstTensor, inputTensor[offset], cp, pad);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent_[inputIdx_]);
+    curInputPingPong_ ^= 1U;
+    return inputIdx_;
+}
+
+template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CastInputRows(
     AscendC::LocalTensor<float32_t> dstTensor, AscendC::LocalTensor<kType> srcTensor, uint32_t elements,
     uint32_t inputIdx)
 {
@@ -543,9 +577,9 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 template <typename copyType>
-__aicore__ inline uint32_t PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CopyInBetaGRows(
+__aicore__ inline uint32_t PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CopyInBetaGRows(
     AscendC::GlobalTensor<copyType> &inputTensor, AscendC::LocalTensor<copyType> dstTensor, uint64_t inputOffset,
     uint32_t elements)
 {
@@ -559,10 +593,10 @@ __aicore__ inline uint32_t PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CH
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 template <typename copyType>
 __aicore__ inline void
-PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CastBetaGInputRows(
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CastBetaGInputRows(
     AscendC::LocalTensor<float32_t> dstTensor, AscendC::LocalTensor<copyType> srcTensor, uint32_t elements,
     uint32_t betaGInputIdx)
 {
@@ -576,9 +610,9 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 __aicore__ inline void
-PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::SetBetaGResidentTensors(uint32_t slot)
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::SetBetaGResidentTensors(uint32_t slot)
 {
     uint32_t residentOffset = slot * CHUNK_SIZE;
     betaAllFp32Tensor_ = betaAllFp32_.Get<float32_t>()[residentOffset];
@@ -587,34 +621,36 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::SetVecToCube()
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::SetVecToCube()
 {
     Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecToCubeFlag_);
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::WaitCubeToVec()
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::WaitCubeToVec()
 {
     Arch::CrossCoreWaitFlag(cubeToVecFlag_);
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 __aicore__ inline void
-PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CastOutputRows(
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CastOutputRows(
     AscendC::LocalTensor<float32_t> srcTensor, uint32_t elements)
 {
     outputIdx_ = curOutputPingPong_;
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx_]);
     Cast(outputBuf_[outputIdx_], srcTensor, RoundMode::CAST_RINT, elements);
+    // Finish reading the FP32 scratch buffer before the next input cast overwrites it.
+    PipeBarrier<PIPE_V>();
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 __aicore__ inline void
-PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CopyOutRows(AscendC::GlobalTensor<kType> &outTensor,
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CopyOutRows(AscendC::GlobalTensor<kType> &outTensor,
                                                                             AscendC::LocalTensor<kType> srcTensor,
                                                                             uint64_t outOffset, uint32_t elements)
 {
@@ -626,8 +662,32 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::CopyOutBetaGRows(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void
+PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CopyPublicRowsOut(
+    AscendC::GlobalTensor<kType> &outTensor, AscendC::LocalTensor<kType> srcTensor,
+    uint64_t base, uint64_t head, uint64_t heads, uint64_t dim, uint32_t rows)
+{
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx_]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx_]);
+    if constexpr (!IS_BSND) {
+        DataCopy(outTensor[(head * tiling_.T + base) * dim], srcTensor, rows * dim);
+    } else {
+        const uint64_t headTokens = heads * tiling_.T;
+        const uint64_t batch = (cuSeqlens_ == nullptr) ? base / headTokens : 0;
+        const uint64_t token = (cuSeqlens_ == nullptr) ? base % headTokens : base;
+        const uint64_t offset = ((batch * tiling_.T + token) * heads + head) * dim;
+        DataCopyExtParams cp{static_cast<uint16_t>(rows), static_cast<uint32_t>(dim * sizeof(kType)),
+                             0, static_cast<uint32_t>((heads - 1) * dim * sizeof(kType)), 0};
+        DataCopyPad(outTensor[offset], srcTensor, cp);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx_]);
+    curOutputPingPong_ ^= 1U;
+}
+
+template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::CopyOutBetaGRows(
     AscendC::GlobalTensor<gType> &outTensor, AscendC::LocalTensor<float32_t> srcTensor, uint64_t outOffset,
     uint32_t elements)
 {
@@ -647,8 +707,8 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::ProcessVectorTask(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::ProcessVectorTask(
     const PrepareWyReprBwdTaskInfo &task, uint64_t hv, uint64_t hk, GM_ADDR slotBase)
 {
     SetBetaGResidentTensors(curSlot_ & 1U);
@@ -684,8 +744,13 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
                       task.curChunkSize - rowOffset_ :
                       static_cast<uint32_t>(tiling_.kVecRow);
 
-        inputIdx_ = CopyInRows<kType>(kTensor_, matrixInputBuf_[curInputPingPong_],
-                                             (keyBase_ + rowOffset_) * K_DIM, curRow_ * K_DIM);
+        if constexpr (!IS_BSND) {
+            inputIdx_ = CopyInRows<kType>(kTensor_, matrixInputBuf_[curInputPingPong_],
+                                         (keyBase_ + rowOffset_) * K_DIM, curRow_ * K_DIM);
+        } else {
+            inputIdx_ = CopyPublicRowsIn(kTensor_, matrixInputBuf_[curInputPingPong_],
+                                         task.keyBos + rowOffset_, hk, tiling_.HK, K_DIM, curRow_);
+        }
         CastInputRows(calcFp32ATensor_, matrixInputBuf_[inputIdx_], curRow_ * K_DIM, inputIdx_);
         PipeBarrier<PIPE_V>();
         Mul(scaleFp32Tensor_, betaAllFp32Tensor_[rowOffset_], gExpAllFp32Tensor_[rowOffset_], curRow_);
@@ -722,8 +787,13 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
                       task.curChunkSize - rowOffset_ :
                       static_cast<uint32_t>(tiling_.vVecRow);
 
-        inputIdx_ = CopyInRows<kType>(vTensor_, matrixInputBuf_[curInputPingPong_],
-                                             (valueBase_ + rowOffset_) * V_DIM, curRow_ * V_DIM);
+        if constexpr (!IS_BSND) {
+            inputIdx_ = CopyInRows<kType>(vTensor_, matrixInputBuf_[curInputPingPong_],
+                                         (valueBase_ + rowOffset_) * V_DIM, curRow_ * V_DIM);
+        } else {
+            inputIdx_ = CopyPublicRowsIn(vTensor_, matrixInputBuf_[curInputPingPong_],
+                                         task.valueBos + rowOffset_, hv, tiling_.HV, V_DIM, curRow_);
+        }
         CastInputRows(calcFp32ATensor_, matrixInputBuf_[inputIdx_], curRow_ * V_DIM, inputIdx_);
         PipeBarrier<PIPE_V>();
         Brcb(brcbFp32Tensor_, betaAllFp32Tensor_[rowOffset_],
@@ -743,8 +813,8 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::ProcessDa4Task(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::ProcessDa4Task(
     const PrepareWyReprBwdTaskInfo &task, GM_ADDR slotBase)
 {
     gmDA1_.SetGlobalBuffer((__gm__ kType *)(slotBase + tiling_.da1Offset));
@@ -786,8 +856,8 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::ProcessDTask(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::ProcessDTask(
     const PrepareWyReprBwdTaskInfo &task, uint64_t hv, GM_ADDR slotBase)
 {
     SetBetaGResidentTensors(curSlot_ & 1U);
@@ -850,9 +920,9 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
 template <bool HEAD_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::ProcessOutputTask(
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::ProcessOutputTask(
     const PrepareWyReprBwdTaskInfo &task, uint64_t hv, uint64_t hk, uint64_t groupSize, GM_ADDR slotBase)
 {
     SetBetaGResidentTensors(curSlot_ & 1U);
@@ -897,8 +967,13 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
         curRow_ = rowOffset_ + rowOwned > task.curChunkSize ? task.curChunkSize - rowOffset_ : rowOwned;
         repeatStride_ = K_DIM * sizeof(float32_t) / PRONE_BLOCK_BYTES_32;
 
-        inputIdxA_ = CopyInRows<kType>(kTensor_, matrixInputBuf_[curInputPingPong_],
-                                              (keyBase_ + rowOffset_) * K_DIM, curRow_ * K_DIM);
+        if constexpr (!IS_BSND) {
+            inputIdxA_ = CopyInRows<kType>(kTensor_, matrixInputBuf_[curInputPingPong_],
+                                          (keyBase_ + rowOffset_) * K_DIM, curRow_ * K_DIM);
+        } else {
+            inputIdxA_ = CopyPublicRowsIn(kTensor_, matrixInputBuf_[curInputPingPong_],
+                                          task.keyBos + rowOffset_, hk, tiling_.HK, K_DIM, curRow_);
+        }
         inputIdxB_ =
             CopyInRows<kType>(gmDkb_, matrixInputBuf_[curInputPingPong_], rowOffset_ * K_DIM, curRow_ * K_DIM);
         CastInputRows(calcFp32ATensor_, matrixInputBuf_[inputIdxA_], curRow_ * K_DIM, inputIdxA_);
@@ -1024,8 +1099,13 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 
         inputIdxA_ =
             CopyInRows<kType>(gmDvb_, matrixInputBuf_[curInputPingPong_], rowOffset_ * V_DIM, curRow_ * V_DIM);
-        inputIdxB_ = CopyInRows<kType>(vTensor_, matrixInputBuf_[curInputPingPong_],
-                                              (valueBase_ + rowOffset_) * V_DIM, curRow_ * V_DIM);
+        if constexpr (!IS_BSND) {
+            inputIdxB_ = CopyInRows<kType>(vTensor_, matrixInputBuf_[curInputPingPong_],
+                                          (valueBase_ + rowOffset_) * V_DIM, curRow_ * V_DIM);
+        } else {
+            inputIdxB_ = CopyPublicRowsIn(vTensor_, matrixInputBuf_[curInputPingPong_],
+                                          task.valueBos + rowOffset_, hv, tiling_.HV, V_DIM, curRow_);
+        }
         CastInputRows(calcFp32BTensor_, matrixInputBuf_[inputIdxA_], curRow_ * V_DIM, inputIdxA_);
         CastInputRows(calcFp32ATensor_, matrixInputBuf_[inputIdxB_], curRow_ * V_DIM, inputIdxB_);
         PipeBarrier<PIPE_V>();
@@ -1058,7 +1138,12 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
         }
         PipeBarrier<PIPE_V>();
         CastOutputRows(calcFp32BTensor_, curRow_ * V_DIM);
-        CopyOutRows(dvTensor_, outputBuf_[outputIdx_], (valueBase_ + rowOffset_) * V_DIM, curRow_ * V_DIM);
+        if constexpr (!IS_BSND) {
+            CopyOutRows(dvTensor_, outputBuf_[outputIdx_], (valueBase_ + rowOffset_) * V_DIM, curRow_ * V_DIM);
+        } else {
+            CopyPublicRowsOut(dvTensor_, outputBuf_[outputIdx_], task.valueBos + rowOffset_, hv,
+                              tiling_.HV, V_DIM, curRow_);
+        }
     }
 
     if constexpr (CHUNK_SIZE == 64) {
@@ -1249,8 +1334,8 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::ProcessChunkQkTail(
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::ProcessChunkQkTail(
     const PrepareWyReprBwdTaskInfo &task, uint32_t coreIdx, uint32_t slot, const GDN::A2FinalizeQkTailArgs &args)
 {
     using Layout = QkTailUbLayout;
@@ -1280,28 +1365,37 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
             const int64_t dkWyOffset = (((static_cast<int64_t>(coreIdx) * chunkDkSlots_ + slot) *
                                         tiling_.HK + hk) * CHUNK_SIZE + row) * K_DIM;
             if (args.useQkL2norm) {
-                GDN::A2FinalizeQkTailRows<kType, true, true, true>(gm, views, scalarOffset, dkWyOffset, rows);
+                GDN::A2FinalizeQkTailRows<kType, true, true, true, IS_BSND>(gm, views, scalarOffset, dkWyOffset, rows);
             } else {
-                GDN::A2FinalizeQkTailRows<kType, false>(gm, views, scalarOffset, dkWyOffset, rows);
+                GDN::A2FinalizeQkTailRows<kType, false, false, false, IS_BSND>(gm, views, scalarOffset, dkWyOffset, rows);
             }
         }
     }
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
-          bool ENABLE_MHA_OWNER>
-__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER>::Process(const GDN::A2FinalizeQkTailArgs &qkTailArgs)
+          bool ENABLE_MHA_OWNER, bool IS_BSND>
+__aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER, IS_BSND>::Process(const GDN::A2FinalizeQkTailArgs &qkTailArgs)
 {
     uint32_t coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
     uint32_t coreNum = AscendC::GetBlockNum();
     uint64_t groupSize = PrepareWyReprBwdGetGroupSize(tiling_);
     uint64_t windowIdx = 0;
+    // P3: seq 元数据缓存 + core 级 slot 基址外提（回退逻辑就地展开一次）。
+    PrepareWyReprBwdSeqCache seqCache{0, 0, 0, false};
+    uint64_t workspaceCoreSize = tiling_.workspaceCoreSize;
+    if (workspaceCoreSize == 0) {
+        workspaceCoreSize = tiling_.workspaceBufferCount * tiling_.workspaceSlotSize +
+                            tiling_.workspaceBufferCount * tiling_.mBytes;
+    }
+    GM_ADDR coreSlotBase = workspace_ + static_cast<uint64_t>(coreIdx) * workspaceCoreSize;
 
     for (uint64_t taskIdx = coreIdx, ownedOrdinal = 0; taskIdx < static_cast<uint32_t>(tiling_.chunkNum);
          taskIdx += coreNum, ++ownedOrdinal) {
         curChunkDkSlot_ = chunkDkSlots_ == 2 ? static_cast<uint32_t>(ownedOrdinal & 1U) : 0;
         PrepareWyReprBwdTaskInfo task;
-        PrepareWyReprBwdGetTaskInfo(cuSeqlens_, chunkIndices_, tiling_, static_cast<uint32_t>(taskIdx), task);
+        PrepareWyReprBwdGetTaskInfo(cuSeqlens_, chunkIndices_, tiling_, static_cast<uint32_t>(taskIdx),
+                                    task, &seqCache);
         // Invalidate this chunk's tag, but retain the cursor for prior readers.
         cachedKktHk_ = static_cast<uint64_t>(-1);
         cachedKktFp32Hk_ = static_cast<uint64_t>(-1);
@@ -1315,13 +1409,16 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
                                    headWindow :
                                    static_cast<uint32_t>(hvTotal - hvBase);
             uint32_t windowStartSlot = static_cast<uint32_t>((windowIdx & 1U) * BUFFER_COUNT_2);
+            // P3: 窗口内两 slot 基址预计算，头循环内仅按奇偶选择。
+            GM_ADDR windowSlotBaseA = coreSlotBase + windowStartSlot * tiling_.workspaceSlotSize;
+            GM_ADDR windowSlotBaseB = windowSlotBaseA + tiling_.workspaceSlotSize;
 
             // Stage0 fills both workspace slots before later stages consume the first head.
             curSlot_ = windowStartSlot;
             for (uint32_t headIdx = 0; headIdx < headCnt; ++headIdx) {
                 uint64_t hv = hvBase + headIdx;
                 uint64_t hk = hv / groupSize;
-                GM_ADDR slotBase = PrepareWyReprBwdGetSlotBase(workspace_, coreIdx, curSlot_, tiling_);
+                GM_ADDR slotBase = (curSlot_ & 1U) ? windowSlotBaseB : windowSlotBaseA;
                 if (cachedKktHk_ != hk) {
                     cachedKktHk_ = hk;
                     cachedKktSlot_ = nextKktSlot_;
@@ -1335,7 +1432,7 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
 
             curSlot_ = windowStartSlot;
             for (uint32_t headIdx = 0; headIdx < headCnt; ++headIdx) {
-                GM_ADDR slotBase = PrepareWyReprBwdGetSlotBase(workspace_, coreIdx, curSlot_, tiling_);
+                GM_ADDR slotBase = (curSlot_ & 1U) ? windowSlotBaseB : windowSlotBaseA;
                 ProcessDa4Task(task, slotBase);
                 curSlot_ ^= 1U;
             }
@@ -1343,7 +1440,7 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
             curSlot_ = windowStartSlot;
             for (uint32_t headIdx = 0; headIdx < headCnt; ++headIdx) {
                 uint64_t hv = hvBase + headIdx;
-                GM_ADDR slotBase = PrepareWyReprBwdGetSlotBase(workspace_, coreIdx, curSlot_, tiling_);
+                GM_ADDR slotBase = (curSlot_ & 1U) ? windowSlotBaseB : windowSlotBaseA;
                 ProcessDTask(task, hv, slotBase);
                 curSlot_ ^= 1U;
             }
@@ -1352,7 +1449,7 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
             for (uint32_t headIdx = 0; headIdx < headCnt; ++headIdx) {
                 uint64_t hv = hvBase + headIdx;
                 uint64_t hk = hv / groupSize;
-                GM_ADDR slotBase = PrepareWyReprBwdGetSlotBase(workspace_, coreIdx, curSlot_, tiling_);
+                GM_ADDR slotBase = (curSlot_ & 1U) ? windowSlotBaseB : windowSlotBaseA;
                 if (CanUseOutputHeadOwner(task, groupSize) && headCnt == BUFFER_COUNT_2) {
                     if (headIdx == AscendC::GetSubBlockIdx()) {
                         ProcessOutputTask<true>(task, hv, hk, groupSize, slotBase);

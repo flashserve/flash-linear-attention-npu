@@ -1,0 +1,21 @@
+name: FLA NPU Daily
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 18 * * *' # 18:00 UTC = 02:00 Asia/Shanghai on the next day
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    if: >-
+      github.repository == 'flashserve/flash-linear-attention-npu' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.DAILY_MIRROR_SCHEDULE == 'enabled'))
+    uses: ./.github/workflows/build-regression.yml
+    secrets: inherit
+    with:
+      channel: daily

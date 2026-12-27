@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "../../chunk_gated_delta_rule_fwd_tiling.h"
 
@@ -10,6 +11,7 @@
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
 #include "../../../op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
+#include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 
 #include "securec.h"
 #include "tiling/tiling_api.h"
@@ -25,6 +27,7 @@ static constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwdArch35";
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingContext *context);
 ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *context);
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *context);
 
 namespace {
 
@@ -42,6 +45,7 @@ constexpr size_t OUTPUT_G_CUMSUM = 2;
 
 constexpr size_t ATTR_OUTPUT_FINAL_STATE = 0;
 constexpr size_t ATTR_CHUNK_SIZE = 1;
+constexpr size_t ATTR_FUSED_PREPARE = 12;
 
 constexpr int64_t SUPPORTED_K_DIM = 128;
 constexpr int64_t SUPPORTED_V_DIM_128 = 128;
@@ -142,6 +146,11 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     if (requestedChunkSize != nullptr && *requestedChunkSize == CHUNK_32) {
         return TilingForChunkGatedDeltaRuleFwdChunk32(context);
     }
+    const bool *fusedPrepare =
+        context->GetAttrs()->GetAttrPointer<bool>(ATTR_FUSED_PREPARE);
+    if (fusedPrepare != nullptr && *fusedPrepare) {
+        return TilingForChunkGatedDeltaRuleFwdChunk64(context);
+    }
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);
     const auto *kShape = context->GetOptionalInputShape(INPUT_K);
     const auto *vShape = context->GetOptionalInputShape(INPUT_V);
@@ -170,7 +179,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     const auto *gDesc = context->GetInputDesc(INPUT_RAW_G);
     if (qDesc == nullptr || kDesc == nullptr || vDesc == nullptr || betaDesc == nullptr ||
                     aDesc == nullptr || gDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "q,k,v,A,beta,raw_g");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "tiling",
+            "tiling descriptors of q/k/v/A/beta/raw_g are missing");
         return ge::GRAPH_FAILED;
     }
     const ge::DataType inputDtype = qDesc->GetDataType();
@@ -251,19 +262,21 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
                                   cuShape->GetStorageShape().GetDim(0) < 2 ||
                                   !GetChunkCount(chunkShape, &varlenChunks)))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "chunk_size,cu_seqlens,chunk_indices",
+                    OP_NAME, "chunkSize,cu_seqlens,chunk_indices",
                     "chunkSize=" + std::to_string(*chunkSize),
-                    "chunk_size must be 64/128 and varlen metadata must be paired and valid");
+                    "chunkSize must be 64/128 and varlen metadata must be paired and valid");
         return ge::GRAPH_FAILED;
     }
     if (!IsShape(aShape, {batch, valueHeads, tokens, *chunkSize})) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                     OP_NAME, "a_storage", "shape mismatch",
-                    "a_storage must be [B,Hv,T,chunk_size]");
+                    "a_storage must be [B,Hv,T,chunkSize]");
         return ge::GRAPH_FAILED;
     }
     if (Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(context) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "Reuse", "invalid", "Reuse of the accepted Phase 5 suffix tiling failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "Reuse of the accepted Phase 5 suffix tiling failed");
         return ge::GRAPH_FAILED;
     }
 
@@ -284,7 +297,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     size_t *workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);
     if (workspaceSizes[0] < systemWorkspace) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "workspace", "invalid", "Phase 5 workspace is smaller than system workspace.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "workspaceSize",
+            "workspace size insufficient");
         return ge::GRAPH_FAILED;
     }
 
@@ -340,7 +355,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     coefficient.totalTokens = isVarlen ? tokens : 0;
     if (BuildCoefficientCubeTiling(coefficient.BT, coefficient.K, inputDtype,
                                            coefficient.cubeTilingData) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "tiling", "invalid", "Failed to build the Phase 6 KKT Matmul tiling.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "Failed to build the Phase 6 KKT Matmul tiling");
         return ge::GRAPH_FAILED;
     }
     uint64_t workspaceOffset = AlignUp(workspaceSizes[0] - systemWorkspace, WORKSPACE_ALIGNMENT);
@@ -357,10 +374,10 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     GdnMegaArch35FwdHTilingData hTiling;
     const uint64_t hTilingSize = hTiling.GetDataSize();
     if (hTilingSize != sizeof(::GdnMegaArch35FwdHTilingData)) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(),
-            "%s: FwdH tiling size mismatch, host=%zu, kernel=%zu", __func__, hTilingSize,
-            sizeof(::GdnMegaArch35FwdHTilingData));
-        return ge::GRAPH_FAILED;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "FwdH tiling size mismatch");
+            return ge::GRAPH_FAILED;
     }
     const uint64_t oTilingOffset = AlignUp(hTilingSize, TILING_ALIGNMENT);
     const uint64_t stateOutputTilingEnd = oTilingOffset + sizeof(GDN::GdnMegaArch35FwdOTilingData) +
@@ -370,18 +387,24 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     OP_CHECK_NULL_WITH_CONTEXT(context, rawTiling);
     const uint64_t rawTilingSize = phase6TrailerOffset + sizeof(trailer);
     if (rawTilingSize > rawTiling->GetCapacity()) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "tiling", "invalid", "Phase 6 combined tiling exceeds raw tiling capacity.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "Phase 6 combined tiling exceeds raw tiling capacity");
         return ge::GRAPH_FAILED;
     }
     if (memcpy_s(static_cast<uint8_t *>(rawTiling->GetData()) + phase6TrailerOffset,
                          rawTiling->GetCapacity() - phase6TrailerOffset,
                          &trailer, sizeof(trailer)) != EOK) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "trailer", "invalid", "Serialize Phase 6 coefficient trailer failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "Serialize Phase 6 coefficient trailer",
+            "internal stage execution failed");
         return ge::GRAPH_FAILED;
     }
     rawTiling->SetDataSize(rawTilingSize);
-    const uint64_t tilingKey = useB30 ? TILING_KEY_B30 :
+    const uint64_t route = useB30 ? TILING_KEY_B30 :
         (vDim == SUPPORTED_V_DIM_256 ? TILING_KEY_V256 : TILING_KEY_V128);
+    const uint64_t qTplDtype = qDesc->GetDataType() == ge::DT_BF16 ? GDN_TPL_BF16 : GDN_TPL_FP16;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(qTplDtype, route);
     context->SetTilingKey(tilingKey);
     context->SetScheduleMode(1);
     OP_LOGD(context->GetNodeName(),

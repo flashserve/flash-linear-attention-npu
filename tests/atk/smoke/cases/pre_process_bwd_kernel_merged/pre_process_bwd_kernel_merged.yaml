@@ -1,0 +1,184 @@
+# pre_process_bwd_kernel_merged 的 ATK 用例 schema（direct-input 口径）。
+#
+# 用例直接在 JSON 里声明算子的公开输入（`q/k/w/d_o/dv` + 可选 `g/gk` + `scale`/`chunk_size` +
+# `cu_seqlens`），**不使用 marker tensor，也不把参数序列化成 `case_spec`**：形状、dtype、
+# 值域全部落在真实输入上，executor 从这些输入本身推导 B/Hk/Hv/T/K/V。
+# 与 `chunk_kda_fwd` 的约定一致（见其 README「用例集与生成」一节）。
+#
+# 精度标准：`cv_fused_double_benchmark` + 双标杆 L1（MARE <= 5.0 / MERE <= 1.5 / RMSE <= 1.5）。
+# 真值是 CPU FP64（`is_benchmark_task=True`），同精度标杆是 CPU 契约版（`is_benchmark_task=False`），
+# DUT 是 NPU 单算子。
+#
+# 维度取值按 `ATK/skill/atk-quality-guard` 的规范声明：用 2^n 与 2^n-1 的离散 values 列表
+# （不用 range，避免笛卡尔积爆炸）。`K`、`V`、`chunk_size` 是算子硬件约束，取值空间只有单点。
+api: pytorch
+api_type: executor_pre_process_bwd_kernel_merged
+version: v2.1
+name: pre_process_bwd_kernel_merged
+aclnn_name: PreProcessBwdKernelMerged
+generate: generator_pre_process_bwd_kernel_merged
+dtype_numbers: 100
+extra_numbers: 0
+standard:
+  acc:
+    cv_fused_double_benchmark:
+      max_re_ratio: 5
+      avg_re_ratio: 1.5
+      root_mean_squared_ratio: 1.5
+  perf: not_key
+inputs:
+  - name: q
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16, fp16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+        - values: [128]
+  - name: k
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16, fp16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+        - values: [128]
+  - name: w
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16, fp16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 64, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+        - values: [128]
+  - name: d_o
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16, fp16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 64, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+        - values: [128]
+  - name: dv
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16, fp16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 64, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+        - values: [128]
+  - name: g
+    type: tensor
+    required: false
+    dtypes:
+      values: [bf16, fp16, fp32]
+    ranges:
+      valid:
+        values: [[-0.6, 0.0]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [3]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 64, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+  - name: gk
+    type: tensor
+    required: false
+    dtypes:
+      values: [bf16, fp16]
+    ranges:
+      valid:
+        values: [[-0.6, 0.0]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [1, 2, 4, 8, 16, 32, 64, 96]
+        - values: [1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 8191, 8192, 16383]
+        - values: [128]
+  - name: scale
+    type: attr
+    required: true
+    dtypes:
+      values: [float]
+    ranges:
+      valid:
+        values: [0.08838834764831845]
+      invalid:
+        values: []
+  - name: chunk_size
+    type: attr
+    required: true
+    dtypes:
+      values: [int]
+    ranges:
+      valid:
+        values: [64]
+      invalid:
+        values: []
+  - name: cu_seqlens
+    type: attr
+    required: false
+    dtypes:
+      values: [int]
+    ranges:
+      valid:
+        values: [0, 64, 192, 320, 512, 513, 1024, 2047, 4096, 8192]
+      invalid:
+        values: []

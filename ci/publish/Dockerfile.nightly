@@ -1,0 +1,29 @@
+# BuildKit mounts the two pinned installers without adding them to the image layers.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+USER root
+SHELL ["/bin/bash", "-ec"]
+
+# Keep a unique marker in the BuildKit RUN description for scoped cache expiration.
+RUN --mount=type=bind,target=/tmp/cann-packages \
+    : fla-npu-daily-cann-install; \
+    if ! command -v xz >/dev/null; then \
+        apt-get update && apt-get install -y --no-install-recommends xz-utils; \
+    fi; \
+    rm -rf /usr/local/Ascend/ascend-toolkit /usr/local/Ascend/cann*; \
+    cd /tmp; \
+    for package in cann-packages/toolkit.run cann-packages/*-ops.run; do \
+        bash "$package" --install --quiet --install-path=/usr/local/Ascend; \
+    done; \
+    test -f /usr/local/Ascend/ascend-toolkit/set_env.sh; \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh; \
+    python3 -c 'import torch, torch_npu'; \
+    for profile in /etc/profile /root/.bashrc; do \
+        if [[ -f "$profile" ]]; then \
+            sed -Ei 's@/usr/local/Ascend/cann-[0-9][^/[:space:]]*/share/info/ascendnpu-ir/@/usr/local/Ascend/cann/share/info/ascendnpu-ir/@g' "$profile"; \
+        fi; \
+    done
+
+ENTRYPOINT ["/bin/bash", "-c", "source /usr/local/Ascend/cann/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1} && exec \"$@\"", "--"]

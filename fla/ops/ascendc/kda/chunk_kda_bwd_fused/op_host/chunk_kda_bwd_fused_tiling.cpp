@@ -12,8 +12,10 @@
 namespace optiling {
 namespace {
 constexpr size_t Q = 0;
+constexpr size_t K = 1;
 constexpr size_t V = 2;
 constexpr size_t BETA = 3;
+constexpr size_t G_K = 4;
 constexpr size_t A_QK = 5;
 constexpr size_t A_KK = 6;
 constexpr size_t H = 10;
@@ -23,6 +25,7 @@ constexpr size_t A_LOG = 13;
 constexpr size_t DT_BIAS = 14;
 constexpr size_t Q_RSTD = 15;
 constexpr size_t K_RSTD = 16;
+constexpr size_t RANGES = 17;
 constexpr size_t ATTR_LAYOUT = 0;
 constexpr size_t ATTR_SCALE = 1;
 constexpr size_t ATTR_CHUNK_SIZE = 2;
@@ -67,7 +70,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "H/T");
         return ge::GRAPH_FAILED;
     }
-    const auto *ranges = context->GetOptionalInputShape(17);
+    const auto *ranges = context->GetOptionalInputShape(RANGES);
     const uint64_t batch = qShape.GetDim(0);
     uint64_t sequences = batch;
     if (ranges) {
@@ -100,6 +103,16 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     if (betaShape.GetDimNum() != 3 || betaShape.GetDim(0) != qShape.GetDim(0) ||
         betaShape.GetDim(1) != qShape.GetDim(1) || betaShape.GetDim(2) != qShape.GetDim(2)) {
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "beta must be head-major [B,H,T]");
+        return ge::GRAPH_FAILED;
+    }
+    for (size_t index : {Q_RSTD, K_RSTD}) {
+        if (context->GetInputShape(index)->GetStorageShape() != betaShape) {
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "rstd must match beta_eff");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    if (!checkToken(K, 128) || !checkToken(G_K, 128)) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "k/gk shape");
         return ge::GRAPH_FAILED;
     }
     for (size_t index : {D_O, RAW_G}) {

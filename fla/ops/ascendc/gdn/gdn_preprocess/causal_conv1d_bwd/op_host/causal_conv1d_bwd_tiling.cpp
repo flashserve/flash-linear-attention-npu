@@ -16,6 +16,7 @@
  */
 
 #include "op_common/log/log.h"
+#include "graph/utils/type_utils.h"
 #include "register/op_def_registry.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "tiling_base/tiling_util.h"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
     constexpr const char *OP_NAME = "CausalConv1dBwd";
@@ -87,13 +89,14 @@ static ge::graphStatus CheckDtypes(gert::TilingContext *context, ge::DataType xD
         const auto *desc = context->GetInputDesc(requiredInputIndices[i]);
         OP_CHECK_IF(
             desc == nullptr,
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: required input %s descriptor is unavailable", __func__,
-                                   requiredInputNames[i]),
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "required input descriptor is unavailable"),
             return ge::GRAPH_FAILED);
         OP_CHECK_IF(desc->GetDataType() != xDtype,
                     OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, requiredInputNames[i],
-                                              std::to_string(static_cast<int>(desc->GetDataType())),
-                                              std::to_string(static_cast<int>(xDtype))),
+                                              ge::TypeUtils::DataTypeToSerialString(desc->GetDataType()),
+                                              ge::TypeUtils::DataTypeToSerialString(xDtype)),
                     return ge::GRAPH_FAILED);
     }
 
@@ -103,8 +106,8 @@ static ge::graphStatus CheckDtypes(gert::TilingContext *context, ge::DataType xD
         const auto *desc = context->GetOptionalInputDesc(optionalInputIndices[i]);
         OP_CHECK_IF(desc != nullptr && desc->GetDataType() != xDtype,
                     OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, optionalInputNames[i],
-                                              std::to_string(static_cast<int>(desc->GetDataType())),
-                                              std::to_string(static_cast<int>(xDtype))),
+                                              ge::TypeUtils::DataTypeToSerialString(desc->GetDataType()),
+                                              ge::TypeUtils::DataTypeToSerialString(xDtype)),
                     return ge::GRAPH_FAILED);
     }
 
@@ -113,8 +116,8 @@ static ge::graphStatus CheckDtypes(gert::TilingContext *context, ge::DataType xD
         const auto *desc = context->GetOutputDesc(i);
         OP_CHECK_IF(desc != nullptr && desc->IsExist() && desc->GetDataType() != xDtype,
                     OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, outputNames[i],
-                                              std::to_string(static_cast<int>(desc->GetDataType())),
-                                              std::to_string(static_cast<int>(xDtype))),
+                                              ge::TypeUtils::DataTypeToSerialString(desc->GetDataType()),
+                                              ge::TypeUtils::DataTypeToSerialString(xDtype)),
                     return ge::GRAPH_FAILED);
     }
     return ge::GRAPH_SUCCESS;
@@ -125,15 +128,15 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     CausalConv1dBwdTilingData *tiling = context->GetTilingData<CausalConv1dBwdTilingData>();
     OP_CHECK_IF(
         tiling == nullptr,
-        OP_LOGE(OP_NAME, "%s",
-                std::string("tiling data: actual=null; expected=valid CausalConv1dBwdTilingData buffer").c_str()),
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "tiling data buffer is null"),
         return ge::GRAPH_FAILED);
     const auto memsetRc = memset_s(tiling, sizeof(CausalConv1dBwdTilingData), 0, sizeof(CausalConv1dBwdTilingData));
     OP_CHECK_IF(memsetRc != EOK,
-                OP_LOGE(OP_NAME, "%s",
-                        std::string("memset_s(tiling): rc=" + std::to_string(memsetRc) +
-                                    "; expected rc=0 (EOK); failed to initialize tiling data")
-                            .c_str()),
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "failed to initialize tiling data"),
                 return ge::GRAPH_FAILED);
 
     auto xShape = context->GetInputShape(X_INPUT_INDEX)->GetStorageShape();
@@ -141,7 +144,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     auto wShape = context->GetInputShape(WEIGHT_INPUT_INDEX)->GetStorageShape();
     auto xDesc = context->GetInputDesc(X_INPUT_INDEX);
     OP_CHECK_IF(xDesc == nullptr,
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: required input x descriptor is unavailable", __func__),
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "required input x descriptor is unavailable"),
                 return ge::GRAPH_FAILED);
     auto xDtype = xDesc->GetDataType();
     if (CheckDtypes(context, xDtype) != ge::GRAPH_SUCCESS) {
@@ -235,7 +240,7 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
                     return ge::GRAPH_FAILED);
     } else if (inputLayout == INPUT_LAYOUT_TND) {
         OP_CHECK_IF(xShape.GetDimNum() != 2 || dyShape.GetDimNum() != 2,
-                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                    OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                         OP_NAME, "x/dy", "x=" + ShapeToString(xShape) + "; dy=" + ShapeToString(dyShape),
                         "expected rank 2 [total_tokens, D] for TND"),
                     return ge::GRAPH_FAILED);
@@ -251,7 +256,7 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         inputHeadDim = D;
     } else if (inputLayout == INPUT_LAYOUT_BSND) {
         OP_CHECK_IF(xShape.GetDimNum() != 3 || dyShape.GetDimNum() != 3,
-                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                    OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                         OP_NAME, "x/dy", "x=" + ShapeToString(xShape) + "; dy=" + ShapeToString(dyShape),
                         "expected rank 3 [B, T, D] for BSND/BSH"),
                     return ge::GRAPH_FAILED);
@@ -317,18 +322,21 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         const gert::CompileTimeTensorDesc *qslDesc = context->GetOptionalInputDesc(QUERY_START_LOC_INPUT_INDEX);
         OP_CHECK_IF(
             qslDesc == nullptr,
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: queryStartLoc descriptor is unavailable in varlen mode", __func__),
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "queryStartLoc descriptor is unavailable in varlen mode"),
             return ge::GRAPH_FAILED);
         OP_CHECK_IF(qslDesc->GetDataType() != ge::DT_INT64,
                     OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "queryStartLoc",
-                                              std::to_string(static_cast<int>(qslDesc->GetDataType())),
-                                              std::to_string(static_cast<int>(ge::DT_INT64))),
+                                              ge::TypeUtils::DataTypeToSerialString(qslDesc->GetDataType()),
+                                              "DT_INT64"),
                     return ge::GRAPH_FAILED);
         const gert::Tensor *qslTensor = context->GetOptionalInputTensor(QUERY_START_LOC_INPUT_INDEX);
         const int64_t *qslData = (qslTensor != nullptr) ? qslTensor->GetData<int64_t>() : nullptr;
         OP_CHECK_IF(qslData == nullptr,
-                    OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: queryStartLoc host tensor data is unavailable in varlen mode",
-                                           __func__),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "tiling failed"),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(qslData[0] != 0 || qslData[B] != static_cast<int64_t>(totalTokens),
                     OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -391,33 +399,36 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         bool allowTripleBuffer;
         uint32_t fastBtMax;
         uint32_t fastBtStep;
+        bool balanceIdSplit;
     };
     ArchHostPolicy archPolicy = {};
     {
         fe::PlatFormInfos *platformInfoPtr = context->GetPlatformInfo();
         OP_CHECK_IF(
             platformInfoPtr == nullptr,
-            OP_LOGE(OP_NAME, "%s",
-                    std::string("platformInfo: actual=null; expected=valid platform metadata for resource queries")
-                        .c_str()),
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "platformInfo is null"),
             return ge::GRAPH_FAILED);
         auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
         const auto npuArch = ascendcPlatform.GetCurNpuArch();
         isAscend910B = (npuArch == NpuArch::DAV_2201);
         if (npuArch == NpuArch::DAV_3510) {
-            archPolicy = {true, true, true, true, false, DIRECT_FAST_BT_MAX, DIRECT_FAST_BT_STEP};
+            archPolicy = {true, true, true, true, false, DIRECT_FAST_BT_MAX, DIRECT_FAST_BT_STEP, false};
         } else if (npuArch == NpuArch::DAV_9201) {
-            archPolicy = {true, true, true, true, true, 240U, 16U};
+            archPolicy = {true, true, true, true, true, 240U, 16U, true};
         }
         coreNum = ascendcPlatform.GetCoreNumAiv();
         OP_CHECK_IF(coreNum == 0,
-                    OP_LOGE(OP_NAME, "%s",
-                            std::string("coreNum: actual=0; expected > 0 AIV cores from platform metadata").c_str()),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "AIV coreNum is 0"),
                     return ge::GRAPH_FAILED);
         ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
         OP_CHECK_IF(ubSize == 0,
-                    OP_LOGE(OP_NAME, "%s",
-                            std::string("ubSize: actual=0 bytes; expected > 0 bytes from platform metadata").c_str()),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "UB size is 0"),
                     return ge::GRAPH_FAILED);
         sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
     }
@@ -427,7 +438,7 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
 
     uint32_t alignDim = (inputLayout == INPUT_LAYOUT_BNSD || inputLayout == INPUT_LAYOUT_NTD) ? inputHeadDim : D;
     OP_CHECK_IF(alignDim % 16 != 0,
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "D/headDim", std::to_string(alignDim),
                     std::string("expected dimension divisible by 16 for inputLayout=") + inputLayoutStr),
                 return ge::GRAPH_FAILED);
@@ -557,6 +568,15 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
             if (btProbe >= DIRECT_FAST_BT_MIN && PerCoreTilesAt(btProbe) >= 3) {
                 inputStages = 3;
             }
+            if (archPolicy.balanceIdSplit && inputStages == 3) {
+                uint32_t btTwo = std::min(T, fastBtMax);
+                while (btTwo > DIRECT_FAST_BT_MIN && CalcArch35DirectNeed(btTwo, 2U) > ubSize) {
+                    btTwo = (btTwo > DIRECT_FAST_BT_MIN + fastBtStep) ? (btTwo - fastBtStep) : DIRECT_FAST_BT_MIN;
+                }
+                if (btTwo > btProbe && CalcNumChunks(btTwo) < CalcNumChunks(btProbe)) {
+                    inputStages = 2;
+                }
+            }
         }
         BT = std::min(T, fastBtMax);
         while (BT > DIRECT_FAST_BT_MIN && CalcArch35DirectNeed(BT, inputStages) > ubSize) {
@@ -632,6 +652,59 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         numChunks = CalcNumChunks(BT);
     }
 
+    if (archPolicy.balanceIdSplit && useIdSplit && numChunks > 1U) {
+        uint64_t idSplitUnits = static_cast<uint64_t>(CeilDiv(numBlksD, coreNum)) * numChunks;
+        uint64_t chunkSplitUnits = static_cast<uint64_t>(numBlksD) * CeilDiv(numChunks, coreNum);
+        if (chunkSplitUnits < idSplitUnits) {
+            useIdSplit = false;
+        }
+    }
+
+    if (archPolicy.balanceIdSplit && useArch35DirectFast && !useIdSplit && numChunks > 0 && numChunks < coreNum) {
+        const int64_t *qslForBalance = nullptr;
+        if (inputMode == 0) {
+            const gert::Tensor *qslTensor = context->GetOptionalInputTensor(QUERY_START_LOC_INPUT_INDEX);
+            qslForBalance = (qslTensor != nullptr) ? qslTensor->GetData<int64_t>() : nullptr;
+        }
+        if (inputMode == 1 || qslForBalance != nullptr) {
+            auto MaxRowsPerCore = [&](uint32_t bt) -> uint64_t {
+                uint64_t chunks = CalcNumChunks(bt);
+                uint32_t stride = static_cast<uint32_t>(std::min<uint64_t>(coreNum, chunks));
+                std::vector<uint64_t> perCore(stride, 0);
+                uint64_t chunkIdx = 0;
+                for (uint32_t s = 0; s < B; s++) {
+                    uint32_t seqLen = (inputMode == 0)
+                                          ? static_cast<uint32_t>(qslForBalance[s + 1] - qslForBalance[s])
+                                          : T;
+                    for (uint32_t off = 0; off < seqLen; off += bt) {
+                        perCore[chunkIdx % stride] += std::min(bt, seqLen - off);
+                        chunkIdx++;
+                    }
+                }
+                return *std::max_element(perCore.begin(), perCore.end());
+            };
+
+            uint64_t bestRows = MaxRowsPerCore(BT);
+            uint32_t bestBt = BT;
+            uint32_t btTry = BT;
+            while (btTry > DIRECT_FAST_BT_MIN) {
+                btTry = (btTry > DIRECT_FAST_BT_MIN + fastBtStep) ? (btTry - fastBtStep) : DIRECT_FAST_BT_MIN;
+                if (CalcNumChunks(btTry) > 2ULL * coreNum) {
+                    break;
+                }
+                uint64_t rows = MaxRowsPerCore(btTry);
+                if (rows < bestRows) {
+                    bestRows = rows;
+                    bestBt = btTry;
+                }
+            }
+            if (bestBt != BT) {
+                BT = bestBt;
+                numChunks = CalcNumChunks(BT);
+            }
+        }
+    }
+
     // chunk × i_d 二维切分：把 numBlksD 个 i_d 与 numChunks 个 chunk 一起铺到 AIV 核上
     const bool twoDByUnit = static_cast<uint64_t>(numBlksD) * numChunks < coreNum;
     uint32_t splitG = 0;
@@ -675,11 +748,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     }
 
     OP_CHECK_IF(need > ubSize,
-                OP_LOGE(OP_NAME, "%s",
-                        std::string("UB capacity: requiredBytes=" + std::to_string(need) +
-                                    "; availableBytes=" + std::to_string(ubSize) +
-                                    "; expected requiredBytes <= availableBytes for selected tile")
-                            .c_str()),
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "UB capacity is insufficient"),
                 return ge::GRAPH_FAILED);
 
     // The kernel entry is not template-specialized by activation. Keep one
@@ -733,10 +804,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     context->SetBlockDim(mainCoreNum);
     const auto scheduleRc = context->SetScheduleMode(1);
     OP_CHECK_IF(scheduleRc != ge::GRAPH_SUCCESS,
-                OP_LOGE(OP_NAME, "%s",
-                        std::string("SetScheduleMode: mode=1; rc=" + std::to_string(scheduleRc) +
-                                    "; expected rc=0 (GRAPH_SUCCESS)")
-                            .c_str()),
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+    OP_NAME, "tiling",
+    "SetScheduleMode failed"),
                 return ge::GRAPH_FAILED);
 
     tiling->B = B;

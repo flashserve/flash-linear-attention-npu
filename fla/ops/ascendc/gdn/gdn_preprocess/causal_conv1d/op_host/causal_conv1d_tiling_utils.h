@@ -45,8 +45,6 @@ constexpr int64_t METADATA_DTYPE_INT64 = 0;
 constexpr int64_t METADATA_DTYPE_INT32 = 1;
 constexpr int64_t METADATA_DTYPE_BOOL = 2;
 
-constexpr int64_t ASCENDC_RESERVED_WORKSPACE_SIZE = 16 * 1024 * 1024;
-
 struct CausalConv1dCompileInfo {
     uint64_t ubSize = 0;
     uint32_t coreNum = 0;
@@ -85,19 +83,6 @@ struct VarlenTokenTileChoice {
     int64_t gridSize = 0;
 };
 
-enum FnTilingCaseKind : int64_t {
-    FN_TILING_CASE_INVALID = 0,
-    FN_TILING_CASE_TOKEN_FIRST = 1,
-    FN_TILING_CASE_TOKEN_DIM_CO_SPLIT = 2,
-};
-
-struct TokenCoreMappingChoice {
-    int64_t tokenCoreBudget = 0;
-    int64_t tokenBlocksPerCore = 0;
-    int64_t tokenCoreTailCnt = 0;
-    int64_t blockDim = 0;
-};
-
 constexpr int64_t MAX_FN_TOKEN_SEQ_RANGE_COUNT = 128;
 
 struct FnTokenSeqRangePlan {
@@ -108,37 +93,14 @@ struct FnTokenSeqRangePlan {
 };
 
 struct FnHostPlan {
-    FnTilingCaseKind caseKind = FN_TILING_CASE_INVALID;
-    FnExecutionPlan executionPlan = FN_EXECUTION_PLAN_INVALID;
     DimTileChoice baseDimChoice;
     VarlenTokenTileChoice tokenBlockChoice;
-    TokenCoreMappingChoice tokenCoreMapping;
     FnTokenSeqRangePlan tokenSeqRangePlan;
 };
 
 constexpr int64_t DIM_ALIGN_BYTES = 32;
-constexpr int64_t BF16_FP16_ELEM_BYTES = 2;
-constexpr int64_t DIM_ALIGN_ELEMS = DIM_ALIGN_BYTES / BF16_FP16_ELEM_BYTES;
-constexpr int64_t MAX_DIM_TILE_SIZE = 4096;
-constexpr int64_t FN_UB_RESERVED_BYTES = 512;
-constexpr int64_t RING_SLOT_CNT = 5;
-constexpr int64_t FN_OUT_SLOT_CNT = 2;
-constexpr int64_t FN_CALC_FP32_SLOT_CNT = 8;
-
-inline constexpr uint32_t NormalizeFnPlanTilingKey(uint32_t runModeKey, FnExecutionPlan fnExecutionPlan)
-{
-    if (runModeKey != CAUSAL_CONV1D_TPL_RUN_MODE_FN) {
-        return CAUSAL_CONV1D_TPL_FN_PLAN_INVALID;
-    }
-    switch (fnExecutionPlan) {
-        case FN_EXECUTION_PLAN_CUTBS:
-            return CAUSAL_CONV1D_TPL_FN_PLAN_CUTBS;
-        case FN_EXECUTION_PLAN_CUTBSD:
-            return CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD;
-        default:
-            return CAUSAL_CONV1D_TPL_FN_PLAN_INVALID;
-    }
-}
+constexpr int64_t DIM_ALIGN_ELEMS = DIM_ALIGN_BYTES / kElemBytes;
+constexpr int64_t FN_UB_RESERVED_BYTES = 8 * 1024;
 
 inline constexpr uint32_t NormalizeWidthTilingKey(uint32_t runModeKey, int32_t width)
 {
@@ -176,18 +138,6 @@ inline int64_t AlignUpInt64(int64_t value, int64_t align)
         return 0;
     }
     return CeilDivInt64(value, align) * align;
-}
-
-inline const char *GetFnTilingCaseName(FnTilingCaseKind caseKind)
-{
-    switch (caseKind) {
-        case FN_TILING_CASE_TOKEN_FIRST:
-            return "token_first";
-        case FN_TILING_CASE_TOKEN_DIM_CO_SPLIT:
-            return "token_dim_co_split";
-        default:
-            return "invalid";
-    }
 }
 
 }

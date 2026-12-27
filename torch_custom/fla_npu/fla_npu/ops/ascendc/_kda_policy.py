@@ -80,19 +80,21 @@ def _canonical_kda_bwd_metadata(cu, indices, total_tokens, chunk_size=64):
 
 
 def _prepare_kda_bwd_optimized(args):
-    """A5 V2 shares the single-layout contract, with its existing shape limits."""
+    """A5/A6 V2 share the single-layout contract and existing shape limits."""
     import torch
 
     _validate_kda_bwd_a5_options(args)
     a = _prepare_kda_bwd_arch22(args, allow_chunk32=True)
     q = a["q"]
     index = q.device.index if q.device.index is not None else torch.npu.current_device()
-    if q.device.type != "npu" or "Ascend950" not in torch.npu.get_device_name(index):
-        raise ValueError("optimized KDA backward requires Ascend950/A5")
+    if q.device.type != "npu" or not str(torch.npu.get_device_name(index)).startswith(("Ascend950", "Ascend960")):
+        raise ValueError("optimized KDA backward requires Ascend950/A5 or Ascend960/A6")
+    if a["chunk_size"] == 32 and not str(torch.npu.get_device_name(index)).startswith("Ascend950"):
+        raise ValueError("chunk32 fused backward requires Ascend950")
     if not a["safe_gate"] or not a["use_gate_in_kernel"]:
-        raise ValueError("A5 V2 requires safe_gate=True and use_gate_in_kernel=True")
+        raise ValueError("A5/A6 V2 requires safe_gate=True and use_gate_in_kernel=True")
     if not -5.0 <= a["lower_bound"] < 0.0:
-        raise ValueError("A5 V2 requires -5<=lower_bound<0")
+        raise ValueError("A5/A6 V2 requires -5<=lower_bound<0")
     h = a["_output_gate_shape"][-2]
     if not a["disable_recompute"] and (h > 256 or h % 8):
         raise ValueError("optimized recompute currently requires H<=256 and H divisible by 8")
@@ -123,7 +125,7 @@ def _validate_kda_bwd_a5_options(args):
     from ._parameters import optional_bool
 
     if args["implementation"] not in ("auto", "optimized"):
-        raise ValueError("A5 single-layout backward supports auto/optimized; legacy is not supported")
+        raise ValueError("A5/A6 single-layout backward supports auto/optimized; legacy is not supported")
     if (int(args["chunk_size"]) != 32 and
             (args.get("beta_eff") is not None or
              optional_bool(args["use_beta_sigmoid_in_kernel"], False))):

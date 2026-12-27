@@ -1,0 +1,18 @@
+name: FLA NPU Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    if: >-
+      github.repository == 'flashserve/flash-linear-attention-npu' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && vars.RELEASE_ENABLED == 'true'
+    uses: ./.github/workflows/build-regression.yml
+    secrets: inherit
+    with:
+      channel: release

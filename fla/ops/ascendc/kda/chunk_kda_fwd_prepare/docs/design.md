@@ -90,7 +90,7 @@ save:
 
 策略只影响最终的公开 GM store。V0 仍生成 norm、gate、beta 状态；V3 仍把 `Akk` 写入
 workspace 并供 C4/C5/C7 使用；V6 仍生成 UB 中的 `qg`，再基于其 BF16 舍入值计算
-`qg_scaled`。因此三档的公式、UB/L1/workspace 布局、VF 调用数和同步协议一致。
+`qg_scaled`。因此四档的公式、UB/L1/workspace 布局、VF 调用数和同步协议一致。
 
 算子 IR 和 kernel ABI 固定保留 13 个 `REQUIRED` 输出槽位。L2 未请求的槽位传
 `nullptr`，L0 用不会被当前编译实例写入的合法 descriptor 占位，防止 launcher 压缩参数。
@@ -101,8 +101,8 @@ L2 的输出档位用整档匹配，实际接受四种 mask：`none`（六个必
 `backward_mode` 与这四档一一对应，默认 `save`；未选中的槽在 L2 层传 `nullptr`。
 反向只需要 L2 norm 回代时用 `recompute` 即可，无需把 `qg` 也拉出来。
 
-格式判据：L2 只拒绝私有（分形）格式，`ND`/`NCHW`/`NCL`/`NHWC` 等非私有拼写均接受，
-张量需连续；此前强制 `FORMAT_ND` 会把 NCHW 拼写的调用方误判为非法参数。
+L2 接受 `ND`、`NCHW`、`NCL`、`NHWC` 等非私有格式，并将非连续输入转为连续张量。
+输出由 kernel 直接写入，必须连续。
 
 `output_final_state` 与 `return_intermediate_states` 属于完整 forward，分别控制用户可见的
 `final_state/h`，和本节的反向策略正交；Prepare 不接收这两个属性。
@@ -154,6 +154,11 @@ Q/K head，也只允许 GVA 组首 owner 写 `q_hat/k_hat/q_rstd/k_rstd`，避�
 
 A6 使用 1 AIC : 1 AIV，每个 workgroup 一轮处理 3 个 value head。唯一 AIV 与三个 local
 head/计算槽一一对应，不再使用 A5 的第四槽或 AIV1 的 `+16` flag 偏移。
+
+A6 当 chunk work item 少于可用 AIC 且 QK head 数大于 1 时，head partition 数取能覆盖
+全部 AIC 的最少 QK 组分份数（QK head 数的因子），使每个 work item 分到尽可能多的
+value head，目标填满 3 槽流水；若 QK head 数无法填满 AIC，则退回按 QK head 数全切，
+与旧行为一致。该规则对变长场景同样生效。
 
 当前实现仍按 value-head slot 搬运和归一化 Q/K。多个 value head 映射到同一 Q/K head 时，
 会从 GM 重读对应 Q/K；这样无需引入跨 AIV 的 UB 共享、额外 VF 调用或 UB 搬位，同时保持

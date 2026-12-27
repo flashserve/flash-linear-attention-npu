@@ -48,13 +48,6 @@ Duplicate(dotBrc, dot, full);
 Mul(product, q, dotBrc, full);
 ```
 
-**三阶段也使用 `dotBrc + Duplicate`，不是不需要广播。** 两边算法一致。
-
-证据卡：
-
-- [asc_reduce_sum](</home/w00982176/cannbot-knowledge/knowledge/ops/ascendc/apis/simd_api/c_api/reg_compute/reg_reduce/asc_reduce_sum.md>)
-- [Duplicate](</home/w00982176/cannbot-knowledge/knowledge/ops/ascendc/apis/simd_api/basic_api/reg_vector_compute/data_padding/duplicate.md>)
-
 ## 3. L2Norm 数学路径
 
 ```text

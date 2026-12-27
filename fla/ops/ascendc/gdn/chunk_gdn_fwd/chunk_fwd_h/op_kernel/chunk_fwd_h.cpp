@@ -17,6 +17,9 @@
 #include "arch22/chunk_fwd_h_cube.h"
 #include "arch22/chunk_fwd_h_vec.h"
 #include "arch22/chunk_fwd_h_utils.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+#include "arch22/chunk_fwd_h_cp.h"
+#endif
 #endif
 
 #include "kernel_operator.h"
@@ -49,9 +52,17 @@ struct FwdHKernelTraits {
 };
 
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
-__aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
+__aicore__ inline void RunFwdHScan(const FwdHKernelArgs &args)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
+        if ASCEND_IS_AIV {
+            if (args.tiling.isVariedLen) {
+                using StateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
+                FwdHStoreEmptyStates<StateT>(args);
+            }
+        }
+    }
     if (RunFwdHGatedDispatch<GateT, CompilePolicy, STATE_V_FIRST>(args)) {
         return;
     }
@@ -89,11 +100,25 @@ __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
     }
 }
 
+template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST, bool USE_CP>
+__aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
+{
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    if constexpr (USE_CP) {
+        RunFwdHCpArch22<GateT, CompilePolicy, STATE_V_FIRST>(args);
+    } else {
+        RunFwdHScan<GateT, CompilePolicy, STATE_V_FIRST>(args);
+    }
+#else
+    RunFwdHScan<GateT, CompilePolicy, STATE_V_FIRST>(args);
+#endif
+}
+
 } // namespace GDN
 
 #ifndef TORCH_MODE
 template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
-          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16>
+          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16, bool USE_CP>
 __global__ __aicore__ void chunk_fwd_h(
     GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR initial_state,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
@@ -129,6 +154,7 @@ __global__ __aicore__ void chunk_fwd_h(
     args.tiling.useInitialState = tilingData->useInitialState;
     args.tiling.storeFinalState = tilingData->storeFinalState;
     args.tiling.isVariedLen = tilingData->isVariedLen;
+    args.tiling.layout = tilingData->layout;
     args.tiling.shapeBatch = static_cast<uint32_t>(tilingData->shapeBatch);
     args.tiling.tokenBatch = static_cast<uint32_t>(tilingData->tokenBatch);
     args.tiling.vWorkspaceOffset = static_cast<uint64_t>(tilingData->vWorkspaceOffset);
@@ -140,12 +166,14 @@ __global__ __aicore__ void chunk_fwd_h(
         args.tiling.coreBoundCount = 0; // malformed table — uniform partition fallback
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
-    args.tiling.gatedTilingOffset = static_cast<uint64_t>(tilingData->gatedTilingOffset);
-    args.tiling.gatedNumSeqOffset = static_cast<uint64_t>(tilingData->gatedNumSeqOffset);
-    args.tiling.gatedNumChunksOffset = static_cast<uint64_t>(tilingData->gatedNumChunksOffset);
+    args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
+    if constexpr (USE_CP) {
+        args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
+        args.tiling.cpWorkspaceOffset = static_cast<uint64_t>(tilingData->cpWorkspaceOffset);
+    }
     using Traits = GDN::FwdHKernelTraits<
         D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
     GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
-                      Traits::STATE_V_FIRST_VALUE>(args);
+                      Traits::STATE_V_FIRST_VALUE, USE_CP>(args);
 }
 #endif

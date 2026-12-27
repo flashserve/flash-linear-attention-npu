@@ -67,6 +67,7 @@ _ASCENDC_OPS = (
     "npu_merge_fwd_bwd_kernel",
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
+    "npu_kda_recoverssm_commit_compact_fused",
 )
 
 BACKWARD_OPS = {
@@ -88,6 +89,8 @@ MUTATED_ARGUMENTS = {
     "npu_causal_conv1d_fn": ("conv_states",),
     "npu_causal_conv1d_update": ("conv_state",),
     "npu_recurrent_kda": ("initial_state",),
+    "npu_kda_recoverssm_commit_compact_fused": ("conv", "state"),
+    "kda_recoverssm_commit_compact_fused": ("conv", "state"),
     "recurrent_gated_delta_rule": ("state",),
     "npu_recurrent_gated_delta_rule": ("state",),
     "npu_merge_fwd_bwd_kernel": ("h",),
@@ -605,3 +608,8 @@ if (__name__ == "fla_npu.ops.ascendc"
         and getattr(sys.modules.get("fla_npu"), "_WHEEL_LAYER_PLAN", None)):
     from ..._wheel_layer_runtime import install_exports as _install_layer_exports
     _install_layer_exports(globals())
+
+if __name__ == "fla_npu.ops.ascendc":
+    _pair = getattr(sys.modules.get("fla_npu"), "_pair", None)
+    if _pair is not None:
+        _pair.expose_experimental_ops(globals())

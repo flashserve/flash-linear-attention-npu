@@ -273,7 +273,7 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleFwdHParams params)
     }
     auto gateDtype = params.gOptional != nullptr ? params.gOptional->GetDataType() : params.gkOptional->GetDataType();
     if (!(gateDtype == DataType::DT_FLOAT || gateDtype == inputDtype)) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+        OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "g/gk", ge::TypeUtils::DataTypeToSerialString(gateDtype),
             std::string("g/gk dtype must be float32 or match k dtype ") +
                 ge::TypeUtils::DataTypeToSerialString(inputDtype));
@@ -292,7 +292,7 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleFwdHParams params)
     if (params.outputFinalState) {
         if (params.finalStateOut == nullptr) {
             OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "finalStateOut");
-            return ACLNN_ERR_PARAM_INVALID;
+            return ACLNN_ERR_PARAM_NULLPTR;
         }
         auto stateDtype = params.initialStateOptional != nullptr ? params.initialStateOptional->GetDataType()
                                                                 : DataType::DT_FLOAT;
@@ -311,7 +311,6 @@ static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *execu
 {
     tensor = l0op::Contiguous(tensor, executor);
     if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -320,33 +319,45 @@ static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *execu
 static aclnnStatus ParamsDataContiguous(ChunkGatedDeltaRuleFwdHParams &params, aclOpExecutor *executorPtr)
 {
     if (!(DataContiguous(params.k, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous k failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "k",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.w, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous w failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "w",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.u, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous u failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "u",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.gOptional != nullptr) {
         if (!(DataContiguous(params.gOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous gOptional failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "gOptional",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     }
     if (params.gkOptional != nullptr) {
         if (!(DataContiguous(params.gkOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous gkOptional failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "gkOptional",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     }
     if (params.initialStateOptional != nullptr) {
         if (!(DataContiguous(params.initialStateOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous initialStateOptional failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "initialStateOptional",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     }
 
@@ -573,14 +584,24 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
                                          vNewOut,
                                          finalStateOut};
     // Standard syntax, Check parameters.
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+
     L2_DFX_PHASE_1(aclnnChunkGatedDeltaRuleFwdH,
                    DFX_IN(k, w, u, gOptional, gkOptional, initialStateOptional, outputFinalState, chunkSize,
                           cuSeqlensOptional, chunkIndicesOptional, stateVFirst),
                    DFX_OUT(hOut, vNewOut, finalStateOut));
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
@@ -588,9 +609,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
     if (!(ret == ACLNN_SUCCESS)) {
         return ret;
     }
-    if (!(ParamsDataContiguous(params, executorPtr) == ACLNN_SUCCESS)) {
-        
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus contigParams = ParamsDataContiguous(params, executorPtr);
+    if (contigParams != ACLNN_SUCCESS) {
+        return contigParams;
     }
     const auto kShape = params.k->GetViewShape();
     const auto uShape = params.u->GetViewShape();
@@ -603,7 +624,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
     if (params.stateVFirst && initialStateCompute != nullptr) {
         initialStateCompute = TransposeLastTwo(initialStateCompute, executorPtr);
         if (!(initialStateCompute != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: initialStateCompute != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "initialState",
+                "intermediate tensor conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -611,7 +634,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
         hCompute = executorPtr->AllocTensor(
             SwapLastTwo(params.hOut->GetViewShape()), params.hOut->GetDataType(), Format::FORMAT_ND);
         if (!(hCompute != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: hCompute != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "h",
+                "tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -628,7 +653,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
             params.finalStateOut->GetDataType(), Format::FORMAT_ND);
     }
     if (!(finalStateCompute != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateCompute != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "finalState",
+            "tensor allocation failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -637,28 +664,34 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
         params.cuSeqlensOptional, params.chunkIndicesOptional, params.outputFinalState, params.chunkSize,
         hCompute, params.vNewOut, finalStateCompute, executorPtr);
     if (!(result[0] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: operator returned no output; see the preceding tiling/impl error for the root cause",
-            __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleFwdH",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
 
     const aclTensor *hResult = result[0];
     if (params.stateVFirst) {
         hResult = TransposeLastTwo(hResult, executorPtr);
         if (!(hResult != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: hResult != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "h",
+                "intermediate tensor conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     auto viewCopyResult0 = l0op::ViewCopy(hResult, params.hOut, executorPtr);
     if (!(viewCopyResult0 != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult0 != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "h",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     auto viewCopyResult1 = l0op::ViewCopy(result[1], params.vNewOut, executorPtr);
     if (!(viewCopyResult1 != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult1 != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "vNew",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (outputFinalState && params.finalStateOut != nullptr) {
@@ -666,13 +699,17 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
         if (params.stateVFirst) {
             finalStateResult = TransposeLastTwo(finalStateResult, executorPtr);
             if (!(finalStateResult != nullptr)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateResult != nullptr failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "ViewCopy",
+                    "L0 interface execution failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
         }
         auto viewCopyResult2 = l0op::ViewCopy(finalStateResult, params.finalStateOut, executorPtr);
         if (!(viewCopyResult2 != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult2 != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "finalState",
+                "output tensor conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -687,9 +724,12 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
 aclnnStatus aclnnChunkGatedDeltaRuleFwdH(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkGatedDeltaRuleFwdH);
-    if (!(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "This is an error in ChunkGatedDeltaRuleFwdH launch aicore.", __func__);
-        return ACLNN_ERR_INNER;
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
     }
     return ACLNN_SUCCESS;
 }

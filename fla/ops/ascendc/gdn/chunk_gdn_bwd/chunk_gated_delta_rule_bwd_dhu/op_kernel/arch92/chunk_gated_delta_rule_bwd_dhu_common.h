@@ -26,8 +26,38 @@ namespace GDN {
 
 // Mode 4 uses the same ID for the ready and free directions of each CV slot.
 constexpr uint32_t CV_BUFFER_COUNT = DhuArch92::SLOT_COUNT;
+constexpr uint32_t TERM_Q_SLOT = CV_BUFFER_COUNT - 1;
+constexpr uint32_t CV_TILE_ROWS = 64;
 constexpr int64_t WORKSPACE_HEAD_STRIDE = 4;
 constexpr int64_t WORKSPACE_BUFFER_COUNT = 8;
+
+// At 64 rows, dvState and termW each use at most slots 0 and 1. Slot 2 holds termQ until state update.
+__aicore__ inline bool DhuUseLocalTermQ(const ChunkGatedDeltaRuleBwdDhuTilingData &tiling)
+{
+    return tiling.stateResident != 0 && tiling.headsPerTask == 1 && tiling.vecRow == CV_TILE_ROWS;
+}
+
+struct DhuTask {
+    int64_t seqIdx;
+    int64_t hvBase;
+    int64_t vOffset;
+};
+
+__aicore__ inline uint32_t DhuValueCols(const ChunkGatedDeltaRuleBwdDhuTilingData &tiling)
+{
+    // Host doubles taskNum for two V shards, keeping headWindowNum and the GM stride unchanged.
+    return tiling.taskNum > tiling.seqNum * tiling.headWindowNum ? tiling.V / 2 : tiling.V;
+}
+
+__aicore__ inline DhuTask DhuDecodeTask(const ChunkGatedDeltaRuleBwdDhuTilingData &tiling,
+                                        int64_t taskIdx, uint32_t cols)
+{
+    const bool split = cols != tiling.V;
+    const int64_t window = split ? taskIdx / 2 : taskIdx;
+    const int64_t seq = window / tiling.headWindowNum;
+    const int64_t head = (window - seq * tiling.headWindowNum) * tiling.headsPerTask;
+    return {seq, head, split ? (taskIdx % 2) * cols : 0};
+}
 
 enum class DhuReadyFlag : uint16_t {
     Dh = 3,

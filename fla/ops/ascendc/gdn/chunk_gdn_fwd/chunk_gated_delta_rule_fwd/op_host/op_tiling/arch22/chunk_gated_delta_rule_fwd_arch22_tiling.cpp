@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "../../chunk_gated_delta_rule_fwd_tiling.h"
 
@@ -210,7 +211,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     const auto *gDesc = context->GetInputDesc(INPUT_RAW_G);
     if (qDesc == nullptr || kDesc == nullptr || vDesc == nullptr || betaDesc == nullptr ||
                     aDesc == nullptr || gDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "q,k,v,A,beta,raw_g");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "tiling",
+            "ChunkGatedDeltaRuleFwd: %s: tiling descriptors of q/k/v/A/beta/raw_g are missing");
         return ge::GRAPH_FAILED;
     }
     const ge::DataType inputDtype = qDesc->GetDataType();
@@ -333,9 +336,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                                   cuShape->GetStorageShape().GetDim(0) < 2 ||
                                   !GetChunkCount(chunkShape, &varlenChunks)))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "chunk_size,cu_seqlens,chunk_indices",
+                    OP_NAME, "chunkSize,cu_seqlens,chunk_indices",
                     "chunkSize=" + std::to_string(*chunkSize),
-                    "chunk_size must be 64/128 and varlen metadata must be paired and valid");
+                    "chunkSize must be 64/128 and varlen metadata must be paired and valid");
         return ge::GRAPH_FAILED;
     }
     if (rawGLayout == 1 &&
@@ -345,7 +348,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                      (*chunkSize != CHUNK_64 && *chunkSize != CHUNK_128) ||
                      (isVarlen && batch != 1))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "raw_g_layout,soc,K,V,chunk_size,B", "raw_g_layout=1",
+                    OP_NAME, "raw_g_layout,soc,K,V,chunkSize,B", "raw_g_layout=1",
                     "raw_g_layout=1 requires DAV_2201, K=128, V=128/256, BT64/128 and varlen B=1");
         return ge::GRAPH_FAILED;
     }
@@ -358,7 +361,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     if (!IsShape(aShape, {batch, valueHeads, tokens, *chunkSize})) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                     OP_NAME, "a_storage", "shape mismatch",
-                    "a_storage must be [B,Hv,T,chunk_size]");
+                    "a_storage must be [B,Hv,T,chunkSize]");
         return ge::GRAPH_FAILED;
     }
     // 六阶段共享正任务合同。Stage P 使用 B*NT，KKT/Solve 使用 B*Hv*NT；
@@ -439,14 +442,18 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     if (Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(
                     context, hoPipelineReserved || ownerLocalPossible, ownerLocalPossible) !=
                     ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "Reuse", "invalid", "Reuse of the accepted Phase 5 suffix tiling failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "ChunkGatedDeltaRuleFwd: %s: Reuse of the accepted Phase 5 suffix tiling failed");
         return ge::GRAPH_FAILED;
     }
 
     size_t *workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);
     if (workspaceSizes[0] < systemWorkspace) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "workspace", "invalid", "Phase 5 workspace is smaller than system workspace.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "workspaceSize",
+            "workspace size insufficient");
         return ge::GRAPH_FAILED;
     }
 
@@ -507,7 +514,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     abc.totalTokens = isVarlen ? tokens : 0;
     if (BuildAbcCubeTiling(abc.BT, abc.K, inputDtype,
                                    abc.cubeTilingData) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "tiling", "invalid", "Failed to build the Phase 6 KKT Matmul tiling.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "ChunkGatedDeltaRuleFwd: %s: Failed to build the Phase 6 KKT Matmul tiling");
         return ge::GRAPH_FAILED;
     }
     uint64_t workspaceOffset = AlignUp(workspaceSizes[0] - systemWorkspace, WORKSPACE_ALIGNMENT);
@@ -532,13 +541,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                         MulOverflow(elementCount, sizeof(float), &bytes) ||
                         AlignUpChecked(bytes, WORKSPACE_ALIGNMENT, &alignedBytes) ||
                         AddOverflow(workspaceOffset, alignedBytes, &nextOffset)) {
-        OP_LOGE(context->GetNodeName(),
-                            "Stage P workspace limit exceeded: region=g_last_exp, B=%" PRIu64 ", NT=%" PRIu64
-                            ", Hv=%" PRIu64 ", headStride=%" PRIu64 ", offset=%" PRIu64
-                            ", elementBytes=%zu, alignment=%" PRIu64
-                            "; require offset+AlignUp(B*NT*headStride*elementBytes,alignment) <= UINT64_MAX=%" PRIu64 ".",
-                            abc.B, abc.NT, abc.Hv, headStride, workspaceOffset, sizeof(float),
-                            WORKSPACE_ALIGNMENT, UINT64_MAX);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "workspaceSize",
+            "workspace size insufficient");
         return ge::GRAPH_FAILED;
     }
         trailer.gLastExpOffset = workspaceOffset;
@@ -548,11 +553,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                         MulOverflow(elementCount, sizeof(float), &bytes) ||
                         AlignUpChecked(bytes, WORKSPACE_ALIGNMENT, &alignedBytes) ||
                         AddOverflow(workspaceOffset, alignedBytes, &nextOffset)) {
-        OP_LOGE(context->GetNodeName(),
-                            "Stage P workspace limit exceeded: region=g_decay, B=%" PRIu64 ", Hv=%" PRIu64
-                            ", T=%" PRIu64 ", offset=%" PRIu64 ", elementBytes=%zu, alignment=%" PRIu64
-                            "; require offset+AlignUp(B*Hv*T*elementBytes,alignment) <= UINT64_MAX=%" PRIu64 ".",
-                            abc.B, abc.Hv, abc.T, workspaceOffset, sizeof(float), WORKSPACE_ALIGNMENT, UINT64_MAX);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "workspaceSize",
+            "workspace size insufficient");
         return ge::GRAPH_FAILED;
     }
         trailer.gDecayOffset = workspaceOffset;
@@ -603,7 +606,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     // 回绕后的值当成功分配上报。
     uint64_t totalWorkspaceSize = 0;
     if (AddOverflow(systemWorkspace, workspaceOffset, &totalWorkspaceSize)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "size", "invalid", "Phase 6 total workspace size wraps uint64.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "ChunkGatedDeltaRuleFwd: %s: Phase 6 total workspace size wraps uint64");
         return ge::GRAPH_FAILED;
     }
     workspaceSizes[0] = totalWorkspaceSize;
@@ -611,10 +616,10 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     GdnMegaArch22FwdHTilingData hTiling;
     const uint64_t hTilingSize = hTiling.GetDataSize();
     if (hTilingSize != sizeof(::GdnMegaArch22FwdHTilingData)) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(),
-            "%s: FwdH tiling size mismatch, host=%zu, kernel=%zu", __func__, hTilingSize,
-            sizeof(::GdnMegaArch22FwdHTilingData));
-        return ge::GRAPH_FAILED;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "FwdH tiling size mismatch");
+            return ge::GRAPH_FAILED;
     }
     const uint64_t oTilingOffset = AlignUp(hTilingSize, TILING_ALIGNMENT);
     const uint64_t phase5TrailerEnd = oTilingOffset + sizeof(GDN::GdnMegaArch22FwdOTilingData) +
@@ -624,13 +629,17 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     OP_CHECK_NULL_WITH_CONTEXT(context, rawTiling);
     const uint64_t rawTilingSize = phase6TrailerOffset + sizeof(trailer);
     if (rawTilingSize > rawTiling->GetCapacity()) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "tiling", "invalid", "Phase 6 combined tiling exceeds raw tiling capacity.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "ChunkGatedDeltaRuleFwd: %s: Phase 6 combined tiling exceeds raw tiling capacity");
         return ge::GRAPH_FAILED;
     }
     if (memcpy_s(static_cast<uint8_t *>(rawTiling->GetData()) + phase6TrailerOffset,
                          rawTiling->GetCapacity() - phase6TrailerOffset,
                          &trailer, sizeof(trailer)) != EOK) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "trailer", "invalid", "Serialize Phase 6 ABC trailer failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "ChunkGatedDeltaRuleFwd: %s: Serialize Phase 6 ABC trailer",
+            "internal stage execution failed");
         return ge::GRAPH_FAILED;
     }
     rawTiling->SetDataSize(rawTilingSize);

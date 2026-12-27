@@ -128,47 +128,51 @@ chunk_kda_bwd_fused(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk, G
 #endif
 
     REGISTER_TILING_DEFAULT(ChunkKdaBwdFusedTilingData);
-    GET_TILING_DATA_WITH_STRUCT(ChunkKdaBwdFusedTilingData, tilingData, tiling);
 #if KDA_BWD_FUSED_COMPILE
-    const uint64_t scaleBits = tilingData.scale;
-    const uint64_t lowerBoundBits = tilingData.lowerBound;
-    GM_ADDR scratch = workspace ? AscendC::GetUserWorkspace(workspace) : nullptr;
+    const auto *tilingData = reinterpret_cast<const __gm__ ChunkKdaBwdFusedTilingData *>(tiling);
+    const uint64_t scaleBits = tilingData->scale;
+    const uint64_t lowerBoundBits = tilingData->lowerBound;
+    GM_ADDR scratch = nullptr;
+    if (!TILING_KEY_IS(0) && workspace != nullptr) {
+        AscendC::SetSysWorkspace(workspace);
+        scratch = AscendC::GetUserWorkspace(workspace);
+    }
     if (TILING_KEY_IS(0)) {
         if ASCEND_IS_AIC {
             KdaBackward::Cube<false, false> kernel;
-            RunSide<false, false>(kernel, ranges, scratch, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
+            RunSide<false, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
                                   scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
                                   aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
         if ASCEND_IS_AIV {
             KdaBackward::Vector<false, false> kernel;
-            RunSide<false, false>(kernel, ranges, scratch, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
+            RunSide<false, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
                                   scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
                                   aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
     } else if (TILING_KEY_IS(1)) {
         if ASCEND_IS_AIC {
             KdaBackward::Cube<true, false> kernel;
-            RunSide<true, false>(kernel, ranges, scratch, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
+            RunSide<true, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
                                  scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
                                  aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
         if ASCEND_IS_AIV {
             KdaBackward::Vector<true, false> kernel;
-            RunSide<true, false>(kernel, ranges, scratch, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
+            RunSide<true, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
                                  scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
                                  aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
     } else if (TILING_KEY_IS(2)) {
         if ASCEND_IS_AIC {
             KdaBackward::Cube<true, true> kernel;
-            RunSide<true, true>(kernel, ranges, scratch, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
+            RunSide<true, true>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
                                 scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta, aLog,
                                 dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
         if ASCEND_IS_AIV {
             KdaBackward::Vector<true, true> kernel;
-            RunSide<true, true>(kernel, ranges, scratch, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
+            RunSide<true, true>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
                                 scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta, aLog,
                                 dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }

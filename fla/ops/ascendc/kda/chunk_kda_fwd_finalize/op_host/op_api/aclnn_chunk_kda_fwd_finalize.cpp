@@ -26,6 +26,7 @@ namespace {
 
 constexpr int64_t FINALIZE_CHUNK_ROWS = 64;
 
+
 struct FinalizeParams {
     const aclTensor *qgScaled;
     const aclTensor *aqk;
@@ -96,12 +97,12 @@ aclnnStatus CheckDtypeAndFormat(const FinalizeParams &params)
         }
         const auto storage = tensors[index]->GetStorageFormat();
         const auto view = tensors[index]->GetViewFormat();
-        if (!(storage == Format::FORMAT_ND && view == Format::FORMAT_ND && !IsPrivateFormat(storage))) {
+        if (IsPrivateFormat(storage) || IsPrivateFormat(view)) {
             OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(
                 OP_NAME, names[index],
                 std::to_string(static_cast<int>(storage)) + "/" +
                     std::to_string(static_cast<int>(view)),
-                "non-private ND storage/view format only");
+                "non-private public storage/view formats only");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -299,10 +300,13 @@ aclnnStatus CheckOutputShape(const FinalizeParams &params,
 
 aclnnStatus CheckParams(const FinalizeParams &params)
 {
-    if (!(params.qgScaled != nullptr && params.aqk != nullptr && params.vNew != nullptr &&
-          params.h != nullptr && params.attnOut != nullptr)) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "qgScaled,aqk,vNew,h,attnOut");
-        return ACLNN_ERR_PARAM_NULLPTR;
+    const aclTensor *required[] = {params.qgScaled, params.aqk, params.vNew, params.h, params.attnOut};
+    const char *requiredNames[] = {"qgScaled", "aqk", "vNew", "h", "attnOut"};
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
+        if (required[i] == nullptr) {
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, requiredNames[i]);
+            return ACLNN_ERR_PARAM_NULLPTR;
+        }
     }
     FinalizeShape shape;
     aclnnStatus status = ResolveLayout(params, shape);
@@ -335,7 +339,9 @@ aclnnStatus MakeInputsContiguous(FinalizeParams &params,
         }
         *input = l0op::Contiguous(*input, executor);
         if (!(*input != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: *input != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Contiguous",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -361,8 +367,12 @@ aclnnStatus aclnnChunkKdaFwdFinalizeGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor)
 {
-    if (workspaceSize == nullptr || executor == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize,executor");
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     L2_DFX_PHASE_1(
@@ -373,8 +383,9 @@ aclnnStatus aclnnChunkKdaFwdFinalizeGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     FinalizeParams params{qgScaled, aqk, vNew, h, cuSeqlensOptional,
@@ -388,12 +399,19 @@ aclnnStatus aclnnChunkKdaFwdFinalizeGetWorkspaceSize(
     if (status != ACLNN_SUCCESS) {
         return status;
     }
+    params.qgScaled->SetOriginalShape(params.qgScaled->GetViewShape());
+    params.aqk->SetOriginalShape(params.aqk->GetViewShape());
+    params.vNew->SetOriginalShape(params.vNew->GetViewShape());
+    params.h->SetOriginalShape(params.h->GetViewShape());
+    params.attnOut->SetOriginalShape(params.attnOut->GetViewShape());
     const aclTensor *result = l0op::ChunkKdaFwdFinalize(
         params.qgScaled, params.aqk, params.vNew, params.h,
         params.cuSeqlens, params.chunkIndices, params.outputLayout,
         params.stateVFirst, params.attnOut, uniqueExecutor.get());
     if (!(result != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: result != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkKdaFwdFinalize",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
@@ -408,10 +426,12 @@ aclnnStatus aclnnChunkKdaFwdFinalize(
     aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkKdaFwdFinalize);
-    if (!(CommonOpExecutorRun(workspace, workspaceSize, executor,
-                                   stream) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkKdaFwdFinalize AI Core 启动失败。", __func__);
-        return ACLNN_ERR_INNER;
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
     }
     return ACLNN_SUCCESS;
 }

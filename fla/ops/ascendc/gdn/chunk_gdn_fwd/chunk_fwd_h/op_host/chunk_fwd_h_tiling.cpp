@@ -12,6 +12,10 @@
  * \brief
  */
 
+#include "../op_kernel/chunk_fwd_h_struct.h"
+#include "graph/utils/type_utils.h"
+#include <cstring>
+
 #include "chunk_fwd_h_tiling.h"
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
@@ -57,6 +61,7 @@ static constexpr size_t ATTR_LOGICAL_V_HEADS_IDX = 8;
 static constexpr size_t ATTR_LOGICAL_K_DIM_IDX = 9;
 static constexpr size_t ATTR_LOGICAL_V_DIM_IDX = 10;
 static constexpr size_t ATTR_SEQ_CHUNK_COUNTS_IDX = 11;
+static constexpr size_t ATTR_LAYOUT_IDX = 12;
 
 static constexpr int64_t V_DIM_128 = 128;
 static constexpr int64_t K_DIM_128 = 128;
@@ -94,7 +99,11 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     bool useG = gTensor != nullptr;
     bool useGk = gkTensor != nullptr;
     OP_CHECK_IF(useG == useGk,
-                OP_LOGE(context->GetNodeName(), "Exactly one of g and gk must be provided."),
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                    context->GetNodeName(), "g,gk",
+                    std::string("g=") + (useG ? "present" : "absent") +
+                        ",gk=" + (useGk ? "present" : "absent"),
+                    "exactly one of g and gk must be provided"),
                 return ge::GRAPH_FAILED);
     auto gateTensor = useGk ? gkTensor : gTensor;
 
@@ -102,9 +111,10 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     // g/gk 仅支持 BF16/FP32，本处是唯一 dtype 校验门；
     // 扩展 dtype 时需同步评估 gated 复用支持面。
     OP_CHECK_IF(!ChunkFwdHDtypeToTemplateToken(gateTensor->GetDataType(), gateDtypeToken),
-                OP_LOGE(context->GetNodeName(),
-                        "g/gk dtype must be BF16 or FP32, but got dtype=%d.",
-                        static_cast<int>(gateTensor->GetDataType())),
+                OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                    context->GetNodeName(), useGk ? "gk" : "g",
+                    ge::TypeUtils::DataTypeToSerialString(gateTensor->GetDataType()),
+                    "BF16 or FP32"),
                 return ge::GRAPH_FAILED);
 
     auto attrPtr = context->GetAttrs();
@@ -113,6 +123,18 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     bool saveNewValue = *(attrPtr->GetAttrPointer<bool>(ATTR_SAVE_NEW_VALUE_IDX));
     bool useExp2 = *(attrPtr->GetAttrPointer<bool>(ATTR_USE_EXP2_IDX));
     bool stateVFirst = *(attrPtr->GetAttrPointer<bool>(ATTR_STATE_V_FIRST_IDX));
+    const char *qkvLayout = attrPtr->GetStr(ATTR_LAYOUT_IDX);
+    if (qkvLayout == nullptr) {
+        qkvLayout = "BNSD";
+    }
+    OP_CHECK_IF(std::strcmp(qkvLayout, "BNSD") != 0 && std::strcmp(qkvLayout, "BSND") != 0 &&
+                    std::strcmp(qkvLayout, "NTD") != 0 && std::strcmp(qkvLayout, "TND") != 0,
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "layout", qkvLayout,
+                                                      "one of BNSD, BSND, NTD or TND"),
+                return ge::GRAPH_FAILED);
+    const int64_t layoutValue =
+        (std::strcmp(qkvLayout, "BSND") == 0 || std::strcmp(qkvLayout, "TND") == 0)
+            ? GDN::FwdHLayout::BSND : GDN::FwdHLayout::BNSD;
     int64_t logicalBatch = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_BATCH_IDX));
     int64_t logicalSeqlen = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_SEQLEN_IDX));
     int64_t logicalKHeads = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_K_HEADS_IDX));
@@ -126,16 +148,16 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     } else if (storeFinalState) {
         auto finalStateDesc = context->GetOutputDesc(OUTPUT_FINAL_STATE_IDX);
         OP_CHECK_IF(finalStateDesc == nullptr,
-                    OP_LOGE(context->GetNodeName(),
-                            "final_state output descriptor must exist when storeFinalState is true."),
+                    OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "final_state"),
                     return ge::GRAPH_FAILED);
         resolvedStateDataType = finalStateDesc->GetDataType();
     }
     uint64_t stateDtypeToken = 0;
     OP_CHECK_IF(!ChunkFwdHDtypeToTemplateToken(resolvedStateDataType, stateDtypeToken),
-                OP_LOGE(context->GetNodeName(),
-                        "Resolved state dtype must be BF16 or FP32, but got dtype=%d.",
-                        static_cast<int>(resolvedStateDataType)),
+                OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                    context->GetNodeName(), "state",
+                    ge::TypeUtils::DataTypeToSerialString(resolvedStateDataType),
+                    "BF16 or FP32"),
                 return ge::GRAPH_FAILED);
 
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
@@ -152,17 +174,16 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         cuSeqlensTensor != nullptr ? cuSeqlensTensor->GetStorageShape().GetDim(0) : 0;
     tilingCtx.useInitialState = useInitialState;
     tilingCtx.storeFinalState = storeFinalState;
+    tilingCtx.layout = layoutValue;
     tilingCtx.chunkSize = chunkSize;
     tilingCtx.aicCoreNum = ascendcPlatform.GetCoreNumAic();
     // gated 复用 eligible（与 kernel 谓词 FwdHGatedReusable 同条件）；仅 DAV_2201
     // ——其余芯片 kernel 无 gated 分支，置 eligible 反致 blockDim/workspace 偏差。
-    // 域不限（2026-11-10 exp 域复用释放）：useExp2 true/false 均可（域随 tiling
-    // key 的 USE_EXP2 维选实例，epilogue 内 LN2 换算按域取舍）。
-    // vfirst 不限：state 布局经 STATE_V_FIRST 模板维进 kernel，aclnn 层免翻译；
-    // dtype 此处不判，唯一门为函数头部入口校验。
     tilingCtx.gatedEligible = useG &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    tilingCtx.cpStateFp32 = resolvedStateDataType == ge::DT_FLOAT;
+    tilingCtx.cpEligible = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
 
     // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
     // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.
@@ -183,32 +204,40 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
 
     if (tilingCtx.aicCoreNum == 0) {
-        OP_LOGE(context->GetNodeName(), "Platform reports zero AIC cores; cannot build ChunkFwdH tiling.");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            context->GetNodeName(), "aicNum", "0",
+            "platform must report at least one AIC core");
         return ge::GRAPH_FAILED;
     }
 
     if (logicalBatch <= 0 || logicalSeqlen <= 0 || logicalKHeads <= 0 || logicalVHeads <= 0) {
-        OP_LOGE(context->GetNodeName(),
-                "Logical batch, sequence length and head counts must be positive, but got "
-                "batch=%ld, seqlen=%ld, HK=%ld, HV=%ld.",
-                logicalBatch, logicalSeqlen, logicalKHeads, logicalVHeads);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            context->GetNodeName(), "B,T,HK,HV",
+            std::to_string(logicalBatch) + "," + std::to_string(logicalSeqlen) + "," +
+                std::to_string(logicalKHeads) + "," + std::to_string(logicalVHeads),
+            "batch, sequence length and head counts must be positive");
         return ge::GRAPH_FAILED;
     }
     if (logicalKDim != K_DIM_128 || logicalVDim != V_DIM_128 || chunkSize != CHUNK_SIZE_64) {
-        OP_LOGE(context->GetNodeName(),
-                "FwdH requires K=128, V=128 and chunk_size=64, but got K=%ld, V=%ld, chunk_size=%ld.",
-                logicalKDim, logicalVDim, chunkSize);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            context->GetNodeName(), "K,V,chunk_size",
+            std::to_string(logicalKDim) + "," + std::to_string(logicalVDim) + "," +
+                std::to_string(chunkSize),
+            "requires K=128, V=128 and chunk_size=64");
         return ge::GRAPH_FAILED;
     }
     if (!saveNewValue) {
-        OP_LOGE(context->GetNodeName(), "save_new_value must be true.");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            context->GetNodeName(), "save_new_value", "false", "must be true");
         return ge::GRAPH_FAILED;
     }
     if ((useG && logicalVHeads % logicalKHeads != 0) || (useGk && logicalKHeads != logicalVHeads)) {
-        OP_LOGE(context->GetNodeName(),
-                "g-only requires HV %% HK == 0; gk-only requires k/ kg head count equal HV. "
-                "Current mode useG=%d, useGk=%d, HK=%ld, HV=%ld.",
-                useG, useGk, logicalKHeads, logicalVHeads);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            context->GetNodeName(), "HK,HV",
+            std::string("use_g=") + (useG ? "true" : "false") +
+                ",use_gk=" + (useGk ? "true" : "false") +
+                ",HK=" + std::to_string(logicalKHeads) + ",HV=" + std::to_string(logicalVHeads),
+            "g-only requires HV divisible by HK; gk-only requires HK equal to HV");
         return ge::GRAPH_FAILED;
     }
 
@@ -216,15 +245,19 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     uint32_t blockDim = 0;
     size_t workspaceSize = 0;
     ChunkFwdHTilingProcessor processor(tilingCtx);
-    processor.Process(plainTiling, blockDim, workspaceSize);
+    uint64_t cpMinChunks = 0;
+    processor.Process(plainTiling, blockDim, workspaceSize, &cpMinChunks);
 
-    // T16：dense 且总 head 任务数（batch × vNumHead）≤ 2×blockDim 时选 1（每
-    // AIV 单 head 链，单 slot 大缓冲布局）；超限则 slot1 链缓冲与大缓冲重叠，走 T8。
+    const bool cpArch22 = tilingCtx.cpEligible && plainTiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS;
+    // 普通扫描仅在定长且每个 AIV 最多处理一个 head 时使用 T16。
     const bool denseT16Eligible = !plainTiling.isVariedLen &&
         plainTiling.batch * plainTiling.vNumHead <= 2 * static_cast<int64_t>(blockDim) &&
         plainTiling.seqlen > 0 &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
 
+    // CP 始终保存内部段状态，仅 FP32 路径使用 T16。公开末态仍由 tiling.storeFinalState 控制。
+    const bool storeScanState = cpArch22 || storeFinalState;
+    const bool useT16 = cpArch22 ? tilingCtx.cpStateFp32 : denseT16Eligible;
     using namespace GDN;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken,
@@ -233,12 +266,34 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         static_cast<uint64_t>(useExp2 ? 1 : 0),
         static_cast<uint64_t>(stateDtypeToken == CHUNK_FWD_H_TPL_FP32 ? 1 : 0),
         static_cast<uint64_t>(stateVFirst ? 1 : 0),
-        static_cast<uint64_t>(storeFinalState ? 1 : 0),
-        static_cast<uint64_t>(denseT16Eligible ? 1 : 0));
+        static_cast<uint64_t>(storeScanState),
+        static_cast<uint64_t>(useT16),
+        static_cast<uint64_t>(cpArch22));
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu", static_cast<unsigned long>(tilingKey));
 
+    OP_LOGD(context->GetNodeName(),
+            "ChunkFwdH plan path=%s chains=%ld minChunks=%lu segments=%ld block=%u offset=%ld bytes=%zu key=%lu",
+            cpArch22 ? (tilingCtx.cpStateFp32 ? "cp_fp32" : "cp_bf16_mixed") :
+                (plainTiling.gatedEngine ? "gated" : "generic"),
+            plainTiling.batch * plainTiling.vNumHead, static_cast<unsigned long>(cpMinChunks),
+            plainTiling.cpSegments, blockDim,
+            plainTiling.cpWorkspaceOffset, workspaceSize, static_cast<unsigned long>(tilingKey));
     context->SetBlockDim(blockDim);
+    if (cpArch22) {
+        constexpr uint32_t scheduleMode = 1;
+        const auto scheduleRc = context->SetScheduleMode(scheduleMode);
+        OP_CHECK_IF(
+            scheduleRc != ge::GRAPH_SUCCESS,
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context->GetNodeName(), "tiling",
+                "SetScheduleMode failed: mode=" + std::to_string(scheduleMode) +
+                    ", actual status=" + std::to_string(scheduleRc) +
+                    ", expected status=" + std::to_string(ge::GRAPH_SUCCESS) +
+                    ", cpSegments=" + std::to_string(plainTiling.cpSegments) +
+                    ", blockDim=" + std::to_string(blockDim)),
+            return ge::GRAPH_FAILED);
+    }
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = workspaceSize;
     OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
@@ -255,15 +310,16 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tiling.set_isVariedLen(plainTiling.isVariedLen);
     tiling.set_shapeBatch(plainTiling.shapeBatch);
     tiling.set_tokenBatch(plainTiling.tokenBatch);
+    tiling.set_layout(plainTiling.layout);
     tiling.set_vWorkspaceOffset(plainTiling.vWorkspaceOffset);
     tiling.set_vUpdateWorkspaceOffset(plainTiling.vUpdateWorkspaceOffset);
     tiling.set_kDecayWorkspaceOffset(plainTiling.kDecayWorkspaceOffset);
     tiling.set_hWorkspaceOffset(plainTiling.hWorkspaceOffset);
     tiling.set_coreBoundCount(plainTiling.coreBoundCount);
     tiling.set_coreTaskBounds(plainTiling.coreTaskBounds);
-    tiling.set_gatedTilingOffset(plainTiling.gatedTilingOffset);
-    tiling.set_gatedNumSeqOffset(plainTiling.gatedNumSeqOffset);
-    tiling.set_gatedNumChunksOffset(plainTiling.gatedNumChunksOffset);
+    tiling.set_gatedEngine(plainTiling.gatedEngine);
+    tiling.set_cpSegments(plainTiling.cpSegments);
+    tiling.set_cpWorkspaceOffset(plainTiling.cpWorkspaceOffset);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 
