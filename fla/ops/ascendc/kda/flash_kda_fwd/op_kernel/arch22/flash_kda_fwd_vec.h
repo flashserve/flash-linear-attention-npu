@@ -348,6 +348,14 @@ public:
         cachedSeqId_ = kInvalidHead;
         cachedHk_ = kInvalidHead;
         cachedHv_ = kInvalidHead;
+        smallHeadCacheReady_ = false;
+        betaHvBase_ = 0U;
+        if (t.betaIsFp32 != 0U && t.layout != kLayoutNTD && t.HV <= 64U) {
+            auto gStride = GatherBetaStrideUb();
+            for (uint32_t i = 0; i < kChunk; ++i) {
+                gStride.SetValue(i, i * t.HV * 4U);
+            }
+        }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
@@ -499,6 +507,8 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
             s0Mte3Pending_ = false;
         }
+        SyncVecPipe<AscendC::HardEvent::MTE3_V>();
+        SyncVecPipe<AscendC::HardEvent::MTE3_MTE2>();
     }
 
     __aicore__ inline void EnsureStreamBase(uint32_t seqId, uint32_t hk, uint32_t hv, const FlashKdaFwdTiling &t,
@@ -522,6 +532,73 @@ public:
                                       ((isBshd ? uint64_t(seqId) * gStrideB_ : 0ULL) + uint64_t(hv) * kHeadDim);
         gHeadBase_ = reinterpret_cast<__gm__ float *>(ptrs.g) + gHeadOff;
         betaHeadBase_ = reinterpret_cast<__gm__ float *>(ptrs.beta) + (isBshd ? uint64_t(seqId) * betaStrideB_ : 0ULL);
+    }
+
+    // Path B Producer AIV multi-head UB cache ([50, 62) KiB, <= 24 heads): eliminates per-chunk GM aLog/dtBias
+    // reload + S_V/V_S/MTE2_V stalls when Producer AIV alternates across heads on every chunk!
+    static constexpr uint32_t kSmallMaxCachedHeads = 24U;
+    __aicore__ inline void PreloadSmallBhHeadParams(const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
+    {
+        if (t.HV == 0U || t.HV > kSmallMaxCachedHeads) {
+            return;
+        }
+        auto cacheUb = ubF32_[50 * kKiB / 4]; // [HV, 128] FP32 <= 12 KiB -> [50, 62) KiB (disjoint from S2 [0,48)!)
+        if (t.useGate && t.hasDtBias) {
+            CopyGmToUb32B(cacheUb, reinterpret_cast<__gm__ float *>(ptrs.dtBias), 1, static_cast<uint16_t>(t.HV * 16U));
+            SyncVecPipe<AscendC::HardEvent::MTE2_V>();
+        } else {
+            AscendC::Duplicate<float>(cacheUb, 0.0F, t.HV * kHeadDim);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        if (t.useGate) {
+            auto tmp = ubF32_[62 * kKiB / 4]; // 2 KiB scratch -> [62, 64) KiB
+            for (uint32_t h = 0; h < t.HV; ++h) {
+                tmp.SetValue(h, ReadGmF32(reinterpret_cast<__gm__ float *>(ptrs.aLog) + h));
+            }
+            SyncVecPipe<AscendC::HardEvent::S_V>();
+            AscendC::Exp(tmp, tmp, ((t.HV + 7U) & ~7U));
+            SyncVecPipe<AscendC::HardEvent::V_S>();
+            for (uint32_t h = 0; h < t.HV; ++h) {
+                expALogCache_[h] = tmp.GetValue(h);
+            }
+        } else {
+            for (uint32_t h = 0; h < t.HV; ++h) {
+                expALogCache_[h] = 1.0F;
+            }
+        }
+        betaMode_ = 0U;
+        betaGap_ = 0U;
+        if (t.betaIsFp32 != 0U && t.layout != kLayoutNTD) {
+            if (t.HV <= 64U) {
+                betaMode_ = 1U;
+            } else if ((t.HV & 7U) == 0U && ((t.HV >> 3) - 1U) <= 65535U) {
+                betaMode_ = 2U;
+                betaGap_ = static_cast<uint16_t>((t.HV >> 3) - 1U);
+            } else {
+                betaMode_ = 3U;
+            }
+        }
+        smallHeadCacheReady_ = true;
+    }
+
+    __aicore__ inline void SelectSmallBhHeadParams(uint32_t hv, const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
+    {
+        if (__builtin_expect(hv == lastHv_, true)) {
+            return;
+        }
+        if (__builtin_expect(smallHeadCacheReady_ && hv < kSmallMaxCachedHeads, true)) {
+            expALog_ = expALogCache_[hv];
+            betaHvAlign_ = hv & ~7U;
+            betaGatherBase_ = (hv & 7U) * 4U;
+            betaHvBase_ = hv * 4U;
+            lastHv_ = hv;
+            SetMask64();
+            VCopyU32(DtBiasUb(), ubF32_[50 * kKiB / 4 + hv * kHeadDim], 2U);
+            AscendC::PipeBarrier<PIPE_V>();
+            return;
+        }
+        LoadHeadParams(hv, t, ptrs);
+        lastHv_ = hv;
     }
 
     __aicore__ inline void LoadHeadParamsCached(uint32_t hv, const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
@@ -562,14 +639,10 @@ public:
         betaGap_ = 0U;
         betaHvAlign_ = hv & ~7U;
         betaGatherBase_ = (hv & 7U) * 4U;
+        betaHvBase_ = hv * 4U;
         if (t.betaIsFp32 != 0U && t.layout != kLayoutNTD) {
             if (t.HV <= 64U) {
                 betaMode_ = 1U;
-                auto gStride = GatherBetaStrideUb();
-                for (uint32_t i = 0; i < kChunk; ++i) {
-                    gStride.SetValue(i, (i * t.HV + hv) * 4U);
-                }
-                SyncVecPipe<AscendC::HardEvent::S_V>();
             } else if ((t.HV & 7U) == 0U && ((t.HV >> 3) - 1U) <= 65535U) {
                 betaMode_ = 2U;
                 betaGap_ = static_cast<uint16_t>((t.HV >> 3) - 1U);
@@ -1643,11 +1716,12 @@ public:
     //   C_Inv).
     //     Mathematically guarantees ||(I-M)^{-1} - P_8||_inf <= 0.50^16 / 0.50 = 3.05e-5 << BF16 ULP (3.9e-3)!
     //   - Exact FP32 fallback (||M||_inf > 0.50F): runs full FP32 forward-sub into Akk_inv(2K) + invMode=0U!
-    __aicore__ inline void Solve32Gated_Body(AscendC::LocalTensor<float> score, AscendC::LocalTensor<float> brcbNegBeta,
-                                             AscendC::LocalTensor<float> inverse, AscendC::LocalTensor<float> mF32,
-                                             AscendC::LocalTensor<float> tmpA, AscendC::LocalTensor<float> gathered,
-                                             AscendC::LocalTensor<float> coefficients,
-                                             AscendC::LocalTensor<bfloat16_t> aqkOut, uint32_t validM)
+    __aicore__ inline uint32_t Solve32Gated_Body(AscendC::LocalTensor<float> score,
+                                                 AscendC::LocalTensor<float> brcbNegBeta,
+                                                 AscendC::LocalTensor<float> inverse, AscendC::LocalTensor<float> mF32,
+                                                 AscendC::LocalTensor<float> tmpA, AscendC::LocalTensor<float> gathered,
+                                                 AscendC::LocalTensor<float> coefficients,
+                                                 AscendC::LocalTensor<bfloat16_t> aqkOut, uint32_t validM)
     {
         SetCmpMaskDirect(Zeros8Ub());
         SetMask64();
@@ -1687,7 +1761,7 @@ public:
             invModeUb.SetValue(0, 1U);
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID5);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID5);
-            return;
+            return 1U;
         }
 
         // Exact FP32 32x32 forward substitution fallback -> overwrite aqkOut[1024..2048) & set invMode=0U!
@@ -1716,12 +1790,15 @@ public:
         invModeUb.SetValue(0, 0U);
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID5);
+        return 0U;
     }
 
-    // Path B ||M||_inf-gated S2 on Producer AIV: uses UB [0, 48.03) KiB (disjoint from gCum [74, 90) & betaRawPad
-    // [99, 100)!). Offloads 32x32 inversion to Consumer AIC when ||M||_inf <= 0.50F; exact FP32 fallback otherwise!
-    __aicore__ __attribute__((noinline)) void RunS2_SolveGated32_SmallBh(uint32_t slot, uint32_t validM,
-                                                                         GM_ADDR slotBase)
+    // Path B ||M||_inf-gated S2 on Producer AIV: uses UB [0, 48.03) KiB (disjoint from gCum [74, 90), betaRawPad
+    // [99, 100), and pending S0 v_b [100.25, 108.25)!).
+    // Returns invMode (1 = AIC C_Inv, 0 = exact FP32 Akk_inv) so caller packs it directly into SmallSolveEpochPtr!
+    template <bool FlushMte3 = true>
+    __aicore__ __attribute__((noinline)) uint32_t RunS2_SolveGated32_SmallBh(uint32_t slot, uint32_t validM,
+                                                                             GM_ADDR slotBase)
     {
         auto inverse = ubF32_[0 * kKiB / 4];               // [32, 40] FP32 =  5 KiB (BG0) -> [0, 5)
         auto mF32 = ubF32_[(5 * kKiB + 256) / 4];          // [32, 32] FP32 =  4 KiB (BG1) -> [5.25, 9.25)
@@ -1744,13 +1821,17 @@ public:
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
         AscendC::PipeBarrier<PIPE_V>();
-        Solve32Gated_Body(score, brcb, inverse, mF32, tmpA, gathered, coefficients, aqkOut, validM);
+        const uint32_t invMode =
+            Solve32Gated_Body(score, brcb, inverse, mF32, tmpA, gathered, coefficients, aqkOut, validM);
 
         SyncVecPipe<AscendC::HardEvent::V_MTE3>();
-        CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAqkBf16Off), aqkOut, 1, 193);
-        SyncVecPipe<AscendC::HardEvent::MTE3_S>();
-        SyncVecPipe<AscendC::HardEvent::MTE3_V>();
+        CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAqkBf16Off), aqkOut, 1, 192);
+        if constexpr (FlushMte3) {
+            SyncVecPipe<AscendC::HardEvent::MTE3_S>();
+            SyncVecPipe<AscendC::HardEvent::MTE3_V>();
+        }
         SyncVecPipe<AscendC::HardEvent::V_MTE2>();
+        return invMode;
     }
 
     // BaseKiB=74 on Consumer AIV Phase 2 repair (disjoint from StateUb [0,64)!).
@@ -2262,7 +2343,7 @@ public:
         auto hBfA = ubBf16_[32 * kKiB / 2];              // [32, 40) KiB (BG0) - disjoint from S0 & c1's [48, 64)!
         auto hBfB = ubBf16_[40 * kKiB / 2];              // [40, 48) KiB (BG0)
         auto dhB = ubF32_[48 * kKiB / 4];                // [48, 64) KiB (BG0) - reuses c1's finished highBank!
-        auto dhA = ubF32_[(133 * kKiB + 768) / 4];       // [133.75, 149.75) (BG3) - free before VRec(expMinus)!
+        auto dhA = ubF32_[(117 * kKiB + 256) / 4];       // [117.25, 133.25) (BG1) - dead expPlus after VExp!
         auto gLastHalf = ubF32_[(183 * kKiB + 256) / 4]; // [183.25, 183.5) (BG1) - disjoint from S0 & S2!
         auto brcb0 = ubF32_[(183 * kKiB + 512) / 4];     // [183.5, 185.5) (BG2) - ends exactly at 185.5!
 
@@ -2717,7 +2798,7 @@ private:
             if (__builtin_expect(betaAsyncMode >= 1U && betaAsyncMode <= 3U && !fuseS2, false)) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
                 if (__builtin_expect(betaAsyncMode == 1U, true)) {
-                    AscendC::Gather(betaUb, betaRaw, GatherBetaStrideUb(), 0U, kChunk);
+                    AscendC::Gather(betaUb, betaRaw, GatherBetaStrideUb(), betaHvBase_, kChunk);
                 } else if (betaAsyncMode == 2U) {
                     AscendC::Gather(betaUb, betaRawPad, GatherBeta32Ub(), betaGatherBase_, kChunk);
                 } else {
@@ -2771,7 +2852,7 @@ private:
                     if (__builtin_expect(betaAsyncMode >= 1U && betaAsyncMode <= 3U, true)) {
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
                         if (__builtin_expect(betaAsyncMode == 1U, true)) {
-                            AscendC::Gather(betaUb, betaRaw, GatherBetaStrideUb(), 0U, kChunk);
+                            AscendC::Gather(betaUb, betaRaw, GatherBetaStrideUb(), betaHvBase_, kChunk);
                         } else if (betaAsyncMode == 2U) {
                             AscendC::Gather(betaUb, betaRawPad, GatherBeta32Ub(), betaGatherBase_, kChunk);
                         } else {
@@ -2985,10 +3066,10 @@ private:
                     gateBetaPrefetched_ = true;
                 }
 
-                // Compute gLast, expAnchorB, single VExp(expPlus), AND Normalize Q/K in ONE barrier!
+                // Compute gLast, expAnchorB, out-of-place VExp(BG3 <- BG1, 0 BG clash!), AND Normalize Q/K!
                 VMul(gLastUb, expAnchor, expAnchor, 2U);
                 VCopyU32(expAnchorB, expAnchor, 2U);
-                VExp(expPlus, expPlus, 64U);
+                VExp(expMinus, expPlus, 64U);
 
                 VMul(qF32_32, qF32_32, brcbQK[0], 32U, 1, 1, 0, 16, 16, 1);
                 VMul(qF32_32[64], qF32_32[64], brcbQK[0], 32U, 1, 1, 0, 16, 16, 1);
@@ -3014,24 +3095,24 @@ private:
                     ubBf16_[(174 * kKiB + 512) / 2]; // [174.5, 182.5)   BG2 (reuses dead kF32_32, disjoint from S6!)
                 auto bfD = ubBf16_[158 * kKiB / 2];  // [158.0, 166.0)   BG0 (reuses dead qF32_32, disjoint from S6!)
 
-                // Sub-batch 1: expMinus = 1 / expPlus (BG3 <- BG1), qScore -> qF32_32(BG0)
-                VRec(expMinus, expPlus, 64U);
-                VMul(qF32_32, qF32_32, expPlus, 64U);
+                // Sub-batch 1: expPlus = 1 / expMinus (BG1 <- BG3, e-!), qScore -> qF32_32(BG0) = q * expMinus(e+)
+                VRec(expPlus, expMinus, 64U);
+                VMul(qF32_32, qF32_32, expMinus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                // Sub-batch 2: Cast(fQScore -> bfA), kScoreMinus -> expMinus(BG3), kScorePlus -> expPlus(BG1) -> kF32
+                // Sub-batch 2: Cast(fQScore -> bfA), kScoreMinus -> expPlus(BG1), kScorePlus -> expMinus(BG3) -> kF32
                 // DEAD!
                 VCastF32ToBf(bfA, qF32_32, 64U);
-                VMul(expMinus, kF32_32, expMinus, 64U);
                 VMul(expPlus, kF32_32, expPlus, 64U);
+                VMul(expMinus, kF32_32, expMinus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
 
                 // Sub-batch 3: Emit qScore (8K) + Cast(fKScoreM -> bfB, fKScoreP -> bfC)
                 SyncVecPipe<AscendC::HardEvent::V_MTE3>();
                 CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQScoreOff), bfA, 1, 256);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
-                VCastF32ToBf(bfB, expMinus, 64U);
-                VCastF32ToBf(bfC, expPlus, 64U);
+                VCastF32ToBf(bfB, expPlus, 64U);
+                VCastF32ToBf(bfC, expMinus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
 
                 // Sub-batch 4: Emit kScoreMinus & kScorePlus (16K) -> FIRE P1S0a ~1.2us EARLY so AIC runs S1(c+2) now!
@@ -3044,19 +3125,19 @@ private:
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
                 VMul(qF32_32, qF32_32, expAnchor, 32U, 1, 1, 1, 16, 16, 0);
                 VMul(qF32_32[64], qF32_32[64], expAnchor[64], 32U, 1, 1, 1, 16, 16, 0);
-                VMul(expMinus, expMinus, expAnchorB, 32U, 1, 1, 1, 16, 16, 0);
-                VMul(expMinus[64], expMinus[64], expAnchorB[64], 32U, 1, 1, 1, 16, 16, 0);
                 VMul(expPlus, expPlus, expAnchorB, 32U, 1, 1, 1, 16, 16, 0);
                 VMul(expPlus[64], expPlus[64], expAnchorB[64], 32U, 1, 1, 1, 16, 16, 0);
+                VMul(expMinus, expMinus, expAnchorB, 32U, 1, 1, 1, 16, 16, 0);
+                VMul(expMinus[64], expMinus[64], expAnchorB[64], 32U, 1, 1, 1, 16, 16, 0);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                // Sub-batch 5: Cast(fQg -> bfB, fKg -> bfC) + kBg -> expMinus(BG3 = BG1 * BG2!)
+                // Sub-batch 5: Cast(fQg -> bfB, fKg -> bfC) + kBg -> expPlus(BG1 = BG3 * BG2!)
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
                 VCastF32ToBf(bfB, qF32_32, 64U);
-                VCastF32ToBf(bfC, expMinus, 64U);
+                VCastF32ToBf(bfC, expPlus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
-                VMul(expMinus, expPlus, kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
-                VMul(expMinus[64], expPlus[64], kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
+                VMul(expPlus, expMinus, kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
+                VMul(expPlus[64], expMinus[64], kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
                 AscendC::PipeBarrier<PIPE_V>();
 
                 // Sub-batch 6: Cast(fKbg -> bfD) -> expMinus & expPlus are now DEAD!
@@ -3065,7 +3146,7 @@ private:
                 // v_b!
                 auto vF32 = ubF32_[(124 * kKiB + 512) / 4];
                 auto vOutF32 = ubF32_[141 * kKiB / 4]; // [32, 128] = 16 KiB (BG0 -> disjoint from dh0 & dh1!)
-                VCastF32ToBf(bfD, expMinus, 64U);
+                VCastF32ToBf(bfD, expPlus, 64U);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
                 SyncVecPipe<AscendC::HardEvent::V_MTE3>();
                 CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQgOff), bfB, 1, 256);
@@ -4122,6 +4203,9 @@ private:
     uint32_t betaMode_ = 0;
     uint32_t betaHvAlign_ = 0;
     uint32_t betaGatherBase_ = 0;
+    uint32_t betaHvBase_ = 0;
+    bool smallHeadCacheReady_ = false;
+    float expALogCache_[kSmallMaxCachedHeads]{};
     uint16_t betaGap_ = 0;
     bool qGapOk_ = false;
     bool kGapOk_ = false;

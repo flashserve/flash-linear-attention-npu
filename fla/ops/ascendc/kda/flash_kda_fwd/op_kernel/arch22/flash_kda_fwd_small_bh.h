@@ -105,18 +105,26 @@ __aicore__ inline void SmallWaitEpochHot(__gm__ int32_t *ptr, int32_t expected)
     }
 }
 
-// Bus-friendly exponential backoff spin for shared ring epochs (16..64 ticks @ 50MHz, keeps L2/MTE2 bandwidth clean!).
-__aicore__ inline void SmallWaitEpoch(__gm__ int32_t *ptr, int32_t expected)
+// Bus-friendly exponential backoff spin for shared ring epochs; returns read value (supports bit-packed metadata!).
+__aicore__ inline int32_t SmallWaitEpochVal(__gm__ int32_t *ptr, int32_t expected)
 {
     uint64_t delay = 16;
-    while (AscendC::ReadGmBypassDCache<int32_t>(ptr) < expected) {
+    int32_t v = AscendC::ReadGmBypassDCache<int32_t>(ptr);
+    while (v < expected) {
         const uint64_t until = AscendC::GetSystemCycle() + delay;
         while (AscendC::GetSystemCycle() < until) {
         }
         if (delay < 64) {
             delay = delay * 2;
         }
+        v = AscendC::ReadGmBypassDCache<int32_t>(ptr);
     }
+    return v;
+}
+
+__aicore__ inline void SmallWaitEpoch(__gm__ int32_t *ptr, int32_t expected)
+{
+    (void)SmallWaitEpochVal(ptr, expected);
 }
 
 __aicore__ inline bool SmallNextJob(uint32_t &c, uint32_t &s, uint32_t &ord, uint32_t &targetOrd, uint32_t stride,
@@ -386,9 +394,9 @@ __aicore__ inline void RunSmallBhConsumerCube(AscendC::TPipe &pipe, const FlashK
         const bool emitAttn = (c >= st.warmupChunks);
 
         // Phase A (H-independent! Overlaps Consumer AIV's FP32 H_band update AND prev chunk's StoreNd(gAttn)!)
-        SmallWaitEpoch(SmallSolveEpochPtr(ws, segIdx, slot), expectedEpoch);
-        const uint32_t invMode =
-            AscendC::ReadGmBypassDCache<uint32_t>(reinterpret_cast<__gm__ uint32_t *>(slotBase + kWsInvModeOff));
+        // Solve epoch bit-packs (ep << 1) | invMode -> saves 1 uncached DDR read per chunk!
+        const int32_t solveVal = SmallWaitEpochVal(SmallSolveEpochPtr(ws, segIdx, slot), expectedEpoch << 1);
+        const uint32_t invMode = static_cast<uint32_t>(solveVal & 1);
 
         AscendC::GlobalTensor<bfloat16_t> gAkk, gP1, gAqk, gKbg, gVb, gQg, gKg;
         gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAkkBf16Off));
@@ -1092,7 +1100,6 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
         if (segHasInitH && st.numChunks > 0U) {
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
             AscendC::WriteGmBypassDCache<int32_t>(hEpochPtr, 1);
-            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         }
         for (uint32_t c = 0; c < st.numChunks; ++c) {
             const uint32_t slot = c & kSmallSlotMask;
@@ -1103,7 +1110,7 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
 
             // Pre-decay H_fp32 *= exp(g_last) BEFORE waiting on deltaH -> 100% hidden behind Consumer AIC Phase B!
             if (c > 0U || segHasInitH) {
-                SmallWaitEpochHot(SmallSolveEpochPtr(workspace, segIdx, slot), freeVal);
+                SmallWaitEpochHot(SmallSolveEpochPtr(workspace, segIdx, slot), freeVal << 1);
                 vec.PreDecayStateBand(vCols, slotBase);
             }
             if (vCols == kHeadDim) {
@@ -1116,8 +1123,8 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
                 vec.FinishUpdateStateBandSub(vCols, writeNextH, consBase, freePtr, freeVal);
             }
             if (writeNextH) {
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
                 const int32_t nextHEp = static_cast<int32_t>(segHasInitH ? (c + 2U) : (c + 1U));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
                 AscendC::WriteGmBypassDCache<int32_t>(hEpochPtr, nextHEp);
             }
             // Right after finishing warm-up prefix, snapshot speculative boundary state H_spec (overlaps AIC!).
@@ -1209,6 +1216,7 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
         (t.smallBhTwoAivCons != 0U) ?
             ((coreIdx - consumerAic) * 2U + subIdx) :
             ((coreIdx < consumerAic) ? coreIdx : (consumerAic + (coreIdx - consumerAic) * 2U + subIdx));
+    vec.PreloadSmallBhHeadParams(t, ptrs);
     uint32_t genC = 0U, genS = 0U, genOrd = 0U, targetOrd = prodId;
     uint32_t curS = 0U, curC = 0U;
     bool hasCur = SmallNextJob(genC, genS, genOrd, targetOrd, numProdAiv, segs, numSegs, maxChunks, curS, curC);
@@ -1238,10 +1246,10 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
                 const uint32_t pSlot = prevC & kSmallSlotMask;
                 const int32_t pEp = static_cast<int32_t>(prevC / kSmallSlots) + 1;
                 SmallWaitEpoch(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
-                vec.RunS2_SolveGated32_SmallBh(prevUbSlot, prevValidM,
-                                               SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot));
+                const int32_t pInv = static_cast<int32_t>(vec.RunS2_SolveGated32_SmallBh(
+                    prevUbSlot, prevValidM, SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot)));
                 AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-                AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), pEp);
+                AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), (pEp << 1) | pInv);
                 hasPrev = false;
             }
             if (!readyNow) {
@@ -1267,22 +1275,25 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
         const uint32_t nxtRem = canPrefetchNxt ? (segs[nxtS].seqLen - nxtC * kChunk) : 0U;
         const uint32_t nxtValidM = (nxtRem > kChunk) ? kChunk : nxtRem;
 
-        vec.LoadHeadParamsCached(st.hv, t, ptrs);
+        vec.SelectSmallBhHeadParams(st.hv, t, ptrs);
         vec.template RunS0_Chunk32<0, 0>(curUbSlot, st.seqId, curTok, curValidM, st.hk, st.hv, false, curSlotBase, t,
                                          ptrs, canPrefetchNxt, nxtTok, nxtValidM, false, 0U, kChunk, nullptr, true,
                                          nxtSeq, nxtHv);
-        vec.FlushS0Mte3ForPublish();
-        AscendC::WriteGmBypassDCache<int32_t>(SmallFactorEpochPtr(workspace, curS, curSlot), curRound + 1);
 
-        // Now solve S2(prev) (exact FP32 32x32 forward-sub -> Aqk + Akk)
+        // Overlap S2(prev) ([0, 48) KiB) with pending S0(cur) v_b MTE3 ([100.25, 108.25) KiB) and coalesce BOTH into
+        // ONE single DataSyncBarrier<DDR>() -> eliminates 1 full DDR barrier + v_b MTE3 drain stall per chunk!
         if (hasPrev) {
             const uint32_t pSlot = prevC & kSmallSlotMask;
             const int32_t pEp = static_cast<int32_t>(prevC / kSmallSlots) + 1;
-            SmallWaitEpoch(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
-            vec.RunS2_SolveGated32_SmallBh(prevUbSlot, prevValidM,
-                                           SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot));
-            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-            AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), pEp);
+            SmallWaitEpochHot(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
+            const int32_t pInv = static_cast<int32_t>(vec.template RunS2_SolveGated32_SmallBh<false>(
+                prevUbSlot, prevValidM, SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot)));
+            vec.FlushS0Mte3ForPublish();
+            AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), (pEp << 1) | pInv);
+            AscendC::WriteGmBypassDCache<int32_t>(SmallFactorEpochPtr(workspace, curS, curSlot), curRound + 1);
+        } else {
+            vec.FlushS0Mte3ForPublish();
+            AscendC::WriteGmBypassDCache<int32_t>(SmallFactorEpochPtr(workspace, curS, curSlot), curRound + 1);
         }
 
         hasPrev = true;
@@ -1302,10 +1313,10 @@ __aicore__ inline void RunFlashKdaFwdSmallBhKernel(const FlashKdaFwdTiling &t, _
         const uint32_t pSlot = prevC & kSmallSlotMask;
         const int32_t pEp = static_cast<int32_t>(prevC / kSmallSlots) + 1;
         SmallWaitEpoch(SmallScoreEpochPtr(workspace, prevS, pSlot), pEp);
-        vec.RunS2_SolveGated32_SmallBh(prevUbSlot, prevValidM,
-                                       SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot));
+        const int32_t pInv = static_cast<int32_t>(vec.RunS2_SolveGated32_SmallBh(
+            prevUbSlot, prevValidM, SmallRingSlotPtr(workspace, ringFlagsBytes, prevS, pSlot)));
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-        AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), pEp);
+        AscendC::WriteGmBypassDCache<int32_t>(SmallSolveEpochPtr(workspace, prevS, pSlot), (pEp << 1) | pInv);
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     }
     vec.DrainPendingMte3();
