@@ -192,6 +192,13 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         _agree(session.group, signature, error)
     if error:
         raise error
+    # Standalone ACLNN Transpose can fail at executor creation with some A3
+    # OPP builds. Use the framework copy on the session stream for the two
+    # sequence-major Zigzag layouts. The returned rows are always token-major.
+    if cp_context.partition_layout and layout in ("TND", "BSND"):
+        axis = int(layout == "BSND")
+        inputs = tuple(x.transpose(axis, axis + 1) for x in inputs)
+        layout = "BNSD" if axis else "NTD"
     out = _native.forward(cp_context, tuple(x.contiguous() for x in inputs), alpha, layout, factor, bound,
                           safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv)
     return FlashKdaCpFwdResult(out, *([None] * 15))

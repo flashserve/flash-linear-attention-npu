@@ -105,3 +105,6 @@ out = flash_kda_cp(q, k, v, g, beta, cp_context=ctx, layout="NTD", **options).ou
 ACLNN 将 partitionLayout 设为 1，frontNumSeqs 为前半段的段数，localCuSeqlens 只包含一次本地半段切点。pre 和 post 各为长度 2 的数组，以 2P 个逻辑分片为单位，分别记录两半的前驱和后继跨度。默认 partitionLayout=0 保留连续分片语义。旧版 C 形状接口只处理连续分片。
 
 公开 Python Session 仍使用默认 Rank 顺序。测试中的非顺序映射通过原生 FlashKdaCpOpen 拓扑传入。图捕获、训练、初态输入和末状态输出仍不支持。使用 TND 或 BSND 时请保证运行环境包含 Transpose 算子及其依赖。
+
+
+Zigzag 的 Python 入口在当前 Session 流上将 TND、BSND 通过框架连续化为 NTD、BNSD，然后调用同一 ACLNN。该转换只改变物理轴顺序，不改变 token 归属。若输入本来就具有所需的连续步幅，框架可直接使用视图。否则需要额外的设备复制和临时存储，未计入算子本体的性能数字。优先直接提供 NTD 或 BNSD 可免去此转换。直接调用 ACLNN 的 TND 和 BSND 仍依赖环境中的 Transpose 实现。
