@@ -6,6 +6,7 @@
 #include "../op_kernel/c3.h"
 #ifdef FLA_CP_MIX
 #include "launch_variant.h"
+#include "variant_traits.h"
 #endif
 
 using namespace FlashKdaCp;
@@ -217,32 +218,6 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 }
 #endif
 
-#ifdef FLA_CP_MIX
-template<bool Assisted>
-static int LaunchMix(uint64_t key, const ForwardArgs &args)
-{
-    if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SCAN, unsigned(Assisted), 0, 0, 0)) {
-        LaunchVariant<FLASH_KDA_CP_SCAN, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_DIRECT, unsigned(Assisted), 0, 0, 0)) {
-        LaunchVariant<FLASH_KDA_CP_DIRECT, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_PAIRED, unsigned(Assisted), 0, 0, 0)) {
-        LaunchVariant<FLASH_KDA_CP_PAIRED, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_COLUMNS, unsigned(Assisted), 0, 0, 0)) {
-        LaunchVariant<FLASH_KDA_CP_COLUMNS, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SCAN, unsigned(Assisted), 1, 0, 0)) {
-        LaunchVariant<FLASH_KDA_CP_SCAN, Assisted, 1, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_PAIRED, unsigned(Assisted), 0, 1, 0)) {
-        LaunchVariant<FLASH_KDA_CP_PAIRED, Assisted, 0, 1>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_COLUMNS, unsigned(Assisted), 0, 1, 0)) {
-        LaunchVariant<FLASH_KDA_CP_COLUMNS, Assisted, 0, 1>(args);
-    } else {
-        return -1;
-    }
-    ++nextEpoch;
-    return 0;
-}
-#endif
-
 extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                            uint8_t* q, uint8_t* k,
                            uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta
@@ -268,27 +243,23 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     args.primary = currentPrimary;
     args.aux = currentAux;
     args.splitMode = static_cast<int>(currentSplit);
-    const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged), unsigned(extended));
+    if (!LegalVariant(scan, args.aux != 0, multiRoot, ragged, extended)) return -1;
+    const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot),
+                                        unsigned(ragged), unsigned(extended));
     if (scan == FLASH_KDA_CP_SLICE || scan == FLASH_KDA_CP_ZIGZAG || scan == FLASH_KDA_CP_ZIGZAG_C1) {
         args.channelLevels = session.levels;
         args.extension = arena + session.DirectedBase();
-        if (extended) {
-            if (!LaunchExtended(key, args, bias, initial, final)) return -1;
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0, 0)) {
-            LaunchVariant<FLASH_KDA_CP_SLICE, false, false, false>(args);
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0, 0)) {
-            LaunchVariant<FLASH_KDA_CP_ZIGZAG_C1, false, false, false>(args);
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 1, 0, 0)) {
-            LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, true, false>(args);
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0, 0)) {
-            LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, false, false>(args);
-        } else {
-            return -1;
-        }
-        ++nextEpoch;
-        return 0;
     }
-    return args.aux ? LaunchMix<true>(key, args) : LaunchMix<false>(key, args);
+    if (extended) {
+        if (!LaunchExtended(key, args, bias, initial, final)) return -1;
+    } else if (!VisitVariant<false>(key, [&](auto spec) {
+        using V = decltype(spec);
+        LaunchVariant<V::route, V::assisted, V::roots, V::ragged>(args);
+    })) {
+        return -1;
+    }
+    ++nextEpoch;
+    return 0;
 #else
 #ifdef FLA_CP_COLUMNS
     if (scan == 6 && gate == FLA_CP_GATE_VARIANT && (heads == 32 || heads == 64 || heads == 96)) {

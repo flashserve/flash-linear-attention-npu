@@ -25,39 +25,31 @@ compile_variant() {
 }
 objects=()
 pids=()
-for assisted in 0 1; do
-    # Keep the same deterministic object order for clean and incremental links.
-    for route in COLUMNS DIRECT PAIRED SCAN SLICE ZIGZAG_C1 ZIGZAG; do
-        if [[ ( $route == ZIGZAG* || $route == SLICE ) && $assisted == 1 ]]; then continue; fi
-        modes=(normal)
-        if [[ $route == SCAN || $route == ZIGZAG ]]; then modes=(multi normal); fi
-        if [[ $route == PAIRED || $route == COLUMNS ]]; then modes+=(ragged); fi
-        for mode in "${modes[@]}"; do
-            obj="variant_${assisted}_${route}_${mode}.o"
-            mr=0
-            ragged=0
-            opts=()
-            if [[ $route == SLICE ]]; then opts+=(-DFLA_CP_ZIGZAG -DFLA_CP_SLICE -DFLA_CP_SCAN_VARIANT); fi
-            if [[ $route == ZIGZAG* ]]; then opts+=(-DFLA_CP_ZIGZAG -DFLA_CP_SCAN_VARIANT); fi
-            if [[ $route != DIRECT ]]; then opts+=(-DFLA_CP_GROUP_POLL); fi
-            if [[ $route == SCAN ]]; then opts+=(-DFLA_CP_SCAN_VARIANT); fi
-            if [[ $mode == multi ]]; then
-                mr=1
-            elif [[ $mode == ragged ]]; then
-                ragged=1
-                opts+=(-DFLA_CP_RAGGED -DFLA_CP_OUTLINE_PREPARE)
-            elif [[ $route == PAIRED || $route == COLUMNS ]]; then
-                opts+=(-DFLA_CP_ALIGNED_PREPARE)
-                if [[ $route == PAIRED && $assisted == 0 ]]; then opts+=(-DFLA_CP_OUTLINE_PREPARE); fi
-            fi
-            compile_variant "${opts[@]}" -DFLASH_KDA_CP_ASSISTED="$assisted" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
-                -DFLASH_KDA_CP_RAGGED="$ragged" -DFLASH_KDA_CP_MULTI_ROOT="$mr" \
-                "$here/launch_variant.cpp" -o "$obj" &
-            pids+=("$!")
-            objects+=("$obj")
-        done
-    done
-done
+manifest=$(python3 "$here/variants.py")
+while read -r assisted route mode; do
+    obj="variant_${assisted}_${route}_${mode}.o"
+    mr=0
+    ragged=0
+    opts=()
+    if [[ $route == SLICE ]]; then opts+=(-DFLA_CP_ZIGZAG -DFLA_CP_SLICE -DFLA_CP_SCAN_VARIANT); fi
+    if [[ $route == ZIGZAG* ]]; then opts+=(-DFLA_CP_ZIGZAG -DFLA_CP_SCAN_VARIANT); fi
+    if [[ $route != DIRECT ]]; then opts+=(-DFLA_CP_GROUP_POLL); fi
+    if [[ $route == SCAN ]]; then opts+=(-DFLA_CP_SCAN_VARIANT); fi
+    if [[ $mode == multi ]]; then
+        mr=1
+    elif [[ $mode == ragged ]]; then
+        ragged=1
+        opts+=(-DFLA_CP_RAGGED -DFLA_CP_OUTLINE_PREPARE)
+    elif [[ $route == PAIRED || $route == COLUMNS ]]; then
+        opts+=(-DFLA_CP_ALIGNED_PREPARE)
+        if [[ $route == PAIRED && $assisted == 0 ]]; then opts+=(-DFLA_CP_OUTLINE_PREPARE); fi
+    fi
+    compile_variant "${opts[@]}" -DFLASH_KDA_CP_ASSISTED="$assisted" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
+        -DFLASH_KDA_CP_RAGGED="$ragged" -DFLASH_KDA_CP_MULTI_ROOT="$mr" \
+        "$here/launch_variant.cpp" -o "$obj" &
+    pids+=("$!")
+    objects+=("$obj")
+done <<< "$manifest"
 compile_variant -DFLA_CP_EXTENDED -DFLA_CP_ZIGZAG -DFLA_CP_GROUP_POLL -DFLA_CP_OUTLINE_PREPARE \
     -DFLA_CP_SEPARATE_VARIANTS "$here/launch_extended.cpp" -o extended.o &
 objects+=(extended.o)

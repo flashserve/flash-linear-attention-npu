@@ -5,6 +5,7 @@
 #include "../op_kernel/zigzag.h"
 #include "../op_kernel/slice.h"
 #include "launch_variant.h"
+#include "variant_traits.h"
 
 namespace FlashKdaCp {
 template<int RouteId, bool Roots, bool Extended>
@@ -28,17 +29,9 @@ static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint
 
 bool LaunchExtended(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
 {
-    if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_SLICE, false, true>(a, bias, initial, final);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_ZIGZAG_C1, false, true>(a, bias, initial, final);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 1, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_ZIGZAG, true, true>(a, bias, initial, final);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_ZIGZAG, false, true>(a, bias, initial, final);
-    } else {
-        return false;
-    }
-    return true;
+    return VisitVariant<true>(key, [&](auto spec) {
+        using V = decltype(spec);
+        Dispatch<V::route, V::roots, V::extended>(a, bias, initial, final);
+    });
 }
 } // namespace FlashKdaCp
