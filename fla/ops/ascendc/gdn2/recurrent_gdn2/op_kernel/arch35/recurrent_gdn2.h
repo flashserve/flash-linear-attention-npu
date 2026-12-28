@@ -32,206 +32,244 @@ constexpr CastTrait GDN2_B16_TO_FP32_ONE = {RegLayout::ONE, SatMode::SAT, MaskMe
                                             RoundMode::CAST_NONE};
 
 // ---------------------------------------------------------------------------
-// Per-token preprocessing: q/k L2 norm + scale, gate (softplus or lower bound),
-// b/w sigmoid (b may be doubled by allow_neg_eigval) and the rank-one operand
-// vectors consumed by the recurrence.
-//
-// When reuseQk == true (GQA consecutive value head with identical (batch, qkHead)
-// and single-block sequence), wq and wk are already populated in UB so q/k cast,
-// L2Norm, and scale are skipped.
+// Branchless (__simd_vf__, 100% if constexpr) per-block preprocessing VFs:
+// 1. Gdn2PrepQkVf:   q/k bf16->fp32, optional L2Norm (2-way q||k interleaved),
+//                    scale, store wq/wk over bi in [0, cur_bt).
+// 2. Gdn2PrepGateVf: g -> log decay -> alpha = exp(g_hat) over bi in [0, cur_bt),
+//                    hoisting bias load & exp(aLog) outside the token loop,
+//                    2-way g0||g1 interleaved for dual-issue.
+// 3. Gdn2PrepBwEzVf: v/b/w -> optional sigmoid (4-way b0||b1||w0||w1 interleaved),
+//                    e = b*k (* alpha if K-first), z = w*v over bi in [0, cur_bt).
 // ---------------------------------------------------------------------------
-template <typename GateT, typename BwT>
-__simd_vf__ inline void Gdn2PrepVf(
-    __ubuf__ float *wq, __ubuf__ float *wk, __ubuf__ float *wa, __ubuf__ float *we,
-    __ubuf__ float *wz, __ubuf__ bfloat16_t *qRaw, __ubuf__ bfloat16_t *kRaw,
-    __ubuf__ bfloat16_t *vRaw, __ubuf__ GateT *gRaw, __ubuf__ BwT *bRaw,
-    __ubuf__ BwT *wRaw, __ubuf__ float *biasRaw, float scale, float aLog, float lb,
-    uint32_t flags, bool reuseQk)
+template <bool QkL2Norm>
+__simd_vf__ inline void Gdn2PrepQkVf(
+    __ubuf__ float * __restrict__ wq, __ubuf__ float * __restrict__ wk,
+    __ubuf__ bfloat16_t * __restrict__ qRaw, __ubuf__ bfloat16_t * __restrict__ kRaw,
+    float scale, int32_t cur_bt)
 {
     MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
     MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
     MaskReg maskFirst = CreateMask<float, MaskPattern::VL1>();
 
     RegTensor<float> one;
-    Duplicate(one, 1.0f, maskFp32);
-    RegTensor<float> zero;
-    Duplicate(zero, 0.0f, maskFp32);
+    if constexpr (QkL2Norm) {
+        Duplicate(one, 1.0f, maskFp32);
+    }
 
-    RegTensor<float> k0, k1, v0, v1;
-    if (!reuseQk) {
+    for (int32_t bi = 0; bi < cur_bt; ++bi) {
+        const int32_t off = bi * 128;
         RegTensor<bfloat16_t> qPacked, kPacked;
-        RegTensor<float> q0, q1;
-        LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(qPacked, qRaw);
-        LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(kPacked, kRaw);
+        RegTensor<float> q0, q1, k0, k1;
+        LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(qPacked, qRaw + off);
+        LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(kPacked, kRaw + off);
         Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(q0, qPacked, maskB16);
         Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(q1, qPacked, maskB16);
         Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(k0, kPacked, maskB16);
         Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(k1, kPacked, maskB16);
 
-        if ((flags & GDN2_FLAG_QK_L2NORM) != 0u) {
-            RegTensor<float> dot0, dot1, work, norm, inv, invB;
-            Mul(dot0, q0, q0, maskFp32);
-            Mul(dot1, q1, q1, maskFp32);
-            Add(work, dot0, dot1, maskFp32);
-            ReduceSum(norm, work, maskFp32);
-            Adds(norm, norm, 1.0e-6f, maskFirst);
-            Sqrt(norm, norm, maskFirst);
-            Div(inv, one, norm, maskFirst);
-            Duplicate(invB, inv, maskFp32);
-            Mul(q0, q0, invB, maskFp32);
-            Mul(q1, q1, invB, maskFp32);
-
-            Mul(dot0, k0, k0, maskFp32);
-            Mul(dot1, k1, k1, maskFp32);
-            Add(work, dot0, dot1, maskFp32);
-            ReduceSum(norm, work, maskFp32);
-            Adds(norm, norm, 1.0e-6f, maskFirst);
-            Sqrt(norm, norm, maskFirst);
-            Div(inv, one, norm, maskFirst);
-            Duplicate(invB, inv, maskFp32);
-            Mul(k0, k0, invB, maskFp32);
-            Mul(k1, k1, invB, maskFp32);
+        if constexpr (QkL2Norm) {
+            RegTensor<float> qd0, qd1, kd0, kd1, qw, kw, qn, kn, qi, ki, qib, kib;
+            Mul(qd0, q0, q0, maskFp32);
+            Mul(kd0, k0, k0, maskFp32);
+            Mul(qd1, q1, q1, maskFp32);
+            Mul(kd1, k1, k1, maskFp32);
+            Add(qw, qd0, qd1, maskFp32);
+            Add(kw, kd0, kd1, maskFp32);
+            ReduceSum(qn, qw, maskFp32);
+            ReduceSum(kn, kw, maskFp32);
+            Adds(qn, qn, 1.0e-6f, maskFirst);
+            Adds(kn, kn, 1.0e-6f, maskFirst);
+            Sqrt(qn, qn, maskFirst);
+            Sqrt(kn, kn, maskFirst);
+            Div(qi, one, qn, maskFirst);
+            Div(ki, one, kn, maskFirst);
+            Duplicate(qib, qi, maskFp32);
+            Duplicate(kib, ki, maskFp32);
+            Mul(q0, q0, qib, maskFp32);
+            Mul(k0, k0, kib, maskFp32);
+            Mul(q1, q1, qib, maskFp32);
+            Mul(k1, k1, kib, maskFp32);
         }
         Muls(q0, q0, scale, maskFp32);
         Muls(q1, q1, scale, maskFp32);
-        StoreAlign<float, StoreDist::DIST_INTLV_B32>(wq, q0, q1, maskFp32);
-        StoreAlign<float, StoreDist::DIST_INTLV_B32>(wk, k0, k1, maskFp32);
-    } else {
-        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(k0, k1, wk);
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(wq + off, q0, q1, maskFp32);
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(wk + off, k0, k1, maskFp32);
     }
+}
 
-    RegTensor<bfloat16_t> vPacked;
-    LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(vPacked, vRaw);
-    Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(v0, vPacked, maskB16);
-    Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(v1, vPacked, maskB16);
+// GateMode: 0 = raw g (no fused gate), 1 = softplus, 2 = lower_bound sigmoid
+template <typename GateT, uint32_t GateMode, bool HasBias, bool HasALog>
+__simd_vf__ inline void Gdn2PrepGateVf(
+    __ubuf__ float * __restrict__ wa, __ubuf__ GateT * __restrict__ gRaw,
+    __ubuf__ float * __restrict__ biasRaw, float aLog, float lb, int32_t cur_bt)
+{
+    MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
+    MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
 
-    // Gate: raw g (bf16/fp32) -> log decay.
-    RegTensor<float> g0, g1;
-    if constexpr (std::is_same<GateT, float>::value) {
-        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(g0, g1, gRaw);
-    } else {
-        RegTensor<GateT> gPacked;
-        LoadAlign<GateT, LoadDist::DIST_NORM>(gPacked, gRaw);
-        Cast<float, GateT, GDN2_B16_TO_FP32_ZERO>(g0, gPacked, maskB16);
-        Cast<float, GateT, GDN2_B16_TO_FP32_ONE>(g1, gPacked, maskB16);
+    RegTensor<float> one, zero, aVec, bias0, bias1;
+    if constexpr (GateMode == 2u) {
+        Duplicate(one, 1.0f, maskFp32);
     }
-    if ((flags & GDN2_FLAG_GATE) != 0u) {
-        if ((flags & GDN2_FLAG_HAS_DT_BIAS) != 0u) {
-            RegTensor<float> bias0, bias1;
+    if constexpr (GateMode == 1u) {
+        Duplicate(zero, 0.0f, maskFp32);
+    }
+    if constexpr (GateMode != 0u) {
+        if constexpr (HasBias) {
             LoadAlign<float, LoadDist::DIST_DINTLV_B32>(bias0, bias1, biasRaw);
-            Add(g0, g0, bias0, maskFp32);
-            Add(g1, g1, bias1, maskFp32);
         }
-        RegTensor<float> aVec;
-        if ((flags & GDN2_FLAG_HAS_A_LOG) != 0u) {
+        if constexpr (HasALog) {
             Duplicate(aVec, aLog, maskFp32);
             Exp(aVec, aVec, maskFp32);
         } else {
             Duplicate(aVec, 1.0f, maskFp32);
         }
-        if ((flags & GDN2_FLAG_LOWER_BOUND) != 0u) {
-            RegTensor<float> s0, s1;
-            Muls(s0, g0, -1.0f, maskFp32);
-            Mul(s0, s0, aVec, maskFp32);
-            Exp(s0, s0, maskFp32);
-            Adds(s0, s0, 1.0f, maskFp32);
-            Div(s0, one, s0, maskFp32);
-            Muls(g0, s0, lb, maskFp32);
-            Muls(s1, g1, -1.0f, maskFp32);
-            Mul(s1, s1, aVec, maskFp32);
-            Exp(s1, s1, maskFp32);
-            Adds(s1, s1, 1.0f, maskFp32);
-            Div(s1, one, s1, maskFp32);
-            Muls(g1, s1, lb, maskFp32);
+    }
+
+    for (int32_t bi = 0; bi < cur_bt; ++bi) {
+        const int32_t off = bi * 128;
+        RegTensor<float> g0, g1;
+        if constexpr (std::is_same<GateT, float>::value) {
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(g0, g1, gRaw + off);
         } else {
-            // softplus(x) = max(x, 0) + ln(1 + exp(-|x|))
-            RegTensor<float> sp0, sp1, t0, t1;
-            Abs(t0, g0, maskFp32);
-            Muls(t0, t0, -1.0f, maskFp32);
-            Exp(t0, t0, maskFp32);
-            Adds(t0, t0, 1.0f, maskFp32);
-            Ln(t0, t0, maskFp32);
-            Max(sp0, g0, zero, maskFp32);
-            Add(sp0, sp0, t0, maskFp32);
-            Mul(g0, aVec, sp0, maskFp32);
-            Muls(g0, g0, -1.0f, maskFp32);
-
-            Abs(t1, g1, maskFp32);
-            Muls(t1, t1, -1.0f, maskFp32);
-            Exp(t1, t1, maskFp32);
-            Adds(t1, t1, 1.0f, maskFp32);
-            Ln(t1, t1, maskFp32);
-            Max(sp1, g1, zero, maskFp32);
-            Add(sp1, sp1, t1, maskFp32);
-            Mul(g1, aVec, sp1, maskFp32);
-            Muls(g1, g1, -1.0f, maskFp32);
+            RegTensor<GateT> gPacked;
+            LoadAlign<GateT, LoadDist::DIST_NORM>(gPacked, gRaw + off);
+            Cast<float, GateT, GDN2_B16_TO_FP32_ZERO>(g0, gPacked, maskB16);
+            Cast<float, GateT, GDN2_B16_TO_FP32_ONE>(g1, gPacked, maskB16);
         }
-    }
-    RegTensor<float> d0, d1;
-    Exp(d0, g0, maskFp32);
-    Exp(d1, g1, maskFp32);
 
-    // b / w: optional sigmoid; allow_neg_eigval doubles b only.
-    RegTensor<float> b0, b1, w0, w1;
-    if constexpr (std::is_same<BwT, float>::value) {
-        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(b0, b1, bRaw);
-        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(w0, w1, wRaw);
-    } else {
-        RegTensor<BwT> bPacked, wPacked;
-        LoadAlign<BwT, LoadDist::DIST_NORM>(bPacked, bRaw);
-        LoadAlign<BwT, LoadDist::DIST_NORM>(wPacked, wRaw);
-        Cast<float, BwT, GDN2_B16_TO_FP32_ZERO>(b0, bPacked, maskB16);
-        Cast<float, BwT, GDN2_B16_TO_FP32_ONE>(b1, bPacked, maskB16);
-        Cast<float, BwT, GDN2_B16_TO_FP32_ZERO>(w0, wPacked, maskB16);
-        Cast<float, BwT, GDN2_B16_TO_FP32_ONE>(w1, wPacked, maskB16);
-    }
-    if ((flags & GDN2_FLAG_BW_SIGMOID) != 0u) {
-        RegTensor<float> s0, s1;
-        Muls(s0, b0, -1.0f, maskFp32);
-        Exp(s0, s0, maskFp32);
-        Adds(s0, s0, 1.0f, maskFp32);
-        Div(s0, one, s0, maskFp32);
-        b0 = s0;
-        Muls(s1, b1, -1.0f, maskFp32);
-        Exp(s1, s1, maskFp32);
-        Adds(s1, s1, 1.0f, maskFp32);
-        Div(s1, one, s1, maskFp32);
-        b1 = s1;
-        Muls(s0, w0, -1.0f, maskFp32);
-        Exp(s0, s0, maskFp32);
-        Adds(s0, s0, 1.0f, maskFp32);
-        Div(s0, one, s0, maskFp32);
-        w0 = s0;
-        Muls(s1, w1, -1.0f, maskFp32);
-        Exp(s1, s1, maskFp32);
-        Adds(s1, s1, 1.0f, maskFp32);
-        Div(s1, one, s1, maskFp32);
-        w1 = s1;
-        if ((flags & GDN2_FLAG_ALLOW_NEG) != 0u) {
-            Muls(b0, b0, 2.0f, maskFp32);
-            Muls(b1, b1, 2.0f, maskFp32);
+        if constexpr (GateMode != 0u) {
+            if constexpr (HasBias) {
+                Add(g0, g0, bias0, maskFp32);
+                Add(g1, g1, bias1, maskFp32);
+            }
+            if constexpr (GateMode == 2u) {
+                RegTensor<float> s0, s1;
+                Muls(s0, g0, -1.0f, maskFp32);
+                Muls(s1, g1, -1.0f, maskFp32);
+                Mul(s0, s0, aVec, maskFp32);
+                Mul(s1, s1, aVec, maskFp32);
+                Exp(s0, s0, maskFp32);
+                Exp(s1, s1, maskFp32);
+                Adds(s0, s0, 1.0f, maskFp32);
+                Adds(s1, s1, 1.0f, maskFp32);
+                Div(s0, one, s0, maskFp32);
+                Div(s1, one, s1, maskFp32);
+                Muls(g0, s0, lb, maskFp32);
+                Muls(g1, s1, lb, maskFp32);
+            } else {
+                // softplus(x) = max(x, 0) + ln(1 + exp(-|x|)), 2-way interleaved
+                RegTensor<float> sp0, sp1, t0, t1;
+                Abs(t0, g0, maskFp32);
+                Abs(t1, g1, maskFp32);
+                Muls(t0, t0, -1.0f, maskFp32);
+                Muls(t1, t1, -1.0f, maskFp32);
+                Exp(t0, t0, maskFp32);
+                Exp(t1, t1, maskFp32);
+                Adds(t0, t0, 1.0f, maskFp32);
+                Adds(t1, t1, 1.0f, maskFp32);
+                Ln(t0, t0, maskFp32);
+                Ln(t1, t1, maskFp32);
+                Max(sp0, g0, zero, maskFp32);
+                Max(sp1, g1, zero, maskFp32);
+                Add(sp0, sp0, t0, maskFp32);
+                Add(sp1, sp1, t1, maskFp32);
+                Mul(g0, aVec, sp0, maskFp32);
+                Mul(g1, aVec, sp1, maskFp32);
+                Muls(g0, g0, -1.0f, maskFp32);
+                Muls(g1, g1, -1.0f, maskFp32);
+            }
         }
+        RegTensor<float> d0, d1;
+        Exp(d0, g0, maskFp32);
+        Exp(d1, g1, maskFp32);
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(wa + off, d0, d1, maskFp32);
+    }
+}
+
+// BwMode: 0 = raw b/w, 1 = sigmoid, 2 = sigmoid + 2*b (allow_neg_eigval)
+template <typename BwT, uint32_t BwMode, bool StateVFirst>
+__simd_vf__ inline void Gdn2PrepBwEzVf(
+    __ubuf__ float * __restrict__ we, __ubuf__ float * __restrict__ wz,
+    __ubuf__ bfloat16_t * __restrict__ vRaw, __ubuf__ BwT * __restrict__ bRaw,
+    __ubuf__ BwT * __restrict__ wRaw, __ubuf__ float * __restrict__ wk,
+    __ubuf__ float * __restrict__ wa, int32_t cur_bt)
+{
+    MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
+    MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
+
+    RegTensor<float> one;
+    if constexpr (BwMode != 0u) {
+        Duplicate(one, 1.0f, maskFp32);
     }
 
-    RegTensor<float> e0, e1, z0, z1;
-    Mul(e0, b0, k0, maskFp32);
-    Mul(e1, b1, k1, maskFp32);
-    if ((flags & GDN2_FLAG_STATE_V_FIRST) == 0u) {
-        Mul(e0, e0, d0, maskFp32);
-        Mul(e1, e1, d1, maskFp32);
-    }
-    Mul(z0, w0, v0, maskFp32);
-    Mul(z1, w1, v1, maskFp32);
+    for (int32_t bi = 0; bi < cur_bt; ++bi) {
+        const int32_t off = bi * 128;
+        RegTensor<float> b0, b1, w0, w1, v0, v1, k0, k1;
+        RegTensor<bfloat16_t> vPacked;
+        if constexpr (std::is_same<BwT, float>::value) {
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(b0, b1, bRaw + off);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(w0, w1, wRaw + off);
+        } else {
+            RegTensor<BwT> bPacked, wPacked;
+            LoadAlign<BwT, LoadDist::DIST_NORM>(bPacked, bRaw + off);
+            LoadAlign<BwT, LoadDist::DIST_NORM>(wPacked, wRaw + off);
+            Cast<float, BwT, GDN2_B16_TO_FP32_ZERO>(b0, bPacked, maskB16);
+            Cast<float, BwT, GDN2_B16_TO_FP32_ONE>(b1, bPacked, maskB16);
+            Cast<float, BwT, GDN2_B16_TO_FP32_ZERO>(w0, wPacked, maskB16);
+            Cast<float, BwT, GDN2_B16_TO_FP32_ONE>(w1, wPacked, maskB16);
+        }
+        LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(vPacked, vRaw + off);
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(k0, k1, wk + off);
 
-    StoreAlign<float, StoreDist::DIST_INTLV_B32>(wa, d0, d1, maskFp32);
-    StoreAlign<float, StoreDist::DIST_INTLV_B32>(we, e0, e1, maskFp32);
-    StoreAlign<float, StoreDist::DIST_INTLV_B32>(wz, z0, z1, maskFp32);
+        if constexpr (BwMode != 0u) {
+            // 4-way b0||b1||w0||w1 interleaved sigmoid + v Cast for dual-issue
+            Muls(b0, b0, -1.0f, maskFp32);
+            Muls(b1, b1, -1.0f, maskFp32);
+            Muls(w0, w0, -1.0f, maskFp32);
+            Muls(w1, w1, -1.0f, maskFp32);
+            Exp(b0, b0, maskFp32);
+            Exp(b1, b1, maskFp32);
+            Exp(w0, w0, maskFp32);
+            Exp(w1, w1, maskFp32);
+            Adds(b0, b0, 1.0f, maskFp32);
+            Adds(b1, b1, 1.0f, maskFp32);
+            Adds(w0, w0, 1.0f, maskFp32);
+            Adds(w1, w1, 1.0f, maskFp32);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(v0, vPacked, maskB16);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(v1, vPacked, maskB16);
+            Div(b0, one, b0, maskFp32);
+            Div(b1, one, b1, maskFp32);
+            Div(w0, one, w0, maskFp32);
+            Div(w1, one, w1, maskFp32);
+            if constexpr (BwMode == 2u) {
+                Muls(b0, b0, 2.0f, maskFp32);
+                Muls(b1, b1, 2.0f, maskFp32);
+            }
+        } else {
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(v0, vPacked, maskB16);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(v1, vPacked, maskB16);
+        }
+
+        RegTensor<float> e0, e1, z0, z1;
+        Mul(e0, b0, k0, maskFp32);
+        Mul(z0, w0, v0, maskFp32);
+        Mul(e1, b1, k1, maskFp32);
+        Mul(z1, w1, v1, maskFp32);
+        if constexpr (!StateVFirst) {
+            RegTensor<float> d0, d1;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(d0, d1, wa + off);
+            Mul(e0, e0, d0, maskFp32);
+            Mul(e1, e1, d1, maskFp32);
+        }
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(we + off, e0, e1, maskFp32);
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(wz + off, z0, z1, maskFp32);
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Zero-transpose, zero-SLDI, zero-VAXPY K-first single-step recurrence.
-// Uses Gather (VSELR.b32) to broadcast w_e/w_a/w_k/w_q inside Vector RF
-// and pure vector Mul/MulAddDst. Used for T=1 and 2D MTP (h_src != h_dst).
+// Zero-transpose, zero-SLDI, zero-if K-first single-step recurrence.
+// Hoists idx0/idx1 outside the ki loop (pure vector Add step) and interleaves
+// LSU (LoadAlign/StoreAlign) with ALU (Gather/Mul/MulAddDst) for dual-issue.
 // ---------------------------------------------------------------------------
 __simd_vf__ inline void Gdn2FmaKFirstVselrStepVf(
     __ubuf__ float * __restrict__ h_src, __ubuf__ float * __restrict__ h_dst,
@@ -241,6 +279,7 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrStepVf(
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
     MaskReg umask = CreateMask<uint32_t, MaskPattern::ALL>();
+
     RegTensor<float> r0a, r1a, r0b, r1b;
     Duplicate(r0a, 0.0f, mask);
     Duplicate(r1a, 0.0f, mask);
@@ -251,16 +290,18 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrStepVf(
         LoadAlign<float, LoadDist::DIST_NORM>(ve, w_e + half * 64);
         __ubuf__ float *hp = h_src + half * 64 * 128;
         for (int32_t ki = 0; ki < 64; ki += 2) {
-            RegTensor<uint32_t> idx0, idx1;
-            Duplicate(idx0, static_cast<uint32_t>(ki), umask);
-            Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
             RegTensor<float> be0, be1, h00, h10, h01, h11;
-            Gather(be0, ve, idx0);
-            Gather(be1, ve, idx1);
-            LoadAlign<float, LoadDist::DIST_NORM>(h00, hp + ki * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(h10, hp + ki * 128 + 64);
-            LoadAlign<float, LoadDist::DIST_NORM>(h01, hp + (ki + 1) * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(h11, hp + (ki + 1) * 128 + 64);
+            {
+                RegTensor<uint32_t> idx0, idx1;
+                Duplicate(idx0, static_cast<uint32_t>(ki), umask);
+                LoadAlign<float, LoadDist::DIST_NORM>(h00, hp + ki * 128);
+                Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
+                LoadAlign<float, LoadDist::DIST_NORM>(h10, hp + ki * 128 + 64);
+                Gather(be0, ve, idx0);
+                LoadAlign<float, LoadDist::DIST_NORM>(h01, hp + (ki + 1) * 128);
+                Gather(be1, ve, idx1);
+                LoadAlign<float, LoadDist::DIST_NORM>(h11, hp + (ki + 1) * 128 + 64);
+            }
             MulAddDst(r0a, h00, be0, mask);
             MulAddDst(r1a, h10, be0, mask);
             MulAddDst(r0b, h01, be1, mask);
@@ -269,8 +310,8 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrStepVf(
     }
     RegTensor<float> r0, r1, z0, z1, dv0, dv1;
     Add(r0, r0a, r0b, mask);
-    Add(r1, r1a, r1b, mask);
     LoadAlign<float, LoadDist::DIST_NORM>(z0, w_z);
+    Add(r1, r1a, r1b, mask);
     LoadAlign<float, LoadDist::DIST_NORM>(z1, w_z + 64);
     Sub(dv0, z0, r0, mask);
     Sub(dv1, z1, r1, mask);
@@ -288,34 +329,36 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrStepVf(
         __ubuf__ float *ps = h_src + half * 64 * 128;
         __ubuf__ float *pd = h_dst + half * 64 * 128;
         for (int32_t ki = 0; ki < 64; ki += 2) {
-            RegTensor<uint32_t> idx0, idx1;
-            Duplicate(idx0, static_cast<uint32_t>(ki), umask);
-            Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
             RegTensor<float> h00, h10, h01, h11, ba0, ba1, bk0, bk1, bq0, bq1;
-            Gather(ba0, va, idx0);
-            Gather(ba1, va, idx1);
-            Gather(bk0, vk, idx0);
-            Gather(bk1, vk, idx1);
-            LoadAlign<float, LoadDist::DIST_NORM>(h00, ps + ki * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(h10, ps + ki * 128 + 64);
-            LoadAlign<float, LoadDist::DIST_NORM>(h01, ps + (ki + 1) * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(h11, ps + (ki + 1) * 128 + 64);
-            Gather(bq0, vq, idx0);
-            Gather(bq1, vq, idx1);
+            {
+                RegTensor<uint32_t> idx0, idx1;
+                Duplicate(idx0, static_cast<uint32_t>(ki), umask);
+                LoadAlign<float, LoadDist::DIST_NORM>(h00, ps + ki * 128);
+                Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
+                LoadAlign<float, LoadDist::DIST_NORM>(h10, ps + ki * 128 + 64);
+                Gather(ba0, va, idx0);
+                Gather(bk0, vk, idx0);
+                Gather(bq0, vq, idx0);
+                LoadAlign<float, LoadDist::DIST_NORM>(h01, ps + (ki + 1) * 128);
+                Gather(ba1, va, idx1);
+                Gather(bk1, vk, idx1);
+                LoadAlign<float, LoadDist::DIST_NORM>(h11, ps + (ki + 1) * 128 + 64);
+                Gather(bq1, vq, idx1);
+            }
             Mul(h00, h00, ba0, mask);
             Mul(h10, h10, ba0, mask);
             Mul(h01, h01, ba1, mask);
             Mul(h11, h11, ba1, mask);
             MulAddDst(h00, dv0, bk0, mask);
             MulAddDst(h10, dv1, bk0, mask);
-            MulAddDst(h01, dv0, bk1, mask);
-            MulAddDst(h11, dv1, bk1, mask);
             StoreAlign<float, StoreDist::DIST_NORM>(pd + ki * 128, h00, mask);
+            MulAddDst(h01, dv0, bk1, mask);
             StoreAlign<float, StoreDist::DIST_NORM>(pd + ki * 128 + 64, h10, mask);
-            StoreAlign<float, StoreDist::DIST_NORM>(pd + (ki + 1) * 128, h01, mask);
-            StoreAlign<float, StoreDist::DIST_NORM>(pd + (ki + 1) * 128 + 64, h11, mask);
+            MulAddDst(h11, dv1, bk1, mask);
             MulAddDst(o0a, h00, bq0, mask);
+            StoreAlign<float, StoreDist::DIST_NORM>(pd + (ki + 1) * 128, h01, mask);
             MulAddDst(o1a, h10, bq0, mask);
+            StoreAlign<float, StoreDist::DIST_NORM>(pd + (ki + 1) * 128 + 64, h11, mask);
             MulAddDst(o0b, h01, bq1, mask);
             MulAddDst(o1b, h11, bq1, mask);
         }
@@ -328,8 +371,9 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrStepVf(
 }
 
 // ---------------------------------------------------------------------------
-// Zero-transpose, zero-SLDI, zero-VAXPY K-first multi-token fused Pass2(t)+Pass1(t+1).
-// Eliminates (cur_bt - 1) full Pass-1 H reads in regular/1D in-place sequences.
+// Zero-transpose, zero-SLDI, zero-if K-first multi-token fused Pass2(t)+Pass1(t+1).
+// Splits bi in [0, cur_bt - 1) and epilogue bi = cur_bt - 1 so there is ZERO
+// runtime if branch inside __simd_vf__.
 // ---------------------------------------------------------------------------
 __simd_vf__ inline void Gdn2FmaKFirstVselrFusedVf(
     __ubuf__ float * __restrict__ h_ub, __ubuf__ float * __restrict__ w_e,
@@ -340,6 +384,7 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrFusedVf(
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
     MaskReg umask = CreateMask<uint32_t, MaskPattern::ALL>();
 
+    // Prologue: Pass1 for token 0
     RegTensor<float> r0a, r1a, r0b, r1b;
     Duplicate(r0a, 0.0f, mask);
     Duplicate(r1a, 0.0f, mask);
@@ -350,16 +395,18 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrFusedVf(
         LoadAlign<float, LoadDist::DIST_NORM>(ve, w_e + half * 64);
         __ubuf__ float *hp = h_ub + half * 64 * 128;
         for (int32_t ki = 0; ki < 64; ki += 2) {
-            RegTensor<uint32_t> idx0, idx1;
-            Duplicate(idx0, static_cast<uint32_t>(ki), umask);
-            Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
             RegTensor<float> be0, be1, h00, h10, h01, h11;
-            Gather(be0, ve, idx0);
-            Gather(be1, ve, idx1);
-            LoadAlign<float, LoadDist::DIST_NORM>(h00, hp + ki * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(h10, hp + ki * 128 + 64);
-            LoadAlign<float, LoadDist::DIST_NORM>(h01, hp + (ki + 1) * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(h11, hp + (ki + 1) * 128 + 64);
+            {
+                RegTensor<uint32_t> idx0, idx1;
+                Duplicate(idx0, static_cast<uint32_t>(ki), umask);
+                LoadAlign<float, LoadDist::DIST_NORM>(h00, hp + ki * 128);
+                Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
+                LoadAlign<float, LoadDist::DIST_NORM>(h10, hp + ki * 128 + 64);
+                Gather(be0, ve, idx0);
+                LoadAlign<float, LoadDist::DIST_NORM>(h01, hp + (ki + 1) * 128);
+                Gather(be1, ve, idx1);
+                LoadAlign<float, LoadDist::DIST_NORM>(h11, hp + (ki + 1) * 128 + 64);
+            }
             MulAddDst(r0a, h00, be0, mask);
             MulAddDst(r1a, h10, be0, mask);
             MulAddDst(r0b, h01, be1, mask);
@@ -370,8 +417,10 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrFusedVf(
     Add(r0, r0a, r0b, mask);
     Add(r1, r1a, r1b, mask);
 
-    for (int32_t bi = 0; bi < cur_bt; ++bi) {
-        int32_t off = bi * 128;
+    // Main loop: fused Pass2(bi) + Pass1(bi + 1) for bi in [0, cur_bt - 1)
+    for (int32_t bi = 0; bi < cur_bt - 1; ++bi) {
+        const int32_t off = bi * 128;
+        const int32_t noff = (bi + 1) * 128;
         RegTensor<float> z0, z1, dv0, dv1;
         LoadAlign<float, LoadDist::DIST_NORM>(z0, w_z + off);
         LoadAlign<float, LoadDist::DIST_NORM>(z1, w_z + off + 64);
@@ -383,100 +432,121 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrFusedVf(
         Duplicate(o1a, 0.0f, mask);
         Duplicate(o0b, 0.0f, mask);
         Duplicate(o1b, 0.0f, mask);
+        Duplicate(r0a, 0.0f, mask);
+        Duplicate(r1a, 0.0f, mask);
+        Duplicate(r0b, 0.0f, mask);
+        Duplicate(r1b, 0.0f, mask);
 
-        if (bi + 1 < cur_bt) {
-            Duplicate(r0a, 0.0f, mask);
-            Duplicate(r1a, 0.0f, mask);
-            Duplicate(r0b, 0.0f, mask);
-            Duplicate(r1b, 0.0f, mask);
-            int32_t noff = (bi + 1) * 128;
-            for (int32_t half = 0; half < 2; ++half) {
-                RegTensor<float> va, vk, vq, ve;
-                LoadAlign<float, LoadDist::DIST_NORM>(va, w_a + off + half * 64);
-                LoadAlign<float, LoadDist::DIST_NORM>(vk, w_k + off + half * 64);
-                LoadAlign<float, LoadDist::DIST_NORM>(vq, w_q + off + half * 64);
-                LoadAlign<float, LoadDist::DIST_NORM>(ve, w_e + noff + half * 64);
-                __ubuf__ float *p = h_ub + half * 64 * 128;
-                for (int32_t ki = 0; ki < 64; ki += 2) {
+        for (int32_t half = 0; half < 2; ++half) {
+            RegTensor<float> va, vk, vq, ve;
+            LoadAlign<float, LoadDist::DIST_NORM>(va, w_a + off + half * 64);
+            LoadAlign<float, LoadDist::DIST_NORM>(vk, w_k + off + half * 64);
+            LoadAlign<float, LoadDist::DIST_NORM>(vq, w_q + off + half * 64);
+            LoadAlign<float, LoadDist::DIST_NORM>(ve, w_e + noff + half * 64);
+            __ubuf__ float *p = h_ub + half * 64 * 128;
+            for (int32_t ki = 0; ki < 64; ki += 2) {
+                RegTensor<float> h00, h10, h01, h11, ba0, ba1, bk0, bk1, bq0, bq1, be0, be1;
+                {
                     RegTensor<uint32_t> idx0, idx1;
                     Duplicate(idx0, static_cast<uint32_t>(ki), umask);
-                    Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
-                    RegTensor<float> h00, h10, h01, h11, ba0, ba1, bk0, bk1, bq0, bq1, be0, be1;
-                    Gather(ba0, va, idx0);
-                    Gather(ba1, va, idx1);
-                    Gather(bk0, vk, idx0);
-                    Gather(bk1, vk, idx1);
                     LoadAlign<float, LoadDist::DIST_NORM>(h00, p + ki * 128);
+                    Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
                     LoadAlign<float, LoadDist::DIST_NORM>(h10, p + ki * 128 + 64);
-                    LoadAlign<float, LoadDist::DIST_NORM>(h01, p + (ki + 1) * 128);
-                    LoadAlign<float, LoadDist::DIST_NORM>(h11, p + (ki + 1) * 128 + 64);
+                    Gather(ba0, va, idx0);
+                    Gather(bk0, vk, idx0);
                     Gather(bq0, vq, idx0);
-                    Gather(bq1, vq, idx1);
-                    Mul(h00, h00, ba0, mask);
-                    Mul(h10, h10, ba0, mask);
-                    Mul(h01, h01, ba1, mask);
-                    Mul(h11, h11, ba1, mask);
                     Gather(be0, ve, idx0);
+                    LoadAlign<float, LoadDist::DIST_NORM>(h01, p + (ki + 1) * 128);
+                    Gather(ba1, va, idx1);
+                    Gather(bk1, vk, idx1);
+                    LoadAlign<float, LoadDist::DIST_NORM>(h11, p + (ki + 1) * 128 + 64);
+                    Gather(bq1, vq, idx1);
                     Gather(be1, ve, idx1);
-                    MulAddDst(h00, dv0, bk0, mask);
-                    MulAddDst(h10, dv1, bk0, mask);
-                    MulAddDst(h01, dv0, bk1, mask);
-                    MulAddDst(h11, dv1, bk1, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128, h00, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128 + 64, h10, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128, h01, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128 + 64, h11, mask);
-                    MulAddDst(o0a, h00, bq0, mask);
-                    MulAddDst(o1a, h10, bq0, mask);
-                    MulAddDst(o0b, h01, bq1, mask);
-                    MulAddDst(o1b, h11, bq1, mask);
-                    MulAddDst(r0a, h00, be0, mask);
-                    MulAddDst(r1a, h10, be0, mask);
-                    MulAddDst(r0b, h01, be1, mask);
-                    MulAddDst(r1b, h11, be1, mask);
                 }
+                Mul(h00, h00, ba0, mask);
+                Mul(h10, h10, ba0, mask);
+                Mul(h01, h01, ba1, mask);
+                Mul(h11, h11, ba1, mask);
+                MulAddDst(h00, dv0, bk0, mask);
+                MulAddDst(h10, dv1, bk0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128, h00, mask);
+                MulAddDst(h01, dv0, bk1, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128 + 64, h10, mask);
+                MulAddDst(h11, dv1, bk1, mask);
+                MulAddDst(o0a, h00, bq0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128, h01, mask);
+                MulAddDst(o1a, h10, bq0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128 + 64, h11, mask);
+                MulAddDst(r0a, h00, be0, mask);
+                MulAddDst(r1a, h10, be0, mask);
+                MulAddDst(o0b, h01, bq1, mask);
+                MulAddDst(o1b, h11, bq1, mask);
+                MulAddDst(r0b, h01, be1, mask);
+                MulAddDst(r1b, h11, be1, mask);
             }
-            Add(r0, r0a, r0b, mask);
-            Add(r1, r1a, r1b, mask);
-        } else {
-            for (int32_t half = 0; half < 2; ++half) {
-                RegTensor<float> va, vk, vq;
-                LoadAlign<float, LoadDist::DIST_NORM>(va, w_a + off + half * 64);
-                LoadAlign<float, LoadDist::DIST_NORM>(vk, w_k + off + half * 64);
-                LoadAlign<float, LoadDist::DIST_NORM>(vq, w_q + off + half * 64);
-                __ubuf__ float *p = h_ub + half * 64 * 128;
-                for (int32_t ki = 0; ki < 64; ki += 2) {
+        }
+        RegTensor<float> o0, o1;
+        Add(o0, o0a, o0b, mask);
+        Add(r0, r0a, r0b, mask);
+        Add(o1, o1a, o1b, mask);
+        Add(r1, r1a, r1b, mask);
+        StoreAlign<float, StoreDist::DIST_NORM>(o_f32 + off, o0, mask);
+        StoreAlign<float, StoreDist::DIST_NORM>(o_f32 + off + 64, o1, mask);
+    }
+
+    // Epilogue: final token bi = cur_bt - 1 (Pass2 only, no Pass1)
+    {
+        const int32_t off = (cur_bt - 1) * 128;
+        RegTensor<float> z0, z1, dv0, dv1;
+        LoadAlign<float, LoadDist::DIST_NORM>(z0, w_z + off);
+        LoadAlign<float, LoadDist::DIST_NORM>(z1, w_z + off + 64);
+        Sub(dv0, z0, r0, mask);
+        Sub(dv1, z1, r1, mask);
+
+        RegTensor<float> o0a, o1a, o0b, o1b;
+        Duplicate(o0a, 0.0f, mask);
+        Duplicate(o1a, 0.0f, mask);
+        Duplicate(o0b, 0.0f, mask);
+        Duplicate(o1b, 0.0f, mask);
+        for (int32_t half = 0; half < 2; ++half) {
+            RegTensor<float> va, vk, vq;
+            LoadAlign<float, LoadDist::DIST_NORM>(va, w_a + off + half * 64);
+            LoadAlign<float, LoadDist::DIST_NORM>(vk, w_k + off + half * 64);
+            LoadAlign<float, LoadDist::DIST_NORM>(vq, w_q + off + half * 64);
+            __ubuf__ float *p = h_ub + half * 64 * 128;
+            for (int32_t ki = 0; ki < 64; ki += 2) {
+                RegTensor<float> h00, h10, h01, h11, ba0, ba1, bk0, bk1, bq0, bq1;
+                {
                     RegTensor<uint32_t> idx0, idx1;
                     Duplicate(idx0, static_cast<uint32_t>(ki), umask);
-                    Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
-                    RegTensor<float> h00, h10, h01, h11, ba0, ba1, bk0, bk1, bq0, bq1;
-                    Gather(ba0, va, idx0);
-                    Gather(ba1, va, idx1);
-                    Gather(bk0, vk, idx0);
-                    Gather(bk1, vk, idx1);
                     LoadAlign<float, LoadDist::DIST_NORM>(h00, p + ki * 128);
+                    Duplicate(idx1, static_cast<uint32_t>(ki + 1), umask);
                     LoadAlign<float, LoadDist::DIST_NORM>(h10, p + ki * 128 + 64);
-                    LoadAlign<float, LoadDist::DIST_NORM>(h01, p + (ki + 1) * 128);
-                    LoadAlign<float, LoadDist::DIST_NORM>(h11, p + (ki + 1) * 128 + 64);
+                    Gather(ba0, va, idx0);
+                    Gather(bk0, vk, idx0);
                     Gather(bq0, vq, idx0);
+                    LoadAlign<float, LoadDist::DIST_NORM>(h01, p + (ki + 1) * 128);
+                    Gather(ba1, va, idx1);
+                    Gather(bk1, vk, idx1);
+                    LoadAlign<float, LoadDist::DIST_NORM>(h11, p + (ki + 1) * 128 + 64);
                     Gather(bq1, vq, idx1);
-                    Mul(h00, h00, ba0, mask);
-                    Mul(h10, h10, ba0, mask);
-                    Mul(h01, h01, ba1, mask);
-                    Mul(h11, h11, ba1, mask);
-                    MulAddDst(h00, dv0, bk0, mask);
-                    MulAddDst(h10, dv1, bk0, mask);
-                    MulAddDst(h01, dv0, bk1, mask);
-                    MulAddDst(h11, dv1, bk1, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128, h00, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128 + 64, h10, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128, h01, mask);
-                    StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128 + 64, h11, mask);
-                    MulAddDst(o0a, h00, bq0, mask);
-                    MulAddDst(o1a, h10, bq0, mask);
-                    MulAddDst(o0b, h01, bq1, mask);
-                    MulAddDst(o1b, h11, bq1, mask);
                 }
+                Mul(h00, h00, ba0, mask);
+                Mul(h10, h10, ba0, mask);
+                Mul(h01, h01, ba1, mask);
+                Mul(h11, h11, ba1, mask);
+                MulAddDst(h00, dv0, bk0, mask);
+                MulAddDst(h10, dv1, bk0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128, h00, mask);
+                MulAddDst(h01, dv0, bk1, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + ki * 128 + 64, h10, mask);
+                MulAddDst(h11, dv1, bk1, mask);
+                MulAddDst(o0a, h00, bq0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128, h01, mask);
+                MulAddDst(o1a, h10, bq0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(p + (ki + 1) * 128 + 64, h11, mask);
+                MulAddDst(o0b, h01, bq1, mask);
+                MulAddDst(o1b, h11, bq1, mask);
             }
         }
         RegTensor<float> o0, o1;
@@ -488,91 +558,95 @@ __simd_vf__ inline void Gdn2FmaKFirstVselrFusedVf(
 }
 
 // ---------------------------------------------------------------------------
-// Zero-transpose, zero-SLDI V-first recurrence step (2-row unroll + VSELR.b32).
-// State is [V=128, K=128] fp32; one row is one K row.
+// Zero-transpose, zero-SLDI, zero-if V-first recurrence (2-row unroll + VSELR.b32).
+// Hoists idx0/idx1 and StoreUnAlign register, interleaves LSU||ALU for dual-issue.
+// MultiStep=true loops bi in [0, cur_bt) in-place inside one VF (eliminates per-token
+// VF launch + PipeBarrier); MultiStep=false runs a single step (h_src -> h_dst, 2D MTP).
 // ---------------------------------------------------------------------------
+template <bool MultiStep>
 __simd_vf__ inline void Gdn2FmaVFirstVselrVf(
     __ubuf__ float * __restrict__ h_src, __ubuf__ float * __restrict__ h_dst,
     __ubuf__ float * __restrict__ w_e, __ubuf__ float * __restrict__ w_a,
     __ubuf__ float * __restrict__ w_k, __ubuf__ float * __restrict__ w_q,
-    __ubuf__ float * __restrict__ w_z, __ubuf__ float * __restrict__ o_f32)
+    __ubuf__ float * __restrict__ w_z, __ubuf__ float * __restrict__ o_f32,
+    int32_t cur_bt)
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
     MaskReg umask = CreateMask<uint32_t, MaskPattern::ALL>();
-    RegTensor<float> d0, d1, e0, e1, k0, k1, q0, q1;
-    LoadAlign<float, LoadDist::DIST_NORM>(d0, w_a);
-    LoadAlign<float, LoadDist::DIST_NORM>(d1, w_a + 64);
-    LoadAlign<float, LoadDist::DIST_NORM>(e0, w_e);
-    LoadAlign<float, LoadDist::DIST_NORM>(e1, w_e + 64);
-    LoadAlign<float, LoadDist::DIST_NORM>(k0, w_k);
-    LoadAlign<float, LoadDist::DIST_NORM>(k1, w_k + 64);
-    LoadAlign<float, LoadDist::DIST_NORM>(q0, w_q);
-    LoadAlign<float, LoadDist::DIST_NORM>(q1, w_q + 64);
-    Muls(e0, e0, -1.0f, mask);
-    Muls(e1, e1, -1.0f, mask);
 
-    UnalignRegForStore outStore;
-    __ubuf__ float *outAddr = o_f32;
-    for (int32_t half = 0; half < 2; ++half) {
-        RegTensor<float> vz;
-        LoadAlign<float, LoadDist::DIST_NORM>(vz, w_z + half * 64);
-        __ubuf__ float *hs = h_src + half * 64 * 128;
-        __ubuf__ float *hd = h_dst + half * 64 * 128;
-        for (int32_t j = 0; j < 64; j += 2) {
-            RegTensor<uint32_t> idx0, idx1;
-            Duplicate(idx0, static_cast<uint32_t>(j), umask);
-            Duplicate(idx1, static_cast<uint32_t>(j + 1), umask);
-            RegTensor<float> bz0, bz1, s0a, s1a, s0b, s1b;
-            Gather(bz0, vz, idx0);
-            Gather(bz1, vz, idx1);
-            LoadAlign<float, LoadDist::DIST_NORM>(s0a, hs + j * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(s1a, hs + j * 128 + 64);
-            LoadAlign<float, LoadDist::DIST_NORM>(s0b, hs + (j + 1) * 128);
-            LoadAlign<float, LoadDist::DIST_NORM>(s1b, hs + (j + 1) * 128 + 64);
+    const int32_t steps = MultiStep ? cur_bt : 1;
+    for (int32_t bi = 0; bi < steps; ++bi) {
+        const int32_t off = bi * 128;
+        RegTensor<float> d0, d1, e0, e1, k0, k1, q0, q1;
+        LoadAlign<float, LoadDist::DIST_NORM>(d0, w_a + off);
+        LoadAlign<float, LoadDist::DIST_NORM>(d1, w_a + off + 64);
+        LoadAlign<float, LoadDist::DIST_NORM>(e0, w_e + off);
+        LoadAlign<float, LoadDist::DIST_NORM>(e1, w_e + off + 64);
+        LoadAlign<float, LoadDist::DIST_NORM>(k0, w_k + off);
+        LoadAlign<float, LoadDist::DIST_NORM>(k1, w_k + off + 64);
+        LoadAlign<float, LoadDist::DIST_NORM>(q0, w_q + off);
+        LoadAlign<float, LoadDist::DIST_NORM>(q1, w_q + off + 64);
+        Muls(e0, e0, -1.0f, mask);
+        Muls(e1, e1, -1.0f, mask);
 
-            Mul(s0a, s0a, d0, mask);
-            Mul(s1a, s1a, d1, mask);
-            Mul(s0b, s0b, d0, mask);
-            Mul(s1b, s1b, d1, mask);
+        UnalignRegForStore outStore;
+        __ubuf__ float *outAddr = o_f32 + off;
+        for (int32_t half = 0; half < 2; ++half) {
+            RegTensor<float> vz;
+            LoadAlign<float, LoadDist::DIST_NORM>(vz, w_z + off + half * 64);
+            __ubuf__ float *hs = h_src + half * 64 * 128;
+            __ubuf__ float *hd = h_dst + half * 64 * 128;
+            for (int32_t j = 0; j < 64; j += 2) {
+                RegTensor<float> bz0, bz1, s0a, s1a, s0b, s1b;
+                {
+                    RegTensor<uint32_t> idx0, idx1;
+                    Duplicate(idx0, static_cast<uint32_t>(j), umask);
+                    LoadAlign<float, LoadDist::DIST_NORM>(s0a, hs + j * 128);
+                    Duplicate(idx1, static_cast<uint32_t>(j + 1), umask);
+                    LoadAlign<float, LoadDist::DIST_NORM>(s1a, hs + j * 128 + 64);
+                    Gather(bz0, vz, idx0);
+                    LoadAlign<float, LoadDist::DIST_NORM>(s0b, hs + (j + 1) * 128);
+                    Gather(bz1, vz, idx1);
+                    LoadAlign<float, LoadDist::DIST_NORM>(s1b, hs + (j + 1) * 128 + 64);
+                }
+                Mul(s0a, s0a, d0, mask);
+                Mul(s1a, s1a, d1, mask);
+                Mul(s0b, s0b, d0, mask);
+                Mul(s1b, s1b, d1, mask);
 
-            RegTensor<float> pa, pb, nea, neb, dva, dvb;
-            Mul(pa, s0a, e0, mask);
-            MulAddDst(pa, s1a, e1, mask);
-            Mul(pb, s0b, e0, mask);
-            MulAddDst(pb, s1b, e1, mask);
+                RegTensor<float> pa, pb, nea, neb, dva, dvb;
+                Mul(pa, s0a, e0, mask);
+                Mul(pb, s0b, e0, mask);
+                MulAddDst(pa, s1a, e1, mask);
+                MulAddDst(pb, s1b, e1, mask);
+                ReduceSum(nea, pa, mask);
+                ReduceSum(neb, pb, mask);
+                Duplicate(dva, nea, mask);
+                Duplicate(dvb, neb, mask);
+                Add(dva, dva, bz0, mask);
+                Add(dvb, dvb, bz1, mask);
+                MulAddDst(s0a, k0, dva, mask);
+                MulAddDst(s1a, k1, dva, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(hd + j * 128, s0a, mask);
+                MulAddDst(s0b, k0, dvb, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(hd + j * 128 + 64, s1a, mask);
+                MulAddDst(s1b, k1, dvb, mask);
 
-            ReduceSum(nea, pa, mask);
-            ReduceSum(neb, pb, mask);
-
-            Duplicate(dva, nea, mask);
-            Duplicate(dvb, neb, mask);
-            Add(dva, dva, bz0, mask);
-            Add(dvb, dvb, bz1, mask);
-
-            MulAddDst(s0a, k0, dva, mask);
-            MulAddDst(s1a, k1, dva, mask);
-            MulAddDst(s0b, k0, dvb, mask);
-            MulAddDst(s1b, k1, dvb, mask);
-
-            StoreAlign<float, StoreDist::DIST_NORM>(hd + j * 128, s0a, mask);
-            StoreAlign<float, StoreDist::DIST_NORM>(hd + j * 128 + 64, s1a, mask);
-            StoreAlign<float, StoreDist::DIST_NORM>(hd + (j + 1) * 128, s0b, mask);
-            StoreAlign<float, StoreDist::DIST_NORM>(hd + (j + 1) * 128 + 64, s1b, mask);
-
-            RegTensor<float> qa, qb, oa, ob;
-            Mul(qa, s0a, q0, mask);
-            MulAddDst(qa, s1a, q1, mask);
-            Mul(qb, s0b, q0, mask);
-            MulAddDst(qb, s1b, q1, mask);
-
-            ReduceSum(oa, qa, mask);
-            ReduceSum(ob, qb, mask);
-
-            StoreUnAlign(outAddr, oa, outStore, 1);
-            StoreUnAlign(outAddr, ob, outStore, 1);
+                RegTensor<float> qa, qb, oa, ob;
+                Mul(qa, s0a, q0, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(hd + (j + 1) * 128, s0b, mask);
+                MulAddDst(qa, s1a, q1, mask);
+                StoreAlign<float, StoreDist::DIST_NORM>(hd + (j + 1) * 128 + 64, s1b, mask);
+                ReduceSum(oa, qa, mask);
+                Mul(qb, s0b, q0, mask);
+                MulAddDst(qb, s1b, q1, mask);
+                StoreUnAlign(outAddr, oa, outStore, 1);
+                ReduceSum(ob, qb, mask);
+                StoreUnAlign(outAddr, ob, outStore, 1);
+            }
         }
+        StoreUnAlignPost(outAddr, outStore, 0);
     }
-    StoreUnAlignPost(outAddr, outStore, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +755,80 @@ private:
     __aicore__ inline static event_t BiasEvt(uint32_t slot)
     {
         return (slot == 0u) ? EVENT_ID5 : EVENT_ID6;
+    }
+
+    // Scalar dispatch to branchless (__simd_vf__, 100% if constexpr) preprocessing VFs.
+    __aicore__ inline void RunPrepBlock(uint32_t slot, uint32_t biasSlot, uint32_t curBt,
+                                        float aLog, bool reuseQk)
+    {
+        const int32_t bt = static_cast<int32_t>(curBt);
+        __ubuf__ float *wq = (__ubuf__ float *)wq_.GetPhyAddr();
+        __ubuf__ float *wk = (__ubuf__ float *)wk_.GetPhyAddr();
+        __ubuf__ float *wa = (__ubuf__ float *)wa_.GetPhyAddr();
+        __ubuf__ float *we = (__ubuf__ float *)we_.GetPhyAddr();
+        __ubuf__ float *wz = (__ubuf__ float *)wz_.GetPhyAddr();
+        __ubuf__ bfloat16_t *qRaw = (__ubuf__ bfloat16_t *)qLocal_[slot].GetPhyAddr();
+        __ubuf__ bfloat16_t *kRaw = (__ubuf__ bfloat16_t *)kLocal_[slot].GetPhyAddr();
+        __ubuf__ bfloat16_t *vRaw = (__ubuf__ bfloat16_t *)vLocal_[slot].GetPhyAddr();
+        __ubuf__ GateType *gRaw = (__ubuf__ GateType *)gLocal_[slot].GetPhyAddr();
+        __ubuf__ BwType *bRaw = (__ubuf__ BwType *)bLocal_[slot].GetPhyAddr();
+        __ubuf__ BwType *wRaw = (__ubuf__ BwType *)wLocal_[slot].GetPhyAddr();
+        __ubuf__ float *biasRaw = (__ubuf__ float *)biasLocal_[biasSlot].GetPhyAddr();
+
+        if (!reuseQk) {
+            if ((flags_ & GDN2_FLAG_QK_L2NORM) != 0u) {
+                Gdn2PrepQkVf<true>(wq, wk, qRaw, kRaw, scale_, bt);
+            } else {
+                Gdn2PrepQkVf<false>(wq, wk, qRaw, kRaw, scale_, bt);
+            }
+        }
+
+        if ((flags_ & GDN2_FLAG_GATE) == 0u) {
+            Gdn2PrepGateVf<GateType, 0u, false, false>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+        } else {
+            const bool hasBias = (flags_ & GDN2_FLAG_HAS_DT_BIAS) != 0u;
+            const bool hasALog = (flags_ & GDN2_FLAG_HAS_A_LOG) != 0u;
+            const bool hasLb = (flags_ & GDN2_FLAG_LOWER_BOUND) != 0u;
+            if (!hasLb) {
+                if (hasBias) {
+                    Gdn2PrepGateVf<GateType, 1u, true, true>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+                } else {
+                    Gdn2PrepGateVf<GateType, 1u, false, true>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+                }
+            } else {
+                if (hasBias && hasALog) {
+                    Gdn2PrepGateVf<GateType, 2u, true, true>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+                } else if (hasBias) {
+                    Gdn2PrepGateVf<GateType, 2u, true, false>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+                } else if (hasALog) {
+                    Gdn2PrepGateVf<GateType, 2u, false, true>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+                } else {
+                    Gdn2PrepGateVf<GateType, 2u, false, false>(wa, gRaw, biasRaw, aLog, lowerBound_, bt);
+                }
+            }
+        }
+        PipeBarrier<PIPE_V>();
+
+        const uint32_t bwMode = ((flags_ & GDN2_FLAG_BW_SIGMOID) == 0u)
+            ? 0u
+            : (((flags_ & GDN2_FLAG_ALLOW_NEG) != 0u) ? 2u : 1u);
+        if (stateVFirst_) {
+            if (bwMode == 0u) {
+                Gdn2PrepBwEzVf<BwType, 0u, true>(we, wz, vRaw, bRaw, wRaw, wk, wa, bt);
+            } else if (bwMode == 1u) {
+                Gdn2PrepBwEzVf<BwType, 1u, true>(we, wz, vRaw, bRaw, wRaw, wk, wa, bt);
+            } else {
+                Gdn2PrepBwEzVf<BwType, 2u, true>(we, wz, vRaw, bRaw, wRaw, wk, wa, bt);
+            }
+        } else {
+            if (bwMode == 0u) {
+                Gdn2PrepBwEzVf<BwType, 0u, false>(we, wz, vRaw, bRaw, wRaw, wk, wa, bt);
+            } else if (bwMode == 1u) {
+                Gdn2PrepBwEzVf<BwType, 1u, false>(we, wz, vRaw, bRaw, wRaw, wk, wa, bt);
+            } else {
+                Gdn2PrepBwEzVf<BwType, 2u, false>(we, wz, vRaw, bRaw, wRaw, wk, wa, bt);
+            }
+        }
     }
 
     // Fast FP32 state path: 3-Bank H_ub[0..2] async state ring + biasLocal_[2] DB + BT=4 double-buffered pipeline
@@ -799,29 +947,13 @@ private:
                     SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
                 }
 
-                // Wait for curSlot inputs -> preprocess all curBt tokens
+                // Wait for curSlot inputs -> preprocess all curBt tokens via branchless if-constexpr VFs
                 WaitFlag<HardEvent::MTE2_V>(BufEvt(curSlot));
-                for (uint32_t bi = 0; bi < curBt; ++bi) {
-                    const uint32_t off = bi * GDN2_DIM;
-                    Gdn2PrepVf<GateType, BwType>(
-                        (__ubuf__ float *)wq_.GetPhyAddr() + off,
-                        (__ubuf__ float *)wk_.GetPhyAddr() + off,
-                        (__ubuf__ float *)wa_.GetPhyAddr() + off,
-                        (__ubuf__ float *)we_.GetPhyAddr() + off,
-                        (__ubuf__ float *)wz_.GetPhyAddr() + off,
-                        (__ubuf__ bfloat16_t *)qLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ bfloat16_t *)kLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ bfloat16_t *)vLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ GateType *)gLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ BwType *)bLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ BwType *)wLocal_[curSlot].GetPhyAddr() + off,
-                        (__ubuf__ float *)biasLocal_[biasSlot].GetPhyAddr(),
-                        scale_, aLog, lowerBound_, flags_, reuseQk);
-                }
+                RunPrepBlock(curSlot, biasSlot, curBt, aLog, reuseQk);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(BufEvt(curSlot));
                 if (hasDtBias_ && blk + 1 == numBlks) {
-                    // Release biasSlot right after the last Gdn2PrepVf finishes reading biasLocal_[biasSlot]
+                    // Release biasSlot right after the last Prep VF finishes reading biasLocal_[biasSlot]
                     SetFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
                 }
 
@@ -829,18 +961,16 @@ private:
                 if (!is2dSidx_) {
                     __ubuf__ float *hAddr = (__ubuf__ float *)stateBanks_[curBank].GetPhyAddr();
                     if (stateVFirst_) {
-                        for (uint32_t bi = 0; bi < curBt; ++bi) {
-                            const uint32_t off = bi * GDN2_DIM;
-                            Gdn2FmaVFirstVselrVf(
-                                hAddr, hAddr,
-                                (__ubuf__ float *)we_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wa_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wk_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wq_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wz_.GetPhyAddr() + off,
-                                (__ubuf__ float *)oF32_.GetPhyAddr() + off);
-                            PipeBarrier<PIPE_V>();
-                        }
+                        Gdn2FmaVFirstVselrVf<true>(
+                            hAddr, hAddr,
+                            (__ubuf__ float *)we_.GetPhyAddr(),
+                            (__ubuf__ float *)wa_.GetPhyAddr(),
+                            (__ubuf__ float *)wk_.GetPhyAddr(),
+                            (__ubuf__ float *)wq_.GetPhyAddr(),
+                            (__ubuf__ float *)wz_.GetPhyAddr(),
+                            (__ubuf__ float *)oF32_.GetPhyAddr(),
+                            static_cast<int32_t>(curBt));
+                        PipeBarrier<PIPE_V>();
                     } else if (curBt > 1u) {
                         Gdn2FmaKFirstVselrFusedVf(
                             hAddr,
@@ -874,14 +1004,14 @@ private:
                         __ubuf__ float *hSrc = (__ubuf__ float *)stateBanks_[curBank].GetPhyAddr();
                         __ubuf__ float *hDst = (__ubuf__ float *)stateBanks_[nxtBank].GetPhyAddr();
                         if (stateVFirst_) {
-                            Gdn2FmaVFirstVselrVf(
+                            Gdn2FmaVFirstVselrVf<false>(
                                 hSrc, hDst,
                                 (__ubuf__ float *)we_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wa_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wk_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wq_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wz_.GetPhyAddr() + off,
-                                (__ubuf__ float *)oF32_.GetPhyAddr() + off);
+                                (__ubuf__ float *)oF32_.GetPhyAddr() + off, 1);
                         } else {
                             Gdn2FmaKFirstVselrStepVf(
                                 hSrc, hDst,
@@ -1011,39 +1141,21 @@ private:
                 LoadBlockInputs(0u, batch, static_cast<int64_t>(blkStart), curBt, qkHead, hv, false);
                 PipeBarrier<PIPE_ALL>();
 
-                for (uint32_t bi = 0; bi < curBt; ++bi) {
-                    const uint32_t off = bi * GDN2_DIM;
-                    Gdn2PrepVf<GateType, BwType>(
-                        (__ubuf__ float *)wq_.GetPhyAddr() + off,
-                        (__ubuf__ float *)wk_.GetPhyAddr() + off,
-                        (__ubuf__ float *)wa_.GetPhyAddr() + off,
-                        (__ubuf__ float *)we_.GetPhyAddr() + off,
-                        (__ubuf__ float *)wz_.GetPhyAddr() + off,
-                        (__ubuf__ bfloat16_t *)qLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ bfloat16_t *)kLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ bfloat16_t *)vLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ GateType *)gLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ BwType *)bLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ BwType *)wLocal_[0].GetPhyAddr() + off,
-                        (__ubuf__ float *)biasLocal_[0].GetPhyAddr(),
-                        scale_, aLog, lowerBound_, flags_, false);
-                }
+                RunPrepBlock(0u, 0u, curBt, aLog, false);
                 PipeBarrier<PIPE_V>();
 
                 if (!is2dSidx_) {
                     if (stateVFirst_) {
-                        for (uint32_t bi = 0; bi < curBt; ++bi) {
-                            const uint32_t off = bi * GDN2_DIM;
-                            Gdn2FmaVFirstVselrVf(
-                                stateAddr, stateAddr,
-                                (__ubuf__ float *)we_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wa_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wk_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wq_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wz_.GetPhyAddr() + off,
-                                (__ubuf__ float *)oF32_.GetPhyAddr() + off);
-                            PipeBarrier<PIPE_V>();
-                        }
+                        Gdn2FmaVFirstVselrVf<true>(
+                            stateAddr, stateAddr,
+                            (__ubuf__ float *)we_.GetPhyAddr(),
+                            (__ubuf__ float *)wa_.GetPhyAddr(),
+                            (__ubuf__ float *)wk_.GetPhyAddr(),
+                            (__ubuf__ float *)wq_.GetPhyAddr(),
+                            (__ubuf__ float *)wz_.GetPhyAddr(),
+                            (__ubuf__ float *)oF32_.GetPhyAddr(),
+                            static_cast<int32_t>(curBt));
+                        PipeBarrier<PIPE_V>();
                     } else if (curBt > 1u) {
                         Gdn2FmaKFirstVselrFusedVf(
                             stateAddr,
@@ -1080,14 +1192,14 @@ private:
                     for (uint32_t bi = 0; bi < curBt; ++bi) {
                         const uint32_t off = bi * GDN2_DIM;
                         if (stateVFirst_) {
-                            Gdn2FmaVFirstVselrVf(
+                            Gdn2FmaVFirstVselrVf<false>(
                                 stateAddr, stateAddr,
                                 (__ubuf__ float *)we_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wa_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wk_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wq_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wz_.GetPhyAddr() + off,
-                                (__ubuf__ float *)oF32_.GetPhyAddr() + off);
+                                (__ubuf__ float *)oF32_.GetPhyAddr() + off, 1);
                         } else {
                             Gdn2FmaKFirstVselrStepVf(
                                 stateAddr, stateAddr,
