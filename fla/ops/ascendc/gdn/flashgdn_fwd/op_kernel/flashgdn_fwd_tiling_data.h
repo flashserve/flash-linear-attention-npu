@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "flashgdn_fwd_chunk_size.h"
+#include "flashgdn_feature_flags.h"
 #include "flashgdn_fwd_dependency.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare_standalone_tiling.h)
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h)
@@ -13,7 +14,7 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 11;
+constexpr uint64_t kAbiVersion = 12;
 
 constexpr uint64_t kHeadDim = 128;
 
@@ -56,6 +57,10 @@ struct FlashGdnFwdTilingData {
     GdnUnifiedPrepare::StandaloneTiling prepareTiling;
     ChunkFwdHPlainTilingData hTiling;
     GDN::ChunkFwdOTilingData oTiling;
+
+    // ABI12：原有流水独占 [0,streamBytes)，特性缓冲从其后分配。
+    uint64_t features, chunkSize, publicChunks, streamBytes;
+    uint64_t normQOffset, normKOffset, gateOffset, seedKvOffset, finalKvOffset;
 };
 
 static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 26 * sizeof(uint64_t),

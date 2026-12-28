@@ -32,16 +32,22 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
                       int64_t hk, int64_t hv, bool packed, bool hasInitial, float scale,
                       uint32_t cubes, uint32_t vectors, uint64_t sys, const char *name,
                       const int64_t *seqChunkCounts = nullptr, int64_t seqCount = 0,
-                      uint64_t totalChunks = 0, uint64_t tokenMajorMask = 0)
+                      uint64_t totalChunks = 0, uint64_t tokenMajorMask = 0,
+                      uint64_t chunkSize = FlashGdn::kChunkSize, uint64_t features = 0)
 {
+    using namespace FlashGdn::Features;
     t = {};
     if (b <= 0 || tokens <= 0 || n <= 0 || hk <= 0 || hv <= 0 || hv % hk ||
         (packed ? b != 1 : n != b) || !std::isfinite(scale) ||
         sys > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
-    if (tokenMajorMask > 31) return false;
+    if (tokenMajorMask > 31 || (chunkSize != 32 && chunkSize != 64 && chunkSize != 128) ||
+        (features & ~kAll) || ((features & kAllowNeg) && !(features & kSigmoid)) ||
+        ((features & kBf16State) && !hasInitial) || ((features & kBias) && !(features & kGate))) return false;
+    t.features = features;
+    t.chunkSize = chunkSize;
     t.tokenMajorMask = tokenMajorMask;
     const uint32_t launchCores = std::min(cubes, vectors / 2);
-    if (!launchCores) return false;
+    if (!launchCores || (launchCores < 2 && features != 0)) return false;
 
     const uint64_t bt = FlashGdn::kChunkSize;
     const uint64_t dim = FlashGdn::kHeadDim;
@@ -55,11 +61,17 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
                 static_cast<uint64_t>(seqChunkCounts[seq]) > chunksPerBatch ||
                 !StandaloneAdd(sum, static_cast<uint64_t>(seqChunkCounts[seq]), sum)) return false;
             if (seqChunkCounts[seq] == 0) t.hasEmptySequences = 1;
+            // 逻辑块按序列重新起算；空段只占 HT，不占 h。
+            if (!StandaloneAdd(t.publicChunks,
+                               GdnUnifiedPrepare::CeilDiv(static_cast<uint64_t>(seqChunkCounts[seq]), chunkSize / bt),
+                               t.publicChunks)) return false;
         }
         if (sum != totalChunks || sum < chunksPerBatch) return false;
         nt = totalChunks;
     } else if (seqCount != 0 || totalChunks != 0) {
         return false;
+    } else {
+        t.publicChunks = GdnUnifiedPrepare::CeilDiv(static_cast<uint64_t>(tokens), chunkSize);
     }
 
     uint64_t globalChunks = 0, headTasks = 0, chunkHeadTasks = 0;
@@ -214,6 +226,20 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         !StandaloneAdd(streamBytes, hasInitial ? headTasks * 32768 : 0, streamBytes)) return false;
     // 与 Run 选择同一路径。多核完整流水不访问串行三阶段的全域缓冲。
     if (t.stageLimit == 0 && t.cubeCores > 1) end = streamBytes;
+    t.streamBytes = end;
+    if ((features & kNorm) && !(features & kKeep) &&
+        (!AppendRegion(end, t.normQOffset, keyBytes) || !AppendRegion(end, t.normKOffset, keyBytes))) return false;
+    if ((features & kGate) && !AppendRegion(end, t.gateOffset, gateBytes)) return false;
+    if (features & (kVFirst | kBf16State)) {
+        uint64_t bytes = 0;
+        if (!StandaloneMul(headTasks, dim * dim * sizeof(float), bytes) ||
+            (hasInitial && !AppendRegion(end, t.seedKvOffset, bytes)) ||
+            (!(features & kNoFinal) && !AppendRegion(end, t.finalKvOffset, bytes))) return false;
+    }
+    // 审核公开 h 的字节地址范围，避免将可乘的元素个数误认为可乘的字节数。
+    if ((features & kHistory) &&
+        (!StandaloneMul(b, t.publicChunks, count) || !StandaloneMul(count, hv, count) ||
+         !StandaloneMul(count, dim * dim * sizeof(uint16_t), count) || count > INT64_MAX)) return false;
     t.userWorkspaceBytes = end;
     uint64_t totalWorkspace = 0;
     return StandaloneAdd(sys, end, totalWorkspace) && totalWorkspace <= std::numeric_limits<size_t>::max();

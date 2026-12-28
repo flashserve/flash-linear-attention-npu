@@ -26,6 +26,39 @@ bool HasShape(const gert::StorageShape *shape, std::initializer_list<int64_t> di
     return true;
 }
 
+const gert::StorageShape *OptionalShape(gert::TilingContext *ctx, size_t slot)
+{
+    const auto *shape = ctx->GetOptionalInputShape(slot);
+    if (!shape) return nullptr;
+    const auto &dims = LogicalShape(*shape);
+    return !dims.GetDimNum() || (dims.GetDimNum() == 1 && dims.GetDim(0) == 0) ? nullptr : shape;
+}
+
+bool CheckFeatureOutputs(gert::TilingContext *ctx, const FlashGdn::FlashGdnFwdTilingData &t)
+{
+    using namespace FlashGdn::Features;
+    const int64_t b = t.batch, hv = t.valueHeads, hk = t.keyHeads, tokens = t.tokens;
+    const int64_t nt = t.publicChunks, chunk = t.chunkSize;
+    auto check = [ctx](size_t slot, bool enabled, ge::DataType type, std::initializer_list<int64_t> dims) {
+        const auto *desc = ctx->GetOutputDesc(slot);
+        const auto *shape = ctx->GetOutputShape(slot);
+        return desc && desc->GetDataType() == type &&
+            (enabled ? HasShape(shape, dims) : HasShape(shape, {1}));
+    };
+    const bool keep = t.features & kKeep;
+    const bool hats = keep && (t.features & kNorm);
+    return check(0, true, ge::DT_BF16, {b, tokens, hv, 128}) &&
+           check(1, !(t.features & kNoFinal), t.features & kBf16State ? ge::DT_BF16 : ge::DT_FLOAT,
+                 {static_cast<int64_t>(t.sequenceCount), hv, 128, 128}) &&
+           check(2, keep, ge::DT_FLOAT, {b, tokens, hv}) &&
+           check(3, keep, ge::DT_BF16, {b, hv, tokens, chunk}) &&
+           check(4, t.features & kSigmoid, ge::DT_FLOAT, {b, tokens, hv}) &&
+           check(5, t.features & kHistory, ge::DT_BF16, {b, nt, hv, 128, 128}) &&
+           check(6, hats, ge::DT_BF16, {b, tokens, hk, 128}) &&
+           check(7, hats, ge::DT_BF16, {b, tokens, hk, 128}) &&
+           check(8, hats, ge::DT_FLOAT, {b, hk, tokens}) && check(9, hats, ge::DT_FLOAT, {b, hk, tokens});
+}
+
 ge::graphStatus Parse(gert::TilingParseContext *ctx)
 {
     (void)ctx;
@@ -53,33 +86,52 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     // ACLNN 已将公开 BSND/TND 连续化为统一的 head-major 逻辑张量。
     const auto &q = LogicalShape(*qs), &v = LogicalShape(*vs);
     const int64_t b = q.GetDim(0), tokens = q.GetDim(2), hk = q.GetDim(1), hv = v.GetDim(1);
-    const auto *cu = ctx->GetOptionalInputShape(5);
-    const auto *initial = ctx->GetOptionalInputShape(6);
-    const auto *indices = ctx->GetOptionalInputShape(7);
+    using namespace FlashGdn::Features;
+    const auto *cu = OptionalShape(ctx, 5);
+    const auto *initial = OptionalShape(ctx, 6);
+    const auto *indices = OptionalShape(ctx, 7);
+    const auto *aLog = OptionalShape(ctx, 8);
+    const auto *dtBias = OptionalShape(ctx, 9);
+    const auto *chunkAttr = ctx->GetAttrs()->GetAttrPointer<int64_t>(4);
+    const auto *flagsAttr = ctx->GetAttrs()->GetAttrPointer<int64_t>(5);
+    const int64_t chunk = chunkAttr ? *chunkAttr : 32;
+    const uint64_t flags = flagsAttr ? static_cast<uint64_t>(*flagsAttr) : 0;
+    if ((flags & ~kAll) || (chunk != 32 && chunk != 64 && chunk != 128) ||
+        ((flags & kAllowNeg) && !(flags & kSigmoid)) || ((flags & kBf16State) && !initial) ||
+        ((flags & kGate) ? !HasShape(aLog, {hv}) : aLog != nullptr) ||
+        ((flags & kBias) ? !HasShape(dtBias, {hv}) : dtBias != nullptr)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "chunk_size/features",
+                "invalid chunk size, feature bits, state or gate inputs");
+        return ge::GRAPH_FAILED;
+    }
     if ((cu != nullptr) != (indices != nullptr) ||
         (cu && (LogicalShape(*cu).GetDimNum() != 1 || LogicalShape(*cu).GetDim(0) < 2 || b != 1)) ||
-        (indices && (LogicalShape(*indices).GetDimNum() != 1 || LogicalShape(*indices).GetDim(0) <= 0 ||
-                     LogicalShape(*indices).GetDim(0) % 2))) {
+        (indices && LogicalShape(*indices).GetDimNum() != 1)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "cu_seqlens/chunk_indices",
-                "packed input requires B=1, cu[N+1] and flat int64 indices[2*NT]");
+                "packed input requires B=1, cu[N+1] and flat int64 chunk metadata");
         return ge::GRAPH_FAILED;
     }
     const int64_t n = cu ? LogicalShape(*cu).GetDim(0) - 1 : b;
+    const int64_t bases = cu && (flags & kHistory) ? n : 0;
+    const int64_t indexSize = indices ? LogicalShape(*indices).GetDim(0) : 0;
+    if (indices && (indexSize <= bases || (indexSize - bases) % 2)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "chunk_indices",
+                "expected pairs for internal blocks followed by the optional sequence bases");
+        return ge::GRAPH_FAILED;
+    }
     if (b <= 0 || n <= 0 || tokens <= 0 || hk <= 0 || hv <= 0 || hv % hk || q.GetDim(3) != 128 ||
         !HasShape(ctx->GetInputShape(1), {b, hk, tokens, 128}) ||
         !HasShape(vs, {b, hv, tokens, 128}) || !HasShape(ctx->GetInputShape(3), {b, hv, tokens}) ||
         !HasShape(ctx->GetInputShape(4), {b, hv, tokens}) ||
-        (initial && !HasShape(initial, {n, hv, 128, 128})) ||
-        !HasShape(ctx->GetOutputShape(0), {b, tokens, hv, 128}) ||
-        !HasShape(ctx->GetOutputShape(1), {n, hv, 128, 128})) {
+        (initial && !HasShape(initial, {n, hv, 128, 128}))) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "q/k/v/g/beta/output",
                 "head-major shapes must match positive B/N/T/Hk/Hv, K=V=128 and Hv divisible by Hk");
         return ge::GRAPH_FAILED;
     }
-    for (size_t input = 0; input < 8; ++input) {
-        if (input >= 5 && !ctx->GetOptionalInputShape(input)) continue;
+    for (size_t input = 0; input < 10; ++input) {
+        if (input >= 5 && !OptionalShape(ctx, input)) continue;
         const auto *desc = input < 5 ? ctx->GetInputDesc(input) : ctx->GetOptionalInputDesc(input);
-        const auto expected = input < 3 ? ge::DT_BF16 :
+        const auto expected = (input < 3 || (input == 6 && (flags & kBf16State))) ? ge::DT_BF16 :
             ((input == 5 || input == 7) ? ge::DT_INT64 : ge::DT_FLOAT);
         if (!desc || desc->GetDataType() != expected) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx->GetNodeName(), "q/k/v/g/beta/metadata",
@@ -128,10 +180,15 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     if (!flashgdn_detail::BuildPlan(t,b,tokens,n,hk,hv,cu!=nullptr,initial!=nullptr,
                                    *scale,cubes,vectors,sys,ctx->GetNodeName(),
                                    seqChunks ? seqChunks->GetData() : nullptr, static_cast<int64_t>(seqCount),
-                                   indices ? static_cast<uint64_t>(LogicalShape(*indices).GetDim(0) / 2) : 0,
-                                   mask ? static_cast<uint64_t>(*mask) : 0)) {
+                                   static_cast<uint64_t>((indexSize - bases) / 2),
+                                   mask ? static_cast<uint64_t>(*mask) : 0, chunk, flags)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "tiling",
                 "BuildPlan rejected the normalized shapes, resources or workspace contract");
+        return ge::GRAPH_FAILED;
+    }
+    if (!CheckFeatureOutputs(ctx, t)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "outputs",
+                "output shapes or dtypes disagree with chunk_size, state dtype or requested features");
         return ge::GRAPH_FAILED;
     }
     auto *raw=ctx->GetRawTilingData();

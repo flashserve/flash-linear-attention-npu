@@ -17,6 +17,7 @@ static_assert(RECORD == 49152);
 using DeviceAddress = __gm__ uint8_t *;
 struct Job {
     DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
+    DeviceAddress nextHistory;
     uint64_t qStride, kStride, vStride, gStride, betaStride, outStride;
     uint32_t valid, local, epoch, gateLane;
     float scale;
@@ -53,10 +54,15 @@ struct Plan {
     bool packed, hasSeed;
     DeviceAddress q, k, v, g, beta, o, init, ht, eye, zero, seeds, records, flags, matrices, ready;
     AscendC::GlobalTensor<int64_t> cu;
+    AscendC::GlobalTensor<int64_t> historyBases;
+    DeviceAddress history = nullptr;
+    uint64_t publicChunks;
+    uint32_t blocksPerChunk;
     uint32_t mask;
     float scale;
 
-    __aicore__ inline bool Setup(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user, GM_ADDR seq)
+    __aicore__ inline bool Setup(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user, GM_ADDR seq,
+                                GM_ADDR indices, GM_ADDR h)
     {
         total = t.cubeCores;
         scores = (total + 4) / 5;
@@ -77,7 +83,18 @@ struct Plan {
         hasSeed = t.hasInitialState;
         scale = t.oTiling.scale;
         mask = t.tokenMajorMask;
+        if (t.features & Features::kNorm) mask |= 3;
+        if (t.features & Features::kGate) mask |= 8;
+        if (t.features & Features::kSigmoid) mask |= 16;
         if (packed) cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(seq));
+        if (t.features & Features::kHistory) {
+            history = h;
+            publicChunks = t.publicChunks;
+            blocksPerChunk = t.chunkSize / kChunkSize;
+            if (packed) {
+                historyBases.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(indices) + 2 * t.prepareTiling.nt);
+            }
+        }
         slots = states * DEPTH;
         scoreCount = ((t.batch * t.tokens) / 32 + seqs) * hk;
         flags = user;
@@ -86,7 +103,7 @@ struct Plan {
         // ValidContract 已限定链数与总块头数，按实际布局计算最后一个分数槽的末端。
         const uint64_t required = flagsBytes + 32768 + 2048 + (hasSeed ? chains * 32768 : 0) +
                                   slots * RECORD + scoreCount * 8192;
-        if (required > t.userWorkspaceBytes) return false;
+        if (required > t.streamBytes) return false;
         zero = flags + flagsBytes;
         eye = zero + 32768;
         seeds = eye + 2048;
@@ -101,6 +118,11 @@ struct Plan {
     __aicore__ inline uint32_t Length(uint32_t s) const
     {
         return packed ? static_cast<uint32_t>(cu.GetValue(s + 1)) - Begin(s) : tokens;
+    }
+    __aicore__ inline DeviceAddress FirstHistory(uint32_t s, uint32_t head) const
+    {
+        const uint64_t base = packed ? static_cast<uint64_t>(historyBases.GetValue(s)) : s * publicChunks;
+        return history + (base * hv + head) * 32768;
     }
     __aicore__ inline uint64_t Row(uint64_t batch, uint32_t row, uint32_t head, uint32_t heads, uint32_t bit) const
     {
@@ -136,7 +158,7 @@ struct Plan {
         j.beta = beta + Row(b,row,h,hv,16) * 4;
         j.o = o + ((b * tokens + row) * hv + h) * 256;
         const uint64_t chain = uint64_t(s) * hv + h;
-        j.ht = ht + chain * 65536;
+        j.ht = ht ? ht + chain * 65536 : nullptr;
         j.seed = hasSeed ? seeds + chain * 32768 : zero;
         j.eye = eye;
         j.zero = zero;
@@ -174,17 +196,31 @@ struct Plan {
             AscendC::DataCopy(identity, y, 1024);
             AscendC::PipeBarrier<PIPE_ALL>();
         }
-        if (hasSeed) {
+        if (hasSeed || history) {
             seedGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(seeds));
-            src.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(init));
-            for (uint64_t ch = id; ch < chains; ch += 2 * total) {
-                AscendC::DataCopy(x, src[ch * tile], tile);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                AscendC::Cast(y, x, AscendC::RoundMode::CAST_RINT, tile);
+            if (hasSeed) {
+                src.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(init));
+            } else {
+                AscendC::Duplicate(y.template ReinterpretCast<uint16_t>(), uint16_t{0}, tile);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::DataCopy(seedGm[ch * tile], y, tile);
+            }
+            for (uint64_t ch = id; ch < chains; ch += 2 * total) {
+                if (hasSeed) {
+                    AscendC::DataCopy(x, src[ch * tile], tile);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                    AscendC::Cast(y, x, AscendC::RoundMode::CAST_RINT, tile);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    AscendC::DataCopy(seedGm[ch * tile], y, tile);
+                }
+                // 每段的首个块首状态是种子，而不是首块更新后的状态。
+                if (history && Length(ch / hv) != 0) {
+                    AscendC::GlobalTensor<bfloat16_t> first;
+                    first.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(FirstHistory(ch / hv, ch % hv)));
+                    AscendC::DataCopy(first, y, tile);
+                }
                 AscendC::PipeBarrier<PIPE_ALL>();
             }
         }
@@ -286,9 +322,19 @@ struct Plan {
             const uint64_t real = HeadChain(ch, cid);
             uint32_t s = real / hv, head = real % hv;
             uint32_t begin = Begin(s), len = Length(s), chunks = (len + 31) / 32;
+            DeviceAddress snapshot = nullptr;
+            if constexpr (!Vector) {
+                if (history && chunks) snapshot = FirstHistory(s, head);
+            }
             for (uint32_t c = start; c < chunks; c += stride) {
                 Job j{};
                 Bind(j, s, head, begin, len, c);
+                if constexpr (!Vector) {
+                    if (snapshot && !j.last && (c + 1) % blocksPerChunk == 0) {
+                        snapshot += uint64_t(hv) * 32768;
+                        j.nextHistory = snapshot;
+                    }
+                }
                 uint32_t pos = serial + c;
                 uint32_t slot = cid * DEPTH + pos % DEPTH;
                 j.epoch = pos / DEPTH + 1;

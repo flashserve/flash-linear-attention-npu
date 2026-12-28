@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// BSD-3-Clause. A2/A3 整域原生 Prepare -> actual ChunkFwdH -> ChunkFwdO 单入口。
+// BSD-3-Clause. A2/A3 FlashGdnFwd 单次 MIX 发射，特性计算与 Stream32 共享生命周期。
 #include "kernel_operator.h"
 #include "flashgdn_fwd_tiling_data.h"
 
@@ -12,6 +12,9 @@
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h)
 
 #include "flashgdn_pipe.h"
+#include "flashgdn_features_state.h"
+#include "flashgdn_features_input.h"
+#include "flashgdn_features_solve.h"
 
 namespace FlashGdn {
 
@@ -30,7 +33,9 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         t.valueHeads % t.keyHeads != 0 || t.isVarlen > 1 || t.hasInitialState > 1 ||
         t.hasEmptySequences > 1 || t.cubeCores != AscendC::GetBlockNum() ||
         (t.isVarlen ? t.batch != 1 : t.sequenceCount != t.batch || t.hasEmptySequences != 0) ||
-        t.stageLimit > 2) return false;
+        t.stageLimit > 2 || t.streamBytes > t.userWorkspaceBytes ||
+        (t.features & ~Features::kAll) || !t.publicChunks ||
+        (t.chunkSize != 32 && t.chunkSize != 64 && t.chunkSize != 128)) return false;
     // 仅旧路径消费全域 scratch。Stream32 在得出实际槽数后单独校验。
     if ((t.stageLimit != 0 || t.cubeCores <= 1) &&
         (t.scratchOffset > t.userWorkspaceBytes ||
@@ -245,30 +250,92 @@ __aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingDa
     return p;
 }
 
-__aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-                          GM_ADDR cuSeqlens, GM_ADDR initialState, GM_ADDR indices, GM_ADDR output,
+__aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features::Buffers &x,
+                                GM_ADDR v, GM_ADDR initialState, GM_ADDR output, GM_ADDR finalState, GM_ADDR user)
+{
+    using namespace Features;
+    const uint64_t flags = t.features;
+    const bool vk = flags & kVFirst;
+    const bool bf16 = flags & kBf16State;
+    const bool storeFinal = !(flags & kNoFinal);
+    const uint64_t chains = t.sequenceCount * t.valueHeads;
+    GM_ADDR seed = initialState;
+    GM_ADDR ht = storeFinal ? finalState : nullptr;
+    if (flags & kGate) x.gEff = user + t.gateOffset;
+    if ((flags & kNorm) && !(flags & kKeep)) {
+        x.qHat = user + t.normQOffset;
+        x.kHat = user + t.normKOffset;
+    }
+    if (vk || bf16) {
+        if (t.hasInitialState) seed = user + t.seedKvOffset;
+        if (storeFinal) ht = user + t.finalKvOffset;
+    }
+    // 变换只在有消费者时发生。两个核型必须以完全相同的条件进入全局屏障。
+    if ((flags & (kNorm | kGate | kSigmoid | kKeep)) || seed != initialState) {
+#if defined(__DAV_C220_VEC__)
+        AscendC::TPipe pipe;
+        if (seed != initialState) {
+            if (bf16) ConvertStates<true, false>(initialState, seed, chains, vk);
+            else ConvertStates<false, false>(initialState, seed, chains, true);
+        }
+        if (flags & (kNorm | kGate | kSigmoid | kKeep)) PrepareInputs(t, x);
+#endif
+        FinishStage();
+    }
+    if (flags & kKeep) {
+#if defined(__DAV_C220_VEC__)
+        AscendC::TPipe pipe;
+        ExportA(t, x);
+#endif
+        FinishStage();
+    }
+    if (storeFinal && t.hasEmptySequences) StoreEmptyStates(t, x.cu, seed, ht);
+    {
+        // CreateVecIndex 等基础 API 通过当前 TPipe 获取临时事件。
+        AscendC::TPipe pipe;
+        Stream32::Plan stream;
+        stream.q = flags & kNorm ? x.qHat : x.q;
+        stream.k = flags & kNorm ? x.kHat : x.k;
+        stream.v = v;
+        stream.g = flags & kGate ? x.gEff : x.g;
+        stream.beta = flags & kSigmoid ? x.betaEff : x.beta;
+        stream.o = output;
+        stream.init = seed;
+        stream.ht = ht;
+        if (!stream.Setup(t, user, x.cu, x.indices, x.h)) return;
+        stream.Run();
+    }
+    if ((storeFinal && (vk || bf16)) || (vk && (flags & kHistory))) {
+        FinishStage();
+#if defined(__DAV_C220_VEC__)
+        AscendC::TPipe pipe;
+        if (storeFinal) {
+            if (bf16) ConvertStates<false, true>(ht, finalState, chains, vk);
+            else ConvertStates<false, false>(ht, finalState, chains, true);
+        }
+        if (vk && (flags & kHistory)) {
+            ConvertStates<true, true>(x.h, x.h, t.batch * t.publicChunks * t.valueHeads, true);
+        }
+#endif
+    }
+}
+
+__aicore__ inline void Run(Features::Buffers &x, GM_ADDR v, GM_ADDR initialState, GM_ADDR output,
                           GM_ADDR finalState, GM_ADDR workspace, GM_ADDR tiling)
 {
+    GM_ADDR q = x.q;
+    GM_ADDR k = x.k;
+    GM_ADDR g = x.g;
+    GM_ADDR beta = x.beta;
+    GM_ADDR cuSeqlens = x.cu;
+    GM_ADDR indices = x.indices;
     const auto &t = *reinterpret_cast<const __gm__ FlashGdnFwdTilingData *>(tiling);
     if (!ValidContract(t)) return;
     if ((t.isVarlen && (cuSeqlens == nullptr || indices == nullptr)) ||
         (t.hasInitialState && initialState == nullptr)) return;
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
     if (t.stageLimit == 0 && t.cubeCores > 1) {
-        if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
-        // CreateVecIndex 等基础 API 通过当前 TPipe 获取临时事件，裸地址视图也需要有效的事件上下文。
-        AscendC::TPipe pipe;
-        Stream32::Plan stream;
-        stream.q = q;
-        stream.k = k;
-        stream.v = v;
-        stream.g = g;
-        stream.beta = beta;
-        stream.o = output;
-        stream.init = initialState;
-        stream.ht = finalState;
-        if (!stream.Setup(t, user, cuSeqlens)) return;
-        stream.Run();
+        RunStream(t, x, v, initialState, output, finalState, user);
         return;
     }
     // Prepare has a native token-major K/V implementation. Only mixed K/V storage
@@ -322,10 +389,14 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
 REGISTER_TILING_DEFAULT(FlashGdn::FlashGdnFwdTilingData);
 extern "C" __global__ __aicore__ void flashgdn_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-    GM_ADDR cu_seqlens, GM_ADDR initial_state, GM_ADDR chunk_indices, GM_ADDR o, GM_ADDR final_state,
+    GM_ADDR cu_seqlens, GM_ADDR initial_state, GM_ADDR chunk_indices, GM_ADDR a_log, GM_ADDR dt_bias,
+    GM_ADDR o, GM_ADDR final_state, GM_ADDR g_cumsum, GM_ADDR a, GM_ADDR beta_eff, GM_ADDR h,
+    GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    FlashGdn::Run(q, k, v, g, beta, cu_seqlens, initial_state, chunk_indices, o, final_state, workspace, tiling);
+    FlashGdn::Features::Buffers x{q, k, g, beta, cu_seqlens, chunk_indices, a_log, dt_bias,
+                                 g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd, nullptr};
+    FlashGdn::Run(x, v, initial_state, o, final_state, workspace, tiling);
 }
 #endif

@@ -197,13 +197,21 @@ struct StateCube {
         Multiply(0, 26 * KB, 40 * KB, 32, 32, false);
         Multiply(0, 30 * KB, 40 * KB, 32, 32, false);
         AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(static_cast<event_t>(1));
-        if (j.last) {
+        if (j.last && j.ht != nullptr) {
             AscendC::GlobalTensor<float> ht;
             ht.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(j.ht));
             auto p = AscendC::FixpipeParamsV220(128, 128, 128, 128, false);
             p.quantPre = QuantMode_t::NoQuant;
             AscendC::Fixpipe<float, float, ND>(ht, c[64 * KB / 4], p);
-        } else {
+        } else if (!j.last) {
+            // 在复用 L0C 前导出下一个逻辑块的起始状态。与 L1 递推使用相同舍入。
+            if (j.nextHistory != nullptr) {
+                AscendC::GlobalTensor<bfloat16_t> history;
+                history.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.nextHistory));
+                auto p = AscendC::FixpipeParamsV220(128, 128, 128, 128, false);
+                p.quantPre = QuantMode_t::F322BF16;
+                AscendC::Fixpipe<bfloat16_t, float, ND>(history, c[64 * KB / 4], p);
+            }
             StoreNz(newH, 64 * KB, 128);
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
         }

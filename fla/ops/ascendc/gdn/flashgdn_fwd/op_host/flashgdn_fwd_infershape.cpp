@@ -5,156 +5,209 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <string>
 
 #include "err/ops_err.h"
 #include "exe_graph/runtime/infer_shape_context.h"
 #include "register/op_impl_registry.h"
+#include "../op_kernel/flashgdn_feature_flags.h"
+#include "../op_kernel/flashgdn_fwd_chunk_size.h"
 
 namespace ops {
 namespace {
-
-constexpr size_t IN_Q = 0;
-constexpr size_t IN_K = 1;
-constexpr size_t IN_V = 2;
-constexpr size_t IN_G = 3;
-constexpr size_t IN_BETA = 4;
-constexpr size_t IN_CU = 5;
-constexpr size_t IN_INITIAL = 6;
-constexpr size_t IN_INDICES = 7;
-constexpr size_t OUT_O = 0;
-constexpr size_t OUT_HT = 1;
+namespace Flags = FlashGdn::Features;
 constexpr int64_t HEAD_DIM = 128;
+constexpr int64_t STREAM_CHUNK = FlashGdn::kChunkSize;
+enum InputIndex : size_t { IN_Q, IN_K, IN_V, IN_G, IN_BETA, IN_CU, IN_INITIAL, IN_INDICES, IN_A_LOG, IN_DT_BIAS };
+enum OutputIndex : size_t {
+    OUT_O, OUT_HT, OUT_G_CUMSUM, OUT_A, OUT_BETA_EFF, OUT_H, OUT_Q_HAT, OUT_K_HAT, OUT_Q_RSTD, OUT_K_RSTD, OUT_COUNT
+};
+enum AttrIndex : size_t { ATTR_SCALE, ATTR_COUNTS, ATTR_MASK, ATTR_LAYOUT, ATTR_CHUNK_SIZE, ATTR_FEATURES };
 
 bool KnownEqual(int64_t left, int64_t right)
 {
     return left < 0 || right < 0 || left == right;
 }
 
-bool SameShape(const gert::Shape &left, const gert::Shape &right)
+bool Matches(const gert::Shape *shape, std::initializer_list<int64_t> dims)
 {
-    if (left.GetDimNum() != right.GetDimNum()) {
+    if (!shape || shape->GetDimNum() != dims.size()) {
         return false;
     }
-    for (size_t dim = 0; dim < left.GetDimNum(); ++dim) {
-        if (!KnownEqual(left.GetDim(dim), right.GetDim(dim))) {
+    size_t axis = 0;
+    for (int64_t expected : dims) {
+        const auto dim = shape->GetDim(axis++);
+        if (dim == 0 || !KnownEqual(dim, expected)) {
             return false;
         }
     }
     return true;
 }
 
+const gert::Shape *OptionalShape(gert::InferShapeContext *context, size_t index)
+{
+    const auto *shape = context->GetOptionalInputShape(index);
+    if (!shape || !shape->GetDimNum() || (shape->GetDimNum() == 1 && shape->GetDim(0) == 0)) {
+        return nullptr;
+    }
+    return shape;
+}
+
+int64_t ChunkCount(int64_t length, int64_t size)
+{
+    return length < 0 ? -1 : length / size + (length % size != 0);
+}
+
+bool InferChunks(gert::InferShapeContext *context, int64_t batch, int64_t tokens, int64_t chunkSize, bool history,
+                 int64_t &sequences, int64_t &chunks)
+{
+    const auto *cu = OptionalShape(context, IN_CU);
+    const auto *indices = OptionalShape(context, IN_INDICES);
+    const auto *attrs = context->GetAttrs();
+    const auto *counts = attrs ? attrs->GetListInt(ATTR_COUNTS) : nullptr;
+    const size_t count = counts ? counts->GetSize() : 0;
+    if (!cu) {
+        sequences = batch;
+        chunks = ChunkCount(tokens, chunkSize);
+        return !indices && count == 0;
+    }
+    if (!KnownEqual(batch, 1) || cu->GetDimNum() != 1 || !indices || indices->GetDimNum() != 1 ||
+        !count || count > UINT32_MAX || !KnownEqual(cu->GetDim(0), static_cast<int64_t>(count) + 1)) {
+        return false;
+    }
+    sequences = static_cast<int64_t>(count);
+    const int64_t prefixSize = history ? sequences : 0;
+    const int64_t maxChunks = (INT64_MAX - prefixSize) / 2;
+    int64_t streamChunks = 0;
+    chunks = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto blocks = counts->GetData()[i];
+        if (blocks < 0 || blocks > maxChunks - streamChunks) {
+            return false;
+        }
+        streamChunks += blocks;
+        // ceil(ceil(length/32)/(chunkSize/32)) is exact, including repeated cu boundaries.
+        chunks += ChunkCount(blocks, chunkSize / STREAM_CHUNK);
+    }
+    return streamChunks > 0 && KnownEqual(indices->GetDim(0), 2 * streamChunks + prefixSize) &&
+           (tokens < 0 || (streamChunks >= ChunkCount(tokens, STREAM_CHUNK) && streamChunks <= tokens));
+}
+
+void SetOutput(gert::InferShapeContext *context, size_t slot, bool enabled, std::initializer_list<int64_t> dims)
+{
+    auto *shape = context->GetOutputShape(slot);
+    if (!enabled) {
+        shape->SetDimNum(1);
+        shape->SetDim(0, 1);
+        return;
+    }
+    shape->SetDimNum(dims.size());
+    size_t index = 0;
+    for (int64_t dim : dims) {
+        shape->SetDim(index++, dim);
+    }
+}
+
 ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
 {
-    if (context == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("FlashGdnFwd", "context", "must not be nullptr");
+    if (!context) {
+        OP_LOGE_WITH_INVALID_INPUT("FlashGdnFwd", "context");
         return ge::GRAPH_FAILED;
     }
+    const auto *name = context->GetNodeName();
     const auto *q = context->GetInputShape(IN_Q);
-    const auto *k = context->GetInputShape(IN_K);
     const auto *v = context->GetInputShape(IN_V);
-    const auto *g = context->GetInputShape(IN_G);
-    const auto *beta = context->GetInputShape(IN_BETA);
-    auto *o = context->GetOutputShape(OUT_O);
-    auto *ht = context->GetOutputShape(OUT_HT);
-    if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr ||
-        o == nullptr || ht == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/k/v/g/beta/o/ht",
-                                               "required shape must not be nullptr");
+    if (!q || !v || q->GetDimNum() != 4 || v->GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(name, "q/v", "expected normalized rank-4 [B,H,T,128] L0 inputs");
         return ge::GRAPH_FAILED;
     }
-    const bool packed = context->GetOptionalInputShape(IN_CU) != nullptr;
-    const size_t expectedRank = packed ? 3U : 4U;
-    if (q->GetDimNum() != expectedRank || !SameShape(*q, *k) || v->GetDimNum() != expectedRank ||
-        g->GetDimNum() != expectedRank - 1U || !SameShape(*g, *beta)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/k/v/g/beta",
-                                               packed ?
-                                               "packed input requires q/k/v [T,H,128], g/beta [T,Hv]"
-                                               :
-                                               "dense input requires q/k/v [B,H,T,128], g/beta [B,Hv,T]");
+    // L2 inserts B=1 for packed inputs. layout and token_major_mask describe storage, not these axes.
+    const int64_t b = q->GetDim(0), hk = q->GetDim(1), t = q->GetDim(2), hv = v->GetDim(1);
+    if (!Matches(q, {b, hk, t, HEAD_DIM}) || !Matches(context->GetInputShape(IN_K), {b, hk, t, HEAD_DIM}) ||
+        !Matches(v, {b, hv, t, HEAD_DIM}) || !Matches(context->GetInputShape(IN_G), {b, hv, t}) ||
+        !Matches(context->GetInputShape(IN_BETA), {b, hv, t}) || (hk > 0 && hv > 0 && hv % hk != 0)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(name, "q/k/v/g/beta",
+                                               "expected positive B,Hk,Hv,T, Hv divisible by Hk, K=V=128 and BHT gates");
         return ge::GRAPH_FAILED;
     }
-    const std::initializer_list<size_t> tokenDims = packed
-        ? std::initializer_list<size_t>{size_t{0}}
-        : std::initializer_list<size_t>{size_t{0}, size_t{2}};
-    for (size_t dim : tokenDims) {
-        if (!KnownEqual(q->GetDim(dim), v->GetDim(dim)) ||
-            !KnownEqual(q->GetDim(dim), g->GetDim(dim)) ||
-            q->GetDim(dim) == 0 || v->GetDim(dim) == 0 || g->GetDim(dim) == 0) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/v/g",
-                                                   "batch and token dimensions must match and be positive");
+    const auto *attrs = context->GetAttrs();
+    const auto *chunkAttr = attrs ? attrs->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE) : nullptr;
+    const auto *flagsAttr = attrs ? attrs->GetAttrPointer<int64_t>(ATTR_FEATURES) : nullptr;
+    const int64_t chunk = chunkAttr ? *chunkAttr : STREAM_CHUNK;
+    const uint64_t flags = flagsAttr ? static_cast<uint64_t>(*flagsAttr) : 0;
+    if ((chunk != STREAM_CHUNK && chunk != 64 && chunk != 128) || (flags & ~Flags::kAll) ||
+        ((flags & Flags::kAllowNeg) && !(flags & Flags::kSigmoid))) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(name, "chunk_size,features",
+                                               std::to_string(chunk) + "," + std::to_string(flags),
+                                               "expected 32/64/128 and known features; allow_neg_eigval needs sigmoid");
+        return ge::GRAPH_FAILED;
+    }
+    int64_t n = 0, nt = 0;
+    const bool history = (flags & Flags::kHistory) != 0;
+    if (!InferChunks(context, b, t, chunk, history, n, nt)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(name, "cu_seqlens/chunk_indices/seq_chunk_counts",
+                                               "packed requires B=1, cu[N+1], N counts and 2*NT32 indices plus N bases for h");
+        return ge::GRAPH_FAILED;
+    }
+    const auto *initial = OptionalShape(context, IN_INITIAL);
+    if ((initial && !Matches(initial, {n, hv, HEAD_DIM, HEAD_DIM})) || (!initial && (flags & Flags::kBf16State))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(name, "initial_state",
+                                               "expected [N,Hv,128,128]; BF16 state requires an initial state");
+        return ge::GRAPH_FAILED;
+    }
+    const auto *aLog = OptionalShape(context, IN_A_LOG);
+    const auto *dtBias = OptionalShape(context, IN_DT_BIAS);
+    const bool gate = (flags & Flags::kGate) != 0;
+    const bool bias = (flags & Flags::kBias) != 0;
+    if (gate != (aLog != nullptr) || bias != (dtBias != nullptr) || (bias && !gate) ||
+        (aLog && !Matches(aLog, {hv})) || (dtBias && !Matches(dtBias, {hv}))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(name, "a_log/dt_bias",
+                                               "gate requires [Hv] a_log and accepts optional [Hv] dt_bias");
+        return ge::GRAPH_FAILED;
+    }
+    for (size_t slot = 0; slot < OUT_COUNT; ++slot) {
+        if (!context->GetOutputShape(slot)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(name, "output shape", std::to_string(slot), "missing L0 output slot");
             return ge::GRAPH_FAILED;
         }
     }
-    const int64_t hk = q->GetDim(expectedRank - 2U);
-    const int64_t hv = v->GetDim(expectedRank - 2U);
-    if (!KnownEqual(q->GetDim(expectedRank - 1U), HEAD_DIM) ||
-        !KnownEqual(v->GetDim(expectedRank - 1U), HEAD_DIM) ||
-        !KnownEqual(g->GetDim(expectedRank - 2U), hv) || hk == 0 || hv == 0 ||
-        g->GetDim(expectedRank - 2U) == 0 ||
-        (hk > 0 && hv > 0 && hv % hk != 0)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/v/g",
-                                               "requires K=V=128, positive heads and Hv divisible by Hk");
-        return ge::GRAPH_FAILED;
-    }
-
-    const auto *cu = context->GetOptionalInputShape(IN_CU);
-    const auto *indices = context->GetOptionalInputShape(IN_INDICES);
-    if ((cu != nullptr) != (indices != nullptr)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cu_seqlens/chunk_indices",
-                                               "packed input requires both metadata tensors");
-        return ge::GRAPH_FAILED;
-    }
-    int64_t sequences = packed ? -1 : q->GetDim(0);
-    if (cu != nullptr) {
-        if (cu->GetDimNum() != 1 || (cu->GetDim(0) >= 0 && cu->GetDim(0) < 2) ||
-            !KnownEqual(q->GetDim(0), 1) || indices->GetDimNum() != 1 ||
-            (indices->GetDim(0) >= 0 && (indices->GetDim(0) == 0 || indices->GetDim(0) % 2 != 0))) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cu_seqlens",
-                                                   "requires cu[N+1], flat chunk_indices[2*NT] and physical B=1");
-            return ge::GRAPH_FAILED;
-        }
-        sequences = cu->GetDim(0) < 0 ? -1 : cu->GetDim(0) - 1;
-    }
-    const auto *initial = context->GetOptionalInputShape(IN_INITIAL);
-    if (initial != nullptr &&
-        (initial->GetDimNum() != 4 || !KnownEqual(initial->GetDim(0), sequences) ||
-         !KnownEqual(initial->GetDim(1), hv) || !KnownEqual(initial->GetDim(2), HEAD_DIM) ||
-         !KnownEqual(initial->GetDim(3), HEAD_DIM))) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "initial_state",
-                                               "requires [sequence_count,Hv,128,128] in K,V order");
-        return ge::GRAPH_FAILED;
-    }
-
-    o->SetDimNum(packed ? 3 : 4);
-    if (packed) {
-        o->SetDim(0, v->GetDim(0));
-        o->SetDim(1, hv);
-        o->SetDim(2, HEAD_DIM);
-    } else {
-        o->SetDim(0, v->GetDim(0));
-        o->SetDim(1, v->GetDim(2));
-        o->SetDim(2, hv);
-        o->SetDim(3, HEAD_DIM);
-    }
-    ht->SetDimNum(4);
-    ht->SetDim(0, sequences);
-    ht->SetDim(1, hv);
-    ht->SetDim(2, HEAD_DIM);
-    ht->SetDim(3, HEAD_DIM);
+    const bool keep = (flags & Flags::kKeep) != 0;
+    const bool norm = keep && (flags & Flags::kNorm);
+    SetOutput(context, OUT_O, true, {b, t, hv, HEAD_DIM});
+    SetOutput(context, OUT_HT, !(flags & Flags::kNoFinal), {n, hv, HEAD_DIM, HEAD_DIM});
+    SetOutput(context, OUT_G_CUMSUM, keep, {b, t, hv});
+    SetOutput(context, OUT_A, keep, {b, hv, t, chunk});
+    SetOutput(context, OUT_BETA_EFF, flags & Flags::kSigmoid, {b, t, hv});
+    SetOutput(context, OUT_H, history, {b, nt, hv, HEAD_DIM, HEAD_DIM});
+    SetOutput(context, OUT_Q_HAT, norm, {b, t, hk, HEAD_DIM});
+    SetOutput(context, OUT_K_HAT, norm, {b, t, hk, HEAD_DIM});
+    SetOutput(context, OUT_Q_RSTD, norm, {b, hk, t});
+    SetOutput(context, OUT_K_RSTD, norm, {b, hk, t});
     return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus InferDataTypeFlashGdnFwd(gert::InferDataTypeContext *context)
 {
-    if (context == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("FlashGdnFwd", "context", "must not be nullptr");
+    if (!context) {
+        OP_LOGE_WITH_INVALID_INPUT("FlashGdnFwd", "context");
         return ge::GRAPH_FAILED;
     }
-    context->SetOutputDataType(OUT_O, ge::DT_BF16);
-    context->SetOutputDataType(OUT_HT, ge::DT_FLOAT);
+    const auto initial = context->GetOptionalInputDataType(IN_INITIAL);
+    const auto state = initial == ge::DT_UNDEFINED ? ge::DT_FLOAT : initial;
+    if (state != ge::DT_FLOAT && state != ge::DT_BF16) {
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "initial_state", std::to_string(state),
+                                              "expected FP32 or BF16");
+        return ge::GRAPH_FAILED;
+    }
+    context->SetOutputDataType(OUT_HT, state);
+    for (auto slot : {OUT_O, OUT_A, OUT_H, OUT_Q_HAT, OUT_K_HAT}) {
+        context->SetOutputDataType(slot, ge::DT_BF16);
+    }
+    for (auto slot : {OUT_G_CUMSUM, OUT_BETA_EFF, OUT_Q_RSTD, OUT_K_RSTD}) {
+        context->SetOutputDataType(slot, ge::DT_FLOAT);
+    }
     return ge::GRAPH_SUCCESS;
 }
-
 } // namespace
 
 IMPL_OP_INFERSHAPE(FlashGdnFwd)

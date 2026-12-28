@@ -7,32 +7,65 @@
 using fla_npu_stable::stable::flashgdn_output_shapes;
 
 int main() {
-  const auto dense = flashgdn_output_shapes({2, 129, 16, 128}, {}, false);
-  assert((dense.o == std::vector<int64_t>{2, 129, 16, 128}));
-  assert((dense.ht == std::vector<int64_t>{2, 16, 128, 128}));
-  const auto packed = flashgdn_output_shapes({195, 128, 128}, {0, 65, 66, 195}, true);
-  assert((packed.o == std::vector<int64_t>{195, 128, 128}));
-  assert((packed.ht == std::vector<int64_t>{3, 128, 128, 128}));
-  // ACLNN permits repeated boundaries; sizing must preserve its sequence count.
-  const auto empty_segment = flashgdn_output_shapes({65, 8, 128}, {0, 0, 65}, true);
-  assert((empty_segment.ht == std::vector<int64_t>{2, 8, 128, 128}));
+  using Shape = std::vector<int64_t>;
+  const Shape cu{0, 0, 65, 65, 66, 195, 195};
+  for (const int64_t chunk : {32, 64, 128}) {
+    const auto dense = flashgdn_output_shapes(
+        {2, 129, 2, 128}, {2, 129, 6, 128}, {}, false, chunk);
+    const int64_t dense_nt = chunk == 32 ? 5 : chunk == 64 ? 3 : 2;
+    assert((dense.o == Shape{2, 129, 6, 128}));
+    assert((dense.ht == Shape{2, 6, 128, 128}));
+    assert((dense.gate == Shape{2, 129, 6}));
+    assert((dense.a == Shape{2, 6, 129, chunk}));
+    assert((dense.h == Shape{2, dense_nt, 6, 128, 128}));
+    assert((dense.hat == Shape{2, 129, 2, 128}));
+    assert((dense.rstd == Shape{2, 2, 129}));
+
+    // The three empty segments each need a final state, but no chunk in h.
+    // The other lengths are 65, 1, 129: round up *each* before summing.
+    const auto packed = flashgdn_output_shapes(
+        {195, 2, 128}, {195, 6, 128}, cu, true, chunk);
+    const int64_t packed_nt = chunk == 32 ? 9 : chunk == 64 ? 6 : 4;
+    assert((packed.o == Shape{195, 6, 128}));
+    assert((packed.ht == Shape{6, 6, 128, 128}));
+    assert((packed.gate == Shape{1, 195, 6}));
+    assert((packed.a == Shape{1, 6, 195, chunk}));
+    assert((packed.h == Shape{1, packed_nt, 6, 128, 128}));
+    assert((packed.hat == Shape{1, 195, 2, 128}));
+    assert((packed.rstd == Shape{1, 2, 195}));
+  }
+  const Shape single{1, 32, 1, 128};
+  const auto exact = flashgdn_output_shapes(single, single, {}, false, 32);
+  assert((exact.h == Shape{1, 1, 1, 128, 128}));
 
   const auto empty = [](const auto& shapes) {
-    assert((shapes.o == std::vector<int64_t>{0}));
-    assert((shapes.ht == std::vector<int64_t>{0, 0, 128, 128}));
+    assert((shapes.o == Shape{0}));
+    assert((shapes.ht == Shape{0, 0, 128, 128}));
+    assert(shapes.gate == Shape{0});
+    assert(shapes.a == Shape{0});
+    assert(shapes.h == Shape{0});
+    assert(shapes.hat == Shape{0});
+    assert(shapes.rstd == Shape{0});
   };
   // The old missing-cu path would allocate 128 GiB of HT for this shape.
-  empty(flashgdn_output_shapes({16384, 128, 128}, {}, false));
-  empty(flashgdn_output_shapes({16384, 128, 128}, {}, true));
-  empty(flashgdn_output_shapes({16384, 128, 128}, {0}, true));
-  empty(flashgdn_output_shapes({16384, 128, 128}, {1, 16384}, true));
-  empty(flashgdn_output_shapes({16384, 128, 128}, {0, 16385}, true));
-  empty(flashgdn_output_shapes({16384, 128, 128}, {0, 128, 127, 16384}, true));
-  empty(flashgdn_output_shapes({}, {}, false));
-  empty(flashgdn_output_shapes({128, 128}, {}, false));
-  empty(flashgdn_output_shapes({1, 2, 3, 4, 128}, {}, false));
-  empty(flashgdn_output_shapes({1, 16384, 128, 128}, {0, 16384}, true));
-  empty(flashgdn_output_shapes({1, 0, 128, 128}, {}, false));
-  empty(flashgdn_output_shapes({1, 16384, 128, 64}, {}, false));
+  const Shape large{16384, 128, 128};
+  empty(flashgdn_output_shapes(large, large, {}, false, 32));
+  for (const auto& invalid : {Shape{}, Shape{0}, Shape{1, 16384}, Shape{0, 16385},
+                              Shape{0, 128, 127, 16384}, Shape{0, -1, 16384}}) {
+    empty(flashgdn_output_shapes(large, large, invalid, true, 32));
+  }
+  empty(flashgdn_output_shapes(single, single, {}, true, 32));
+  empty(flashgdn_output_shapes(single, single, {0, 32}, true, 32));
+  for (const auto& invalid : {Shape{}, Shape{128, 128}, Shape{1, 2, 3, 4, 128},
+                              Shape{1, 0, 1, 128}, Shape{1, 32, 1, 64},
+                              Shape{1, 32, 0, 128}, Shape{1, 31, 1, 128}}) {
+    empty(flashgdn_output_shapes(invalid, single, {}, false, 32));
+    empty(flashgdn_output_shapes(single, invalid, {}, false, 32));
+  }
+  empty(flashgdn_output_shapes({1, 32, 2, 128}, {1, 32, 3, 128}, {}, false, 32));
+  empty(flashgdn_output_shapes({0, 1, 128}, {0, 1, 128}, {0, 0}, true, 32));
+  for (const int64_t chunk : {-1, 0, 1, 96}) {
+    empty(flashgdn_output_shapes(single, single, {}, false, chunk));
+  }
   return 0;
 }
