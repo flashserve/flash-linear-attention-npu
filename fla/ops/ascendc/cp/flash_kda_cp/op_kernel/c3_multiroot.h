@@ -13,7 +13,5 @@ __aicore__ inline const __gm__ int32_t* StripePlan(const __gm__ View& view)
 }
 
 #include "communication/root_slots.inc"
-
 #include "compute/root_operand.inc"
-
 #include "schedule/multiroot.inc"

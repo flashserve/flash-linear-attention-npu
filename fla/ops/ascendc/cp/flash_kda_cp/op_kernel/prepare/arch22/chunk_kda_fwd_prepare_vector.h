@@ -486,8 +486,14 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             DataCopyPad(work_[offset],raw[s*2048],p,pad);
         }
     }
-    // A full session tile has no dtBias. Keep -beta in its retired
-    // bias slice through LowerAndAqk, and restore +beta for RHS V.
+    // The aligned specialization uses the retired legacy bias slice
+    // through LowerAndAqk. Extended retains dtBias across iterations.
+    static constexpr uint32_t NegativeBeta = 256; // floats relative to small_
+    static constexpr uint32_t CachedBiasBytes = 2048;
+    static constexpr uint32_t BroadcastBytes = 4096;
+    static_assert((NegativeBeta + 64) * sizeof(float) <= CachedBiasBytes);
+    static_assert(CachedBiasBytes + 128 * sizeof(float) <= BroadcastBytes);
+    static_assert(UbSmall + BroadcastBytes + 2048 <= UbMask);
 #ifdef FLA_CP_ALIGNED_PREPARE
     static constexpr bool SignedBeta = OnePhysicalHead && Gate == 2 && NegateRhsK;
 #else
@@ -497,8 +503,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         const auto &t=a_.tiling;uint32_t count=w_.rows*128,h=w_.head[lane_];
         auto factor=work_,values=work_[8192];auto rhs=q_[8192],qg=k_[8192];
         if constexpr (SignedBeta) {
-            Muls(small_[256],beta_,-1.0F,64);VBarrier();
-            Brcb(blocks_,small_[256],8,{1,8});VBarrier();
+            Muls(small_[NegativeBeta],beta_,-1.0F,64);VBarrier();
+            Brcb(blocks_,small_[NegativeBeta],8,{1,8});VBarrier();
         } else {
             Brcb(blocks_,beta_,8,{1,8});VBarrier();
         }
@@ -663,8 +669,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if(bands<4)Duplicate(g_[bands*1024],0.0F,4096-bands*1024);
         VBarrier();
         // Four independent 16-row bands replace the scalar row/beta dispatch.
-        if constexpr(!SignedBeta) {Muls(small_[256],beta_,-1.0F,64);VBarrier();}
-        Brcb(blocks_,small_[256],8,{1,8});VBarrier();
+        if constexpr(!SignedBeta) {Muls(small_[NegativeBeta],beta_,-1.0F,64);VBarrier();}
+        Brcb(blocks_,small_[NegativeBeta],8,{1,8});VBarrier();
         SetCmpMask(triangle_[ZeroSelectMask].template ReinterpretCast<uint16_t>());VBarrier();
         for(uint32_t band=0;band<bands;++band) {
             uint32_t n=16*(band+1),pack=256*band*(band+1),begin=band*16;
@@ -767,11 +773,11 @@ public:
 #ifdef FLA_CP_EXTENDED
         // small_[256..319] is reused for -beta. Keep the cached vector
         // in [512,640), disjoint from this scratch and blocks_ at 1024.
-        BindTensor(bias_,bytes,UbSmall+2048,512);
+        BindTensor(bias_,bytes,UbSmall+CachedBiasBytes,512);
 #else
         BindTensor(bias_,bytes,UbSmall+1024,512);
 #endif
-        BindTensor(blocks_,bytes,UbSmall+4096,2048);
+        BindTensor(blocks_,bytes,UbSmall+BroadcastBytes,2048);
         if(core_<a_.tiling.usedCoreNum){
 #if defined(FLA_CP_SESSION)
             // Every owner and helper has a private immutable table and

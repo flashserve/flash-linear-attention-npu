@@ -145,50 +145,32 @@ __aicore__ inline int CacheIndex(const __gm__ ScanCache& s, int tile, int altern
     return tile + offset;
 }
 
+// File order is dependency order, not execution order. Each fragment
+// belongs to this namespace and inherits the selected template family.
 #include "compute/matrix.inc"
-
 #include "communication/exchange.inc"
-
 #include "compute/combine.inc"
-
 #include "communication/prefix_slots.inc"
-
 #include "schedule/prefix.inc"
-
 #include "compute/output_cube.inc"
-
 #include "compute/summary_cube.inc"
-
 #include "communication/helper_join.inc"
-
 #include "compute/summary.inc"
-
 #include "compute/recurrence.inc"
-
 #include "compute/inputs.inc"
-
 #include "communication/cache_transfer.inc"
-
 #include "compute/prepare.inc"
-
 #include "communication/cut.inc"
-
 #include "schedule/direct.inc"
-
 #include "compute/paired_step.inc"
-
 #include "schedule/paired.inc"
-
 #include "schedule/columns.inc"
-
 #include "schedule/assisted.inc"
 
 #ifdef FLA_CP_SESSION
 #include "c3_multiroot.h"
 #endif
 
-
 #include "compute/private_tail.inc"
-
 #include "schedule/scan.inc"
 } // namespace FlashKdaCp

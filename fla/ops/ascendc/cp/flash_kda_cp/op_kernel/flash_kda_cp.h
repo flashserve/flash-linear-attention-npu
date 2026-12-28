@@ -15,7 +15,6 @@ static_assert(GROUP_BYTES * LegacyScratchBanks < (32 << 20));
 
 
 #include "communication/state_transfer.inc"
-
 #include "compute/prepare_tile.inc"
 
 } // namespace FlashKdaCp

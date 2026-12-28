@@ -41,7 +41,7 @@ SessionPlan Symmetric(int world, int mask)
     } else if (mask & 1) {
         while ((1 << levels) < world - 1) ++levels;
     }
-    size_t slots = 4ULL * levels * LANE_BYTES;
+    size_t slots = size_t(Contract::DirectionLanes) * levels * LANE_BYTES;
     size_t shift = (mask & 3) ? 2ULL * LANE_BYTES : 0;
     size_t direct = (mask & 4) ? 4ULL * LANE_BYTES : 0;
     size_t multi = 0;

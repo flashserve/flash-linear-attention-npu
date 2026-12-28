@@ -46,7 +46,6 @@ __aicore__ inline GM_ADDR Bytes(__gm__ T* p)
 }
 
 #include "communication/fence.inc"
-
 #include "compute/tile.inc"
 
 } // namespace FlashKdaCp
