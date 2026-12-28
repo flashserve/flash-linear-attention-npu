@@ -196,38 +196,7 @@ __aicore__ inline void MatFp32(TPipe& pipe, GM_ADDR lhs, GM_ADDR rhs, GM_ADDR ou
     Fence<HardEvent::FIX_MTE2>(pipe);
 }
 
-// Send before waiting, including the final exclusive shift. Copy the incoming
-// half out of its symmetric slot before releasing the producer. No receiver
-// waits for its own outgoing acknowledgement while still owing one upstream.
-__aicore__ inline __gm__ int32_t* SessionFailure(__gm__ ScanGroup& group)
-{
-#ifdef FLA_CP_SESSION
-    return group.cache.poison;
-#else
-    return nullptr;
-#endif
-}
-
-__aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left, int right,
-                                int ticket, __gm__ int32_t* error, __gm__ int32_t* poison, int controlOffset = STATE_BYTES / 2, int bytes = STATE_BYTES / 2,
-                                bool defer = false)
-{
-    StateChannel link(slot, controlOffset);
-    if (right >= 0) {
-        link.Send(src, bytes, right, ticket);
-    }
-    if (left >= 0) {
-        if (link.Wait(link.ready, ticket, poison)) {
-            CopyState(dst, link.data, bytes);
-            link.Release(left, ticket);
-        } else {
-            aclshmemx_signal_op(error, 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-        }
-    }
-    if (!defer && right >= 0 && !link.Wait(link.ack, ticket, poison)) {
-        aclshmemx_signal_op(error, 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-    }
-}
+#include "communication/exchange.inc"
 
 template<bool StateOnly, bool KeepEntry = false>
 __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, __gm__ Summary& left)
@@ -270,104 +239,7 @@ __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, _
     }
 }
 
-constexpr int LOCAL_LEVELS = 4;
-struct TreeLinks {
-    Links peers;
-    int root;
-    int previous;
-    int next;
-};
-
-struct TreeScratch {
-    Summary saved[LOCAL_LEVELS];
-    uint8_t down[LOCAL_LEVELS][2][LANE_BYTES];
-};
-
-
-// A local parent is the rightmost leaf of the interval. Only that PE
-// consumes the incoming left subtree. Keep it through the root scan.
-__aicore__ inline void MergeLevel(__gm__ ScanGroup& group, __gm__ Summary& incoming,
-                                   int d, int left, int right, int ticket)
-{
-    if (left < 0 && right < 0) {
-        return;
-    }
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx();
-        int offset = lane * STATE_BYTES / 2;
-        auto* error = group.error[lane];
-        if constexpr (PREFETCH_SCAN) {
-            // Keep the same payload and control regions when a session switches
-            // from C2 to C3. A float in a payload must never alias a new ticket.
-            auto slot = Bytes(Channels(group).slots[d]);
-            const int control = sizeof(Summary) + lane * 2 * LINE_BYTES;
-            Exchange(slot + offset, Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
-                     left, right, ticket, error, SessionFailure(group), control - offset);
-            Exchange(slot + STATE_BYTES + offset, Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
-                     left, right, ticket, error, SessionFailure(group), control + 4 * LINE_BYTES - STATE_BYTES - offset);
-        } else {
-            Exchange(Channels(group).slots[d][lane][0], Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
-                     left, right, ticket, error, SessionFailure(group));
-            Exchange(Channels(group).slots[d][lane][1], Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
-                     left, right, ticket, error, SessionFailure(group));
-        }
-    }
-    if (left >= 0) {
-        Combine<false>(group, group.right, incoming);
-    }
-}
-
-__aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous, int next, int ticket,
-                             bool defer = false)
-{
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx();
-        int offset = lane * STATE_BYTES / 2;
-        Exchange(Channels(group).shift[lane], Bytes(group.right.b) + offset, Bytes(group.left.b) + offset,
-                 previous, next, ticket, group.error[lane], SessionFailure(group),
-                 STATE_BYTES / 2, STATE_BYTES / 2, defer);
-        if (previous < 0) {
-            CopyHalf(Bytes(group.left.b) + offset, zero + offset);
-        }
-    }
-}
-
-#ifdef FLA_CP_SCAN_VARIANT
-constexpr bool PipelineScan = true;
-#else
-constexpr bool PipelineScan = false;
-#endif
-
-// Finish reads the private entry. Never recycle an outgoing slot
-// until the destination has copied or consumed it, including on exit.
-__aicore__ inline void RetirePrefix(__gm__ ScanGroup& group, const __gm__ Links& links,
-                                    Segment seg, int ticket)
-{
-    // No other distance or shift uses this slot. Require every consumer
-    // to finish before the next head can issue a put to the same distance.
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx();
-        if (PipelineScan && seg.to >= 0) {
-            StateChannel state(Channels(group).shift[lane], STATE_BYTES / 2);
-            if (!state.Wait(state.ack, ticket, SessionFailure(group))) {
-                aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-            }
-        }
-        for (int d = 0; d < LEVELS; ++d) {
-            if (links.right[d] >= 0 && (!PipelineScan || links.left[d] >= 0 || lane == 0)) {
-                StateChannel channel(Bytes(Channels(group).slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
-                if (!channel.Wait(channel.ack, ticket, SessionFailure(group))) {
-                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-                }
-            }
-        }
-    }
-}
-
-// Each distance owns a contiguous [B,A] payload followed by per-lane
-// control lines. Both halves become visible before the Cube reads them.
-// C2 uses all four control pairs, C3 uses two. C1 in the shared build has independent channels.
-static_assert(4 * LANE_BYTES == sizeof(Summary) + 8 * LINE_BYTES);
+#include "communication/prefix_slots.inc"
 
 template<bool Folded = false>
 __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links,
@@ -1092,71 +964,7 @@ __aicore__ inline void PublishWeights(__gm__ ScanGroup& group, LocalTensor<float
 }
 #endif
 
-// Each helper prepares one suffix for each of FANOUT workers in head order.
-// Ready and done have a single writer per AIV and per cache generation.
-constexpr int FANOUT = FLA_CP_HELPER_BANKS == 8 ? 2 : 4;
-struct PrepHelper {
-#ifdef FLA_CP_DYNAMIC
-    GM_ADDR prepare;
-    uint8_t alignment[LINE_BYTES - sizeof(GM_ADDR)];
-#else
-    uint8_t prepare[KdaPrepare::Arch22::GroupBytes];
-#endif
-    int32_t ready[HelperSlots][2][LINE_BYTES / sizeof(int32_t)];
-    int32_t done[HelperSlots][2][LINE_BYTES / sizeof(int32_t)];
-    int32_t early[HelperSlots][2][LINE_BYTES / sizeof(int32_t)];
-    int32_t prepared[HelperSlots][2][LINE_BYTES / sizeof(int32_t)];
-#ifdef FLA_CP_DYNAMIC
-    uint8_t padding[4096 - (8 * HelperSlots + 1) * LINE_BYTES];
-#else
-    uint8_t padding[4096 - 8 * HelperSlots * LINE_BYTES];
-#endif
-};
-static_assert(sizeof(PrepHelper) % 4096 == 0);
-
-__aicore__ inline void LocalSignal(__gm__ int32_t* word, int ticket)
-{
-    aclshmemx_signal_op(word, ticket, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-    aclshmem_quiet();
-}
-
-__aicore__ inline void LocalWait(__gm__ int32_t* word, int ticket, __gm__ ScanGroup& group)
-{
-    // Even on failure execute the matching MIX flag sequence. Returning
-    // from just one AIV could strand the Cube or the other lane.
-    if (!WaitTicket(word, ticket, SessionFailure(group))) {
-        LocalSignal(group.error[GetSubBlockIdx()], 4);
-    }
-}
-
-struct PrepareJoin {
-    __gm__ PrepHelper* helper;
-    int slot;
-    int ticket;
-    int tile;
-
-    __aicore__ inline void Release() const
-    {
-        if ASCEND_IS_AIC {
-            CrossCoreSetFlag<2, PIPE_FIX>(7);
-        }
-        if ASCEND_IS_AIV {
-            CrossCoreWaitFlag<2, PIPE_MTE3>(7);
-            LocalSignal(helper->early[slot][GetSubBlockIdx()], ticket);
-        }
-    }
-
-    __aicore__ inline void Wait(__gm__ ScanGroup& group) const
-    {
-        if ASCEND_IS_AIV {
-            LocalWait(helper->done[slot][GetSubBlockIdx()], ticket, group);
-            CrossCoreSetFlag<2, PIPE_MTE3>((FLA_CP_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
-        }
-        if ASCEND_IS_AIC {
-            CrossCoreWaitFlag<2, PIPE_MTE2>((FLA_CP_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
-        }
-    }
-};
+#include "communication/helper_join.inc"
 
 #ifdef FLA_CP_BF16_SUMMARY
 // Keep the two FP32 state slices alive through the batch. A nonzero
@@ -1635,73 +1443,7 @@ struct Inputs {
 #endif
 };
 
-#ifdef FLA_CP_OVERLAP_SCAN
-// The output layout is [token, head, K]. A long segment has no early
-// cross-head Prepare. Until this worker releases the next head, its rows are
-// private and unused. Store complete, evicted batches there, never Qg (which
-// is already in its own head's output rows).
-template<bool Save>
-__aicore__ inline void TransferRows(TPipe& pipe, GM_ADDR buffer, GM_ADDR rows, int heads, int count)
-{
-    constexpr int STEP = 512;
-    auto local = LocalTensor<bfloat16_t>(TPosition::VECCALC, 0, STEP * K);
-    for (int r = 0; r < count; r += STEP) {
-        const int span = count - r < STEP ? count - r : STEP;
-        auto compact = Gm<bfloat16_t>(buffer)[r * K];
-        auto row = Gm<bfloat16_t>(rows)[r * heads * K];
-        DataCopyParams load{static_cast<uint16_t>(span), K / 16,
-                            static_cast<uint16_t>(Save ? 0 : (heads - 1) * K / 16), 0};
-        DataCopyParams store{static_cast<uint16_t>(span), K / 16, 0,
-                             static_cast<uint16_t>(Save ? (heads - 1) * K / 16 : 0)};
-        if constexpr (Save) {
-            DataCopy(local, compact, load);
-        } else {
-            DataCopy(local, row, load);
-        }
-        Fence<HardEvent::MTE2_MTE3>(pipe);
-        if constexpr (Save) {
-            DataCopy(row, local, store);
-        } else {
-            DataCopy(compact, local, store);
-        }
-        Fence<HardEvent::MTE3_MTE2>(pipe);
-    }
-}
-
-template<bool Save>
-__aicore__ inline void TransferBank(__gm__ ScanGroup& group, const Inputs& src, int h, int batch, int slot, int primary)
-{
-    if ASCEND_IS_AIV {
-        TPipe pipe;
-        // Both lanes finish the preceding summary before the spare bank is
-        // prepared again. Each lane copies its own disjoint half. On replay
-        // only Aqk and gk return to compact slots. OutputCube reads the rest.
-        const int perHead = src.tokens / BANK_ROWS;
-        const int lane = GetSubBlockIdx();
-        constexpr int half = BANK_TILES / 2;
-        constexpr int fullRows = half * BT;
-        const int tile = slot + lane * half;
-        const int stride = src.heads * K * 2;
-        auto rows = FutureRows(src.output + h * K * 2, src.heads * K, perHead, batch, lane, primary);
-        auto& s = group.cache;
-        if constexpr (Save) {
-            TransferRows<Save>(pipe, Bytes(s.w + tile * TILE), rows, src.heads, fullRows);
-            TransferRows<Save>(pipe, Bytes(s.u + tile * TILE), rows + fullRows * stride, src.heads, fullRows);
-            TransferRows<Save>(pipe, Bytes(s.kg + tile * TILE), rows + 2 * fullRows * stride, src.heads, fullRows);
-        }
-        TransferRows<Save>(pipe, Bytes(s.aqk + tile * BT * BT), rows + 3 * fullRows * stride, src.heads, fullRows / 2);
-        // Each FP32 gate vector occupies two rows of BF16 storage. Copy the bits.
-        TransferRows<Save>(pipe, Bytes(s.gk + tile * K), rows + 7 * fullRows / 2 * stride, src.heads, 2 * half);
-        CrossCoreSetFlag<2, PIPE_MTE3>(6);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(7);
-    }
-    if ASCEND_IS_AIC {
-        // Join both writers before the next Prepare or Finish claims these rows.
-        CrossCoreWaitFlag<2, PIPE_MTE2>(6);
-        CrossCoreSetFlag<2, PIPE_MTE2>(7);
-    }
-}
-#endif
+#include "communication/cache_transfer.inc"
 
 template<uint32_t Gate>
 // Share Prepare across call sites in large DAV_2201 specializations to
@@ -1859,73 +1601,7 @@ __aicore__ inline void PrepareOwner(__gm__ ScanGroup& group, const Inputs& src, 
     }
 }
 
-// Cut mode never performs a doubling exchange. Reuse its unused symmetric
-// slots for the return half of Zigzag and for the local turn, respectively.
-// The saved turn must outlive prefix replay and the next segment's summary.
-__aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg,
-                                     int ticket, bool receive, bool completed = false, int bytes = STATE_BYTES / 2)
-{
-    const int lane = GetSubBlockIdx();
-    const int peer = receive ? seg.from : seg.to;
-    const int offset = lane * bytes;
-    auto state = (completed ? Bytes(group.right.b) : Bytes(group.left.b)) + offset;
-    if (peer < 0) {
-        if (receive) {
-            CopyState(state, zero + offset, bytes);
-        }
-    } else if (peer == aclshmem_my_pe()) {
-#ifdef FLA_CP_FAMILY
-        auto local = Channels(group).turn + offset;
-#else
-        auto local = Channels(group).slots[1][lane][0];
-#endif
-        CopyState(receive ? state : local, receive ? local : state, bytes);
-    } else {
-#ifdef FLA_CP_FAMILY
-#ifdef FLA_CP_SESSION
-        // A contiguous session has one direction. Direct and Columns use
-        // the first half of the same payload and the same two control lines.
-        auto channel = Bytes(Channels(group).cutChannel[lane]);
-        constexpr int control = STATE_BYTES;
-#else
-        auto channel = Channels(group).cutChannel[seg.part ? 1 : 0][lane];
-        constexpr int control = STATE_BYTES / 2;
-#endif
-#else
-        auto channel = seg.part ? Channels(group).slots[0][lane][0] : Channels(group).shift[lane];
-        constexpr int control = STATE_BYTES / 2;
-#endif
-        Exchange(channel, state, state, receive ? peer : -1, receive ? -1 : peer,
-                 ticket, group.error[lane], SessionFailure(group), control, bytes);
-    }
-}
-
-// Contiguous sessions have one predecessor and at most one successor
-// per rank. Both half-heads share a single payload, ticket and credit.
-// Each lane occupies two consecutive half channels, including controls.
-__aicore__ inline void SendPair(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg, int ticket, int step)
-{
-#if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
-    static_assert(STATE_BYTES + 2 * LINE_BYTES <= 2 * LANE_BYTES);
-    const int lane = GetSubBlockIdx();
-    if (seg.to < 0) return;
-    auto state = lane ? Bytes(group.left.a) : Bytes(group.left.b);
-    auto channel = Bytes(Channels(group).cutChannel[lane]);
-    Exchange(channel, state, state, -1, seg.to, ticket, group.error[lane],
-             SessionFailure(group), STATE_BYTES, STATE_BYTES);
-#else
-    CutTransfer(group, zero, seg, ticket, false, true);
-    CutTransfer(group, zero, seg, ticket + step, false);
-#endif
-}
-
-// A zero cut never replays the prefix. Its batches can therefore use
-// the full physical cache, including the normally reserved prefix bank.
-#ifdef FLA_CP_FAMILY
-constexpr int DIRECT_TOKENS = TileCache<CACHE_TILES>::Capacity * BT;
-#else
-constexpr int DIRECT_TOKENS = CACHE_TILES * BT;
-#endif
+#include "communication/cut.inc"
 
 // The host chooses one immutable cut per segment. Only a nonempty
 // prefix is summarized. Preserve its original entry for the final pass.

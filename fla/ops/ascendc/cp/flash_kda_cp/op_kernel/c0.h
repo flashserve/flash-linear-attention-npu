@@ -45,14 +45,7 @@ __aicore__ inline GM_ADDR Bytes(__gm__ T* p)
     return reinterpret_cast<GM_ADDR>(p);
 }
 
-template<HardEvent Event>
-__aicore__ inline void Fence(TPipe& pipe)
-{
-    const auto id = pipe.AllocEventID<Event>();
-    SetFlag<Event>(id);
-    WaitFlag<Event>(id);
-    pipe.ReleaseEventID<Event>(id);
-}
+#include "communication/fence.inc"
 
 // L1 left and right occupy 32 KiB each. Each call retires both L0 inputs.
 // A product is either consumed once by Fixpipe or retained in L0C for accumulation.

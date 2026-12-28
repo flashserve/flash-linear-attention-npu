@@ -2,35 +2,7 @@
 #pragma once
 
 namespace FlashKdaCp {
-__aicore__ inline void DrainRoot(__gm__ ScanGroup* workers, int worker, int ticket, const __gm__ int32_t* m)
-{
-    namespace M = MultiRootLayout;
-    const int k = worker % 8, lane = GetSubBlockIdx(), token = ticket - k;
-    const int dst = (k + 1) % 8, nodes = m[M::Stripes], base = m[M::Rank] / 8 * 8;
-    const int previous = m[M::Previous], first = m[M::First + k];
-    auto* stripe = workers + worker - k;
-    auto& g = stripe[k];
-    auto& last = stripe[7];
-    const bool active = m[M::Active] & (1 << k), carry = m[M::Carry] != 0;
-    const bool publish = k == 7 ? carry : active;
-    const bool send = m[M::Active] & (1 << (m[M::Rank] % 8));
-    if (publish) {
-        StateChannel credit(MrShift(stripe[dst], lane), STATE_BYTES / 2);
-        LocalWait(credit.ack, token, g);
-    }
-    if ((k == 7 && !lane) || (k == 6 && lane)) {
-        if (carry) {
-            for (int d = 0; (1 << d) < nodes - 1; ++d) {
-                if (m[M::Forward + d] && (!lane || base - (8 << d) > previous)) LocalWait(MrWire(MrSlot(stripe[d], 3)).ack, token, g);
-            }
-        }
-    }
-    if (k == 7) {
-        // Only the first shift still uses both lanes of k7.
-        if (active && (!lane || first < 0)) LocalWait(MrWire(MrSlot(last, 3)).ack, token, g);
-    }
-    if (send) LocalWait(MrWire(MrSlot(g, 0)).ack, token, g);
-}
+#include "communication/root_drain.inc"
 
 #ifdef FLA_CP_EXTENDED
 __aicore__ inline GM_ADDR StateRow(GM_ADDR base, int segment, int heads, int head)
@@ -70,25 +42,7 @@ __aicore__ inline void CloseOrigin(__gm__ ScanGroup& g, GM_ADDR entry)
 }
 #endif
 
-// Side zero is increasing logical rank; side one is decreasing logical rank.
-// Each worker and vector lane owns an independent inbox and credit per side.
-// The folded middle segment receives on side zero and transmits on side one.
-__aicore__ inline void ZigzagWire(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADDR zero,
-                                  Segment s, int ticket, bool receive)
-{
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx();
-        const int side = receive ? s.part == 1 : s.part != 0;
-        auto state = Bytes(g.left.b) + lane * (STATE_BYTES / 2);
-        if (receive && s.from < 0) {
-            CopyHalf(state, zero + lane * (STATE_BYTES / 2));
-        } else if (receive || s.to >= 0) {
-            auto slot = channels + (2 * side + lane) * LANE_BYTES;
-            Exchange(slot, state, state, receive ? s.from : -1, receive ? -1 : s.to,
-                     side ? -ticket : ticket, g.error[lane], SessionFailure(g));
-        }
-    }
-}
+#include "communication/directed_wire.inc"
 
 #ifdef FLA_CP_EXTENDED
 template<uint32_t Gate, bool Extended>
@@ -152,20 +106,7 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
     }
 }
 
-// An origin or an interior rank publishes its inclusive B and receives
-// its predecessor's B. The turn keeps its original entry for Finish.
-__aicore__ inline void ZigzagShift(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADDR zero,
-                                  int from, int to, int side, int ticket, bool keep = false)
-{
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx(), off = lane * STATE_BYTES / 2;
-        auto slot = channels + (side * 2 + lane) * LANE_BYTES;
-        auto entry = Bytes(g.left.b) + off;
-        Exchange(slot, Bytes(g.right.b) + off, entry, from, to, side ? -ticket : ticket,
-                 g.error[lane], SessionFailure(g));
-        if (from < 0 && !keep) CopyHalf(entry, zero + off);
-    }
-}
+#include "communication/directed_shift.inc"
 
 #ifdef FLA_CP_EXTENDED
 template<uint32_t Gate, bool Roots, bool Extended>
