@@ -4,6 +4,8 @@
 #include "flashgdn_fwd_tiling_data.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+// CANN 生成的 MIX 入口引用 matmul 命名空间，需直接包含 SDK 声明。
+#include "lib/matmul_intf.h"
 #include "flashgdn_pipe.h"
 #include "flashgdn_features_state.h"
 #include "flashgdn_features_input.h"
