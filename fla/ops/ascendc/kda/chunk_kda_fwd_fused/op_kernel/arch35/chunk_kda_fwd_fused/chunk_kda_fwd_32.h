@@ -1043,51 +1043,64 @@ __aicore__ inline void Run(
 #if defined(__DAV_C310_VEC__)
     block /= AscendC::GetSubBlockNum();
 #endif
-    // Each sequence starts with two-head blocks and ends with single-head blocks.
-    const uint32_t blocksPerSeq = td->blockNum / (td->taskCount / td->hvNumReal);
-    const uint32_t seq = block / blocksPerSeq;
-    const uint32_t local = block % blocksPerSeq;
-    const uint32_t pairs = td->hvNumReal - blocksPerSeq;
-    const uint32_t task = seq * td->hvNumReal + local + (local < pairs ? local : pairs);
-    uint64_t start = 0;
-    uint64_t length = td->seqLen;
-    if (td->varlenMode) {
-        const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
-        start = cu[seq];
-        length = cu[seq + 1] - start;
-    }
-    if (local < pairs) {
-        const int steps = static_cast<int>((length + 63) / 64);
-#if defined(__DAV_C310_CUBE__)
-        if (steps) {
-            H2U1::CubeSchedule schedule;
-            schedule.Init();
-            schedule.RunPairs(steps);
+    const uint64_t heads = td->hvNumReal;
+    const uint64_t blocks = td->blockNum;
+    const uint64_t base = heads / blocks;
+    const uint64_t extra = heads % blocks;
+    // Count this block's strided assignments per sequence, then map them to adjacent heads.
+    for (uint64_t index = block; index < td->taskCount;) {
+        const uint64_t seq = index / heads;
+        const uint64_t lane = index % heads;
+        const uint64_t count = base + (lane < extra);
+        const uint64_t first = seq * heads + lane * base + (lane < extra ? lane : extra);
+        uint64_t start = 0;
+        uint64_t length = td->seqLen;
+        if (td->varlenMode) {
+            const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
+            start = cu[seq];
+            length = cu[seq + 1] - start;
         }
-#elif defined(__DAV_C310_VEC__)
-        H2U1::VectorSchedule schedule;
-        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 0, start, length);
-        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 1, start, length);
-        schedule.RunPairs(steps);
-#endif
-    } else {
-        const int steps = static_cast<int>((length + 127) / 128);
+        for (uint64_t offset = 0; offset < count; offset += 2) {
+            if (index != block || offset != 0) {
+                FinishTask();
+            }
+            const uint32_t task = first + offset;
+            const uint64_t remaining = count - offset;
+            if (remaining >= 2) {
+                const int steps = static_cast<int>((length + 63) / 64);
 #if defined(__DAV_C310_CUBE__)
-        if (steps) {
-            H1U2::CubeSchedule schedule;
-            schedule.Init();
-            schedule.RunPairs(steps);
-        }
+                if (steps) {
+                    H2U1::CubeSchedule schedule;
+                    schedule.Init();
+                    schedule.RunPairs(steps);
+                }
 #elif defined(__DAV_C310_VEC__)
-        H1U2::VectorSchedule schedule;
-        schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 0, start, length);
-        schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
-                               task, 0, start, length);
-        schedule.RunPairs(steps);
+                H2U1::VectorSchedule schedule;
+                schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                                       task, 0, start, length);
+                schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                                       task, 1, start, length);
+                schedule.RunPairs(steps);
 #endif
+            } else {
+                const int steps = static_cast<int>((length + 127) / 128);
+#if defined(__DAV_C310_CUBE__)
+                if (steps) {
+                    H1U2::CubeSchedule schedule;
+                    schedule.Init();
+                    schedule.RunPairs(steps);
+                }
+#elif defined(__DAV_C310_VEC__)
+                H1U2::VectorSchedule schedule;
+                schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                                       task, 0, start, length);
+                schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                                       task, 0, start, length);
+                schedule.RunPairs(steps);
+#endif
+            }
+        }
+        index += count * blocks;
     }
 }
 

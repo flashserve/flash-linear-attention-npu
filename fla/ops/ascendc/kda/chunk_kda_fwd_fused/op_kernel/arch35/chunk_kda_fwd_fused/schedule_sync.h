@@ -2,6 +2,24 @@
 
 namespace KdaForward::Chunk32
 {
+// After drain, reuse two fixed-phase channels for a block-local rendezvous.
+// Both AIVs must finish before Cube releases either to reuse the next layout.
+__aicore__ inline void FinishTask()
+{
+    AscendC::PipeBarrier<PIPE_ALL>();
+#if defined(__DAV_C310_CUBE__)
+    AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(MTE3toMTE1_UBRelease);
+    AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(MTE3toMTE1_UBRelease + peer_vector_flag_offset);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_FIX>(FIXtoMTE3_UBReady);
+    AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_FIX>(FIXtoMTE3_UBReady + peer_vector_flag_offset);
+#elif defined(__DAV_C310_VEC__)
+    AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_MTE3>(MTE3toMTE1_UBRelease);
+    AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE3>(FIXtoMTE3_UBReady);
+#endif
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
 class ScheduleKernel : public ::Kernel<bfloat16_t>
 {
 protected:

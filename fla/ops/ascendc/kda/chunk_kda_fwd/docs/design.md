@@ -187,13 +187,10 @@ kernel 常量 `chunk_size=32`、`tokens_per_group=4*chunk_size=128`：一个流�
 - state 按 K 维分成两个 64 行半幅，每个 subcore 独立持有和更新 `64x128`。
 
 每个 value head 对应一个任务，dense 共 `B × HV` 个任务，varlen 共 `nSeq × HV` 个任务。
-每条序列按 `C = floor(AIC 核数 / 序列数)` 个核规划。每满 `2C` 个 head 就分配 C 个双头 block。
-剩余 R 个 head 分配 `min(R, C)` 个 block，优先用满剩余一波的核。C 为零时每条序列按相邻双头分组，奇数尾头单独处理。
-
-设每条序列分到 B 个 block，其中双头 block 数为 `P = HV - B`。序列内第 i 个 block
-从 `i + min(i, P)` 号 head 开始，前 P 个 block 各处理两个 head，其余各处理一个。
-例如单序列、32 核时，HV=40 使用 8 组 H2 和 24 组 H1，HV=80 使用 32 组 H2 和 16 组 H1，
-HV=96 使用 32 组 H2 和 32 组 H1。
+启动 `min(taskCount, AIC 核数)` 个 block。按 block 数跨步遍历任务编号，统计每个 block
+在同一序列内分到的 head 数，再按前缀和映射到相邻 head。每两头执行一次 H2U1，奇数尾头执行 H1U2。
+例如单序列、32 核时，HV=40 使用 8 个双头 block 和 24 个单头 block，HV=96 每个 block 依次执行 H2U1 和 H1U2。
+不同序列不配对。切换调度前先排空本地流水，再由同一组 Cube 和两个 AIV 双向确认，随后复用 UB 和 L1。
 组内编号选择 UB 槽，全局任务号用于定位输入输出和 state。
 
 | 调度 | 每轮处理 | 每个 AIV 的 FP32 state | Q/K/G/beta 槽数 |
