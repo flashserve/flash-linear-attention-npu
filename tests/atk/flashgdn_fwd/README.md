@@ -47,6 +47,10 @@ python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 178326 --repea
     --case state_fp32_vk --case state_bf16_vk --case state_bf16_kv --case state_zero_vk \
     --case state_seed --json /tmp/flashgdn-states.json
 
+# 单 token 的 VK 初态和 BHT 门控在同一 AIV 上接替使用索引区
+python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 177542 --repeat 200 \
+    --case state_gate_index --json /tmp/flashgdn-index.json
+
 # 供 msprof 包裹；仅调用 DUT，不算 CPU 标杆，不做 D2H 对比
 python tests/atk/flashgdn_fwd/scripts/verify.py --mode route --device 0 \
     --case default --case initial --case full32 --case full64 --case full128 \

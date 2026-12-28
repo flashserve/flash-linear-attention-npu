@@ -30,6 +30,9 @@ REUSE_CASES = {
                           initial="bf16", states=True, save=True, gate=True, sigmoid=True),
     "state_zero_vk": Case(71, "BNSD", batch=3, hk=4, hv=16, v_first=True, states=True),
     "state_seed": Case(33, "BSND", batch=3, hk=4, hv=16, initial="fp32"),
+    # T=1 takes the BHT gate path immediately after the VK seed transpose.
+    "state_gate_index": Case(1, "BSND", hv=9, initial="bf16", v_first=True, sigmoid=True,
+                             save=True, output_final_state=False),
 }
 
 # (atol, rtol), applied to every element. No mismatch-rate allowance.

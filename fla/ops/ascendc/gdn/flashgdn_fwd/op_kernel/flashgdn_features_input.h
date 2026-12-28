@@ -153,6 +153,9 @@ __aicore__ inline void InitIndices()
     auto tokens = Ub<int32_t>(kWork0, kGateRows);
     auto heads = Ub<int32_t>(kWork1, kHeads);
     auto index = Ub<int32_t>(kIndex, kCount);
+    // kWork0 与 VK 初态转置的 Gather 索引重叠。CreateVecIndex 首块由 S 写，
+    // MTE3→V 不能阻止 S 抢先覆盖上一阶段仍在使用的向量索引。
+    Fence<HardEvent::V_S>();
     CreateVecIndex(tokens, int32_t{0}, kGateRows);
     CreateVecIndex(heads, int32_t{0}, kHeads);
     PipeBarrier<PIPE_V>();
