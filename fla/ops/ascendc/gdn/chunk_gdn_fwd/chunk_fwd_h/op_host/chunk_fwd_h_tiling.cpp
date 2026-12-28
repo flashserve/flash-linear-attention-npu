@@ -183,23 +183,11 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
 
-    // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
-    // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.
-    // 均衡分区仅 DAV_2201 启用（白名单式，新芯片默认不进）。
+    // Keep the legacy uniform partition. The prior variable-length balanced
+    // partition experiment is disabled after generalized A3 regressions.
     tilingCtx.seqChunkCounts = nullptr;
     tilingCtx.seqCount = 0;
-    const bool socSupportsBalanced =
-        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
-    if (socSupportsBalanced) {
-        const auto *seqChunkList = attrPtr->GetListInt(ATTR_SEQ_CHUNK_COUNTS_IDX);
-        if (seqChunkList != nullptr && seqChunkList->GetSize() > 0) {
-            tilingCtx.seqChunkCounts = seqChunkList->GetData();
-            tilingCtx.seqCount = static_cast<int64_t>(seqChunkList->GetSize());
-        }
-    }
-    // 链摊满仅 DAV_2201 启用（白名单式）。
-    tilingCtx.spreadChainsAllowed =
-        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
+    tilingCtx.spreadChainsAllowed = false;
 
     if (tilingCtx.aicCoreNum == 0) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(

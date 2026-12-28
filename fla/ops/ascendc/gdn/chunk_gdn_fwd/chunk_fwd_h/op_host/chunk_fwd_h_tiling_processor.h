@@ -101,32 +101,21 @@ public:
         const uint64_t physicalAicCores = static_cast<uint64_t>(ctx_.aicCoreNum);
         const uint64_t headsPerCore =
             (totalHeadTasks + physicalAicCores - 1) / physicalAicCores;
-        // 少任务形态（任务数 < 2×物理核且非 gated）放开 blockDim 至
-        // min(cores, tasks)——每核单链缩短 chunk 周期；链摊满表不可写时回原公式。
-        bool spreadOk = ctx_.spreadChainsAllowed &&
-            !ctx_.gatedEligible && totalHeadTasks < 2 * physicalAicCores;
-        if (spreadOk && totalHeadTasks > physicalAicCores) {
-            const int64_t r = static_cast<int64_t>(totalHeadTasks) -
-                static_cast<int64_t>(physicalAicCores);
-            const int64_t s = 2 * static_cast<int64_t>(physicalAicCores) -
-                static_cast<int64_t>(totalHeadTasks);
-            spreadOk = ctx_.seqChunkCounts != nullptr && ctx_.seqCount > 0 &&
-                s >= 0 && s % ctx_.vNumHead == 0 && 2 * r <= ctx_.vNumHead;
-        }
-        if (spreadOk) {
-            blockDim = static_cast<uint32_t>(
-                totalHeadTasks < physicalAicCores ? totalHeadTasks : physicalAicCores);
-        } else {
-            blockDim = ctx_.gatedEligible
-                ? static_cast<uint32_t>(physicalAicCores)
-                : static_cast<uint32_t>((totalHeadTasks + headsPerCore - 1) / headsPerCore);
-        }
+        // Use the validated uniform head-task partition. The experimental
+        // variable-length rebalancer is intentionally disabled because its
+        // generalized A3 regression still contains slow cases.
+        blockDim = ctx_.gatedEligible
+            ? static_cast<uint32_t>(physicalAicCores)
+            : static_cast<uint32_t>((totalHeadTasks + headsPerCore - 1) / headsPerCore);
         const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
         constexpr int64_t chunkSize = CHUNK_FWD_H_CHUNK_SIZE;
         constexpr int64_t kHeadDim = CHUNK_FWD_H_K_DIM;
         constexpr int64_t vHeadDim = CHUNK_FWD_H_V_DIM;
 
-        FillBalancedCoreBounds(tiling, blockDim, totalHeadTasks);
+        tiling.coreBoundCount = 0;
+        for (int64_t &bound : tiling.coreTaskBounds) {
+            bound = 0;
+        }
 
         size_t workspaceOffset = ctx_.libApiWorkSpaceSize;
         workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
