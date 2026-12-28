@@ -14,15 +14,15 @@ static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint
     if constexpr (RouteId == FLASH_KDA_CP_SLICE) {
         KdaCpSlice<FLA_CP_GATE_VARIANT, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
-            a.epoch, a.primary, a.extension, a.policy, bias, initial, final);
+            a.epoch, a.primary, a.extension, a.channelLevels, bias, initial, final);
     } else if constexpr (RouteId == FLASH_KDA_CP_ZIGZAG_C1) {
         KdaCpZigzagC1<FLA_CP_GATE_VARIANT, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
-            a.epoch, a.primary, a.extension, a.policy, bias, initial, final);
+            a.epoch, a.primary, a.extension, a.channelLevels, bias, initial, final);
     } else {
         KdaCpZigzag<FLA_CP_GATE_VARIANT, Roots, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
-            a.epoch, a.primary, a.extension, a.policy, bias, initial, final);
+            a.epoch, a.primary, a.extension, a.channelLevels, bias, initial, final);
     }
 }
 

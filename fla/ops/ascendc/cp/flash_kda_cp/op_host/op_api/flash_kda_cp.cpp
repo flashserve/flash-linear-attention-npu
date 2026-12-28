@@ -216,14 +216,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
 {
     if (!session.route || ((mode & HasAlpha) && !aLog)) return -1;
     auto *meta = session.plan.meta;
-    if (meta[QkGroupWord] != group || meta[ModeWord] != mode ||
-        std::memcmp(meta + ScaleWord, &scale, sizeof(scale)) || std::memcmp(meta + BoundWord, &bound, sizeof(bound))) {
-        meta[QkGroupWord] = group;
-        meta[ModeWord] = mode;
-        std::memcpy(meta + ScaleWord, &scale, sizeof(scale));
-        std::memcpy(meta + BoundWord, &bound, sizeof(bound));
-        session.dirty = true;
-    }
+    if (SetOptions(meta, group, mode, scale, bound)) session.dirty = true;
     int rc = session.Poll(true);
     if (rc) return rc;
     const int i = (session.first + session.queued) % Depth;

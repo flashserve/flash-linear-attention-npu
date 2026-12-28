@@ -1477,11 +1477,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     meta[0] = shape.tokens;
     meta[1] = shape.heads;
     meta[2] = static_cast<int>(parts.size());
-    out.meta[QkGroupWord] = 1;
-    out.meta[ModeWord] = LegacyMode;
-    float scale = 0.08838834764831845F, bound = -5.0F;
-    std::memcpy(meta + ScaleWord, &scale, sizeof(float));
-    std::memcpy(meta + BoundWord, &bound, sizeof(float));
+    SetOptions(meta, 1, LegacyMode, 0.08838834764831845F, -5.0F);
     out.words = HeaderWords;
     for (int i = 0; i < meta[2]; ++i) {
         // The only outbound piece starts a new sequence at a bridge.

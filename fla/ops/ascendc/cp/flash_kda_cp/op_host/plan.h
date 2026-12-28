@@ -1,31 +1,49 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #pragma once
 
+#include "../op_kernel/metadata.h"
 #include "op_api/flash_kda_cp.h"
+#include <cstring>
 #include "../op_kernel/scan_layout.h"
 #include "../op_kernel/prepare_policy.h"
 
 namespace FlashKdaCp::Host {
-constexpr int MaxRanks = 128;
-constexpr int HelperCapacity = 8;
-constexpr int SlotsPerHelper = 5;
-constexpr int MaxSegments = 64;
-constexpr int Levels = 7;
-// Segment descriptors (and single-segment MR words) keep their offsets.
-constexpr int QkGroupWord = 3 + 5 * MaxSegments;
-constexpr int ModeWord = QkGroupWord + 1;
-constexpr int ScaleWord = ModeWord + 1;
-constexpr int BoundWord = ScaleWord + 1;
-constexpr int HeaderWords = BoundWord + 1;
-constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
-constexpr int GateFloat = 16, BetaFloat = 32;
-constexpr int WithBias = 64;
-constexpr int WithSeed = 128;
-constexpr int WithFinal = 256, StateVK = 512;
-constexpr int StateMask = WithSeed | WithFinal;
-constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias | StateMask;
-constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
+using Contract::MaxRanks;
+using Contract::HelperCapacity;
+using Contract::SlotsPerHelper;
+using Contract::MaxSegments;
+using Contract::Levels;
+using Contract::QkGroupWord;
+using Contract::ModeWord;
+using Contract::ScaleWord;
+using Contract::BoundWord;
+using Contract::HeaderWords;
+using Contract::Norm;
+using Contract::Sigmoid;
+using Contract::RawGate;
+using Contract::HasAlpha;
+using Contract::GateFloat;
+using Contract::BetaFloat;
+using Contract::WithBias;
+using Contract::WithSeed;
+using Contract::WithFinal;
+using Contract::StateVK;
+using Contract::StateMask;
+using Contract::ExtendedMask;
+using Contract::LegacyMode;
 constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
+
+inline bool SetOptions(int32_t *meta, int group, int mode, float scale, float bound)
+{
+    if (meta[QkGroupWord] == group && meta[ModeWord] == mode &&
+        !std::memcmp(meta + ScaleWord, &scale, sizeof(scale)) &&
+        !std::memcmp(meta + BoundWord, &bound, sizeof(bound))) return false;
+    meta[QkGroupWord] = group;
+    meta[ModeWord] = mode;
+    std::memcpy(meta + ScaleWord, &scale, sizeof(scale));
+    std::memcpy(meta + BoundWord, &bound, sizeof(bound));
+    return true;
+}
 
 struct Plan {
     int32_t route;

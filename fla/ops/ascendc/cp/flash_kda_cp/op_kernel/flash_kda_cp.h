@@ -3,7 +3,7 @@
 #include "c0.h"
 
 namespace FlashKdaCp {
-constexpr int MAX_SEGMENTS = 64;
+constexpr int MAX_SEGMENTS = Contract::MaxSegments;
 constexpr int ARENA = 4 * LANE_BYTES;
 constexpr int STATE_OFFSET = ARENA + 2 * LINE_BYTES;
 constexpr int SCRATCH_OFFSET = STATE_OFFSET + 2 * STATE_BYTES;
@@ -13,16 +13,6 @@ constexpr int GROUP_BYTES = SCRATCH_OFFSET + sizeof(Scratch);
 constexpr int LegacyScratchBanks = 20;
 static_assert(GROUP_BYTES * LegacyScratchBanks < (32 << 20));
 
-struct View {
-    int tokens;
-    int heads;
-    int segments;
-    Segment parts[MAX_SEGMENTS];
-    int qkGroup;
-    int mode;
-    float scale;
-    float bound;
-};
 
 __aicore__ inline void CopyState(GM_ADDR dst, GM_ADDR src, int bytes)
 {

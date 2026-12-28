@@ -116,7 +116,7 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
 #endif
-    auto channels = wire + worker * (1 + levels) * 4 * LANE_BYTES;
+    auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
     for (int h = worker; h < view.heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
         for (int i = 0; i < view.segments; ++i) {
@@ -127,7 +127,7 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
                 PrepareBatch<Gate>(g, inputs, h, pos, span);
 #ifdef FLA_CP_EXTENDED
                 if (pos == s.start && s.from != -2) {
-                    auto entry = initial && s.from < 0 ? StateEntry(g,StateRow(initial,i,view.heads,h),view.mode & 512) : Bytes(seed.b);
+                    auto entry = initial && s.from < 0 ? StateEntry(g,StateRow(initial,i,view.heads,h),view.mode & Contract::StateVK) : Bytes(seed.b);
                     ZigzagWire(g, channels, entry, s, ticket, true);
                 }
 #else
@@ -141,7 +141,7 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
 #ifdef FLA_CP_EXTENDED
                 FinishExtended(g, output + RowBytes(pos, view.heads, h), view.heads*K, span,
                                (span+BT-1)/BT, carry,
-                               pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr, view.mode & 512);
+                               pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr, view.mode & Contract::StateVK);
 #else
                 Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
                        (span + BT - 1) / BT, carry);
@@ -193,7 +193,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
 #endif
-    auto channels = wire + worker * (1 + levels) * 4 * LANE_BYTES;
+    auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
     const auto* links = reinterpret_cast<__gm__ Links*>(meta + sizeof(View));
     for (int h = worker; h < view.heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
@@ -210,7 +210,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
             const int width = view.tokens / 2;
 #endif
             auto* mirror = reinterpret_cast<__gm__ ScanGroup*>(
-                wire + ArenaGroups * (1+levels) * 4 * LANE_BYTES);
+                wire + ArenaGroups * (1+levels) * Contract::DirectionLanes * LANE_BYTES);
             // All eight workers in a stripe use one order. For independent
             // sequences adjacent stripes start on opposite chains.
             const int first = (directions == 1 || crossing) ? 0 : (worker / M::Width) & 1;
@@ -231,7 +231,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                     if (turn) Combine<true, true>(bank, bank.right, g.left);
 #ifdef FLA_CP_EXTENDED
                     else if (initial && root) {
-                        origin = StateEntry(bank,StateRow(initial,side,view.heads,h),view.mode & 512);
+                        origin = StateEntry(bank,StateRow(initial,side,view.heads,h),view.mode & Contract::StateVK);
                         CloseOrigin(bank,origin);
                     }
 #endif
@@ -246,7 +246,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                 }
 #ifdef FLA_CP_EXTENDED
                 FinishExtended(bank,output+RowBytes(begin,view.heads,h),view.heads*K,width,tiles,
-                               crossing && !side && last,StateRow(final,side,view.heads,h),view.mode & 512);
+                               crossing && !side && last,StateRow(final,side,view.heads,h),view.mode & Contract::StateVK);
 #else
                 Finish(bank, output + RowBytes(begin, view.heads, h), view.heads * K, width,
                        tiles, crossing && !side && last);
@@ -279,7 +279,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                         auto origin = Bytes(seed.b);
 #ifdef FLA_CP_EXTENDED
                         if (initial && s.from == -1) {
-                            origin = StateEntry(g,StateRow(initial,i,view.heads,h),view.mode & 512);
+                            origin = StateEntry(g,StateRow(initial,i,view.heads,h),view.mode & Contract::StateVK);
                             if (publish) CloseOrigin(g, origin);
                         }
 #endif
@@ -302,7 +302,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_EXTENDED
                     FinishExtended(g,output+RowBytes(pos,view.heads,h),view.heads*K,span,tiles,
                                    pos+span < s.stop || s.to == -2,
-                                   pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & 512);
+                                   pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK);
 #else
                     Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
                            tiles, pos + span < s.stop);

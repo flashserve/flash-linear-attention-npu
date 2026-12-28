@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace FlashKdaCp {
+// Shared GM wire format. These option words are data, not TilingKeys.
+namespace Contract {
+constexpr int MaxRanks = 128;
+constexpr int HelperCapacity = 8;
+constexpr int SlotsPerHelper = 5;
+constexpr int MaxSegments = 64;
+constexpr int Levels = 7;
+// Segment descriptors (and single-segment MR words) keep their offsets.
+constexpr int QkGroupWord = 3 + 5 * MaxSegments;
+constexpr int ModeWord = QkGroupWord + 1;
+constexpr int ScaleWord = ModeWord + 1;
+constexpr int BoundWord = ScaleWord + 1;
+constexpr int HeaderWords = BoundWord + 1;
+constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
+constexpr int GateFloat = 16, BetaFloat = 32;
+constexpr int WithBias = 64;
+constexpr int WithSeed = 128;
+constexpr int WithFinal = 256, StateVK = 512;
+constexpr int StateMask = WithSeed | WithFinal;
+constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias | StateMask;
+constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
+
+constexpr int SegmentBase = 3;
+constexpr int SegmentWords = 5;
+constexpr int LocalTurn = -2;
+constexpr int Boundary = -1;
+constexpr int FoldedPart = 2;
+constexpr int ColumnLanes = 4;
+constexpr int SliceBase = 2 * ColumnLanes;
+constexpr int SliceUp = 2;
+constexpr int SliceDown = 3;
+constexpr int SignalLines = 24;
+constexpr int DirectionLanes = 4;
+static_assert(SliceBase + 2 * (SliceDown + 1) <= SignalLines);
+} // namespace Contract
+
+struct Segment {
+    int start;
+    int stop;
+    int from;
+    int to;
+    int part;
+};
+struct View {
+    int tokens;
+    int heads;
+    int segments;
+    Segment parts[Contract::MaxSegments];
+    int qkGroup;
+    int mode;
+    float scale;
+    float bound;
+};
+
+static_assert(sizeof(int) == sizeof(int32_t) && sizeof(float) == sizeof(int32_t));
+static_assert(sizeof(Segment) == Contract::SegmentWords * sizeof(int32_t));
+static_assert(offsetof(View, parts) == Contract::SegmentBase * sizeof(int32_t));
+static_assert(offsetof(View, qkGroup) == Contract::QkGroupWord * sizeof(int32_t));
+static_assert(offsetof(View, mode) == Contract::ModeWord * sizeof(int32_t));
+static_assert(offsetof(View, scale) == Contract::ScaleWord * sizeof(int32_t));
+static_assert(offsetof(View, bound) == Contract::BoundWord * sizeof(int32_t));
+static_assert(sizeof(View) == Contract::HeaderWords * sizeof(int32_t));
+} // namespace FlashKdaCp

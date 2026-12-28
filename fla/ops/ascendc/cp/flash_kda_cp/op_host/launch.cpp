@@ -267,11 +267,11 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     if (gate != FLA_CP_GATE_VARIANT || (multiRoot && currentPrimary % MultiRootLayout::Width)) return -1;
     args.primary = currentPrimary;
     args.aux = currentAux;
-    args.policy = static_cast<int>(currentSplit);
+    args.splitMode = static_cast<int>(currentSplit);
     const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged), unsigned(extended));
     if (scan == FLASH_KDA_CP_SLICE || scan == FLASH_KDA_CP_ZIGZAG || scan == FLASH_KDA_CP_ZIGZAG_C1) {
-        args.policy = session.levels;
-        args.extension = arena + session.channels + ArenaGroups * session.stride;
+        args.channelLevels = session.levels;
+        args.extension = arena + session.DirectedBase();
         if (extended) {
             if (!LaunchExtended(key, args, bias, initial, final)) return -1;
         } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0, 0)) {

@@ -34,12 +34,12 @@ constexpr bool PREFETCH_SCAN = FLA_CP_SCAN_PIPELINE != 0;
 constexpr bool EARLY_WEIGHTS = FLA_CP_SCAN_PIPELINE == 2;
 // A distance has its own pair of [B, A] channels per worker and per AIV.
 // SHMEM slots are disjoint across levels even for skewed producer progress.
-constexpr int LEVELS = 7;
+constexpr int LEVELS = Contract::Levels;
 // Keep the seed, local mailboxes and remote channel addresses stable
 // across every plan in the same collective session.
 #ifdef FLA_CP_MIX
 constexpr int ArenaGroups = FLA_CP_BASE_BANKS + FLA_CP_HELPER_BANKS; // Storage only.
-constexpr int HelperSlots = 5; // 20 producers share four helpers
+constexpr int HelperSlots = Contract::SlotsPerHelper;
 #else
 constexpr int ArenaGroups = FLA_CP_BASE_BANKS;
 constexpr int HelperSlots = FLA_CP_HELPER_BANKS == 8 ? 2 : 4;
@@ -87,12 +87,15 @@ struct ScanCache {
 static_assert(sizeof(ScanCache) <= 2 * LINE_BYTES);
 struct ScanGroup {
     ScanCache cache;
-    uint8_t pad[4096 - sizeof(ScanCache) - 2 * LINE_BYTES - 24 * LINE_BYTES];
+    uint8_t pad[4096 - sizeof(ScanCache) - 2 * LINE_BYTES - Contract::SignalLines * LINE_BYTES];
     int32_t error[2][LINE_BYTES / sizeof(int32_t)];
-    uint8_t cutPadding[24 * LINE_BYTES];
+    // Lines 0..3 publish columns, 4..7 retire them. Slice uses lines 12..15.
+    uint8_t localSignals[Contract::SignalLines * LINE_BYTES];
     Summary right, left;
     float w[TILE], kg[TILE];
 };
+static_assert(offsetof(ScanGroup, localSignals) == 4096 - Contract::SignalLines * LINE_BYTES);
+static_assert(offsetof(ScanGroup, right) == 4096);
 static_assert(sizeof(ScanGroup) % 4096 == 0);
 #else
 using ScanCache = TileCache<CACHE_TILES>;
@@ -110,7 +113,7 @@ struct ScanGroup {
     // payload or an old Ready/Ack when a session changes algorithms.
     uint8_t cutChannel[2][2][LANE_BYTES];
     uint8_t turn[STATE_BYTES];
-    uint8_t cutPadding[4096 - 8 * LINE_BYTES];
+    uint8_t localSignals[4096 - 8 * LINE_BYTES];
 #endif
 };
 static_assert(sizeof(ScanGroup) * FLA_CP_BASE_BANKS < (188ULL << 20));
@@ -1735,9 +1738,9 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
         a.aqk += offset * BT * BT * sizeof(bfloat16_t);
     }
     // Keep the FP32 inverse shared by all input transforms.
-    a.tiling.normMode = src.mode & 1;
-    a.tiling.betaMode = (src.mode & 2) != 0;
-    a.tiling.gateMode = (src.mode & 4) ? (src.bound < 0 ? 2 : 1) : 0;
+    a.tiling.normMode = src.mode & Contract::Norm;
+    a.tiling.betaMode = (src.mode & Contract::Sigmoid) != 0;
+    a.tiling.gateMode = (src.mode & Contract::RawGate) ? (src.bound < 0 ? 2 : 1) : 0;
     a.tiling.scale = src.scale;
     a.tiling.lowerBound = src.bound;
     a.tiling.totalChunks = count;
@@ -1777,15 +1780,15 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
 #ifdef FLA_CP_EXTENDED
     a.tiling.hasDtBias = src.bias != nullptr;
     if (a.tiling.hasDtBias) a.dtBias = src.bias + uint64_t(h) * K * sizeof(float);
-    a.gateFloat = (src.mode & 16) != 0;
-    a.betaFloat = (src.mode & 32) != 0;
+    a.gateFloat = (src.mode & Contract::GateFloat) != 0;
+    a.betaFloat = (src.mode & Contract::BetaFloat) != 0;
     a.rawGate = src.gate + row * K * (a.gateFloat ? sizeof(float) : sizeof(bfloat16_t));
     a.beta = src.beta + row * (a.betaFloat ? sizeof(float) : sizeof(bfloat16_t));
 #else
     a.rawGate = src.gate + offsetBytes;
     a.beta = src.beta + row * sizeof(bfloat16_t);
 #endif
-    a.aLog = (src.mode & 8) ? src.aLog + h * 4 : nullptr;
+    a.aLog = (src.mode & Contract::HasAlpha) ? src.aLog + h * 4 : nullptr;
 #ifdef FLA_CP_OVERLAP_SCAN
     auto dst = src.output + RowBytes(pos, src.heads, h);
 #ifdef FLA_CP_COLUMNS
@@ -2296,13 +2299,13 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     auto& bank = groups[2*team];
                     auto& query = groups[2*team+1];
                     PairEntry entry;
-                    auto words = reinterpret_cast<__gm__ int32_t*>(bank.cutPadding);
+                    auto words = reinterpret_cast<__gm__ int32_t*>(bank.localSignals);
                     constexpr int step = LINE_BYTES/sizeof(int32_t);
                     int line = 2*side;
                     if ASCEND_IS_AIV { line += GetSubBlockIdx(); }
                     if ASCEND_IS_AIV {
                         if (seq) {
-                            for (int l = 4; l < 8; ++l) LocalWait(words+l*step,-stamp,owner);
+                            for (int l = Contract::ColumnLanes; l < Contract::SliceBase; ++l) LocalWait(words+l*step,-stamp,owner);
                         }
                         if (tail) {
                             auto& sender = solo ? pool[first] : helper;
@@ -2350,7 +2353,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     }
                     if ASCEND_IS_AIV {
                         CrossCoreWaitFlag<2, PIPE_MTE3>(7);
-                        LocalSignal(words+(line+4)*step,stamp);
+                        LocalSignal(words+(line+Contract::ColumnLanes)*step,stamp);
                         if (last) {
                             CutTransfer(owner, Bytes(seed->b), part, tag, false, true);
                         }

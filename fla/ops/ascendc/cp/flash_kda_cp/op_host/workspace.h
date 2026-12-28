@@ -18,6 +18,13 @@ constexpr int Route(int scan) { return scan < 3 ? (1 << (scan - 1)) : 4; }
 struct SessionPlan {
     int mask, levels;
     size_t slots, shift, direct, multi, stride, channels, bytes, heap;
+
+    size_t DirectedBase() const { return channels + ArenaGroups * stride; }
+    static size_t DirectedSize(int depth)
+    {
+        return ArenaGroups * (1ULL + depth) * Contract::DirectionLanes * LANE_BYTES;
+    }
+    size_t ReverseRootBase() const { return DirectedBase() + DirectedSize(levels); }
 };
 SessionPlan session{};
 uint8_t* local = nullptr;
@@ -44,7 +51,7 @@ SessionPlan Symmetric(int world, int mask)
     size_t stride = RoundUp(slots + shift + direct + multi, 512);
     size_t channels = RoundUp(TreeOffset + ((mask & 2) ? FLA_CP_BASE_BANKS * sizeof(TreeScratch) : 0), 4096);
     // Dedicated symmetric inboxes; do not alias R28 scan or paired-head credits.
-    size_t bytes = channels + ArenaGroups * stride + ArenaGroups * (4ULL + 4ULL * levels) * LANE_BYTES;
+    size_t bytes = channels + ArenaGroups * stride + SessionPlan::DirectedSize(levels);
     // Keep reverse roots disjoint from forward credits across launch skew.
     if (multi && world % MultiRootLayout::Width == 0) {
         bytes += ArenaGroups * (sizeof(ScanGroup) + MR_BYTES);
@@ -255,12 +262,12 @@ static int InitSessionBanks()
     for (int i = 0; i < ArenaGroups; ++i) {
         rc = InitPrepareTables(views[i].prepare, tables, identity);
         if (rc) return rc;
-        const size_t tail = session.channels + ArenaGroups * session.stride +
-                            ArenaGroups * (4ULL + 4ULL * session.levels) * LANE_BYTES;
+        const size_t tail = session.ReverseRootBase();
         if (session.bytes > tail) {
             // Only the direction-private summary, flags and credits are distinct.
             // One worker visits its two directions serially and shares Prepare.
             ScanCache mirror = views[i];
+            // MR slots use an end anchor. The receiver subtracts MR_BYTES before indexing.
             auto *end = arena + tail + ArenaGroups * sizeof(ScanGroup) + (i+1) * MR_BYTES;
             mirror.slots = reinterpret_cast<decltype(mirror.slots)>(reinterpret_cast<uintptr_t>(end));
             rc = aclrtMemcpy(arena + tail + i * sizeof(ScanGroup), sizeof(ScanCache), &mirror,

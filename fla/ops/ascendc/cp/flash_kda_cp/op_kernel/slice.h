@@ -6,7 +6,7 @@ namespace FlashKdaCp {
 // Alternate the stamp between successive segments in the same epoch.
 __aicore__ inline __gm__ int32_t* SliceLine(__gm__ ScanGroup& g, int phase, int lane)
 {
-    return reinterpret_cast<__gm__ int32_t*>(g.cutPadding) + (8 + 2*phase + lane)*(LINE_BYTES/4);
+    return reinterpret_cast<__gm__ int32_t*>(g.localSignals) + (Contract::SliceBase + 2*phase + lane)*(LINE_BYTES/4);
 }
 
 __aicore__ inline void PublishSlice(__gm__ ScanGroup& target, int phase, int ticket)
@@ -79,13 +79,13 @@ __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
         const int stop = base+2*level < pt ? base+2*level : pt;
         if (mid >= stop) continue;
         if (sub == mid-1) {
-            PublishSlice(g,2,stamp);
-            AwaitSlice(g,g,3,stamp);
+            PublishSlice(g,Contract::SliceUp,stamp);
+            AwaitSlice(g,g,Contract::SliceDown,stamp);
             break;
         }
         if (sub == stop-1) {
             auto& child = team[mid-1];
-            AwaitSlice(g,child,2,stamp);
+            AwaitSlice(g,child,Contract::SliceUp,stamp);
             if (s.to >= 0 || sub+1 < pt) Combine<false>(g,g.right,child.right);
         }
     }
@@ -107,7 +107,7 @@ __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
             CopyHalf(Bytes(child.left.b)+off, Bytes(g.left.b)+off);
         }
         Combine<true>(g,child.right,g.left);
-        PublishSlice(child,3,stamp);
+        PublishSlice(child,Contract::SliceDown,stamp);
     }
 }
 
@@ -142,7 +142,7 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     const int sub = worker % pt;
     auto& g = banks[worker];
     const int ticket = (epoch-1)*128 + h+1;
-    auto channels = wire + worker * (1 + levels) * 4 * LANE_BYTES;
+    auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
     for (int i=0; i<view.segments; ++i) {
         const auto& d = view.parts[i];
         Segment s{d.start,d.stop,d.from,d.to,d.part};
@@ -156,12 +156,12 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         if (s.to >= 0 || sub+1 < pt) AdvanceSummary(g,seed,0,tiles,span);
         SlicePrefix(banks+h*pt, sub, pt, seed, links[i], s, channels, ticket, stamp
 #ifdef FLA_CP_EXTENDED
-            , StateRow(initial,i,view.heads,h),view.mode & 512
+            , StateRow(initial,i,view.heads,h),view.mode & Contract::StateVK
 #endif
             );
 #ifdef FLA_CP_EXTENDED
         FinishExtended(g,dst,view.heads*K,span,tiles,s.to == -2 && sub+1 == pt,
-                       sub+1 == pt ? StateRow(final,i,view.heads,h) : nullptr,view.mode & 512);
+                       sub+1 == pt ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK);
 #else
         Finish(g,dst,view.heads*K,span,tiles,false);
 #endif

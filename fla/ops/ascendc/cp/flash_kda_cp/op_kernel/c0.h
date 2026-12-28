@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #pragma once
 
+#include "metadata.h"
 #include "state_channel.h"
 #include "prepare/arch22/chunk_kda_fwd_prepare_vector.h"
 #include "prepare/arch22/chunk_kda_fwd_prepare_cube.h"
@@ -16,13 +17,6 @@ constexpr int HALF_H = K * K / 2;
 constexpr int HALF_X = TILE / 2;
 constexpr int LANE_BYTES = STATE_BYTES / 2 + 2 * LINE_BYTES;
 
-struct Segment {
-    int start;
-    int stop;
-    int from;
-    int to;
-    int part;
-};
 
 // Cache only the Prepare outputs. All recurrent steps share one state workspace.
 template<int Tiles>
