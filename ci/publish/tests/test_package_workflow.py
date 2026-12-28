@@ -155,20 +155,23 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(native["environment"], "daily-mirror")
         self.assertEqual(native["strategy"]["fail-fast"], "false")
         self.assertNotIn("continue-on-error", native)
-        first, remaining = [s for s in native["steps"] if "OBS_SECRET_KEY" in s.get("env", {})]
-        command = '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py '
-        self.assertEqual(first["run"], command + "smoke")
+        first, release_step = [s for s in native["steps"] if "OBS_SECRET_KEY" in s.get("env", {})]
+        command = '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/'
+        self.assertEqual(first["run"], command + "daily_steps.py smoke")
         self.assertEqual(first["if"], "inputs.channel == 'daily'")
         artifact = native["steps"][native["steps"].index(first) + 1]
         self.assertEqual(artifact["uses"], "actions/upload-artifact@v4")
         self.assertIn("!cancelled() && steps.smoke.outputs.planned == 'true'", artifact["if"])
         self.assertEqual(artifact["with"]["name"], "smoke-${{ env.REPORTS }}")
-        self.assertIn("*/summary.md", artifact["with"]["path"])
-        self.assertLess(native["steps"].index(artifact), native["steps"].index(remaining))
-        self.assertEqual(remaining["run"], command + "remaining")
-        self.assertIn("!cancelled() && steps.prepare.outcome == 'success'", remaining["if"])
+        self.assertEqual(artifact["with"]["path"], "${{ steps.smoke.outputs.state }}/reports")
+        finish = native["steps"][native["steps"].index(artifact) + 1]
+        self.assertEqual(finish["run"], command + "daily_steps.py finish")
+        self.assertIn("!cancelled() && steps.smoke.outputs.state != ''", finish["if"])
+        self.assertNotIn("secrets.", str(finish))
+        self.assertEqual(release_step["run"], command + "pipeline.py")
+        self.assertEqual(release_step["if"], "inputs.channel == 'release'")
         publisher = first["env"]
-        self.assertEqual(publisher, remaining["env"])
+        self.assertEqual(publisher, release_step["env"])
         for suffix, mirror in (("AK", "OBS_ACCESS_KEY"), ("SK", "OBS_SECRET_KEY")):
             for bucket in ("PACKAGES", "STAGING"):
                 key = bucket + "_" + suffix
@@ -194,12 +197,13 @@ class PipelineTests(unittest.TestCase):
         early = plan["channel"] == "daily" and "v26.12.0" in branches
         started_test = threading.Event()
         next_build = threading.Event()
+        verdicts = []
         with tempfile.TemporaryDirectory() as tmp:
             reports = Path(tmp) / "reports"
             env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
                        FLA_PKG_RUN_ROOT=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img",
                        OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret", STAGING_AK="stage", STAGING_SK="sk",
-                       PACKAGES_AK="packages-ak", PACKAGES_SK="packages-sk", GITHUB_OUTPUT=str(Path(tmp) / "outputs"))
+                       PACKAGES_AK="packages-ak", PACKAGES_SK="packages-sk")
 
             def build(repo, root, plan, row, run_id, image, results):
                 self.assertNotIn("STAGING_AK", os.environ)
@@ -210,6 +214,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertNotIn("OBS_ACCESS_KEY", os.environ)
                 self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
                 if len(builds) == 1:
+                    if early:
+                        self.assertEqual(len(verdicts), 1)
                     if fail != "target":
                         if builds[0][0] in queued:
                             self.assertTrue(started_test.wait(5))
@@ -221,8 +227,6 @@ class PipelineTests(unittest.TestCase):
                 if (fail == "target" and len(builds) == 1) or (fail == "other" and len(builds) == 3):
                     raise RuntimeError("CPU validation failed")
                 results.append(row)
-                if early and len(builds) == 1:
-                    ci.atomic_write(root / "out/daily" / row["branch"] / "manifest.json", dict(results=results))
                 return repo / row["soc"], dict(row, image=image)
 
             def publish(wheel, info, key, secret, destination, *, packages=None):
@@ -231,10 +235,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual((key, secret), expected)
                 uploads.append((info["branch"], info["soc"], destination))
                 (started_latest if destination == "latest" else started_upload).set()
-                if early and (info["branch"], info["soc"]) == builds[0]:
-                    self.assertTrue(started_test.wait(5))
-                else:
-                    self.assertTrue(next_build.wait(5))
+                # Both first-wheel transfers stay pending until compilation has resumed.
+                self.assertTrue(next_build.wait(5))
                 if fail == destination and (info["branch"], info["soc"]) == builds[0]:
                     raise RuntimeError("OBS failed")
                 return info
@@ -263,29 +265,23 @@ class PipelineTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, command)
                 return subprocess.CompletedProcess(command, 0)
 
-            def checked(root, plan, row, run_id):
-                return None, dict(row, image="img")
+            def ready(results):
+                self.assertFalse(next_build.is_set())
+                verdicts.append(dict(results))
+                self.assertEqual(builds, [("v26.12.0", target)] if early else [])
+                if early:
+                    summary = (reports / "v26.12.0/summary.md").read_text(encoding="utf8")
+                    self.assertEqual("未完成" in summary, fail == "target")
+                    self.assertEqual(results, {"v26.12.0": fail not in ("target", "regression")})
+                    self.assertFalse((reports / "v26.12.0/upload.json").exists())
 
-            with patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
+            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
                     patch.object(pipeline, "build_native", side_effect=build), \
-                    patch.object(pipeline, "checked_wheel", side_effect=checked), \
                     patch.object(pipeline, "upload", side_effect=publish), \
                     patch.object(pipeline.subprocess, "run", side_effect=test):
-                first = 0
-                if plan["channel"] == "daily":
-                    with patch.dict(os.environ, env):
-                        first = pipeline.run("smoke")
-                    self.assertEqual(builds, [("v26.12.0", target)] if early else [])
-                    output = Path(env["GITHUB_OUTPUT"])
-                    self.assertEqual(output.exists(), early)
-                    if early:
-                        self.assertEqual(output.read_text().strip(), "planned=true")
-                        summary = (reports / "v26.12.0/summary.md").read_text(encoding="utf8")
-                        self.assertEqual("未完成" in summary, fail == "target")
-                        self.assertEqual(first, int(fail in ("target", "regression", "staging", "latest")))
-                with patch.dict(os.environ, env):
-                    rest = pipeline.run("remaining")
-                self.assertEqual(first or rest, int(bool(fail)))
+                final = pipeline.run(ready if plan["channel"] == "daily" else None)
+                self.assertEqual(final, int(bool(fail) and fail != "regression"))
+                self.assertEqual(len(verdicts), int(plan["channel"] == "daily"))
             if early:
                 self.assertEqual([b for b, _ in builds[:3]], ["v26.12.0"] * 3)
             else:
@@ -363,6 +359,63 @@ class PipelineTests(unittest.TestCase):
             self.exercise(version_only, "arm", ["v26.12.0"], failure)
 
 
+@unittest.skipUnless(sys.platform == "linux", "Daily uses Linux runner process and lock semantics")
+class DailyStepTests(unittest.TestCase):
+    def test_smoke_and_final_steps_report_independent_results(self):
+        script = Path(pipeline.__file__).with_name("daily_steps.py")
+        for case in ("success", "upload", "regression", "crash"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / script.name).write_bytes(script.read_bytes())
+                # A local fixture replaces builds and OBS. Only the test can release the upload.
+                (root / "pipeline.py").write_text("""
+import os, time
+from pathlib import Path
+
+def run(ready):
+    report = Path("daily/v26.12.0")
+    report.mkdir(parents=True)
+    (report / "summary.md").write_text("ATK")
+    print("smoke-start")
+    ready({"v26.12.0": os.environ["CASE"] != "regression"})
+    (report / "building").touch()
+    for _ in range(100):
+        if Path("release").exists():
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("upload still blocked")
+    if os.environ["CASE"] == "crash":
+        os._exit(3)
+    print("upload-finished")
+    return int(os.environ["CASE"] == "upload")
+""")
+                output = root / "outputs"
+                env = dict(os.environ, REPORTS="daily", RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output),
+                           PYTHONPATH=str(script.parent), CASE=case)
+                command = [sys.executable, script.name]
+                first = subprocess.run(command + ["smoke"], cwd=root, env=env, timeout=7,
+                                       capture_output=True, text=True)
+                self.assertEqual(first.returncode, int(case == "regression"), first.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(values["planned"], "true")
+                state = Path(values["state"])
+                self.assertEqual((state / "reports/v26.12.0/summary.md").read_text(), "ATK")
+                self.assertFalse((state / "final.json").exists())
+                self.assertIn("smoke-start", first.stdout)
+                self.assertNotIn("upload-finished", first.stdout)
+                (root / "release").touch()
+                env.update(DAILY_STATE=values["state"], DAILY_OFFSET=values["offset"])
+                final = subprocess.run(command + ["finish"], cwd=root, env=env, timeout=7,
+                                       capture_output=True, text=True)
+                self.assertEqual(final.returncode, int(case in ("upload", "crash")), final.stderr)
+                self.assertNotIn("smoke-start", final.stdout)
+                if case == "crash":
+                    self.assertIn("worker stopped", final.stderr)
+                else:
+                    self.assertIn("upload-finished", final.stdout)
+
+
 class NativeBuildTests(unittest.TestCase):
     def build(self, root, plan, arch, gate_error=False, missing=False, head=SHA, reports=None):
         branch = plan["branches"][0]["branch"]
@@ -398,15 +451,7 @@ class NativeBuildTests(unittest.TestCase):
                 with patch.object(pipeline, "checkout"), patch.object(pipeline.subprocess, "run"), \
                         patch.object(pipeline, "upload", side_effect=lambda wheel, *a, **kw: wheel.name):
                     with patch.dict(os.environ, env):
-                        self.assertEqual(pipeline.run("smoke"), 0)
-                    self.assertFalse((reports / branch / "upload.json").exists())
-                    row, = (r for r in wheels.expected_rows(plan)
-                            if r["arch"] == arch and r["soc"] == wheels.TARGETS[arch][0])
-                    for run, image in (("42-2", env["FLA_PKG_DOCKER_IMAGE"]), ("42-1", "different")):
-                        with self.assertRaises(ValueError):
-                            pipeline.resume_smoke(root, plan, row, run, image, reports)
-                    with patch.dict(os.environ, env):
-                        self.assertEqual(pipeline.run("remaining"), 0)
+                        self.assertEqual(pipeline.run(), 0)
                 return
             results = []
             rows = [r for r in wheels.expected_rows(plan) if r["arch"] == arch]

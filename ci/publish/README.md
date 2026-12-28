@@ -22,7 +22,7 @@
 2. 在 Actions 左侧选择 **FLA NPU Release**，点击 **Run workflow**。
 3. 在 **Branch** 中选择 `main`，再次点击 **Run workflow** 确认。工作流会锁定版本分支（例如 `v26.11.0`）的最新提交来编包。
 
-**查看结果**　Daily 每台机器在编译其余包前单独上传 `smoke-daily-<run_id>-<attempt>-A2` 或 `smoke-daily-<run_id>-<attempt>-A5` 冒烟报告。Daily 和 Release 的完整结果仍在本次运行的 **Summary** 和 **Artifacts** 中。
+**查看结果**　Daily 每台机器的本地冒烟结束后立即开始编译后续包，Actions 同时上传 `smoke-daily-<run_id>-<attempt>-A2` 或 `smoke-daily-<run_id>-<attempt>-A5` 冒烟报告。任何一路镜像上传失败都会在最终汇总时报错，已通过的冒烟结论保持不变。Daily 和 Release 的完整结果仍在本次运行的 **Summary** 和 **Artifacts** 中。
 
 ## 仓库变量
 
@@ -90,7 +90,8 @@ Daily 上传超时后等待 30 秒，复查同名对象的大小和 ETag。若�
 
 | 文件 | 调用关系与职责 |
 | --- | --- |
-| [pipeline.py](pipeline.py) | Daily 先在每台机器上构建并冒烟本机目标包，随后复核首包并构建其余包。按分支汇总构建、上传和回归结果。 |
+| [daily_steps.py](daily_steps.py) | 在同一台 Daily 构建机上启动一次流水线，先向 Actions 返回本机冒烟结果，再由最终步骤读取构建和上传状态。临时日志和状态在本次任务的 runner 临时目录中。 |
+| [pipeline.py](pipeline.py) | Daily 先在每台机器上构建并冒烟本机目标包，冒烟结束后立即编译其余包。两路上传在后台继续，最后按分支汇总。 |
 | [upload_plan.py](upload_plan.py) | 按目标选择 OBS 路径，校验 SHA-256、大小和 ETag，更新 `latest/` 后清理旧日期的包。 |
 | [finalize_daily.py](finalize_daily.py) | 汇总两个架构的 `upload.json`，按回归组放行并归档本机的包。 |
 | [obs_publish.py](obs_publish.py) | 创建 OBS 客户端，列举对象并解析响应。 |

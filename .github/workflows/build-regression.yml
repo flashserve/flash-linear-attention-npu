@@ -74,7 +74,6 @@ jobs:
           # The native job checks out each pinned SHA locally, separate from the control scripts.
           fetch-depth: 0
       - name: Prepare the native environment
-        id: prepare
         run: bash ci/publish/prepare_runner.sh
       - name: Daily smoke / ${{ matrix.platform }} / ${{ matrix.arch }}
         id: smoke
@@ -88,22 +87,25 @@ jobs:
           STAGING_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_SK || '' }}
           CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
           CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
-        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py smoke'
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py smoke'
       - name: Publish this runner's Daily smoke results
         if: ${{ !cancelled() && steps.smoke.outputs.planned == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: smoke-${{ env.REPORTS }}
-          path: |
-            ${{ env.REPORTS }}/*/summary.md
-            ${{ env.REPORTS }}/*/models.md
-            ${{ env.REPORTS }}/*/results.json
+          path: ${{ steps.smoke.outputs.state }}/reports
           retention-days: 14
           if-no-files-found: error
-      - name: Build remaining Daily wheels or run Release
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+      - name: Complete Daily builds and check both upload queues
+        if: ${{ !cancelled() && steps.smoke.outputs.state != '' }}
+        env:
+          DAILY_STATE: ${{ steps.smoke.outputs.state }}
+          DAILY_OFFSET: ${{ steps.smoke.outputs.offset }}
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py finish'
+      - name: Build, publish and regress Release wheels
+        if: inputs.channel == 'release'
         env: *publish_env
-        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py remaining'
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'
       - name: Publish per-branch results
         if: always()
         run: |
