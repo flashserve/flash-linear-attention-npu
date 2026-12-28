@@ -819,37 +819,34 @@ public:
             }
         }
     }
-    __aicore__ inline void vec_tril_cast(__ubuf__ void *m_ub, __ubuf__ void *l_ub)
+    __no_simd_vf_fusion__ __simd_vf__ static inline void vec_tril_cast(__ubuf__ void *m_ub, __ubuf__ void *l_ub)
     {
-        __VEC_SCOPE__
-        {
-            RegTensor<float> vreg1, vreg2, vreg3, vreg4;
-            RegTensor<bfloat16_t> vreg0;
-            MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
-            Duplicate(vreg0, (uint16_t)0);
-            DataCopy(vreg1, (__ubuf__ float *)l_ub + 16 * 16 + 0 * 16 * 4);
-            DataCopy(vreg2, (__ubuf__ float *)l_ub + 16 * 16 + 1 * 16 * 4);
-            DataCopy(vreg3, (__ubuf__ float *)l_ub + 16 * 16 + 2 * 16 * 4);
-            DataCopy(vreg4, (__ubuf__ float *)l_ub + 16 * 16 + 3 * 16 * 4);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg1, vreg1, preg_all);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg2, vreg2, preg_all);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg3, vreg3, preg_all);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg4, vreg4, preg_all);
-            DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-                (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 0 * 16 * 4),
-                (RegTensor<uint32_t> &)vreg1, preg_all);
-            DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-                (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 1 * 16 * 4),
-                (RegTensor<uint32_t> &)vreg2, preg_all);
-            DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-                (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 2 * 16 * 4),
-                (RegTensor<uint32_t> &)vreg3, preg_all);
-            DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-                (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 3 * 16 * 4),
-                (RegTensor<uint32_t> &)vreg4, preg_all);
-            DataCopy((__ubuf__ bfloat16_t *)m_ub + 16 * 16 * 2 + 0 * 16 * 8, vreg0, preg_all);
-            DataCopy((__ubuf__ bfloat16_t *)m_ub + 16 * 16 * 2 + 1 * 16 * 8, vreg0, preg_all);
-        }
+        RegTensor<float> vreg1, vreg2, vreg3, vreg4;
+        RegTensor<bfloat16_t> vreg0;
+        MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
+        Duplicate(vreg0, (uint16_t)0);
+        DataCopy(vreg1, (__ubuf__ float *)l_ub + 16 * 16 + 0 * 16 * 4);
+        DataCopy(vreg2, (__ubuf__ float *)l_ub + 16 * 16 + 1 * 16 * 4);
+        DataCopy(vreg3, (__ubuf__ float *)l_ub + 16 * 16 + 2 * 16 * 4);
+        DataCopy(vreg4, (__ubuf__ float *)l_ub + 16 * 16 + 3 * 16 * 4);
+        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg1, vreg1, preg_all);
+        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg2, vreg2, preg_all);
+        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg3, vreg3, preg_all);
+        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg4, vreg4, preg_all);
+        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
+            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 0 * 16 * 4),
+            (RegTensor<uint32_t> &)vreg1, preg_all);
+        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
+            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 1 * 16 * 4),
+            (RegTensor<uint32_t> &)vreg2, preg_all);
+        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
+            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 2 * 16 * 4),
+            (RegTensor<uint32_t> &)vreg3, preg_all);
+        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
+            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 3 * 16 * 4),
+            (RegTensor<uint32_t> &)vreg4, preg_all);
+        DataCopy((__ubuf__ bfloat16_t *)m_ub + 16 * 16 * 2 + 0 * 16 * 8, vreg0, preg_all);
+        DataCopy((__ubuf__ bfloat16_t *)m_ub + 16 * 16 * 2 + 1 * 16 * 8, vreg0, preg_all);
     }
     __aicore__ inline void vec_tril_inv(__ubuf__ void *m_ub, __ubuf__ void *l_ub)
     {

@@ -284,14 +284,27 @@ protected:
         CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
 
+    __aicore__ inline void CopyBf16Half(AscendC::LocalTensor<bfloat16_t> dst,
+                                         AscendC::LocalTensor<float> src, bool subBlockId)
+    {
+        asc_copy_l0c2ub((__ubuf__ bfloat16_t *)dst.GetPhyAddr(), (__cc__ float *)src.GetPhyAddr(),
+                        128, 16, 128, 32, 0, subBlockId, 0, 0, static_cast<uint64_t>(QuantMode_t::F322BF16),
+                        0, false, true, static_cast<uint64_t>(QuantMode_post::NoConv),
+                        0, false, 0, false, false, false, false);
+    }
+
     // Dual-destination Fixpipe requires NoQuant. Convert and write 16 rows per AIV.
     __aicore__ inline void l0c_to_ub_bf16_pair(uint32_t kds1_ub, uint32_t kds1_c)
     {
         auto kds_l0c_addr1 = L0c<float>(Layout::addrL0C[kds1_c] * 1024);
         auto kds_l0c_addr2 = L0c<float>(Layout::addrL0C[kds1_c] * 1024 + 16 * 16 * 4);
         auto kds_ub_addr = Ub<bfloat16_t>(Layout::addrUB[kds1_ub] * 512);
-        copy_l0c_to_ub_bf16<true, 0, 32, 128>(kds_ub_addr, kds_l0c_addr1);
-        copy_l0c_to_ub_bf16<true, 1, 32, 128>(kds_ub_addr, kds_l0c_addr2);
+        // NZ to ND for both halves uses the same single-matrix config.
+        // Keep BF16 conversion single-destination, one independent write per AIV.
+        asc_set_l0c_copy_nz_para(1, 0, 0);
+        AscendC::PipeBarrier<PIPE_FIX>();
+        CopyBf16Half(kds_ub_addr, kds_l0c_addr1, false);
+        CopyBf16Half(kds_ub_addr, kds_l0c_addr2, true);
     }
 
     __aicore__ inline void l0c_to_l1_mm1(uint32_t mm1, uint32_t mm1_c)
