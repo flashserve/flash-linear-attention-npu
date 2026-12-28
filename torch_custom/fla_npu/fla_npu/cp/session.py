@@ -28,6 +28,9 @@ def _require_eager(npu):
         raise NotImplementedError("flash_kda_cp does not support NPU graph capture")
 
 
+_ARENA_BANKS, _HELPER_BANKS = 24, 8  # ABI storage capacities, not launch widths
+
+
 def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_rank=None,
                                       local_world_size=None, exchange_mode=None, multiroot=None,
                                       max_cache_mb=None, enable_training=False, disable_recompute=False,
@@ -39,7 +42,7 @@ def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_
     tiers can coexist when a session grows from a short to a long shard.
     """
     if (type(world_size) is not int or not 2 <= world_size <= 128 or
-            type(num_heads) is not int or not 24 <= num_heads <= 128):
+            type(num_heads) is not int or not 1 <= num_heads <= 128):
         raise ValueError("invalid A3 rank count or head capacity")
     local = min(world_size, 16) if local_world_size is None else local_world_size
     length = 32768 if max_tokens_per_rank is None else max_tokens_per_rank
@@ -52,7 +55,8 @@ def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_
     def aligned(size, unit):
         return ((size + unit - 1) // unit) * unit
 
-    groups, helpers, line, state = 24, 8, 64, 128 * 128 * 4
+    # Reserved symmetric banks are invariant across streams and active widths.
+    groups, helpers, line, state = _ARENA_BANKS, _HELPER_BANKS, 64, 128 * 128 * 4
     # FlashKdaCpOpen reserves C1 channels for one or two hosts.
     # A complete eight-rank stripe can participate even with a partial
     # final stripe. Reservation is independent of the per-shape plan.
@@ -154,7 +158,7 @@ def create_flash_kda_cp_session(*, cp_group, num_heads, local_world_size=None,
     local = min(world, int(os.environ.get("LOCAL_WORLD_SIZE", 16))) if local_world_size is None else local_world_size
     if not 2 <= world <= 128 or type(local) is not int or not 1 <= local <= 16:
         raise ValueError("A3 requires 2..128 ranks and 1..16 ranks per host")
-    if type(num_heads) is not int or not 24 <= num_heads <= 128:
+    if type(num_heads) is not int or not 1 <= num_heads <= 128:
         raise ValueError("invalid A3 value head capacity")
     if max_tokens_per_rank is not None and (type(max_tokens_per_rank) is not int or max_tokens_per_rank < 1):
         raise ValueError("invalid token capacity")

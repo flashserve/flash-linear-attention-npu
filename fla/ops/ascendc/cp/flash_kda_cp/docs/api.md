@@ -29,7 +29,7 @@ CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有�
 ## 拓扑与序列边界
 
 - `FlashKdaCpTopology` 的 `world` 为 CP，取值 2～128。`rank` 为本进程的逻辑编号。`rankToPe` 是 0 到 CP−1 的排列，`hostByPe` 按 PE 给出非负主机编号。两个数组均有 CP 项。
-- `FlashKdaCpShape` 的 `heads` 为 HV，取 24～128 间 8 的倍数。`tokens` 为正的 int32 值 T。全局长度按 int64 计算，实际可用长度受显存和同步超时约束。
+- `FlashKdaCpShape` 的 `heads` 为 HV，取 1～128 间任意整数。`tokens` 为正的 int32 值 T。全局长度按 int64 计算，实际可用长度受显存和同步超时约束。
 - `cuSeqlens` 是严格递增的 int64 全局边界数组，`boundaryCount` 是数组元素数。Dense 使用 `[0, CP × T]`，Packed 依次给出所有序列的起止边界。Rank r 持有区间 `[r × T, (r + 1) × T)`，与各序列相交后最多形成 64 个本地段。跨卡的同一序列延续状态，新序列从零状态开始。
 
 ## 会话与错误处理
@@ -76,7 +76,7 @@ finally:
 ```
 
 - Dense 传 `cu_seqlens=None` 和每卡长度。Packed 传全局边界，可用 `cu_seqlens_cpu` 提供 CPU 镜像。默认按各 rank 输入一致的契约执行，`strict_agree=True` 开启跨 rank 校验。
-- 从 Q 和 V 分别推导 H、HV。Q/K 的头维是 H，V、g、beta、A_log 和输出的头维是 HV。要求 `1 <= H <= HV`、`HV % H == 0`，HV 沿用 A3 限制。第 h 个值头使用第 `h // (HV // H)` 个 Q/K 头。所有路由都直接读原始 Q/K。
+- 从 Q 和 V 分别推导 H、HV。Q/K 的头维是 H，V、g、beta、A_log 和输出的头维是 HV。要求 `1 <= H <= HV`、`HV % H == 0`，HV 不超过 Session 容量和 128。第 h 个值头使用第 `h // (HV // H)` 个 Q/K 头。所有路由都直接读原始 Q/K。
 - 支持 BSND（默认）、BNSD、TND、NTD。beta 省略最后一维。输出固定为 BSND 或 TND。视图可能产生连续化拷贝，序列优先布局通过 ACLNN 转置。返回与 A5 顺序相同的 16 字段 `FlashKdaCpFwdResult`，当前仅 `out` 有值。
 - 默认传入对数域 g 和有效 beta，不执行归一化。三个变换参数独立控制归一化、门控和 sigmoid。原始门控提供负下界时采用 Safe Gate，下界在 [-5, 0) 内，省略 A_log 等价于零。未指定下界时使用 Softplus，须给出 A_log。默认缩放为 `128**-0.5`。
 - A3 支持 BF16 的 Q/K/V/g/beta、FP32 的 A_log 和无初态推理。暂不支持 FP32 g/beta、dt_bias、初末状态、训练缓存、负特征值模式、图捕获和 A5 特有的调度选项。内存估计仅涵盖 A3 会话工作区和对称堆，不含调用方张量、转置和连续化开销。

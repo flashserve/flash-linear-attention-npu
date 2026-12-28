@@ -9,7 +9,8 @@
 
 extern "C" {
 int kda_open(int rank, int world, const char *endpoint, int routes, int budget);
-int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
+int kda_agreed_budget();
+int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, int longest, int single,
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
@@ -133,10 +134,10 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
     };
     const auto available = std::min(limit(ACL_RT_DEV_RES_CUBE_CORE, cube),
                                     limit(ACL_RT_DEV_RES_VECTOR_CORE, vector) / 2);
-    if (available < 20) return -3;
-    session.groups = available >= 24 ? 24 : 20;
+    session.groups = static_cast<int>(available);
     int rc = kda_open(t->rankToPe[t->rank], t->world, endpoint, mask, session.groups);
     if (rc) return rc;
+    session.groups = kda_agreed_budget();
     rc = aclrtMalloc(&session.meta, CopyBytes, ACL_MEM_MALLOC_NORMAL_ONLY);
     if (!rc) rc = aclrtMallocHost(&session.pinned, Depth * SlotBytes);
     for (auto &event : session.events) {
@@ -173,23 +174,23 @@ static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const
     }
     const bool same = session.plan.words == plan.words &&
         session.plan.ragged == plan.ragged && session.plan.split == plan.split &&
-        session.plan.primary == plan.primary && session.plan.route == plan.route &&
+        session.plan.launch == plan.launch && session.plan.primary == plan.primary && session.plan.route == plan.route &&
         session.plan.localFirst == plan.localFirst &&
         std::memcmp(session.plan.meta, plan.meta, plan.words * sizeof(int32_t)) == 0;
     if (!same) {
         uint64_t sizes[8]{};
-        int rc = kda_reserve_mix(plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
-                                 plan.meta[2] == 1, plan.CacheTokens(session.groups), sizes, plan.split);
+        int rc = kda_reserve_mix(plan.launch, plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
+                                 plan.meta[2] == 1, plan.CacheTokens(plan.launch), sizes, plan.split);
         if (rc) return rc;
         session.plan = plan;
         session.dirty = true;
-        session.info = {plan.route, plan.localFirst, session.groups, static_cast<int32_t>(sizes[5]), sizes[0], sizes[1]};
+        session.info = {plan.route, plan.localFirst, plan.launch, static_cast<int32_t>(sizes[5]), sizes[0], sizes[1]};
         // Multi-piece scans use the existing per-group session banks.
         // No additional Prepare scratch allocation is necessary.
         if (plan.route == FLASH_KDA_CP_SCAN && !plan.UsesMultiRoot() && plan.meta[2] > 1) {
             for (int i = 0; i < plan.meta[2]; ++i) {
                 if (plan.meta[7 + 5 * i] != FlashKdaCp::ScanPiece::Owner) {
-                    session.info.helpers = session.groups - plan.primary;
+                    session.info.helpers = plan.launch - plan.primary;
                     break;
                 }
             }

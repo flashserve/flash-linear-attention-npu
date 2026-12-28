@@ -38,7 +38,7 @@ constexpr int LEVELS = 7;
 // Keep the seed, local mailboxes and remote channel addresses stable
 // across every plan in the same collective session.
 #ifdef FLA_CP_MIX
-constexpr int ArenaGroups = 24;
+constexpr int ArenaGroups = TEST_GROUPS + TEST_PREP_HELPERS; // Storage only.
 constexpr int HelperSlots = 5; // 20 producers share four helpers
 #else
 constexpr int ArenaGroups = TEST_GROUPS;

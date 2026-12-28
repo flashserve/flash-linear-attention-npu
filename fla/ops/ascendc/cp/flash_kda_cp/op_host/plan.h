@@ -26,6 +26,7 @@ struct Plan {
     int32_t words;
     int32_t meta[MaxWords];
     int32_t primary;
+    int32_t launch = 0;
     bool ragged = false;
     PrepPolicy split = PrepPolicy::None;
 
@@ -54,5 +55,5 @@ bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const Zigzag
 
 // Classify the placement as one, two or three-or-more hosts.
 bool ValidTopology(const FlashKdaCpTopology &topology, int &hosts);
-bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan, int groups = 24);
+bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan, int groups);
 } // namespace FlashKdaCp::Host

@@ -89,7 +89,7 @@ void CheckStripes()
                         int transmit = -1, receiveAt = -1;
                         for (int r = 0; r < n; ++r) {
                             Plan plan{};
-                            assert(BuildPlan({n, r, pe.data(), host.data()}, shape, plan));
+                            assert(BuildPlan({n, r, pe.data(), host.data()}, shape, plan, 24));
                             if (!r) {
                                 primary = plan.primary;
                                 route = plan.route;
@@ -193,7 +193,7 @@ void CheckPlacement()
                     int hosts = 0;
                     assert(ValidTopology(topology, hosts) && hosts == placement);
                     Plan plan{};
-                    assert(BuildPlan(topology, shape, plan));
+                    assert(BuildPlan(topology, shape, plan, 24));
                     Decision d{plan.route, plan.primary, plan.localFirst, plan.split, plan.ragged, plan.UsesMultiRoot()};
                     if (!rank) expected = d;
                     assert(d == expected);
@@ -470,7 +470,7 @@ int main()
     FlashKdaCpTopology topology{2, 0, ids, hosts};
     FlashKdaCpShape shape{32, 128, 2, edges};
     Plan plan{};
-    for (int invalid : {0, 18, 22, 26}) assert(!BuildPlan(topology, shape, plan, invalid));
+    for (int invalid : {-1, 0, 129}) assert(!BuildPlan(topology, shape, plan, invalid));
     for (int groups : {20, 24}) {
         std::set<int> selected;
         for (int cp : {2, 4, 8, 16, 32, 64, 128}) {

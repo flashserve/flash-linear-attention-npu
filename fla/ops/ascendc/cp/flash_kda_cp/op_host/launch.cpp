@@ -13,7 +13,7 @@ namespace {
 uint8_t* arena = nullptr;
 uint64_t ffts = 0;
 int nextEpoch = 0;
-int mixBudget = 24;
+int mixBudget = 0;
 #ifndef FLA_CP_DYNAMIC
 constexpr size_t HEAP_BYTES = (TEST_SCAN ? (TEST_PREP_HELPERS == 8 ? 196ULL : 192ULL) : 64ULL) << 20;
 constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
@@ -32,7 +32,9 @@ constexpr size_t ALLOCATION = COLUMN_EYE_BYTES + TEST_GROUPS * BYTES_PER_GROUP +
                               (TEST_SCAN ? sizeof(Summary) : 0);
 static_assert(ALLOCATION < HEAP_BYTES);
 #endif
-static_assert(TEST_GROUPS + HELPERS <= 24);
+#ifdef FLA_CP_MIX
+static_assert(TEST_GROUPS + HELPERS <= ArenaGroups);
+#endif
 }
 
 #ifdef FLA_CP_DYNAMIC
@@ -88,8 +90,7 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 #endif
 {
 #ifdef FLA_CP_DYNAMIC
-    if (budget != 20 && budget != 24) return -3;
-    mixBudget = budget;
+    mixBudget = budget < ArenaGroups ? budget : ArenaGroups;
 #endif
     aclshmemx_init_attr_t attr{};
     if (arena || !endpoint || std::strlen(endpoint) >= sizeof(attr.ip_port) ||
@@ -119,6 +120,30 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         aclshmem_finalize();
         return -2;
     }
+#ifdef FLA_CP_DYNAMIC
+    // The seed is still unused. Exchange the width once per session, before
+    // publishing the identity. Readers occupy disjoint local cache lines.
+    auto* exchange = arena + SeedOffset;
+    constexpr int pitch = LINE_BYTES;
+    static_assert((Host::MaxRanks + 1) * pitch <= STATE_BYTES);
+    rc = aclrtMemcpy(exchange, pitch, &mixBudget, sizeof(int), ACL_MEMCPY_HOST_TO_DEVICE);
+    aclshmem_barrier_all();
+    for (int pe = 0; pe < world; ++pe) {
+        if (pe != rank) aclshmem_getmem(exchange + (pe + 1) * pitch, exchange, pitch, pe);
+    }
+    int limits[Host::MaxRanks][pitch / sizeof(int)]{};
+    if (!rc) rc = aclrtMemcpy(limits, sizeof(limits), exchange + pitch, world * pitch, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclshmem_barrier_all();
+    for (int pe = 0; pe < world; ++pe) {
+        if (pe != rank && limits[pe][0] < mixBudget) mixBudget = limits[pe][0];
+    }
+    if (rc || mixBudget <= 0) {
+        aclshmem_free(arena);
+        arena = nullptr;
+        aclshmem_finalize();
+        return rc ? rc : -3;
+    }
+#endif
     if constexpr (TEST_SCAN) {
         float eye[K * K] = {};
         for (int i = 0; i < K; ++i) {
@@ -169,7 +194,11 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 #ifdef FLA_CP_DYNAMIC
 extern "C" int kda_init(int rank, int world, const char* endpoint)
 {
-    return kda_open(rank, world, endpoint, 7, 24);
+    int32_t dev;
+    int64_t cube, vec;
+    if (aclrtGetDevice(&dev) || aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_CUBE_CORE_NUM, &cube) ||
+        aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vec)) return -3;
+    return kda_open(rank, world, endpoint, 7, cube < vec / 2 ? cube : vec / 2);
 }
 #endif
 
@@ -222,7 +251,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 #endif
     if (gate != TEST_GATE || (multiRoot && currentPrimary % MultiRootLayout::Width)) return -1;
     args.primary = currentPrimary;
-    args.aux = mixBudget - currentPrimary;
+    args.aux = currentAux;
     args.policy = static_cast<int>(currentSplit);
     const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged));
     if (scan == FLASH_KDA_CP_ZIGZAG || scan == FLASH_KDA_CP_ZIGZAG_C1) {
@@ -340,3 +369,5 @@ extern "C" int kda_close()
     arena = nullptr;
     return aclshmem_finalize() | errors;
 }
+
+extern "C" int kda_agreed_budget() { return mixBudget; }

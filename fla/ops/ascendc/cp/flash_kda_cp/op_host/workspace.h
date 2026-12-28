@@ -22,7 +22,7 @@ struct SessionPlan {
 SessionPlan session{};
 uint8_t* local = nullptr;
 size_t localBytes = 0;
-int currentPrimary = TEST_GROUPS;
+int currentPrimary = 0, currentAux = 0;
 PrepPolicy currentSplit = PrepPolicy::None;
 int currentScan = 0, currentHeads = 0, currentTokens = 0;
 
@@ -285,14 +285,15 @@ static int InitSessionBanks()
 
 // Sessions retain their banks until Close. The standalone transport
 // benchmark keeps its original per-shape allocation mode.
-extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
+extern "C" int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, int longest, int single,
                                 int outgoingTokens, uint64_t* result, PrepPolicy policy)
 {
 #ifdef FLA_CP_MIX
-    const int configured = mixBudget - primary;
+    if (primary <= 0 || launch > mixBudget) return -1;
+    const int configured = launch - primary;
     if (configured < 0 || configured > HELPERS || (configured & 1) ||
         (configured && primary > HelperSlots * configured) || heads < primary ||
-        heads > 128 || heads % 8) return -1;
+        heads > 128) return -1;
     if ((configured == 0) != (policy == PrepPolicy::None)) return -1;
 #else
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
@@ -364,6 +365,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     result[6] = session.levels;
     result[7] = session.stride;
     currentPrimary = primary;
+    currentAux = configured;
     currentSplit = policy;
     currentHeads = heads;
     currentTokens = tokens;
@@ -374,5 +376,5 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
 extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int single, int summary,
                             uint64_t* result)
 {
-    return kda_reserve_mix(TEST_GROUPS, scan, heads, tokens, longest, single, summary, result, PrepPolicy::Mixed);
+    return kda_reserve_mix(TEST_GROUPS + HELPERS, TEST_GROUPS, scan, heads, tokens, longest, single, summary, result, PrepPolicy::Mixed);
 }

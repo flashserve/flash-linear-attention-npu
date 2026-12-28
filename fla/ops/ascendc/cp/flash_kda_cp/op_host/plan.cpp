@@ -54,7 +54,7 @@ bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
     const int count = shape.boundaryCount;
     const int64_t total = int64_t(world) * n;
     if (!edges || n < 1 || count < 2 || count > world * MaxSegments + 1 ||
-        (shape.heads < 24 || shape.heads > 128 || shape.heads % 8 != 0) ||
+        (shape.heads < 1 || shape.heads > 128) ||
         edges[0] != 0 || edges[count - 1] != total) {
         return false;
     }
@@ -1086,7 +1086,7 @@ struct PrefixPath {
     Work PrivateLoad(int r, const PrivateRoles &role) const
     {
         const auto &parts = p.parts[r];
-        std::array<Work, 24> time{};
+        std::array<Work, MaxRanks> time{};
         const int team = role[0] == ScanPiece::LocalTeam ? workers : workers - primary;
         int offset = 0;
         const int count = static_cast<int>(parts.size());
@@ -1318,10 +1318,18 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
 {
     int hosts;
     Partition p;
-    if (Groups != 24 && Groups != 20) return false;
+    if (Groups <= 0 || Groups > MaxRanks) return false;
     if (!ValidTopology(t, hosts) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    const bool selected = Select(Groups, p, shape, t, hosts, out);
+    Groups = std::min(Groups, shape.heads);
+    out.launch = Groups;
+    const bool simple = Groups <= MultiRootLayout::Width || (Groups & 1) ||
+                        shape.heads % MultiRootLayout::Width;
+    if (simple) {
+        out.primary = Groups;
+        out.route = FLASH_KDA_CP_SCAN;
+    }
+    const bool selected = !simple && Select(Groups, p, shape, t, hosts, out);
     // All ranks evaluate the same order and compare the complete graph.
     // Physical root ownership is applied only after protocol selection.
     bool reverse = false;
@@ -1417,9 +1425,9 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     int hosts;
     const auto *e = s.cuSeqlens;
     const int n = s.boundaryCount, w = s.tokens / 2;
-    if (!ValidTopology(t, hosts) || (groups != 20 && groups != 24) || !e || !b.local ||
+    if (!ValidTopology(t, hosts) || (groups <= 0 || groups > MaxRanks) || !e || !b.local ||
         s.tokens % 2 || w <= 0 || s.tokens > INT32_MAX - 64 || n < 2 || n > t.world * MaxSegments + 1 ||
-        s.heads < 24 || s.heads > 128 || s.heads % 8 || e[0] || e[n-1] != int64_t(t.world) * s.tokens ||
+        s.heads < 1 || s.heads > 128 || e[0] || e[n-1] != int64_t(t.world) * s.tokens ||
         b.length < 3 || b.length > MaxSegments + 1 || b.front < 1 || b.front >= b.length-1 || b.local[0]) return false;
     for (int k = 1; k < n; ++k) if (e[k] <= e[k-1]) return false;
     const int total = 2 * t.world;
@@ -1433,7 +1441,8 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     }
     plan = {};
     plan.route = FLASH_KDA_CP_ZIGZAG;
-    plan.primary = groups;
+    groups = std::min(groups, s.heads);
+    plan.launch = plan.primary = groups;
     plan.words = HeaderWords;
     auto *m = plan.meta;
     m[0] = s.tokens;
@@ -1489,7 +1498,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     }
     const bool singleChain = n == 2;
     const bool separate = n == 3 && e[1] == int64_t(t.world) * w;
-    if (groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&
+    if (s.heads % MultiRootLayout::Width == 0 && groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&
         w <= DirectTiles * Chunk && (singleChain || separate)) {
         // Cross-midpoint dependency is wholly local to the last rank.
         // In the two-request case either direction can start immediately.

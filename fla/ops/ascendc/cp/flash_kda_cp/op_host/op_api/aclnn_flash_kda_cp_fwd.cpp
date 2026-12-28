@@ -93,7 +93,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const auto heads = q->GetViewShape().GetDim(dims - (seq ? 2 : 3));
     const auto hv = v->GetViewShape().GetDim(dims - (seq ? 2 : 3));
     const auto t = v->GetViewShape().GetDim(dims - (seq ? 3 : 2));
-    if (hv < 24 || hv > 128 || hv % 8 || heads < 1 || heads > hv || hv % heads || t < 1 || t > INT32_MAX - 64)
+    if (hv < 1 || hv > 128 || heads < 1 || heads > hv || hv % heads || t < 1 || t > INT32_MAX - 64)
         return ACLNN_ERR_PARAM_INVALID;
     auto valid = [&](const aclTensor *x, int64_t n) {
         const auto i = seq ? t : n, j = seq ? n : t;

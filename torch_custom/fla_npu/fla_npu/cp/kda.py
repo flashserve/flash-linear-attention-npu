@@ -182,8 +182,6 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         inputs = (q, k, v, g, beta)
         hv, factor = _validate_fast_inputs(_LAYOUT_IDS[layout], session.device, session.num_heads,
                                            cp_context.metadata.num_tokens, *inputs, alpha, None, scale)
-        if hv < 24 or hv % 8:
-            raise ValueError("A3 requires HV in 24..128 in steps of 8")
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
                      use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None)
     except (ValueError, TypeError, NotImplementedError, OverflowError) as exc:
