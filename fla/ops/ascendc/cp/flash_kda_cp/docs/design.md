@@ -243,3 +243,11 @@ the existing increasing-rank scan slots. Reverse distances have a separate symme
 A crossing sequence has one merged midpoint summary. Apply the forward entry once to B,
 publish it as the origin of the backward chain and preserve the entry for local outputs.
 Prepare precedes the receive. Resident windows reuse it and larger windows replay by chunk.
+
+## Zigzag multi-root
+For complete eight-rank stripes and resident half windows, unbroken forward and
+reverse chains can use separate multi-root plans. A crossing request passes its
+forward exit locally into the reverse-origin summary. Independent half requests
+start in opposite directions on neighboring groups of eight heads. Separate
+mailboxes and signal lines prevent delayed copies from overwriting a live slot.
+Fragmented chains keep the directional doubling path.

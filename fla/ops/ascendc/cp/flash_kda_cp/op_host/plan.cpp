@@ -1476,6 +1476,27 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         }
         if (!side && pos != b.front) return false;
     }
-    return pos + 1 == b.length;
+    if (pos + 1 != b.length) return false;
+    const bool singleChain = n == 2;
+    const bool separate = n == 3 && e[1] == int64_t(t.world) * w;
+    if (groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&
+        w <= DirectTiles * Chunk && (singleChain || separate)) {
+        // Cross-midpoint dependency is wholly local to the last rank.
+        // In the two-request case either direction can start immediately.
+        int64_t bounds[] = {0, int64_t(t.world) * w};
+        FlashKdaCpShape half{s.heads, w, 2, bounds};
+        Partition partition;
+        if (!PartitionSequences(t.world, half, partition)) return false;
+        StripeEdges chain{};
+        std::fill_n(chain.send.begin(), t.world - 1, true);
+        if (plan.words + 2 * MultiRootLayout::Words + 1 > MaxWords) return false;
+        m[plan.words++] = singleChain;
+        PlanMultiRoot(t, partition, chain, plan);
+        int32_t mirror[MaxRanks];
+        std::reverse_copy(t.rankToPe, t.rankToPe+t.world, mirror);
+        FlashKdaCpTopology rev{t.world, t.world-1-t.rank, mirror, t.hostByPe};
+        PlanMultiRoot(rev, partition, chain, plan);
+    }
+    return true;
 }
 } // namespace FlashKdaCp::Host

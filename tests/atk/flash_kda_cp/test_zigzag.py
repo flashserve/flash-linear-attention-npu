@@ -31,12 +31,14 @@ def cases(p):
         if tag == 'odd': e = [0,w-2,mid,mid+2,n]
         yield tag,w,h,hv,e
 
-def exact(p, idx, w, h, hv, edges):
+def exact(p, idx, w, h, hv, edges, carry=False):
     # For q=k=e0, g=0 and effective beta in {0,1}, S[0] is exactly the last
     # written row. Reconstruct that row in natural order *before* gathering.
     n = 2*p*w
     pos = torch.arange(n)
     write = (pos % 11 == 3) | (pos % w == w-1)
+    if carry:
+        write=(pos==1) | (pos==w*p+1)
     write[edges[:-1]] = False
     last = torch.where(write, pos, -1).cummax(0).values
     starts = torch.zeros(n, dtype=torch.long)
@@ -54,6 +56,10 @@ def exact(p, idx, w, h, hv, edges):
     return (q,q.clone(),v,torch.zeros_like(v),beta),dict(scale=1.),gold
 
 def random_case(p, idx, w, h, hv, edges):
+    share = p > 4
+    qheads, vheads = h, hv
+    if share:
+        h = hv = 1
     torch.manual_seed(419+p+w)
     q,k,v,g,b = [torch.randn(2*p*w,x,128,dtype=torch.bfloat16) for x in [h,h,hv,hv,hv]]
     b=b[:,:,0].contiguous()
@@ -69,6 +75,10 @@ def random_case(p, idx, w, h, hv, edges):
             u=(v[j].double()-(state*k[j,:,:,None]).sum(1))*b[j,:,None]
             state.add_(k[j,:,:,None]*u[:,None,:])
             out[j]=(state*q[j,:,:,None]).sum(1)*(128**-.5)
+    if share:
+        batch=tuple(x.expand(-1,qheads if i<2 else vheads,*x.shape[2:]).contiguous()
+                    for i,x in enumerate(batch))
+        out=out.expand(-1,vheads,-1)
     return batch,dict(use_qk_l2norm_in_kernel=True,use_beta_sigmoid_in_kernel=True,
                       use_gate_in_kernel=True,safe_gate=True,lower_bound=-5.),out[idx]
 
@@ -101,14 +111,19 @@ def run():
     try:
         jobs=list(cases(p))
         if p<=4: jobs.extend([('random'+t,w,h,hv,e) for t,w,h,hv,e in jobs[:4]])
+        if p > 4:
+            jobs.append(('randomMR',33,8,32,[0,66*p]))
+            jobs.append(('randomIndependent',33,8,32,[0,33*p,66*p]))
+        jobs.append(('longcarry',257,8,32,[0,p*514]))
         for tag,w,h,hv,edges in jobs:
             for layout in (['zigzag','contiguous','zigzag'] if tag in ('dense','bridge','ends') else ['zigzag']):
                 idx=indices(p,r,w,layout)
                 make=random_case if tag.startswith('random') else exact
-                batch,opt,gold=make(p,idx,w,h,hv,edges)
+                batch,opt,gold=make(p,idx,w,h,hv,edges,**({'carry':True} if tag=='longcarry' else {}))
                 ctx=build_flash_kda_cp_context(edges,session=s,partition_layout=layout)
-                args=[x.transpose(0,1).contiguous().npu() for x in batch]
-                out=[flash_kda_cp(*args,layout='NTD',cp_context=ctx,**opt).out for _ in range(3)]
+                tensor_layout='TND' if 'tnd' in sys.argv[1] else 'NTD'
+                args=[(x if tensor_layout=='TND' else x.transpose(0,1).contiguous()).npu() for x in batch]
+                out=[flash_kda_cp(*args,layout=tensor_layout,cp_context=ctx,**opt).out for _ in range(3)]
                 outs=[x.cpu() for x in out]
                 s.check_completion()
                 y=outs[0]

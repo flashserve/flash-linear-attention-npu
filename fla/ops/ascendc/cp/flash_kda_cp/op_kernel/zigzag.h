@@ -17,7 +17,7 @@ __aicore__ inline void ZigzagShift(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADD
     }
 }
 
-template<uint32_t Gate>
+template<uint32_t Gate, bool Roots>
 __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels)
 {
@@ -36,6 +36,47 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
     const auto* links = reinterpret_cast<__gm__ Links*>(meta + sizeof(View));
     for (int h = worker; h < view.heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
+        if constexpr (Roots) {
+            namespace M = MultiRootLayout;
+            const auto* spec = StripePlan(view);
+            const bool crossing = *spec != 0;
+            const int width = view.tokens / 2;
+            auto* mirror = reinterpret_cast<__gm__ ScanGroup*>(
+                wire + ArenaGroups * (1+levels) * 4 * LANE_BYTES);
+            // All eight workers in a stripe use one order. For independent
+            // sequences adjacent stripes start on opposite chains.
+            const int first = crossing ? 0 : (worker / M::Width) & 1;
+            for (int stage = 0; stage < 2; ++stage) {
+                const int side = first ^ stage;
+                const auto* m = spec + 1 + side * M::Words;
+                auto* team = side ? mirror : workers;
+                auto& bank = team[worker];
+                const bool root = !m[M::Rank];
+                const bool last = m[M::Rank] + 1 == m[M::Stripes] * M::Width;
+                const bool turn = crossing && side && root;
+                const int begin = side * width;
+                const int tiles = (width + BT - 1) / BT;
+                PrepareBatch<Gate>(bank, inputs, h, begin, width);
+                if (!last) {
+                    AdvanceSummary(bank, seed, 0, tiles, width);
+                    if (turn) Combine<true, true>(bank, bank.right, g.left);
+                }
+                MultiRoot<Gate>(team, worker, Bytes(seed.b), view, ticket, inputs, h, groups,
+                                0, nullptr, 0, m);
+                if ASCEND_IS_AIV {
+                    if (turn) {
+                        const int off = GetSubBlockIdx() * STATE_BYTES / 2;
+                        CopyHalf(Bytes(bank.left.b) + off, Bytes(g.left.b) + off);
+                    }
+                }
+                Finish(bank, output + RowBytes(begin, view.heads, h), view.heads * K, width,
+                       tiles, crossing && !side && last);
+                if ASCEND_IS_AIV {
+                    DrainRoot(team, worker, ticket, m);
+                }
+            }
+            continue;
+        }
         for (int i = 0; i < view.segments; ++i) {
             const auto& d = view.parts[i];
             Segment s{d.start, d.stop, d.from, d.to, d.part};

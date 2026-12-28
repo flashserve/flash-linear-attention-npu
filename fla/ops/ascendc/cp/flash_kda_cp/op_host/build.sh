@@ -28,7 +28,7 @@ for assisted in 0 1; do
     for route in SCAN DIRECT PAIRED COLUMNS ZIGZAG; do
         if [[ $route == ZIGZAG && $assisted == 1 ]]; then continue; fi
         modes=(normal)
-        if [[ $route == SCAN ]]; then modes+=(multi); fi
+        if [[ $route == SCAN || $route == ZIGZAG ]]; then modes+=(multi); fi
         if [[ $route == PAIRED || $route == COLUMNS ]]; then modes+=(ragged); fi
         for mode in "${modes[@]}"; do
             obj="variant_${assisted}_${route}_${mode}.o"

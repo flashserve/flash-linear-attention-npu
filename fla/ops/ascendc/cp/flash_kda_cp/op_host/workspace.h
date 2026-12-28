@@ -45,6 +45,10 @@ SessionPlan Symmetric(int world, int mask)
     size_t channels = RoundUp(TreeOffset + ((mask & 2) ? TEST_GROUPS * sizeof(TreeScratch) : 0), 4096);
     // Dedicated symmetric inboxes; do not alias R28 scan or paired-head credits.
     size_t bytes = channels + ArenaGroups * stride + ArenaGroups * (4ULL + 4ULL * levels) * LANE_BYTES;
+    // Keep reverse roots disjoint from forward credits across launch skew.
+    if (multi && world % MultiRootLayout::Width == 0) {
+        bytes += ArenaGroups * (sizeof(ScanGroup) + MR_BYTES);
+    }
     return {mask, levels, slots, shift, direct, multi, stride, channels, bytes, RoundUp(bytes, ACLSHMEM_PAGE_SIZE)};
 }
 
@@ -251,6 +255,18 @@ static int InitSessionBanks()
     for (int i = 0; i < ArenaGroups; ++i) {
         rc = InitPrepareTables(views[i].prepare, tables, identity);
         if (rc) return rc;
+        const size_t tail = session.channels + ArenaGroups * session.stride +
+                            ArenaGroups * (4ULL + 4ULL * session.levels) * LANE_BYTES;
+        if (session.bytes > tail) {
+            // Only the direction-private summary, flags and credits are distinct.
+            // One worker visits its two directions serially and shares Prepare.
+            ScanCache mirror = views[i];
+            auto *end = arena + tail + ArenaGroups * sizeof(ScanGroup) + (i+1) * MR_BYTES;
+            mirror.slots = reinterpret_cast<decltype(mirror.slots)>(reinterpret_cast<uintptr_t>(end));
+            rc = aclrtMemcpy(arena + tail + i * sizeof(ScanGroup), sizeof(ScanCache), &mirror,
+                             sizeof(ScanCache), ACL_MEMCPY_HOST_TO_DEVICE);
+            if (rc) return rc;
+        }
         fixedBanks[i] = views[i];
         rc = aclrtMemcpy(arena + i * sizeof(ScanGroup), sizeof(ScanCache), views + i,
                          sizeof(ScanCache), ACL_MEMCPY_HOST_TO_DEVICE);

@@ -62,6 +62,8 @@ def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_
     lanes = 4 * (world_size - 2).bit_length() + 2 + 4 * direct + 22 * mr
     control = groups * (4096 + 5 * state) + 2 * state + helpers * 4096 + 8192
     window = control + groups * (aligned(lanes * lane, 512) + (4 + 4 * (world_size - 2).bit_length()) * lane)
+    if world_size % 8 == 0:
+        window += groups * (4096 + 5 * state + 22 * lane)
     heap = aligned(window, 2 << 20)
     prep = 4 * 0x26000 + 2048
     tile = 128 * 4 + 3 * 64 * 128 * 2 + 64 * 64 * 2
