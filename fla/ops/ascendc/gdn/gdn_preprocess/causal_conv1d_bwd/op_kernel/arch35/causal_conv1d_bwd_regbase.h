@@ -212,8 +212,8 @@ __simd_callee__ inline void AccumulateDw(
 
     Duplicate(sum, 0.0f, maskF32);
 
-    uint32_t row = 0;
-    for (; row + 16U <= rows; row += 16U) {
+    const uint32_t row16End = rows - (rows % 16U);
+    for (uint32_t row = 0; row < row16End; row += 16U) {
         __ubuf__ TX *xb = xAddr + row * BD;
         __ubuf__ TY *yb = dyBase + row * BD;
         SumDw4Rows<TX, TY, BD>(xb, yb, lo, p0, p1, t, maskF32);
@@ -225,11 +225,12 @@ __simd_callee__ inline void AccumulateDw(
         Add(lo, lo, hi, maskF32);
         Add(sum, sum, lo, maskF32);
     }
-    for (; row + 4U <= rows; row += 4U) {
+    const uint32_t row4End = rows - (rows % 4U);
+    for (uint32_t row = row16End; row < row4End; row += 4U) {
         SumDw4Rows<TX, TY, BD>(xAddr + row * BD, dyBase + row * BD, lo, p0, p1, t, maskF32);
         Add(sum, sum, lo, maskF32);
     }
-    for (; row < rows; row++) {
+    for (uint32_t row = row4End; row < rows; row++) {
         LoadRowAsFloat<TX>(t, xAddr + row * BD, maskF32);
         LoadRowAsFloat<TY>(p0, dyBase + row * BD, maskF32);
         Mul(p0, t, p0, maskF32);
@@ -269,8 +270,8 @@ __simd_callee__ inline void AccumulateDb(
 
     // 按 16 行为一组做配对树归约后再累加，避免长行序列线性累加在正负抵消场景下
     // 放大舍入误差；加法总数与逐行累加相同。
-    uint32_t row = 0;
-    for (; row + 16U <= rows; row += 16U) {
+    const uint32_t row16End = rows - (rows % 16U);
+    for (uint32_t row = 0; row < row16End; row += 16U) {
         __ubuf__ T *base = srcAddr + row * BD;
         SumDb4Rows<T, BD>(base, lo, t0, t1, maskF32);
         SumDb4Rows<T, BD>(base + 4U * BD, blk, t0, t1, maskF32);
@@ -281,11 +282,12 @@ __simd_callee__ inline void AccumulateDb(
         Add(lo, lo, hi, maskF32);
         Add(sum, sum, lo, maskF32);
     }
-    for (; row + 4U <= rows; row += 4U) {
+    const uint32_t row4End = rows - (rows % 4U);
+    for (uint32_t row = row16End; row < row4End; row += 4U) {
         SumDb4Rows<T, BD>(srcAddr + row * BD, lo, t0, t1, maskF32);
         Add(sum, sum, lo, maskF32);
     }
-    for (; row < rows; row++) {
+    for (uint32_t row = row4End; row < rows; row++) {
         LoadRowAsFloat<T>(t0, srcAddr + row * BD, maskF32);
         Add(sum, sum, t0, maskF32);
     }
