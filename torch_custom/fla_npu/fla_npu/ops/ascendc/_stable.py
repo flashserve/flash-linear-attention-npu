@@ -1925,19 +1925,10 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
     """
 
-    if use_gate_in_kernel:
-        if a_log is None or dt_bias is None:
-            raise RuntimeError(
-                "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias are "
-                "both required when use_gate_in_kernel=True.")
-    elif a_log is not None or dt_bias is not None:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias require "
-            "use_gate_in_kernel=True.")
-    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_fwd: allow_neg_eigval=True requires "
-            "use_beta_sigmoid_in_kernel=True.")
+    # Gate-in-kernel is unsupported by this kernel build, and the reference
+    # refuses the flag together with a_log/dt_bias before the launch.  Dropping
+    # them here instead would turn a rejected call into a silently different
+    # one, so the refusal is repeated.
     if int(chunk_size) == 32:
         if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
                 or not bool(use_beta_sigmoid_in_kernel)):
@@ -1954,11 +1945,18 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             raise RuntimeError(
                 "npu_chunk_gated_delta_rule_fwd: chunk_size=32 initial_state "
                 "must be bfloat16 or float32.")
+    if use_gate_in_kernel:
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: use_gate_in_kernel=True is not "
+            "supported.")
+    if a_log is not None or dt_bias is not None:
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias must be None "
+            "while gate-in-kernel is unsupported.")
     if scale is None:
         scale = float(k.shape[-1]) ** -0.5
     return _op("npu_chunk_gated_delta_rule_fwd")(
-        q, k, v, g, beta, a_log if use_gate_in_kernel else None,
-        dt_bias if use_gate_in_kernel else None, initial_state,
+        q, k, v, g, beta, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
         _char_code("npu_chunk_gated_delta_rule_fwd", "layout", layout),
         float(scale), chunk_size, bool(use_exp2),

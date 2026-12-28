@@ -213,7 +213,7 @@ namespace FlashGdn::Features {
 __aicore__ inline void ExportA(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x)
 {
     const uint64_t group = t.chunkSize / kChunkSize;
-    const uint64_t nt = t.prepareTiling.nt;
+    const uint64_t nt = t.streamChunks;
     const uint64_t chunks = t.isVarlen ? nt : (nt + group - 1) / group;
     const uint64_t tasks = (t.features & kKeep) ? t.batch * chunks * t.valueHeads : 0;
     if (AscendC::GetBlockIdx() < tasks) Solve::InitRowIndex();

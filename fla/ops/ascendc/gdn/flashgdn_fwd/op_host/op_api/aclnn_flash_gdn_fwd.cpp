@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "op_common/log/log.h"
 #include "aclnn_flash_gdn_fwd.h"
-#include "../../op_kernel/flashgdn_feature_flags.h"
-#include "../../op_kernel/flashgdn_fwd_chunk_size.h"
+#include "../../op_kernel/flashgdn_fwd_tiling_data.h"
 #include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/contiguous.h"
 #include "opdev/common_types.h"

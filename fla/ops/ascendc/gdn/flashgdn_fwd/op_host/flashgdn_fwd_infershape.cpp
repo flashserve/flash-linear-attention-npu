@@ -10,8 +10,7 @@
 #include "err/ops_err.h"
 #include "exe_graph/runtime/infer_shape_context.h"
 #include "register/op_impl_registry.h"
-#include "../op_kernel/flashgdn_feature_flags.h"
-#include "../op_kernel/flashgdn_fwd_chunk_size.h"
+#include "../op_kernel/flashgdn_fwd_tiling_data.h"
 
 namespace ops {
 namespace {

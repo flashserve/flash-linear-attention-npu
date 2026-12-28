@@ -12,8 +12,7 @@ constexpr uint32_t GAMMA = 32768, SOL = 36864, ATT = 38912;
 constexpr uint32_t ATT_LOW = SOL - 2048;
 static_assert(GAMMA + 1024 <= ATT_LOW && SOL + 2048 == ATT);
 constexpr uint32_t QG_LOW = ATT + 2048;
-constexpr uint32_t RECORD = QG_LOW + 8192, DEPTH = 8, LINE = 128;
-static_assert(RECORD == 49152);
+static_assert(RECORD == QG_LOW + 8192);
 using DeviceAddress = __gm__ uint8_t *;
 struct Job {
     DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
@@ -65,23 +64,17 @@ struct Plan {
                                 GM_ADDR indices, GM_ADDR h)
     {
         total = t.cubeCores;
-        scores = (total + 4) / 5;
-        states = total - scores;
+        scores = t.scoreCores;
+        states = t.stateCores;
         hv = t.valueHeads;
         hk = t.keyHeads;
         ratio = hv / hk;
         tokens = t.tokens;
         seqs = t.sequenceCount;
         chains = uint64_t(seqs) * hv;
-        // KK/QK 任务约半个递推任务。只在减两核后打分仍有余量、完整双流可用时调整。
-        if (scores >= 4 && states * 5 == total * 4 && states % 2 == 0 && chains >= states + 2 &&
-            2ULL * ratio * (scores - 2) > states + 2) {
-            scores -= 2;
-            states += 2;
-        }
         packed = t.isVarlen;
         hasSeed = t.hasInitialState;
-        scale = t.oTiling.scale;
+        scale = t.scale;
         mask = t.tokenMajorMask;
         if (t.features & Features::kNorm) mask |= 3;
         if (t.features & Features::kGate) mask |= 8;
@@ -92,7 +85,7 @@ struct Plan {
             publicChunks = t.publicChunks;
             blocksPerChunk = t.chunkSize / kChunkSize;
             if (packed) {
-                historyBases.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(indices) + 2 * t.prepareTiling.nt);
+                historyBases.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(indices) + 2 * t.streamChunks);
             }
         }
         slots = states * DEPTH;
@@ -101,13 +94,13 @@ struct Plan {
         ready = flags + slots * 3 * LINE;
         flagsBytes = (slots * 3 + scoreCount) * LINE;
         // ValidContract 已限定链数与总块头数，按实际布局计算最后一个分数槽的末端。
-        const uint64_t required = flagsBytes + 32768 + 2048 + (hasSeed ? chains * 32768 : 0) +
-                                  slots * RECORD + scoreCount * 8192;
+        const uint64_t required = flagsBytes + kSeedBytes + kEyeBytes + (hasSeed ? chains * kSeedBytes : 0) +
+                                  slots * RECORD + scoreCount * kScoreBytes;
         if (required > t.streamBytes) return false;
         zero = flags + flagsBytes;
-        eye = zero + 32768;
-        seeds = eye + 2048;
-        records = seeds + (hasSeed ? chains * 32768 : 0);
+        eye = zero + kSeedBytes;
+        seeds = eye + kEyeBytes;
+        records = seeds + (hasSeed ? chains * kSeedBytes : 0);
         matrices = records + slots * RECORD;
         return true;
     }
@@ -496,9 +489,12 @@ struct Plan {
         if (id < scores) {
             if (ratio == 1 && (packed ? tokens : tokens * static_cast<uint64_t>(seqs)) > 32ULL * seqs && 2ULL * chains > 5ULL * scores * ((chains + states - 1) / states)) ProduceScorePair(id);
             else ProduceScores(id);
-        } else {
+        }
+        // 单组时先发布全部分数，再由同一个 AIC 依次消费状态链；不需要其他算子的内核。
+        if (id >= scores || total == 1) {
+            if (total == 1) AscendC::PipeBarrier<PIPE_ALL>();
             StateCube kernel;
-            Process<StateCube, false>(kernel, id - scores, 0, 1);
+            Process<StateCube, false>(kernel, total == 1 ? 0 : id - scores, 0, 1);
         }
 #elif defined(__DAV_C220_VEC__)
         PrepareVec kernel;

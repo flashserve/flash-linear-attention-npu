@@ -468,9 +468,42 @@ operators:
           default: null
         layout:
           default: null
+        chunk_size:
+          default: 32
+        use_exp2:
+          default: false
+        use_qk_l2norm_in_kernel:
+          default: false
+        use_gate_in_kernel:
+          default: false
+        use_beta_sigmoid_in_kernel:
+          default: false
+        allow_neg_eigval:
+          default: false
+        disable_recompute:
+          default: false
+        return_intermediate_states:
+          default: false
+        state_v_first:
+          default: false
+        a_log:
+          default: null
+        dt_bias:
+          default: null
+        output_final_state:
+          default: true
+    # 默认 Python 调用只返回前两项；扩展模式保留以下十槽。
     returns:
     - Tensor
-    - Tensor
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
   chunk_gated_delta_rule_fwd_h:
     python: fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd_h
     stable_op: npu_chunk_gated_delta_rule_fwd_h

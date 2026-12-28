@@ -312,7 +312,7 @@ __aicore__ inline void PrepareGates(const __gm__ FlashGdnFwdTilingData &t, const
     // 纯逐点激活不依赖 CU。packed 前缀以内部 32 行描述符定位，空序列没有描述符。
     // 每份任务检查相邻的 1/2/4 项，避免 grid-stride 与公开块长共因子导致部分核一直空闲。
     const uint64_t span = packed ? chunk / 32 : 1;
-    const uint64_t blocks = packed ? t.prepareTiling.nt : (t.tokens + chunk - 1) / chunk;
+    const uint64_t blocks = packed ? t.streamChunks : (t.tokens + chunk - 1) / chunk;
     const uint64_t tiles = (blocks + span - 1) / span;
     GlobalTensor<int64_t> cu, indices;
     if (packed) {

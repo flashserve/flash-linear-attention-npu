@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <initializer_list>
+#include <string>
+#include "securec.h"
+#include "register/op_impl_registry.h"
+#include "tiling/platform/platform_ascendc.h"
 #include "err/ops_err.h"
 #include "flash_gdn_fwd_plan.h"
 #include "opdev/platform.h"
@@ -178,7 +182,7 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     }
     const auto *mask = ctx->GetAttrs()->GetAttrPointer<int64_t>(2);
     if (!flashgdn_detail::BuildPlan(t,b,tokens,n,hk,hv,cu!=nullptr,initial!=nullptr,
-                                   *scale,cubes,vectors,sys,ctx->GetNodeName(),
+                                   *scale,cubes,vectors,sys,
                                    seqChunks ? seqChunks->GetData() : nullptr, static_cast<int64_t>(seqCount),
                                    static_cast<uint64_t>((indexSize - bases) / 2),
                                    mask ? static_cast<uint64_t>(*mask) : 0, chunk, flags)) {
