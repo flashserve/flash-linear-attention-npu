@@ -23,10 +23,11 @@ TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
 DAILY_CUTOFF = dt.time(1, 45)  # Asia/Shanghai, 15 minutes before the scheduled run
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
 DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
-DEFAULT_RUNNERS = {
-    "arm": "fla-npu-a2-179-176-3-3",
-    "x86": "fla-npu-a5-179-228-2-2",
+ARM_RUNNERS = {
+    "daily": "fla-npu-a2-179-183-5-2",
+    "release": "fla-npu-a2-179-176-3-3",
 }
+X86_RUNNER = "fla-npu-a5-179-228-2-2"
 
 
 def is_formal_release(release: dict, branch: str) -> bool:
@@ -293,10 +294,11 @@ def build_matrix(plan):
     # Each physical runner builds across the selected branches while its NPU queue drains.
     if not validate_plan(plan):
         raise ValueError("No branches to build")
+    runners = {"arm": ARM_RUNNERS[plan.get("channel", "daily")], "x86": X86_RUNNER}
     return {"include": [
         dict(arch=arch, runner=runner, platform=TARGETS[arch][1],
              cpu="ARM64" if arch == "arm" else "X64")
-        for arch, runner in DEFAULT_RUNNERS.items()
+        for arch, runner in runners.items()
     ]}
 
 

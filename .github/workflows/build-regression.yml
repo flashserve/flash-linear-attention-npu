@@ -85,8 +85,9 @@ jobs:
           PACKAGES_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_SK || '' }}
           STAGING_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_AK || '' }}
           STAGING_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_SK || '' }}
-          CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
-          CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
+          # The dedicated ARM Daily runner keeps its locks and references under its own state directory.
+          CI_NPU_LOCK_DIR: ${{ inputs.channel == 'daily' && matrix.arch == 'arm' && format('{0}/tmp/npu-locks', env.FLA_PKG_RUN_ROOT) || '/home/huangjunzhe/ci/tmp/npu-locks' }}
+          CI_CACHE_ROOT: ${{ inputs.channel == 'daily' && matrix.arch == 'arm' && format('{0}/cache_root', env.FLA_PKG_RUN_ROOT) || '/home/huangjunzhe/ci/cache_root' }}
         run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py smoke'
       - name: Publish this runner's Daily smoke results
         if: ${{ !cancelled() && steps.smoke.outputs.planned == 'true' }}
