@@ -696,11 +696,10 @@ struct Slice {
 Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
 {
     const int length = s.tokens / (folded ? 2 : 1);
-    if (s.boundaryCount != 2 || length % (2*Chunk) || s.tokens > DirectTiles*Chunk) return {};
-    const int capacity = groups / s.heads;
-    if (capacity >= 4) return {1,4};
-    if (capacity >= 2) return {1,2};
-    return {};
+    if (s.boundaryCount != 2 || length % (2*Chunk)) return {};
+    const int pt = std::min(groups / s.heads, length / (4*Chunk));
+    if (pt < 2 || 1+(s.tokens-1)/(2*Chunk*pt) > DirectTiles/2) return {};
+    return {pt,1,1};
 }
 
 // Compare independent sequences, recurrence and scan in the same tile units.

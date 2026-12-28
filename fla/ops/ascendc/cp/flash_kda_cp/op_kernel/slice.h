@@ -73,6 +73,50 @@ __aicore__ inline void SliceEntry(__gm__ ScanGroup& g, __gm__ Summary& seed,
         ZigzagShift(g, channels, Bytes(seed.b), turn ? -1 : s.from, s.to, side, ticket, turn);
 }
 
+
+// Each internal node is represented by the last group of its right child.
+// Its left child retains the affine summary for the down pass. A left
+// endpoint publishes exactly once and cannot reuse the bank until release.
+__aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt, int pv,
+    bool tree, __gm__ Summary& seed, const __gm__ Links& links,
+    Segment s, GM_ADDR channels, int ticket, int stamp)
+{
+    auto& g = team[sub*pv];
+    int level = 1;
+    for (; level < pt; level = tree ? 2*level : level+1) {
+        const int base = tree ? sub/(2*level)*(2*level) : 0;
+        const int mid = base + level;
+        const int stop = tree ? (base+2*level < pt ? base+2*level : pt) : level+1;
+        if (mid >= stop) continue;
+        if (sub == mid-1) {
+            PublishSlice(g,2,stamp);
+            AwaitSlice(g,g,3,stamp);
+            break;
+        }
+        if (sub == stop-1) {
+            auto& child = team[(mid-1)*pv];
+            AwaitSlice(g,child,2,stamp);
+            if (s.to >= 0 || sub+1 < pt) Combine<false>(g,g.right,child.right);
+        }
+    }
+    if (sub+1 == pt) SliceEntry(g,seed,links,s,channels,ticket);
+    for (level = tree ? level/2 : level-1; level > 0; level = tree ? level/2 : level-1) {
+        const int base = tree ? sub/(2*level)*(2*level) : 0;
+        const int mid = base + level;
+        const int stop = tree ? (base+2*level < pt ? base+2*level : pt) : level+1;
+        if (mid >= stop || sub != stop-1) continue;
+        auto& child = team[(mid-1)*pv];
+        // The left child inherits this entry. The right child's entry
+        // is obtained by applying the left transform to the same state.
+        if ASCEND_IS_AIV {
+            const int off = GetSubBlockIdx() * STATE_BYTES/2;
+            CopyHalf(Bytes(child.left.b)+off, Bytes(g.left.b)+off);
+        }
+        Combine<true>(g,child.right,g.left);
+        PublishSlice(child,3,stamp);
+    }
+}
+
 template<uint32_t Gate>
 __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch,
@@ -111,8 +155,9 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 for (int j=1; j<pv; ++j) AwaitSlice(g,banks[first+j],1,ticket);
             }
             PrepareBatch<Gate>(g,inputs,h,begin,span,0,nullptr,nullptr,query);
-            if (s.to >= 0) AdvanceSummary(g,seed,0,tiles,span);
-            SliceEntry(g,seed,links[i],s,channels,ticket);
+            if (s.to >= 0 || sub+1 < pt) AdvanceSummary(g,seed,0,tiles,span);
+            SlicePrefix(banks+h*pt*pv, sub, pt, pv, policy[2]!=0, seed, links[i],
+                        s, channels, ticket, stamp);
             if (pv > 1) {
                 if ASCEND_IS_AIC { CrossCoreSetFlag<2, PIPE_FIX>(7); }
                 if ASCEND_IS_AIV { CrossCoreWaitFlag<2, PIPE_MTE3>(7); }
