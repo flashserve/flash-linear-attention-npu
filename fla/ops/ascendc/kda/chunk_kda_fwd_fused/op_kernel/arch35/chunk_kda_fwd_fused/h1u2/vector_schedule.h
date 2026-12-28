@@ -7,7 +7,7 @@ class VectorSchedule : public VectorOps<Slots>, private Slots
 public:
     int steps;
     // Two consecutive steps of the same head share state and V slots.
-    ResidentHead<Slots> kdaImp0, kdaImp1;
+    VectorCompute<Slots> kdaImp0, kdaImp1;
 
     // Fill starts step 0. Steady overlaps step i with i-1. Drain retires the last step.
     enum Phase { Fill, Steady, Drain };

@@ -1018,7 +1018,7 @@ public:
 #include "h1u2/cube_schedule.h"
 #include "h2u1/cube_schedule.h"
 #elif defined(__DAV_C310_VEC__)
-#include "resident_head.h"
+#include "vector_compute.h"
 #include "vector_ops.h"
 #include "h1u2/vector_schedule.h"
 #include "h2u1/vector_schedule.h"

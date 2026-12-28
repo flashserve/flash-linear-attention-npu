@@ -5,7 +5,7 @@ namespace KdaForward::Chunk32
 template <class Layout> class VectorDataMove : public ScheduleKernel
 {
 protected:
-    using Head = ResidentHead<Layout>;
+    using Head = VectorCompute<Layout>;
     __aicore__ inline void ub_to_l1_v_kds(Head &head, uint32_t v_kds1, uint32_t v_kds1_ub)
     {
         auto v_kds1_ub_addr = Ub(Layout::addrUB[v_kds1_ub] * 512);

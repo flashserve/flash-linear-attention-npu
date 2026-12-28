@@ -7,7 +7,7 @@ namespace KdaForward::Chunk32
 template <class Layout> class VectorOps : public VectorDataMove<Layout>
 {
 protected:
-    using Head = ResidentHead<Layout>;
+    using Head = VectorCompute<Layout>;
     __aicore__ inline __ubuf__ void *Ptr(uint32_t slot)
     {
         return (__ubuf__ void *)Ub(Layout::addrUB[slot] * 512).GetPhyAddr();

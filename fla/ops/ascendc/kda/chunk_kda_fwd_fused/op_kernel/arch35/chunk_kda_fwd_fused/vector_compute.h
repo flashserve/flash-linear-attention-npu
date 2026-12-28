@@ -2,7 +2,7 @@
 
 namespace KdaForward::Chunk32
 {
-template <class Layout> class ResidentHead
+template <class Layout> class VectorCompute
 {
 public:
     // Each AIV owns 64 x 128 FP32 elements per head. State conversion scratch
