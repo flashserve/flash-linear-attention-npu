@@ -36,7 +36,7 @@ class LayoutPreparationError(RuntimeError):
     """Sequence-major executor creation failed before task submission."""
 
 
-def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid, heads, bias=None):
+def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid, heads, bias=None, seed=None, offset=0):
     import torch
     session = ctx.session
     # Fetch the raw stream after materializing all input views. torch_npu
@@ -74,7 +74,7 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
             *(tensor(x) for x in inputs), tensor(alpha), tensor(bias), tensor(ctx.local_cu_seqlens),
             array(ctx.metadata.part_pre or (ctx.metadata.pre_num_ranks,)),
             array(ctx.metadata.part_post or (ctx.metadata.post_num_ranks,)), tensor(ctx._comm),
-            None, 0, ctx.partition_layout, ctx.front_num_seqs, ctx.exchange_mode, session._epoch + 1,
+            tensor(seed), offset, ctx.partition_layout, ctx.front_num_seqs, ctx.exchange_mode, session._epoch + 1,
             layout.encode(), scale, bound, False, safe, gate, norm, sigmoid, False,
             tensor(out), *([None] * 15), C.byref(size), C.byref(executor))
         # ACLNN_ERR_INNER during workspace discovery may indicate a missing

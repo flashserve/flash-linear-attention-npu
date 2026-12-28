@@ -20,7 +20,9 @@ constexpr int HeaderWords = BoundWord + 1;
 constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
 constexpr int GateFloat = 16, BetaFloat = 32;
 constexpr int WithBias = 64;
-constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias;
+constexpr int WithSeed = 128;
+constexpr int StateMask = WithSeed;
+constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias | StateMask;
 constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
 constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
 
@@ -55,6 +57,7 @@ struct Plan {
 struct ZigzagBinding {
     const int32_t *local;
     int length, front, pre[2], post[2];
+    bool splitTurn = false;
 };
 bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ZigzagBinding&, Plan&, int);
 

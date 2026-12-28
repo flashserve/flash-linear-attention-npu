@@ -1568,11 +1568,12 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
             const int from = *q < base ? pe(j-1) : -1;
             const int to = q[1] > end ? pe(j+1) : -1;
             const bool turn = side && from == pe(j);
-            if (!turn) ++m[2];
+            if (turn && b.splitTurn) m[3 + 5*(m[2]-1) + 3] = -2;
+            if (!turn || b.splitTurn) ++m[2];
             auto d = m + 3 + 5*(m[2]-1);
-            if (!turn) {
+            if (!turn || b.splitTurn) {
                 d[0] = begin;
-                d[2] = from;
+                d[2] = turn ? -2 : from;
             }
             d[1] = stop;
             d[3] = to;

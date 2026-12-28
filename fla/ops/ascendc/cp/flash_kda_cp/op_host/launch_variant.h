@@ -14,7 +14,7 @@ struct ForwardArgs {
     uint8_t *extension = nullptr;
 };
 
-bool LaunchExtended(uint64_t key, const ForwardArgs &args, uint8_t *bias);
+bool LaunchExtended(uint64_t key, const ForwardArgs &args, uint8_t *bias, uint8_t *initial);
 
 template<int RouteId, bool Assisted, bool UseMultiRoot = false, bool Ragged = false>
 void LaunchVariant(const ForwardArgs &a)

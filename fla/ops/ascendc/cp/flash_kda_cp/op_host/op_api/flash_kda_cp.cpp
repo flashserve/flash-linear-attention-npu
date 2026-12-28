@@ -14,7 +14,7 @@ int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, in
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
-                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged, bool extended, uint8_t *bias);
+                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged, bool extended, uint8_t *bias, uint8_t *initial);
 int kda_close();
 void *kda_error_line();
 }
@@ -42,7 +42,7 @@ constexpr int Poisoned = -10;
 struct Binding {
     uintptr_t globalId = 0, localId = 0;
     int hv, tokens, count, length, pre, post, front, preBack, postBack;
-    bool extended;
+    bool extended, splitTurn;
 
     bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
     {
@@ -51,7 +51,7 @@ struct Binding {
                hv == x.hv && tokens == x.tokens && count == x.count &&
                length == x.length && pre == x.pre && post == x.post &&
             front == x.front && preBack == x.preBack && postBack == x.postBack &&
-               extended == bool(x.mode & ExtendedMask);
+               extended == bool(x.mode & ExtendedMask) && splitTurn == bool(x.mode & StateMask);
     }
 };
 struct Session {
@@ -211,7 +211,8 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
 
 namespace {
 int Submit(const void *q, const void *k, const void *v, const void *g, const void *beta,
-           const void *aLog, void *output, int group, int mode, float scale, float bound, const void *bias = nullptr)
+           const void *aLog, void *output, int group, int mode, float scale, float bound, const void *bias = nullptr,
+           const void *initial = nullptr)
 {
     if (!session.route || ((mode & HasAlpha) && !aLog)) return -1;
     auto *meta = session.plan.meta;
@@ -236,7 +237,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
     }
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
-                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged, (mode & ExtendedMask) != 0, DevicePtr(bias));
+                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged, (mode & ExtendedMask) != 0, DevicePtr(bias), DevicePtr(initial));
     if (rc) return session.Fail(rc);
     rc = aclrtMemcpyAsync(slot + CopyBytes, StatusBytes, kda_error_line(), StatusBytes,
                           ACL_MEMCPY_DEVICE_TO_HOST, session.stream);
@@ -270,7 +271,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     const int64_t start = int64_t(rank) * x.tokens, stop = start + x.tokens;
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
-    ZigzagBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}};
+    ZigzagBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, bool(x.mode & StateMask)};
     if (!x.front) {
         const auto *first = std::upper_bound(edges, edges + x.count, start) - 1;
         const auto *end = std::lower_bound(edges, edges + x.count, stop);
@@ -284,7 +285,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
                            x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,
-                           bool(x.mode & ExtendedMask)};
+                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask)};
     }
     return rc;
 }
@@ -295,7 +296,7 @@ int FlashKdaCp::Host::RunForward(aclrtStream stream, const ForwardArgs &x)
     if (!stream || stream != session.stream) return -1;
     const int rc = BindContext(stream, x);
     if (rc) return rc;
-    return Submit(x.q, x.k, x.v, x.g, x.beta, x.alpha, x.out, x.hv / x.h, x.mode, x.scale, x.bound, x.bias);
+    return Submit(x.q, x.k, x.v, x.g, x.beta, x.alpha, x.out, x.hv / x.h, x.mode, x.scale, x.bound, x.bias, x.initial);
 }
 
 int FlashKdaCpCheck()

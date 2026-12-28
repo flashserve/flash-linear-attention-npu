@@ -160,6 +160,53 @@ def _validate_fast_inputs(layout_id, device, max_heads, tokens, q, k, v, g, beta
     return heads, scale_val
 
 
+def _prepare_initial_state(state, mask, meta, hv, device):
+    import torch
+    total = len(meta.global_cu_seqlens) - 1
+    # Each logical shard has at most one leading continuation. The back
+    # shard can repeat a request id or skip intervening global requests.
+    parts = ((0, meta.front_count), (meta.front_count, meta.num_segments)) if meta.front_count else (
+        (0, meta.num_segments),)
+    first = meta.part_pre or (meta.pre_num_ranks,)
+    spans = [(i + int(p > 0), j) for (i, j), p in zip(parts, first)]
+    starts = sum(j-i for i, j in spans)
+    if (not isinstance(state, torch.Tensor) or state.ndim != 4 or
+            state.shape[0] not in (total, starts) or state.shape[1:] != (hv, 128, 128) or
+            state.device != device or state.dtype != torch.float32 or not state.is_contiguous() or
+            sys.modules["torch_npu"].get_npu_format(state) not in _PUBLIC_FORMATS):
+        raise ValueError("initial_state must be contiguous FP32 [global requests or local starts,HV,128,128]")
+    if state.requires_grad and torch.is_grad_enabled() and not torch.is_inference_mode_enabled():
+        raise NotImplementedError("initial_state backward is unavailable")
+    if mask is not None and (not isinstance(mask, torch.Tensor) or mask.device != device or
+            mask.dtype != torch.bool or mask.ndim != 1 or mask.numel() not in (total, starts)):
+        raise ValueError("has_initial_state must be a device bool vector for global requests or local starts")
+    stream = torch.npu.current_stream()
+    state.record_stream(stream)
+    if mask is None:
+        if not meta.front_count and state.shape[0] == total:
+            return state, meta.global_seq_start
+        if state.shape[0] == starts == meta.num_segments:
+            return state, 0
+    else:
+        mask.record_stream(stream)
+    aligned = state.new_zeros((meta.num_segments, hv, 128, 128))
+    local = 0
+    for i, j in spans:
+        if j <= i:
+            continue
+        seq = meta.local_seg_seq_ids[i]
+        row = seq if state.shape[0] == total else local
+        src = state[row:row+j-i]
+        if mask is None:
+            aligned[i:j].copy_(src)
+        else:
+            row = seq if mask.numel() == total else local
+            valid = mask[row:row+j-i, None, None, None]
+            torch.where(valid, src, aligned[i:j], out=aligned[i:j])
+        local += j-i
+    return aligned, 0
+
+
 def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                  initial_state=None, has_initial_state=None, scale=None, layout="BSND",
                  use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
@@ -173,9 +220,9 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
     session._check()
     error = signature = None
     try:
-        if (initial_state is not None or has_initial_state is not None or allow_neg_eigval or
+        if (allow_neg_eigval or
                 output_final_state or return_intermediate_states or disable_recompute):
-            raise NotImplementedError("A3 supports stateless inference without training caches")
+            raise NotImplementedError("unsupported A3 inference option")
         if layout not in _LAYOUT_IDS:
             raise ValueError("expected BSND, BNSD, TND or NTD")
         alpha, bias, bound = _normalize_gate(use_gate_in_kernel, safe_gate, lower_bound, A_log, dt_bias)
@@ -184,10 +231,16 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                                            cp_context.metadata.num_tokens, *inputs, alpha, bias, scale)
         if bias is not None:
             bias = bias.view(hv, 128)
+        seed, offset = None, 0
+        if initial_state is not None or has_initial_state is not None:
+            if state_v_first:
+                raise NotImplementedError("VK input requires state layout support")
+            seed, offset = _prepare_initial_state(initial_state, has_initial_state, cp_context.metadata,
+                                                  hv, session.device)
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
                      use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None,
-                     g.dtype, beta.dtype, bias is not None)
-    except (ValueError, TypeError, NotImplementedError, OverflowError) as exc:
+                     g.dtype, beta.dtype, bias is not None, seed is not None)
+    except (ValueError, TypeError, NotImplementedError, OverflowError, RuntimeError) as exc:
         error = exc
     if session.strict_agree:
         _agree(session.group, signature, error)
@@ -195,7 +248,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         raise error
     def submit(tensors, order):
         return _native.forward(cp_context, tuple(x.contiguous() for x in tensors), alpha, order, factor, bound,
-                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias)
+                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias, seed, offset)
 
     def transposed():
         axis = int(layout == "BSND")

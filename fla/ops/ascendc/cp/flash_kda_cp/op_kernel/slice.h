@@ -28,12 +28,27 @@ __aicore__ inline void AwaitSlice(__gm__ ScanGroup& owner, __gm__ ScanGroup& sou
 }
 
 __aicore__ inline void SliceEntry(__gm__ ScanGroup& g, __gm__ Summary& seed,
-    const __gm__ Links& links, Segment s, GM_ADDR channels, int ticket)
+    const __gm__ Links& links, Segment s, GM_ADDR channels, int ticket
+#ifdef FLA_CP_EXTENDED
+    , GM_ADDR initial
+#endif
+    )
 {
     const bool turn = s.part == 2;
     const int side = s.part != 0;
+    auto origin = Bytes(seed.b);
+#ifdef FLA_CP_EXTENDED
+    if (initial && s.from == -1) {
+        origin = initial;
+        if (s.to >= 0) CloseOrigin(g,origin);
+    }
+#endif
     if (turn) {
+#ifdef FLA_CP_EXTENDED
+        if (s.from != -2) ZigzagShift(g, channels, Bytes(seed.b), s.from, -1, 0, ticket);
+#else
         ZigzagShift(g, channels, Bytes(seed.b), s.from, -1, 0, ticket);
+#endif
         if (s.to >= 0) Combine<true, true>(g, g.right, g.left);
     }
     if (s.to >= 0) {
@@ -41,7 +56,7 @@ __aicore__ inline void SliceEntry(__gm__ ScanGroup& g, __gm__ Summary& seed,
         MatrixPrefix<true>(g, Bytes(seed.b), links, s, side ? -ticket : ticket, mail);
     }
     if (!turn || s.to >= 0)
-        ZigzagShift(g, channels, Bytes(seed.b), turn ? -1 : s.from, s.to, side, ticket, turn);
+        ZigzagShift(g, channels, origin, turn ? -1 : s.from, s.to, side, ticket, turn);
 }
 
 
@@ -50,7 +65,11 @@ __aicore__ inline void SliceEntry(__gm__ ScanGroup& g, __gm__ Summary& seed,
 // endpoint publishes exactly once and cannot reuse the bank until release.
 __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
     __gm__ Summary& seed, const __gm__ Links& links,
-    Segment s, GM_ADDR channels, int ticket, int stamp)
+    Segment s, GM_ADDR channels, int ticket, int stamp
+#ifdef FLA_CP_EXTENDED
+    , GM_ADDR initial
+#endif
+    )
 {
     auto& g = team[sub];
     int level = 1;
@@ -70,7 +89,11 @@ __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
             if (s.to >= 0 || sub+1 < pt) Combine<false>(g,g.right,child.right);
         }
     }
-    if (sub+1 == pt) SliceEntry(g,seed,links,s,channels,ticket);
+    if (sub+1 == pt) SliceEntry(g,seed,links,s,channels,ticket
+#ifdef FLA_CP_EXTENDED
+        ,initial
+#endif
+        );
     for (level = level/2; level > 0; level = level/2) {
         const int base = sub/(2*level)*(2*level);
         const int mid = base + level;
@@ -97,7 +120,7 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch,
     int groups, GM_ADDR wire, int levels
 #ifdef FLA_CP_EXTENDED
-    , GM_ADDR bias
+    , GM_ADDR bias, GM_ADDR initial
 #endif
     )
 {
@@ -131,8 +154,16 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         GM_ADDR dst = output + RowBytes(begin,view.heads,h);
         PrepareBatch<Gate>(g,inputs,h,begin,span,0,nullptr,nullptr,nullptr);
         if (s.to >= 0 || sub+1 < pt) AdvanceSummary(g,seed,0,tiles,span);
-        SlicePrefix(banks+h*pt, sub, pt, seed, links[i], s, channels, ticket, stamp);
+        SlicePrefix(banks+h*pt, sub, pt, seed, links[i], s, channels, ticket, stamp
+#ifdef FLA_CP_EXTENDED
+            , StateRow(initial,i,view.heads,h)
+#endif
+            );
+#ifdef FLA_CP_EXTENDED
+        Finish(g,dst,view.heads*K,span,tiles,s.to == -2 && sub+1 == pt);
+#else
         Finish(g,dst,view.heads*K,span,tiles,false);
+#endif
     }
 }
 } // namespace FlashKdaCp

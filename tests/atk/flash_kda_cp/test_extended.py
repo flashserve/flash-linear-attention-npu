@@ -68,7 +68,43 @@ def numeric(idx, p, w, h, hv, edges, dtype_g, dtype_b, mode, stage, ctx):
     return [x[idx] for x in batch], opt, gold[idx], None
 
 
+
+def seeded(idx,p,w,h,hv,edges,ctx,choice,stage):
+    # Each seed is nonsymmetric. With effective beta=0 and g=0 the
+    # recurrence is identity. Both state axes and all heads are observable.
+    n = len(edges)-1
+    m = ctx.metadata
+    ids = list(m.local_seg_seq_ids)
+    starts = [sid for sid, off in zip(ids,m.cu_seqlens) if edges[sid] == int(idx[off])]
+    data = ((torch.arange(n*hv*128*128).reshape(n,hv,128,128)*3 +
+             torch.arange(n)[:,None,None,None]*7) % 61 - 30).float()
+    mask = (torch.arange(n)%3!=1) if choice != 2 else torch.zeros(n,dtype=torch.bool)
+    if not choice:
+        mask.fill_(True)
+    clean = data.clone()
+    clean[~mask] = 0
+    data[~mask] = float('nan')
+    seed = (data if choice in (0,1) else data[starts]).contiguous()
+    opt = dict(initial_state=seed.npu(),scale=1.)
+    if choice:
+        opt['has_initial_state']=(mask if choice in (2,3) else mask[starts]).npu()
+    q = torch.zeros(len(idx),h,128,dtype=torch.bfloat16)
+    rows = (idx*7) % 128
+    q[torch.arange(len(idx)),:,rows] = 1
+    seq = torch.bucketize(idx,torch.tensor(edges[1:]),right=True)
+    gold = clean[seq,:,rows,:].bfloat16()
+    v = torch.zeros(len(idx),hv,128,dtype=torch.bfloat16)
+    batch = [q,q.clone(),v,v.clone(),v[...,0].contiguous()]
+    return batch,opt,gold,clean[ids]
+
 def suite(p, stage, quick):
+    if stage >= 39:
+        for w,h,hv in [(1,1,1),(33,2,4),(64,1,8),(65,2,24),(2048,1,2),(5121,1,1)]:
+            n = p*2*w
+            for choice in range(4):
+                edges = [0,n] if choice == 0 or w == 1 else (
+                    [0,p*w,n] if choice == 2 else sorted(set([0,1,w+1,p*w+1,n-1,n])))
+                yield w,h,hv,edges,choice,-2
     for w, h, hv, packed in [(31, 1, 3, True), (64, 2, 4, False), (65, 1, 2, True)]:
         n = 2*p*w
         edges = [0, 1, w-1, p*w+3, n-1, n] if packed else [0, n]
@@ -99,6 +135,8 @@ def check_ext(s,p,r,pe):
             types = [torch.float32 if a&bit else torch.bfloat16 for bit in (1,2)]
             batch,opt,gold,state = (exact_inputs(idx,p,w,h,hv,edges,*types) if mode < 0 else
                                     numeric(idx,p,w,h,hv,edges,*types,mode,stage,ctx))
+            if mode == -2:
+                batch,opt,gold,state = seeded(idx,p,w,h,hv,edges,ctx,a,stage)
             order = ['BNSD','NTD','BSND','TND'][j%4]
             def orient(x):
                 if order in ('BNSD','NTD'):

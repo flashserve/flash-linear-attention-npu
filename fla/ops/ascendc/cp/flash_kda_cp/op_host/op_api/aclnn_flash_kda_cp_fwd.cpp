@@ -48,11 +48,14 @@ aclnnStatus Launch(void*, const op::OpArgContext* args, aclrtStream stream) noex
     };
     auto attr = [attrs](int i) { return static_cast<int>(attrs[i].value.data.ivalue); };
     auto *out = static_cast<aclTensor*>(args->GetOpArg(op::OP_OUTPUT_ARG)->args[0].value.data.pointer);
+    auto *initial = static_cast<const uint8_t*>(input(9));
+    if (initial) initial += uint64_t(attr(13)) * attr(1) * 128 * 128 * sizeof(float);
     ForwardArgs x{input(0), input(1), input(2), input(3), input(4), input(5), input(6), input(7), out->GetData(),
                   attr(0), attr(1), attr(2), attr(3), attr(4), attr(5), attr(6), attr(7),
-                  attrs[8].value.data.fvalue, attrs[9].value.data.fvalue, attr(10), attr(11), attr(12), input(8)};
+                  attrs[8].value.data.fvalue, attrs[9].value.data.fvalue, attr(10), attr(11), attr(12), input(8), initial};
     if (!x.q || !x.k || !x.v || !x.g || !x.beta || !x.local || !x.global || !x.out ||
-        ((x.mode & HasAlpha) && !x.alpha) || ((x.mode & WithBias) && !x.bias)) return ACLNN_ERR_PARAM_NULLPTR;
+        ((x.mode & HasAlpha) && !x.alpha) || ((x.mode & WithBias) && !x.bias) ||
+        ((x.mode & WithSeed) && !x.initial)) return ACLNN_ERR_PARAM_NULLPTR;
     return RunForward(stream, x) == 0 ? ACLNN_SUCCESS : ACLNN_ERR_INNER;
 }
 } // namespace
@@ -75,8 +78,9 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         !postNumRanksByPart || !layout || !out || !workspaceSize || !executor) return ACLNN_ERR_PARAM_NULLPTR;
     *executor = nullptr;
     *workspaceSize = 0;
-    if (initialState || finalState || H0 || aqk || akk || gk || w || qg || kg || vNew || h ||
-        qHat || kHat || qRstd || kRstd || betaEff || disableRecompute || globalSeqStart ||
+    if (finalState || H0 || aqk || akk || gk || w || qg || kg || vNew || h ||
+        qHat || kHat || qRstd || kRstd || betaEff || disableRecompute || globalSeqStart < 0 || globalSeqStart > INT32_MAX ||
+        ((!initialState || partitionLayout) && globalSeqStart) ||
         (partitionLayout != 0 && partitionLayout != 1) ||
         (partitionLayout ? (frontNumSeqs <= 0 || frontNumSeqs >= MaxSegments) : frontNumSeqs != 0) || epoch < 1 || epoch > INT32_MAX ||
         (exchangeMode != 0 && exchangeMode != 2 && exchangeMode != 5 && exchangeMode != 6) ||
@@ -114,6 +118,13 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         !Vector(commContext, DT::DT_INT64, MaxRanks * MaxSegments + 1) ||
         preNumRanksByPart->Size() != 1 + partitionLayout || postNumRanksByPart->Size() != 1 + partitionLayout ||
         (partitionLayout && (t % 2 || frontNumSeqs + 1 >= localCuSeqlens->GetViewShape().GetDim(0)))) return ACLNN_ERR_PARAM_INVALID;
+    if (initialState) {
+        const auto &s = initialState->GetViewShape();
+        const auto segments = localCuSeqlens->GetViewShape().GetDim(0) - 1;
+        if (stateVFirst || s.GetDimNum() != 4 || s.GetDim(0) < segments + globalSeqStart ||
+            !Shape(initialState, DT::DT_FLOAT, {s.GetDim(0), hv, 128, 128}) || !op::IsContiguous(initialState))
+            return ACLNN_ERR_PARAM_INVALID;
+    }
     const auto pre = preNumRanksByPart->GetData()[0], post = postNumRanksByPart->GetData()[0];
     const auto preBack = partitionLayout ? preNumRanksByPart->GetData()[1] : 0;
     const auto postBack = partitionLayout ? postNumRanksByPart->GetData()[1] : 0;
@@ -138,11 +149,12 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     if (!q || !k || !v || !gate || !beta) return ACLNN_ERR_INNER;
     const int64_t mode = (useQkL2NormInKernel ? Norm : 0) | (useBetaSigmoidInKernel ? Sigmoid : 0) |
         (useGateInKernel ? RawGate : 0) | (aLog ? HasAlpha : 0) |
-        (gt == DT::DT_FLOAT ? GateFloat : 0) | (bt == DT::DT_FLOAT ? BetaFloat : 0) | (bias ? WithBias : 0);
+        (gt == DT::DT_FLOAT ? GateFloat : 0) | (bt == DT::DT_FLOAT ? BetaFloat : 0) | (bias ? WithBias : 0) |
+        (initialState ? WithSeed : 0);
     const auto length = localCuSeqlens->GetViewShape().GetDim(0), count = commContext->GetViewShape().GetDim(0);
     const float factor = static_cast<float>(scale);
-    auto *args = op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext,bias),
-        OP_OUTPUT(out), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound,frontNumSeqs,preBack,postBack));
+    auto *args = op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext,bias,initialState),
+        OP_OUTPUT(out), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound,frontNumSeqs,preBack,postBack,globalSeqStart));
     if (!args) return ACLNN_ERR_INNER;
     const auto rc = op::AddDirectInvokeTask("FlashKdaCpFwd", FlashKdaCpFwdOpTypeId(), Prepare, Launch, Destroy,
                                             e.get(), args);
