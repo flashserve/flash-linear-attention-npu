@@ -149,6 +149,12 @@ ge::graphStatus RecurrentGdn2Tiling::CheckContext()
                                                 "output argument must not be nullptr");
         return ge::GRAPH_FAILED;
     }
+    if (!compileInfo_.isA5) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "platform",
+            "recurrent_gdn2 requires Ascend 950 (DAV_3510), current platform is not DAV_3510");
+        return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -175,8 +181,16 @@ ge::graphStatus RecurrentGdn2Tiling::CheckDtypes()
         {ALOG_INDEX, "A_log", ge::DT_FLOAT, ge::DT_FLOAT, "[float32]", true},
         {DTBIAS_INDEX, "dt_bias", ge::DT_BF16, ge::DT_FLOAT, "[bfloat16,float32]", true},
         {ACCEPTED_INDEX, "num_accepted_tokens", ge::DT_INT32, ge::DT_INT64, "[int32,int64]", true}};
+    const bool useGate = (tilingData_.flags & GDN2_FLAG_GATE) != 0u;
+    const bool hasSidx = HasOptionalTensor(context_, SIDX_INDEX);
     for (const auto &rule : rules) {
         if (rule.optional && !HasOptionalTensor(context_, rule.index)) {
+            continue;
+        }
+        if ((rule.index == ALOG_INDEX || rule.index == DTBIAS_INDEX) && !useGate) {
+            continue;
+        }
+        if (rule.index == ACCEPTED_INDEX && !hasSidx) {
             continue;
         }
         const auto *desc = rule.optional ? context_->GetOptionalInputDesc(rule.index)
@@ -492,6 +506,17 @@ ge::graphStatus RecurrentGdn2Tiling::AnalyzeShapes()
                                                     ShapeText(outShape));
         return ge::GRAPH_FAILED;
     }
+    constexpr int64_t kMaxU32 = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+    if (batchSize > kMaxU32 || totalTokens > kMaxU32 || fixedSeqLen > kMaxU32 ||
+        stateSlots > kMaxU32) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "shapes",
+            "dimensions exceed uint32_t limit: batchSize=" + std::to_string(batchSize) +
+                ", totalTokens=" + std::to_string(totalTokens) +
+                ", fixedSeqLen=" + std::to_string(fixedSeqLen) +
+                ", stateSlots=" + std::to_string(stateSlots));
+        return ge::GRAPH_FAILED;
+    }
     tilingData_.batchSize = static_cast<uint32_t>(batchSize);
     tilingData_.totalTokens = static_cast<uint32_t>(totalTokens);
     tilingData_.fixedSeqLen = static_cast<uint32_t>(fixedSeqLen);
@@ -692,10 +717,21 @@ ge::graphStatus RecurrentGdn2Tiling::CheckOptionalInputs()
             }
             tilingData_.sidxWidth = 0;
         } else if (s.GetDimNum() == 2) {
-            if (s.GetDim(0) != expectedN || s.GetDim(1) <= 0) {
+            constexpr int64_t kMaxU32 = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+            if (s.GetDim(0) != expectedN || s.GetDim(1) <= 0 || s.GetDim(1) > kMaxU32) {
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                     context_->GetNodeName(), "ssm_state_indices",
-                    "2D ssm_state_indices must be [N, width>0], got " + ShapeText(s));
+                    "2D ssm_state_indices must be [N, width in [1, UINT32_MAX]], got " +
+                        ShapeText(s));
+                return ge::GRAPH_FAILED;
+            }
+            if ((tilingData_.flags & GDN2_FLAG_VARLEN) == 0u &&
+                s.GetDim(1) < static_cast<int64_t>(tilingData_.fixedSeqLen)) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    context_->GetNodeName(), "ssm_state_indices",
+                    "2D ssm_state_indices width must be >= T in dense 4D mode, got width=" +
+                        std::to_string(s.GetDim(1)) + ", T=" +
+                        std::to_string(tilingData_.fixedSeqLen));
                 return ge::GRAPH_FAILED;
             }
             tilingData_.sidxWidth = static_cast<uint32_t>(s.GetDim(1));
@@ -745,12 +781,6 @@ ge::graphStatus RecurrentGdn2Tiling::Validate() const
                                                 "total token count must be positive");
         return ge::GRAPH_FAILED;
     }
-    if (tilingData_.stateSlots > std::numeric_limits<uint32_t>::max() ||
-        tilingData_.sidxWidth > std::numeric_limits<uint32_t>::max()) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "shapes",
-                                                "state dimensions exceed uint32");
-        return ge::GRAPH_FAILED;
-    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -759,10 +789,10 @@ ge::graphStatus RecurrentGdn2Tiling::GetShapeAttrsInfo()
     if (CheckContext() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    if (CheckDtypes() != ge::GRAPH_SUCCESS) {
+    if (ReadAttrs() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    if (ReadAttrs() != ge::GRAPH_SUCCESS) {
+    if (CheckDtypes() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (AnalyzeShapes() != ge::GRAPH_SUCCESS) {
@@ -787,6 +817,13 @@ ge::graphStatus RecurrentGdn2Tiling::DoOpTiling()
     }
     const uint64_t taskCount = static_cast<uint64_t>(tilingData_.batchSize) *
                                static_cast<uint64_t>(tilingData_.valueHeads);
+    if (taskCount > std::numeric_limits<uint32_t>::max()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "shapes",
+            "taskCount (batchSize * valueHeads) exceeds uint32_t limit: " +
+                std::to_string(taskCount));
+        return ge::GRAPH_FAILED;
+    }
     const uint64_t coreLimit = compileInfo_.aivNum > 0 ? compileInfo_.aivNum : 1;
     const uint64_t tasksPerCore = (taskCount - 1) / coreLimit + 1;
     tilingData_.taskCount = static_cast<uint32_t>(taskCount);

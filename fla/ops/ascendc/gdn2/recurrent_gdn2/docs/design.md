@@ -7,13 +7,13 @@
 
 ### 1.1 分核与缓冲结论
 
-全算子在单一融合 Vector Stage（**`Stage 0`**，纯 AIV 无 Cube，零 GM 中间落盘）内完成；参数校验全部在 Host 侧完成（Kernel 内零校验），`bf16 ↔ fp32` 转换在寄存器内无额外 UB 代价完成。
+全算子在单一融合 Vector Stage（**`Stage 0`**，纯 AIV 无 Cube，零 GM 中间落盘）内完成；所有张量元信息（shape、rank、dtype、stride、属性合法性及 SoC 架构）均在 Host Tiling 侧校验（不回读 Device 侧索引张量值，以兼容图模式并避免 D2H 同步开销；Kernel 内对 `cu_seqlens` / `ssm_state_indices` / `num_accepted_tokens` 做轻量边界保护防越界访存），`bf16 ↔ fp32` 转换在寄存器内完成。
 
 ### 1.1.1 分核策略
 
 - **按 `(序列, 值头)` 分核（不沿 `V` 切核）**：每个任务完整负责一条序列的一个值头 `(n, hv)`，不沿 `V` 维切分，总任务数 `TotalTasks = N × HV`（核间零通信）。Host 动态获取当前设备真实 AIV 核数 `cores`，按均衡负载计算启动核数：
-  $$\text{grid} = \frac{\text{TotalTasks}}{(\text{TotalTasks} + \text{cores} - 1) / \text{cores}} \le \min(\text{cores},\ \text{TotalTasks})$$
-- **Persistent 领取与坐标反解**：各 AIV 核由 Scalar 按 `for task in range(core_id, TotalTasks, grid)` 交错领取任务，并反解坐标：
+  $$\text{tasks\_per\_core} = \left\lceil \frac{\text{TotalTasks}}{\text{cores}} \right\rceil,\qquad \text{grid} = \left\lceil \frac{\text{TotalTasks}}{\text{tasks\_per\_core}} \right\rceil \le \min(\text{cores},\ \text{TotalTasks})$$
+- **连续区间领取与坐标反解**：各 AIV 核按连续区间 `[tStart, tEnd)` 领取任务（相邻核任务数最多相差 1，并使同 `(n, h_k)` 的连续 `h_v` 落在同一核内以复用 `q/k` 及 L2Norm 结果），并反解坐标：
   $$h_v = \text{task} \bmod HV,\qquad n = \text{task} // HV,\qquad h_k = h_v // (HV // HK)$$
   - 其中：$h_v \in [0, HV)$ 为当前任务负责的值/门控头索引（对应 `v/g/b/w/out/initial_state/final_state/A_log/dt_bias` 的头维）；$n \in [0, N)$ 为序列索引（定长 4D 对应 batch 维，变长 3D 对应 `cu_seqlens` 的第 $n$ 条序列）；$h_k \in [0, HK)$ 为对应的 `q/k` 头索引（GQA 分组映射，每 $HV / HK$ 个值头共享 1 个 `q/k` 头）。
 
@@ -52,13 +52,13 @@ Stage 0 采用 **三级硬件管线（`MTE2` / `VEC` / `MTE3`）** 重叠调度�
 
 #### 3. 流水线涉及的核内数学公式
 
-1. **预处理 M2（`in_*_raw[cur] → work_k_buf / work_v_buf`）**：
+1. **预处理（`Gdn2PrepVf`：`qLocal_/kLocal_/vLocal_/gLocal_/bLocal_/wLocal_[slot]` → `wq_/wk_/wa_/we_/wz_`）**：
    - **Q/K 归一化与缩放**（$\epsilon = 10^{-6}$）：
      $$\hat{k}_t = \begin{cases} \dfrac{\text{k}[t, h_k, :]}{\sqrt{\|\text{k}[t, h_k, :]\|_2^2 + \epsilon}}, & \text{use\_qk\_l2norm\_in\_kernel}=\text{true} \\ \text{k}[t, h_k, :], & \text{use\_qk\_l2norm\_in\_kernel}=\text{false} \end{cases},\qquad \tilde{q}_t = \text{scale}\cdot\begin{cases} \dfrac{\text{q}[t, h_k, :]}{\sqrt{\|\text{q}[t, h_k, :]\|_2^2 + \epsilon}}, & \text{use\_qk\_l2norm\_in\_kernel}=\text{true} \\ \text{q}[t, h_k, :], & \text{use\_qk\_l2norm\_in\_kernel}=\text{false} \end{cases}$$
-   - **对数衰减门控 $\hat{g}_t$ 与衰减系数 $\alpha_t$**（`dt_bias == nullptr` 时偏置项为 $0$；`A_log == nullptr` 时 $\exp(\text{A\_log}[h_v])$ 取 $1.0$）：
+   - **对数衰减门控 $\hat{g}_t$ 与衰减系数 $\alpha_t$**（`dt_bias == nullptr` 时偏置项为 $0$；`lower_bound == 0.0` 时 `A_log` 必传，`lower_bound ∈ [-5.0, 0.0)` 且 `A_log == nullptr` 时 $\exp(\text{A\_log}[h_v])$ 取 $1.0$）：
      $$\hat{g}_t = \begin{cases} \text{g}[t, h_v, :], & \text{use\_gate\_in\_kernel}=\text{false} \\ -\exp(\text{A\_log}[h_v]) \cdot \text{softplus}\big(\text{g}[t, h_v, :] + \text{dt\_bias}[h_v, :]\big), & \text{use\_gate\_in\_kernel}=\text{true} \land \text{lower\_bound}=0.0 \\ \text{lower\_bound}\cdot\sigma\!\Big(\exp(\text{A\_log}[h_v])\cdot\big(\text{g}[t, h_v, :] + \text{dt\_bias}[h_v, :]\big)\Big), & \text{use\_gate\_in\_kernel}=\text{true} \land \text{lower\_bound}\in[-5.0,0.0) \end{cases}$$
      $$\alpha_t = \exp(\hat{g}_t) \in (0, 1]^K$$
-   - **擦除/写入门控与预乘向量**（写入 `work_k_buf` 与 `work_v_buf`）：
+   - **擦除/写入门控与预乘向量**（写入 `we_` 与 `wz_`）：
      $$\tilde{b}_t = \begin{cases} 2\,\sigma(\text{b}[t, h_v, :]), & \text{use\_bw\_sigmoid\_in\_kernel}=\text{true} \land \text{allow\_neg\_eigval}=\text{true} \\ \sigma(\text{b}[t, h_v, :]), & \text{use\_bw\_sigmoid\_in\_kernel}=\text{true} \land \text{allow\_neg\_eigval}=\text{false} \\ \text{b}[t, h_v, :], & \text{use\_bw\_sigmoid\_in\_kernel}=\text{false} \end{cases},\qquad \tilde{w}_t = \begin{cases} \sigma(\text{w}[t, h_v, :]), & \text{use\_bw\_sigmoid\_in\_kernel}=\text{true} \\ \text{w}[t, h_v, :], & \text{use\_bw\_sigmoid\_in\_kernel}=\text{false} \end{cases}$$
      $$e_t = \tilde{b}_t \odot \hat{k}_t \in \mathbb{R}^K,\qquad z_t = \tilde{w}_t \odot \text{v}[t, h_v, :] \in \mathbb{R}^V$$
 2. **状态递推（`@tla.extern` RegBase FMA，无 `ev_v_s` 空档）**：
@@ -71,21 +71,18 @@ Stage 0 采用 **三级硬件管线（`MTE2` / `VEC` / `MTE3`）** 重叠调度�
 
 ### 1.1.3 UB 静态物理地址分区（256 KB）与同步事件
 
-Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区按 **512 B（0.5 KB）对齐**静态排布（固定 `K = V = 128, BT = 4`，按 `g/b/w` 全 `fp32` 最坏情况核算；“单槽布局与类型”列仅写单份大小，满足 `单槽大小 × 份数 = 总占用`）：
+Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区在 `Gdn2Kernel::InitBuffers()` 中按 **512 B（0.5 KB）对齐**静态排布（固定 `K = V = 128, BT = 4`，按 `state/g/b/w` 全 `fp32` 最坏情况核算，与 `ComputeUb()` 精确一致）：
 
-| 缓冲区 | 单槽布局与类型 | 份数 | 总占用 | 地址区间（KB） | 承载的 §2.1 参数 / 中间量与同步说明 |
+| Kernel 成员缓冲区 | 单槽布局与类型 | 份数 | 总占用 | 地址区间（KB） | 承载内容与同步说明 |
 |---|---|---|---|---|---|
-| `H_ub[0..2]` | `[128,128]` fp32 | 3 (Ring) | 192.0 KB | `[0.0, 192.0)` | `initial_state`/`final_state`（bf16 ↔ fp32 寄存器内无额外 UB 代价），独立事件 `STATE_EVT[0..2]` |
-| `dt_bias_ub[0..1]` | `[128]` fp32 | 2 (DB) | 1.0 KB | `[192.0, 193.0)` | `dt_bias[hv, :]` 跨任务双缓冲（bf16 任务首升 fp32） |
-| `ctrl_ub[0..1]` | `2×[64]` int32/fp32 | 2 (DB) | 1.0 KB | `[193.0, 194.0)` | `cu_seqlens`、`ssm_state_indices`、`num_accepted_tokens`、`A_log[hv]` 跨任务双缓冲（`MTE2 → Scalar`） |
-| `in_qk_raw[0..1]` | `2×[4,128]` bf16 (`q,k`) | 2 (DB) | 4.0 KB | `[194.0, 198.0)` | `q`、`k` 双缓冲（`MTE2_V` / `V_MTE2`，预处理完即释放） |
-| `in_gb_raw[0..1]` | `2×[4,128]` fp32 (`g,b`) | 2 (DB) | 8.0 KB | `[198.0, 206.0)` | `g`、`b` 双缓冲（bf16 时占 4.0 KB；`MTE2_V` / `V_MTE2`） |
-| `in_vw_raw[0..1]` | `[4,128]` bf16 + fp32 (`v,w`) | 2 (DB) | 6.0 KB | `[206.0, 212.0)` | `v`（1.0 KB）与 `w`（2.0 KB，bf16 时 1.0 KB）各自 512 B 对齐双缓冲（`MTE2_V` / `V_MTE2`） |
-| `work_k_buf` | `4×[4,128]` fp32 | 1 | 8.0 KB | `[212.0, 220.0)` | 由 `q, k, g, b, A_log, dt_bias, scale, lower_bound` 预处理生成的 $\tilde{q}_t, \hat{k}_t, \alpha_t, e_t$（`PIPE_V` 内顺序复用） |
-| `work_v_buf` | `[4,128]` fp32 | 1 | 2.0 KB | `[220.0, 222.0)` | 由 `w, v` 生成的 $z_t = \tilde{w}_t \odot \text{v}[t, h_v, :]$，递推阶段逐元素原地覆写复用为 `out` 的 FP32 中间值 $o_t$（零读写冲突） |
-| `o_bf16[0..1]` | `[4,128]` bf16 | 2 (DB) | 2.0 KB | `[222.0, 224.0)` | `out` 写回双缓冲（`V_MTE3` / `MTE3_V`） |
+| `stateBanks_[0..2]` | `[128,128]` fp32 | 3 (Ring) | 192.0 KB | `[0.0, 192.0)` | FP32 状态 3-Bank 环（`EVENT_ID0..2`）；BF16 状态路径改为 `stateIo_` (32 KB) + `stateFp32_` (64 KB) |
+| `qLocal_/kLocal_/vLocal_[0..1]` | `3×[4,128]` bf16 | 2 (DB) | 6.0 KB | `[192.0, 198.0)` | `q, k, v` 双缓冲（`EVENT_ID3..4`，`MTE2_V` / `V_MTE2`） |
+| `gLocal_/bLocal_/wLocal_[0..1]` | `3×[4,128]` fp32 | 2 (DB) | 12.0 KB | `[198.0, 210.0)` | `g, b, w` 双缓冲（bf16 时单份 1.0 KB；`EVENT_ID3..4`） |
+| `oBf16_[0..1]` | `[4,128]` bf16 | 2 (DB) | 2.0 KB | `[210.0, 212.0)` | `attn_out` 写回双缓冲（`EVENT_ID3..4`，`V_MTE3` / `MTE3_V`） |
+| `biasLocal_[0..1]` + `biasRaw_[0..1]` | `[128]` fp32 + `[128]` bf16（各 512 B 对齐） | 2 (DB) | 2.0 KB | `[212.0, 214.0)` | `dt_bias[hv, :]` 跨任务双缓冲（`EVENT_ID5..6`，`V_MTE2` / `MTE2_V`） |
+| `wq_/wk_/wa_/we_/wz_/oF32_` | `6×[4,128]` fp32 | 1 | 12.0 KB | `[214.0, 226.0)` | 预处理输出（$\tilde{q}_t, \hat{k}_t, \alpha_t, e_t, z_t$）与递推 FP32 输出 $o_t$ |
 
-- **总占用与余量**：共占 **224.0 KB**（空闲余量 **32.0 KB**，严格 512 B 对齐、零碎片；$r_t, \Delta v_t$, L2Norm 全程在向量寄存器内完成，且 `work_v_buf` 原地复用为 $o_t$，`T = 1/2/4` 单块完成、`T = 8` 均匀拆为 `4 + 4` 双缓冲重叠）。
+- **总占用与余量**：最坏情况（FP32 状态 + FP32 `g/b/w`）共占 **226.0 KB**（`231,424 B`，与 Host `ComputeUb()` 精确一致；空闲余量 **30.0 KB**，满足 `≤ UB − 4 KB` 门禁）。索引张量（`cu_seqlens` / `ssm_state_indices` / `num_accepted_tokens`）与 `A_log[hv]` 由 Scalar 直接通过 `GlobalTensor::GetValue` 读取，不占 UB。
 
 ## 2 实现补充（与当前 kernel 对齐）
 

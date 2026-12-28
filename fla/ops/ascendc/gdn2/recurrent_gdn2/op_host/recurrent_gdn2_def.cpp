@@ -71,7 +71,7 @@ public:
             .FormatList(formatNd)
             .IgnoreContiguous();
 
-        this->Attr("scale").AttrType(OPTIONAL).Float(1.0);
+        this->Attr("scale").AttrType(OPTIONAL).Float(0.08838834764831845f);
         this->Attr("output_final_state").AttrType(OPTIONAL).Bool(false);
         this->Attr("inplace_final_state").AttrType(OPTIONAL).Bool(false);
         this->Attr("use_qk_l2norm_in_kernel").AttrType(OPTIONAL).Bool(false);

@@ -3,140 +3,13 @@
 import os
 import sys
 import torch
-import torch.nn.functional as F
 import torch_npu  # noqa: F401
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..",
                                                 "torch_custom", "fla_npu")))
 from fla_npu.ops.ascendc import npu_recurrent_gdn2 as recurrent_gdn2
-
-
-def ref_recurrent_gdn2(
-    q, k, v, g, b, w,
-    initial_state=None, *,
-    cu_seqlens=None, ssm_state_indices=None,
-    A_log=None, dt_bias=None, num_accepted_tokens=None,
-    scale=None, output_final_state=False, inplace_final_state=False,
-    use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
-    use_bw_sigmoid_in_kernel=False, allow_neg_eigval=False,
-    lower_bound=None, state_v_first=False,
-):
-    squeezed = False
-    if q.ndim == 4 and cu_seqlens is not None:
-        squeezed = True
-        q, k, v, g, b, w = [x.squeeze(0) for x in (q, k, v, g, b, w)]
-
-    is_varlen = (q.ndim == 3)
-    if is_varlen:
-        T_total, HK, K = q.shape
-        HV, V = v.shape[1], v.shape[2]
-        N = cu_seqlens.numel() - 1
-        out = torch.zeros((T_total, HV, V), dtype=torch.float32, device=q.device)
-    else:
-        N, T, HK, K = q.shape
-        HV, V = v.shape[2], v.shape[3]
-        out = torch.zeros((N, T, HV, V), dtype=torch.float32, device=q.device)
-
-    G = HV // HK
-    sc = (K ** -0.5) if scale is None else float(scale)
-    store_final = output_final_state or inplace_final_state
-
-    if initial_state is not None:
-        state_dtype = initial_state.dtype
-        fs_shape = initial_state.shape
-        if inplace_final_state:
-            final_state = initial_state.clone()
-        elif output_final_state:
-            final_state = torch.empty(fs_shape, dtype=state_dtype, device=q.device)
-        else:
-            final_state = None
-    else:
-        state_dtype = torch.float32
-        if output_final_state:
-            n_st = int(ssm_state_indices.max().item()) + 1 if ssm_state_indices is not None else N
-            fs_shape = (n_st, HV, V, K) if state_v_first else (n_st, HV, K, V)
-            final_state = torch.empty(fs_shape, dtype=state_dtype, device=q.device)
-        else:
-            final_state = None
-
-    for n in range(N):
-        if is_varlen:
-            bos = int(cu_seqlens[n].item())
-            eos = int(cu_seqlens[n + 1].item())
-        else:
-            bos, eos = 0, T
-        t_len = eos - bos
-        if t_len == 0:
-            continue
-
-        i_t_init = 0
-        if ssm_state_indices is not None and num_accepted_tokens is not None:
-            i_t_init = int(num_accepted_tokens[n].item()) - 1
-        if ssm_state_indices is not None:
-            slot_in = int(ssm_state_indices[n].item()) if ssm_state_indices.ndim == 1 else int(ssm_state_indices[n, i_t_init].item())
-        else:
-            slot_in = n
-
-        if initial_state is not None:
-            S = initial_state[slot_in].float().clone()
-            if state_v_first:
-                S = S.transpose(-1, -2).contiguous()  # [HV, K, V]
-        else:
-            S = torch.zeros((HV, K, V), dtype=torch.float32, device=q.device)
-
-        for s in range(t_len):
-            t = bos + s
-            qt = (q[t] if is_varlen else q[n, t]).float().repeat_interleave(G, dim=0)
-            kt = (k[t] if is_varlen else k[n, t]).float().repeat_interleave(G, dim=0)
-            vt = (v[t] if is_varlen else v[n, t]).float()
-            gt = (g[t] if is_varlen else g[n, t]).float()
-            bt = (b[t] if is_varlen else b[n, t]).float()
-            wt = (w[t] if is_varlen else w[n, t]).float()
-
-            if use_qk_l2norm_in_kernel:
-                qt = qt / torch.sqrt((qt * qt).sum(dim=-1, keepdim=True) + 1e-6)
-                kt = kt / torch.sqrt((kt * kt).sum(dim=-1, keepdim=True) + 1e-6)
-            qt = qt * sc
-
-            if use_gate_in_kernel:
-                xt = gt + (dt_bias.float() if dt_bias is not None else 0.0)
-                a = torch.exp(A_log.float()).unsqueeze(-1) if A_log is not None else 1.0
-                if lower_bound is not None:
-                    gt = float(lower_bound) * torch.sigmoid(a * xt)
-                else:
-                    gt = -a * F.softplus(xt)
-            alpha = torch.exp(gt)  # [HV, K]
-
-            if use_bw_sigmoid_in_kernel:
-                bt = torch.sigmoid(bt) * (2.0 if allow_neg_eigval else 1.0)
-                wt = torch.sigmoid(wt)
-
-            S = S * alpha.unsqueeze(-1)  # [HV, K, V]
-            et = bt * kt                 # [HV, K]
-            zt = wt * vt                 # [HV, V]
-            rt = torch.einsum("hkv,hk->hv", S, et)
-            dv = zt - rt
-            S = S + torch.einsum("hk,hv->hkv", kt, dv)
-            ot = torch.einsum("hkv,hk->hv", S, qt)
-
-            if is_varlen:
-                out[t] = ot
-            else:
-                out[n, t] = ot
-
-            if store_final and ssm_state_indices is not None and ssm_state_indices.ndim == 2:
-                slot_out = int(ssm_state_indices[n, s].item())
-                st_w = S.transpose(-1, -2) if state_v_first else S
-                final_state[slot_out] = st_w.to(state_dtype)
-
-        if store_final and (ssm_state_indices is None or ssm_state_indices.ndim == 1):
-            st_w = S.transpose(-1, -2) if state_v_first else S
-            final_state[slot_in] = st_w.to(state_dtype)
-
-    out_bf16 = out.to(torch.bfloat16)
-    if squeezed:
-        out_bf16 = out_bf16.unsqueeze(0)
-    return out_bf16, final_state
+from reference_recurrent_gdn2 import ref_recurrent_gdn2
 
 
 def check_case(name, o_npu, h_npu, o_ref, h_ref, tol_o=2e-2, tol_h=2e-2):
@@ -184,13 +57,14 @@ def main():
     o3r, h3r = ref_recurrent_gdn2(q, k, v, g, b, w, **kw3)
     check_case("3_full_fused_softplus_null_init", o3, h3, o3r, h3r)
 
-    # 4. Lower-bound Sigmoid (no A_log) + inplace_final_state
+    # 4. Lower-bound Sigmoid (no A_log) + inplace_final_state (output_final_state=False -> returns None)
     h0_ip = h0.clone()
     h0_ip_ref = h0.clone()
     kw4 = dict(lower_bound=-3.0, inplace_final_state=True, use_gate_in_kernel=True, use_bw_sigmoid_in_kernel=True)
     o4, h4 = recurrent_gdn2(q, k, v, g, b, w, initial_state=h0_ip, **kw4)
     o4r, h4r = ref_recurrent_gdn2(q, k, v, g, b, w, initial_state=h0_ip_ref, **kw4)
-    check_case("4_lower_bound_no_alog_inplace", o4, h4, o4r, h4r)
+    assert h4 is None and h4r is None, f"Expected None when output_final_state=False, got {type(h4)}, {type(h4r)}"
+    check_case("4_lower_bound_no_alog_inplace", o4, h0_ip, o4r, h0_ip_ref)
 
     # 5. Varlen 3D with empty sequence
     cu = torch.tensor([0, 5, 5, 12], dtype=torch.int32, device=dev)
@@ -217,11 +91,14 @@ def main():
     pool = torch.randn(16, HV, K, V, dtype=torch.float32, device=dev) * 0.2
     sidx = torch.tensor([[1, 2, 3, 4, 5], [8, 9, 10, 11, 12]], dtype=torch.int32, device=dev)
     acc = torch.tensor([2, 3], dtype=torch.int32, device=dev)
-    o6, h6 = recurrent_gdn2(qm, km, vm, gm, bm, wm, initial_state=pool.clone(), ssm_state_indices=sidx,
+    pool_npu = pool.clone()
+    pool_ref = pool.clone()
+    o6, h6 = recurrent_gdn2(qm, km, vm, gm, bm, wm, initial_state=pool_npu, ssm_state_indices=sidx,
                             num_accepted_tokens=acc, inplace_final_state=True, use_qk_l2norm_in_kernel=True)
-    o6r, h6r = ref_recurrent_gdn2(qm, km, vm, gm, bm, wm, initial_state=pool.clone(), ssm_state_indices=sidx,
+    o6r, h6r = ref_recurrent_gdn2(qm, km, vm, gm, bm, wm, initial_state=pool_ref, ssm_state_indices=sidx,
                                   num_accepted_tokens=acc, inplace_final_state=True, use_qk_l2norm_in_kernel=True)
-    check_case("6_mtp_2d_3bank_async", o6, h6, o6r, h6r)
+    assert h6 is None and h6r is None
+    check_case("6_mtp_2d_3bank_async", o6, pool_npu, o6r, pool_ref)
 
     # 7. BF16 state I/O (zero extra UB)
     h0_b16 = h0.to(torch.bfloat16)

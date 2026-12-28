@@ -105,10 +105,8 @@ std::tuple<Tensor, std::optional<Tensor>> run_recurrent_gdn2(
                     nd_out_tensor(final_meta));
 
     std::optional<Tensor> result_state;
-    if (inplace_final_state) {
-        result_state = initial_state;
-    } else if (output_final_state) {
-        result_state = final_state_out;
+    if (output_final_state) {
+        result_state = inplace_final_state ? initial_state : final_state_out;
     }
     return {out, result_state};
 }

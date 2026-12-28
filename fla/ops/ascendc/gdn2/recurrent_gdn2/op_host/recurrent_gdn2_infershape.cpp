@@ -52,6 +52,11 @@ ge::graphStatus InferShapeRecurrentGdn2(InferShapeContext *context)
         OP_LOGE_FOR_INVALID_SHAPEDIM(opName, "query", std::to_string(rank), "3 or 4");
         return ge::GRAPH_FAILED;
     }
+    if (valueShape->GetDimNum() != rank) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(opName, "value", std::to_string(valueShape->GetDimNum()),
+                                    std::to_string(rank));
+        return ge::GRAPH_FAILED;
+    }
     const size_t headDim = (rank == 3) ? 1 : 2;
     const size_t lastDim = (rank == 3) ? 2 : 3;
     outShape->SetDimNum(rank);

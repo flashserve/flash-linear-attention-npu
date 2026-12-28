@@ -1213,7 +1213,11 @@ private:
 
     __aicore__ inline uint64_t ReadSidx(uint64_t batch, uint64_t tokenPos) const
     {
-        uint64_t idx = is2dSidx_ ? (batch * static_cast<uint64_t>(sidxWidth_) + tokenPos) : batch;
+        uint64_t col = tokenPos;
+        if (is2dSidx_ && col >= static_cast<uint64_t>(sidxWidth_)) {
+            col = static_cast<uint64_t>(sidxWidth_) - 1u;
+        }
+        uint64_t idx = is2dSidx_ ? (batch * static_cast<uint64_t>(sidxWidth_) + col) : batch;
         int64_t slot = ((flags_ & GDN2_FLAG_SIDX_INT64) != 0u)
             ? sidx64Gm_.GetValue(idx)
             : static_cast<int64_t>(sidx32Gm_.GetValue(idx));

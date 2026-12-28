@@ -793,6 +793,10 @@ def npu_recurrent_gdn2(
 
     if initial_state is None and inplace_final_state:
         raise ValueError("initial_state cannot be None when inplace_final_state=True")
+    if initial_state is not None and initial_state.requires_grad:
+        if inplace_final_state:
+            _refuse_grad_state("npu_recurrent_gdn2", initial_state)
+        initial_state = initial_state.detach()
     if q.ndim == 3 and cu_seqlens is None:
         raise ValueError("cu_seqlens is required for 3D (TND) input")
 

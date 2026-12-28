@@ -37,19 +37,19 @@ def ref_recurrent_gdn2(
         state_dtype = initial_state.dtype
         fs_shape = initial_state.shape
         if inplace_final_state:
-            final_state = initial_state.clone()
+            state_buf = initial_state
         elif output_final_state:
-            final_state = torch.empty(fs_shape, dtype=state_dtype, device=q.device)
+            state_buf = torch.empty(fs_shape, dtype=state_dtype, device=q.device)
         else:
-            final_state = None
+            state_buf = None
     else:
         state_dtype = torch.float32
         if output_final_state:
             n_st = int(ssm_state_indices.max().item()) + 1 if ssm_state_indices is not None else N
             fs_shape = (n_st, HV, V, K) if state_v_first else (n_st, HV, K, V)
-            final_state = torch.empty(fs_shape, dtype=state_dtype, device=q.device)
+            state_buf = torch.empty(fs_shape, dtype=state_dtype, device=q.device)
         else:
-            final_state = None
+            state_buf = None
 
     for n in range(N):
         if is_varlen:
@@ -58,16 +58,24 @@ def ref_recurrent_gdn2(
         else:
             bos, eos = 0, T
         t_len = eos - bos
-        if t_len == 0:
-            continue
 
         i_t_init = 0
         if ssm_state_indices is not None and num_accepted_tokens is not None:
-            i_t_init = int(num_accepted_tokens[n].item()) - 1
+            i_t_init = max(int(num_accepted_tokens[n].item()) - 1, 0)
+            if ssm_state_indices.ndim == 2:
+                i_t_init = min(i_t_init, int(ssm_state_indices.shape[1]) - 1)
         if ssm_state_indices is not None:
             slot_in = int(ssm_state_indices[n].item()) if ssm_state_indices.ndim == 1 else int(ssm_state_indices[n, i_t_init].item())
         else:
             slot_in = n
+
+        if t_len == 0:
+            if output_final_state and not inplace_final_state:
+                if initial_state is not None:
+                    state_buf[slot_in] = initial_state[slot_in]
+                else:
+                    state_buf[slot_in].zero_()
+            continue
 
         if initial_state is not None:
             S = initial_state[slot_in].float().clone()
@@ -119,13 +127,13 @@ def ref_recurrent_gdn2(
             if store_final and ssm_state_indices is not None and ssm_state_indices.ndim == 2:
                 slot_out = int(ssm_state_indices[n, s].item())
                 st_w = S.transpose(-1, -2) if state_v_first else S
-                final_state[slot_out] = st_w.to(state_dtype)
+                state_buf[slot_out] = st_w.to(state_dtype)
 
         if store_final and (ssm_state_indices is None or ssm_state_indices.ndim == 1):
             st_w = S.transpose(-1, -2) if state_v_first else S
-            final_state[slot_in] = st_w.to(state_dtype)
+            state_buf[slot_in] = st_w.to(state_dtype)
 
     out_bf16 = out.to(torch.bfloat16)
     if squeezed:
         out_bf16 = out_bf16.unsqueeze(0)
-    return out_bf16, final_state
+    return out_bf16, (state_buf if output_final_state else None)
