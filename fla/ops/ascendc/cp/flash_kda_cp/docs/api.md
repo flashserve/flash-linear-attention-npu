@@ -34,7 +34,10 @@ CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有�
 
 ## 会话与错误处理
 
-Open 分别检查 Cube 和 Vector 的物理数量及成功读取的正值设备和流限额，按两者可用数量的 min(Cube, floor(Vector / 2)) 折算 MIX 组。至少 24 组使用 24 组，20～23 组使用 20 组，低于 20 组或物理规格查询失败返回 -3。组内所有 Rank 需采用同一预算，会话期间保持限额不变，调整限额前先关闭会话。
+Open 读取物理 Cube、Vector 数量，以及可用的设备和流配额。每个 PE 先取各项有效正限额与物理数量的最小值，再按 min(Cube, floor(Vector / 2)) 得到本地 MIX 组上限。Open 在初始化期间交换上限，所有 PE 按最小值规划，同时受会话对称区的固定槽位容量约束。物理规格查询失败或没有可用组时返回 -3。整个会话使用同一条流并保持限额不变，调整配额前先关闭会话。
+
+Prepare 返回的 groups 是实际发射宽度，可能小于会话预算。新增路径 FLASH_KDA_CP_SLICE（9）按时间切分单个 Head，此时 groups 除以 HV 即为每个 Head 的时间分区数。它复用现有工作区，无需在上层重排张量。旧路径编号保持不变。
+
 
 各 Rank 使用相同的拓扑映射、全局形状、边界和调用顺序。拓扑和边界数组放在 Host，分别在 Open、Prepare 返回后即可释放。
 
@@ -104,7 +107,7 @@ out = flash_kda_cp(q, k, v, g, beta, cp_context=ctx, layout="NTD", **options).ou
 
 ACLNN 将 partitionLayout 设为 1，frontNumSeqs 为前半段的段数，localCuSeqlens 只包含一次本地半段切点。pre 和 post 各为长度 2 的数组，以 2P 个逻辑分片为单位，分别记录两半的前驱和后继跨度。默认 partitionLayout=0 保留连续分片语义。旧版 C 形状接口只处理连续分片。
 
-公开 Python Session 仍使用默认 Rank 顺序。测试中的非顺序映射通过原生 FlashKdaCpOpen 拓扑传入。图捕获、训练、初态输入和末状态输出仍不支持。使用 TND 或 BSND 时请保证运行环境包含 Transpose 算子及其依赖。
+公开 Python Session 仍使用默认 Rank 顺序。测试中的非顺序映射通过原生 FlashKdaCpOpen 拓扑传入。图捕获、训练、初态输入和末状态输出仍不支持。直接调用 ACLNN 的 TND 或 BSND 需要 Transpose 算子及其依赖。
 
 
-Zigzag 的 Python 入口在当前 Session 流上将 TND、BSND 通过框架连续化为 NTD、BNSD，然后调用同一 ACLNN。该转换只改变物理轴顺序，不改变 token 归属。若输入本来就具有所需的连续步幅，框架可直接使用视图。否则需要额外的设备复制和临时存储，未计入算子本体的性能数字。优先直接提供 NTD 或 BNSD 可免去此转换。直接调用 ACLNN 的 TND 和 BSND 仍依赖环境中的 Transpose 实现。
+Contiguous 的 Python 入口优先保留 ACLNN 的布局转换。仅当序列优先布局在获取工作区阶段返回 ACLNN_ERR_INNER 且尚未生成执行器时，才尝试框架转换。成功后在本 Session 内复用该选择。不会重试已经提交的任务。Zigzag 的 Python 入口在当前 Session 流上将 TND、BSND 通过框架连续化为 NTD、BNSD，然后调用同一 ACLNN。该转换只改变物理轴顺序，不改变 token 归属。若输入本来就具有所需的连续步幅，框架可直接使用视图。否则需要额外的设备复制和临时存储，未计入算子本体的性能数字。优先直接提供 NTD 或 BNSD 可免去此转换。直接调用 ACLNN 的 TND 和 BSND 仍依赖环境中的 Transpose 实现。

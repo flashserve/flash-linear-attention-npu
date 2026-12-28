@@ -680,16 +680,12 @@ bool PreferChain(const Partition &p, const FlashKdaCpTopology &t, const FlashKda
 
 struct Slice {
     int time = 1;
-    int columns = 1;
-    int orderedTree = 0;
-    int Width() const { return time * columns; }
+    int Width() const { return time; }
     void Bind(Plan &p) const
     {
         p.launch = p.primary = p.meta[1] * Width();
         p.route = FLASH_KDA_CP_SLICE;
-        p.meta[p.words++] = columns;
         p.meta[p.words++] = time;
-        p.meta[p.words++] = orderedTree;
     }
 };
 
@@ -722,23 +718,17 @@ Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
     const Work fixed = W::Prepare + W::Summary;
     Work best = Work(tiles)*(fixed + W::Direct);
     Slice selected{};
-    for (int columns : {1,2,4}) {
-        if (columns > budget || (columns > 1 && (!aligned || s.boundaryCount != 2))) continue;
-        const int limit = std::min(budget/columns,shortest/(2*pair));
-        for (int time = 1; time <= limit; ++time) {
-            if (time*columns == 1) continue;
-            // The final owner also holds any partial pair.
-            const int peak = (maxRows/pair + time-1)/time;
-            if (peak*pair + (aligned ? 0 : pair-1) > DirectTiles*Chunk) continue;
-            const int rounds = Depth(time);
-            const int slow = 2*((longest/pair + time-1)/time) + Tiles(longest%pair);
-            const int output = columns == 1 ? W::Direct : W::Shared + (W::Direct-W::Shared)/columns;
-            const int joins = columns == 1 ? 0 : columns * W::State;
-            Work cost = Work(slow)*(fixed + output) + Work(rounds)*2*W::Compose + joins;
-            if (cost < best) {
-                best = cost;
-                selected = {time,columns,time > 2};
-            }
+    // Four complete chunks amortize local summary publication. Partial
+    // pairs belong to the last worker and must fit its Prepare cache too.
+    const int limit = std::min(budget, shortest / (2 * pair));
+    for (int time = 2; time <= limit; ++time) {
+        const int peak = (maxRows / pair + time - 1) / time;
+        if (peak * pair + (aligned ? 0 : pair - 1) > DirectTiles * Chunk) continue;
+        const int slow = 2 * ((longest / pair + time - 1) / time) + Tiles(longest % pair);
+        const Work cost = Work(slow) * (fixed + W::Direct) + Work(Depth(time)) * 2 * W::Compose;
+        if (cost < best) {
+            best = cost;
+            selected.time = time;
         }
     }
     return selected;

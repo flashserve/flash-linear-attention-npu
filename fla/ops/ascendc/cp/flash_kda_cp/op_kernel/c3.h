@@ -611,11 +611,7 @@ struct OutputCube {
     template<bool Mate = false, int Width = K, bool Ragged = false>
     __aicore__ inline void LocalStep(TPipe& pipe, __gm__ ScanCache& s,
                                       int t, GM_ADDR out, int stride, GM_ADDR saved,
-                                      __gm__ ScanGroup* group = nullptr, int column = 0, int valid = BT
-#ifdef FLA_CP_SLICE
-        , GM_ADDR query = nullptr
-#endif
-        )
+                                      __gm__ ScanGroup* group = nullptr, int column = 0, int valid = BT)
     {
         // Direct ND-to-NZ reads avoid restoring the three largest matrices.
         // Column workers share immutable inputs but own separate state and deltas.
@@ -630,16 +626,12 @@ struct OutputCube {
         if constexpr (Width == K) {
             Copy<BT, K>(32768 + U_POS, saved ? saved + step : Bytes(s.u + t * TILE), pitch);
         } else {
-#ifdef FLA_CP_SLICE
-        Copy<BT, Width>(32768 + U_POS, Bytes(s.u + t * TILE + column), K);
-#else
-        // A partial column tile cannot borrow a full strided output tile.
+            // A partial column tile cannot borrow a full strided output tile.
             if (Ragged && valid < BT) {
                 Copy<BT, Width>(32768 + U_POS, Bytes(s.x + column), K);
             } else {
                 Copy<BT, Width>(32768 + U_POS, out, stride);
             }
-#endif
         }
 #ifndef FLA_CP_SCAN_VARIANT
         CrossCoreWaitFlag<2, PIPE_MTE2>(Mate ? 1 : 0);
@@ -651,11 +643,7 @@ struct OutputCube {
         if constexpr (Width == K) {
             LoadQuery(s, t, out, stride, Ragged ? valid : BT, Ragged && Mate ? Bytes(s.x) : nullptr);
         } else {
-#ifdef FLA_CP_SLICE
-            Copy<BT, K>(TILE, query + t * TILE * sizeof(bfloat16_t));
-#else
             Copy<BT, K>(TILE, Ragged && valid < BT ? Bytes(s.qg) : Bytes(s.u + t * TILE));
-#endif
         }
         Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
         Copy<BT, K>(2 * TILE, saved ? saved + 2 * step : Bytes(s.kg + t * TILE), pitch);
@@ -1742,7 +1730,7 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.aLog = (src.mode & 8) ? src.aLog + h * 4 : nullptr;
 #ifdef FLA_CP_OVERLAP_SCAN
     auto dst = src.output + RowBytes(pos, src.heads, h);
-#if defined(FLA_CP_COLUMNS) && !defined(FLA_CP_SLICE)
+#ifdef FLA_CP_COLUMNS
     if (rows) {
         // U and the final result share a column owner. Both cores need
         // the entire Qg row, so it lives in U's original cache instead.
@@ -2013,7 +2001,7 @@ __aicore__ inline void AdvanceOne(TPipe& pipe, __gm__ ScanGroup& group, LocalTen
     Brcb(factors, decay, 8, {1, 8});
     PipeBarrier<PIPE_V>();
     BinaryRepeatParams p{1, 1, 0, Width / 8, Width / 8, 1};
-    Mul(state, state, factors, Width < 64 ? Width : 64, K / 2, p);
+    Mul(state, state, factors, 64, K / 2, p);
     if constexpr (Width == K) Mul(state[64], state[64], factors, 64, K / 2, p);
     CrossCoreWaitFlag<2, PIPE_MTE2>(Slot ? 2 : 3);
     auto source = Slot ? Bytes(group.right.a) : Bytes(group.cache.delta);

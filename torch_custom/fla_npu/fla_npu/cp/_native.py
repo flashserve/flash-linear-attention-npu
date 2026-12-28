@@ -32,6 +32,10 @@ def library():
     return lib
 
 
+class LayoutPreparationError(RuntimeError):
+    """Sequence-major executor creation failed before task submission."""
+
+
 def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid, heads):
     import torch
     session = ctx.session
@@ -66,14 +70,18 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
     out = inputs[0].new_empty((1, *shape) if layout in ("BSND", "BNSD") else shape)
     size, executor = U(), P()
     try:
-        check(lib.aclnnFlashKdaCpFwdGetWorkspaceSize(
+        rc = lib.aclnnFlashKdaCpFwdGetWorkspaceSize(
             *(tensor(x) for x in inputs), tensor(alpha), None, tensor(ctx.local_cu_seqlens),
             array(ctx.metadata.part_pre or (ctx.metadata.pre_num_ranks,)),
             array(ctx.metadata.part_post or (ctx.metadata.post_num_ranks,)), tensor(ctx._comm),
             None, 0, ctx.partition_layout, ctx.front_num_seqs, ctx.exchange_mode, session._epoch + 1,
             layout.encode(), scale, bound, False, safe, gate, norm, sigmoid, False,
-            tensor(out), *([None] * 15), C.byref(size), C.byref(executor)),
-            "aclnnFlashKdaCpFwdGetWorkspaceSize")
+            tensor(out), *([None] * 15), C.byref(size), C.byref(executor))
+        # ACLNN_ERR_INNER during workspace discovery may indicate a missing
+        # Transpose implementation. Never retry an executor after submission.
+        if rc == 561000 and not executor.value and layout in ("TND", "BSND"):
+            raise LayoutPreparationError("sequence-major workspace discovery failed (561000)")
+        check(rc, "aclnnFlashKdaCpFwdGetWorkspaceSize")
         workspace = torch.empty(size.value, device=session.device, dtype=torch.uint8)
         check(lib.aclnnFlashKdaCpFwd(workspace.data_ptr(), size.value, executor, stream),
               "aclnnFlashKdaCpFwd")

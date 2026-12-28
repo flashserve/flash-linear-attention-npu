@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""NPU Zigzag checks. Launch one worker per PE with the session environment."""
+"""A3 small-HV checks. Launch one worker per PE with the session environment."""
 from pathlib import Path
 import os, sys, types, json, math, ctypes
 import torch
@@ -19,6 +19,30 @@ def indices(p, r, w, layout):
     return torch.arange(2*p*w).reshape(2*p, w)[[r, -1-r]].flatten()
 
 def cases(p, suite):
+    if suite.startswith('public'):
+        hv=int(suite.split('_')[1])
+        for w in (33, 512, 2048):
+            yield 'longcarry',w,1,hv,[0,2*w*p]
+            yield 'dense',w,hv,hv,[0,2*w*p]
+        return
+    if suite.startswith('cross'):
+        for hv in (1,2,3,4,6,8,10,11,12,13,16,17,19,20,21,23,24,25,33,65,127):
+            for w in (257,1024):
+                yield 'longcarry',w,1,hv,[0,2*w*p]
+            w=512
+            yield 'turn',w,1,hv,[0,p*w-w//2,p*w+w//2,2*p*w]
+            yield 'packed',w,1,hv,[i*w for i in range(2*p+1)]
+        yield 'random',128,1,3,[0,p*256]
+        return
+    if suite.startswith('edge'):
+        for hv in (1,3,8,12):
+            for w in (4097, 5120, 5121, 8193, 10240, 10241):
+                yield 'longcarry',w,1,hv,[0,2*w*p]
+        for hv in (1,3,8):
+            w=4096
+            yield 'pieces',w,1,hv,[i*1024 for i in range(8*p+1)]
+            yield 'zigturn',w,1,hv,[0,1024,p*w-1024,p*w+1024,2*p*w]
+        return
     if suite.startswith('cuts'):
         for hv in (1,3,4,8,12):
             for w in (511, 512, 777, 1024, 1025, 2049):
@@ -151,7 +175,21 @@ def run():
             lib.FlashKdaCpOpen=open_with_pe
             return lib
         _native.library=mapped
-    s=FlashKdaCpSession(None,r,p,width,128,None,False,os.environ['BOOTSTRAP'])
+    public = sys.argv[1].startswith('public')
+    if public:
+        import torch.distributed as dist
+        from fla_npu.cp import create_flash_kda_cp_session
+        dist.init_process_group("gloo")
+        for bad in (0,129,True):
+            try:
+                create_flash_kda_cp_session(cp_group=dist.group.WORLD, num_heads=bad)
+            except ValueError:
+                continue
+            raise AssertionError("invalid session capacity accepted")
+        s=create_flash_kda_cp_session(cp_group=dist.group.WORLD, num_heads=int(sys.argv[1].split('_')[1]),
+                                      local_world_size=width, strict_agree=True)
+    else:
+        s=FlashKdaCpSession(None,r,p,width,128,None,False,os.environ['BOOTSTRAP'])
     success=True
     try:
         assert 2<=p<=64
@@ -164,12 +202,15 @@ def run():
                 batch,opt,gold=make(p,idx,w,h,hv,edges,**({'carry':True} if tag=='longcarry' else {}))
                 ctx=build_flash_kda_cp_context(edges,session=s,partition_layout=layout)
                 tensor_layout='TND' if 'tnd' in sys.argv[1] else 'NTD'
-                args=[(x if tensor_layout=='TND' else x.transpose(0,1).contiguous()).npu() for x in batch]
+                if 'bsnd' in sys.argv[1]:
+                    tensor_layout='BSND'
+                args=[(x[None] if tensor_layout=='BSND' else x if tensor_layout=='TND'
+                       else x.transpose(0,1).contiguous()).npu() for x in batch]
                 out=[flash_kda_cp(*args,layout=tensor_layout,cp_context=ctx,**opt).out for _ in range(3)]
                 outs=[x.cpu() for x in out]
                 s.check_completion()
-                y=outs[0]
-                stable=all(torch.equal(y,z) for z in outs[1:])
+                stable=all(torch.equal(outs[0],z) for z in outs[1:])
+                y=outs[0].squeeze(0) if tensor_layout=='BSND' else outs[0]
                 finite=bool(torch.isfinite(y).all())
                 rel=float((y.double()-gold.double()).norm()/gold.double().norm().clamp_min(1e-40))
                 # Random probes report the FP64 discrepancy separately, as in test_gva.
@@ -180,6 +221,8 @@ def run():
                 print('CHECK',json.dumps([pe,r,tag,layout,w,h,hv,stable,finite,valid,rel]),flush=True)
     finally:
         s.close()
+        if public:
+            dist.destroy_process_group()
     if not success:
         raise AssertionError('Zigzag output validation failed')
     print('validated',pe,flush=True)

@@ -91,6 +91,7 @@ class FlashKdaCpSession:
         self.rank, self.world_size, self.local_world_size = rank, world, local
         self.node_rank, self.local_rank = divmod(rank, local)
         self.num_heads, self.max_tokens_per_rank = heads, capacity
+        self._framework_transpose = False
         self.enable_training = False
         self.strict_agree = strict
         self.device = torch.device("npu", torch.npu.current_device())

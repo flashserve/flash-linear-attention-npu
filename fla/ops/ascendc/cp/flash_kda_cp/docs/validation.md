@@ -153,3 +153,11 @@
 ## R32 开发期验证计划
 
 保持 ABI、输入分布、标杆、16K 入站预取限制与 R31B 对照不变。新增 HV 1 至 128、奇数尾波、流配额、交替布局和跨节点场景。性能使用各轮最慢 Rank 的 Task Duration(us)，按配对用例统计。
+
+### 小 HV 复测
+
+使用 C++17 将 test_small_plan.cpp 与 plan.cpp 一起编译，包含 op_host 头文件。检查 HV 0 与 129 拦截、合法头数、非顺序 PE、不同组数、树宽与缓存限制。NPU 测试由每个 PE 独立运行 test_small_hv.py，参数依次为套件和流配额（0 表示保持默认）。配置同一 BOOTSTRAP、WORLD_SIZE、RANK、LOCAL_RANK 及本次编译的 FLASH_KDA_CP_LIB。仅使用 CP2 到 CP64。
+
+- sweep 遍历 HV 1 至 128。split 检查长距离状态传递、不同 Head 数及随机输入。cuts 与 edge 验证折返、尾块、多段及常驻区边界。cross 用于多节点。附加 perm 交换相邻逻辑 Rank，mixed 只对 PE 0 施加配额，tnd 使用序列优先输入。
+- 每种布局连续调用三次。解析标杆在全局自然顺序计算最后写入位置，再提取本地期望值，逐元素比较。随机探针独立逐 token 计算 FP64，记录相对 L2，并检查有限性与重复一致性。该探针不提供 ATK 双标杆结论。
+- 性能按相同输入和资源配额配对。每轮取所有 Rank 的最大 Task Duration(us)，去掉预热，再取中位数。旧路径同时对比输出指纹、启动宽度和实际发射模板。
