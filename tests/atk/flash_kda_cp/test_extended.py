@@ -424,8 +424,8 @@ def run():
             open_session=lib.FlashKdaCpOpen
             def open_with_pe(ptr,endpoint,stream):
                 a=(_native.I*p)(*order)
-                hosts=(_native.I*p)(*hosts)
-                topology=_native.Topology(p,r,a,hosts)
+                host_table=(_native.I*p)(*hosts)
+                topology=_native.Topology(p,r,a,host_table)
                 return open_session(ctypes.byref(topology),endpoint,stream)
             lib.FlashKdaCpOpen=open_with_pe
             return lib
