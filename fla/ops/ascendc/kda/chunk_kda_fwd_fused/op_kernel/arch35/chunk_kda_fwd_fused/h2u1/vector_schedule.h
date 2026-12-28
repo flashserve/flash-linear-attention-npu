@@ -494,6 +494,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(beta2_ub_h1);
         if constexpr (phase != Drain) {
             vec_v_kds<1, 0>(kdaImp1, v_kds1_ub_h1, kds1_ub_h1, beta2_ub_h1);
+            kdaImp0.load_v<0>(iter * 2);
             ub_to_l1_mqk(kdaImp1, mqk_h1, mqk_ub_h1);
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub4_h1);
         }
@@ -515,7 +516,6 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_V>(kds2_ub_h0);
         if constexpr (phase != Drain) {
-            kdaImp0.load_v<0>(iter * 2);
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub3_h1);
             syncCV.SetIntraBlock<VtoMTE1_UBRelease>(beta2_ub_h0);
         }

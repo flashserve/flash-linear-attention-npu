@@ -284,21 +284,14 @@ protected:
         CopyNzPair<64>(kdki_ub_addr, kdki_l0c_addr);
     }
 
-    // H2U1 writes each AIV separately. H1U2 uses one paired Fixpipe transfer.
-    template <bool Paired> __aicore__ inline void l0c_to_ub_bf16_pair(uint32_t kds1_ub, uint32_t kds1_c)
+    // Dual-destination Fixpipe requires NoQuant. Convert and write 16 rows per AIV.
+    __aicore__ inline void l0c_to_ub_bf16_pair(uint32_t kds1_ub, uint32_t kds1_c)
     {
         auto kds_l0c_addr1 = L0c<float>(Layout::addrL0C[kds1_c] * 1024);
+        auto kds_l0c_addr2 = L0c<float>(Layout::addrL0C[kds1_c] * 1024 + 16 * 16 * 4);
         auto kds_ub_addr = Ub<bfloat16_t>(Layout::addrUB[kds1_ub] * 512);
-        if constexpr (Paired)
-        {
-            CopyBf16Pair(kds_ub_addr, kds_l0c_addr1);
-        }
-        else
-        {
-            auto kds_l0c_addr2 = L0c<float>(Layout::addrL0C[kds1_c] * 1024 + 16 * 16 * 4);
-            copy_l0c_to_ub_bf16<true, 0, 32, 128>(kds_ub_addr, kds_l0c_addr1);
-            copy_l0c_to_ub_bf16<true, 1, 32, 128>(kds_ub_addr, kds_l0c_addr2);
-        }
+        copy_l0c_to_ub_bf16<true, 0, 32, 128>(kds_ub_addr, kds_l0c_addr1);
+        copy_l0c_to_ub_bf16<true, 1, 32, 128>(kds_ub_addr, kds_l0c_addr2);
     }
 
     __aicore__ inline void l0c_to_l1_mm1(uint32_t mm1, uint32_t mm1_c)

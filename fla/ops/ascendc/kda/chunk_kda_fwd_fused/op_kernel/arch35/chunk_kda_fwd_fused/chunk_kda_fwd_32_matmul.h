@@ -15,19 +15,6 @@ __aicore__ inline void CopyNzPair(AscendC::LocalTensor<float> dst, AscendC::Loca
                      0, false, false, static_cast<uint64_t>(QuantMode_post::NoConv),
                      0, false, 0, false, false, false, false);
 }
-
-__aicore__ inline void CopyBf16Pair(AscendC::LocalTensor<bfloat16_t> dst, AscendC::LocalTensor<float> src)
-{
-    static constexpr AscendC::FixpipeConfig cfg = {AscendC::CO2Layout::ROW_MAJOR, true};
-    AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::ROW_MAJOR> p;
-    p.nSize = 128;
-    p.mSize = 32;
-    p.srcStride = 32;
-    p.dstStride = 128;
-    p.quantPre = QuantMode_t::F322BF16;
-    p.dualDstCtl = 1;
-    AscendC::Fixpipe<bfloat16_t, float, cfg>(dst, src, p);
-}
 } // namespace KdaForward::Chunk32
 
 // KDA 形状常量(与 aiv 侧一致;数值相同的轴按语义分开命名)
