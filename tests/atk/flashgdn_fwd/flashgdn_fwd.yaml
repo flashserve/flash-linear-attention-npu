@@ -1,0 +1,77 @@
+name: flashgdn_fwd
+api: pytorch
+api_type: executor_flashgdn_fwd
+aclnn_name: FlashGdnFwd
+version: v2.1
+generate: generator_flashgdn_fwd
+dtype_numbers: 66
+extra_numbers: 0
+standard:
+  acc: mixed_tolerance_bm
+  perf: not_key
+inputs:
+  - name: q
+    type: tensor
+    required: true
+    dtypes: {values: [bf16]}
+    ranges: {valid: {values: [[-0.15, 0.15]]}, invalid: {values: []}}
+    shapes:
+      dim_numbers: {values: [4]}
+      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}, {values: [128]}]
+  - name: k
+    type: tensor
+    required: true
+    dtypes: {values: [bf16]}
+    ranges: {valid: {values: [[-0.15, 0.15]]}, invalid: {values: []}}
+    shapes:
+      dim_numbers: {values: [4]}
+      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}, {values: [128]}]
+  - name: v
+    type: tensor
+    required: true
+    dtypes: {values: [bf16]}
+    ranges: {valid: {values: [[-0.5, 0.5]]}, invalid: {values: []}}
+    shapes:
+      dim_numbers: {values: [4]}
+      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}, {values: [128]}]
+  - name: g
+    type: tensor
+    required: true
+    dtypes: {values: [fp32]}
+    ranges: {valid: {values: [[-0.1, -0.005]]}, invalid: {values: []}}
+    shapes:
+      dim_numbers: {values: [3]}
+      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}]
+  - name: beta
+    type: tensor
+    required: true
+    dtypes: {values: [fp32]}
+    ranges: {valid: {values: [[0.2, 0.8]]}, invalid: {values: []}}
+    shapes:
+      dim_numbers: {values: [3]}
+      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}]
+  - name: initial_state
+    type: tensor
+    required: true
+    dtypes: {values: [fp32]}
+    ranges: {valid: {values: [[-0.125, 0.125]]}, invalid: {values: []}}
+    shapes:
+      dim_numbers: {values: [4]}
+      dim_values: [{values: [1]}, {values: [1]}, {values: [128]}, {values: [128]}]
+  - name: a_log
+    type: tensor
+    required: true
+    dtypes: {values: [fp32]}
+    ranges: {valid: {values: [[-3.0, -1.0]]}, invalid: {values: []}}
+    shapes: {dim_numbers: {values: [1]}, dim_values: [{values: [1]}]}
+  - name: dt_bias
+    type: tensor
+    required: true
+    dtypes: {values: [fp32]}
+    ranges: {valid: {values: [[-0.5, 0.5]]}, invalid: {values: []}}
+    shapes: {dim_numbers: {values: [1]}, dim_values: [{values: [1]}]}
+  - name: case_spec
+    type: attr
+    required: true
+    dtypes: {values: [non_param]}
+    ranges: {valid: {values: ['{"tokens":32}']}, invalid: {values: []}}
