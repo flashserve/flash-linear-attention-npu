@@ -25,10 +25,11 @@ compile_variant() {
 objects=()
 pids=()
 for assisted in 0 1; do
-    for route in SCAN DIRECT PAIRED COLUMNS ZIGZAG ZIGZAG_C1 SLICE; do
+    # Keep the same deterministic object order for clean and incremental links.
+    for route in COLUMNS DIRECT PAIRED SCAN SLICE ZIGZAG_C1 ZIGZAG; do
         if [[ ( $route == ZIGZAG* || $route == SLICE ) && $assisted == 1 ]]; then continue; fi
         modes=(normal)
-        if [[ $route == SCAN || $route == ZIGZAG ]]; then modes+=(multi); fi
+        if [[ $route == SCAN || $route == ZIGZAG ]]; then modes=(multi normal); fi
         if [[ $route == PAIRED || $route == COLUMNS ]]; then modes+=(ragged); fi
         for mode in "${modes[@]}"; do
             obj="variant_${assisted}_${route}_${mode}.o"

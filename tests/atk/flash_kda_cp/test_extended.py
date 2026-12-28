@@ -65,8 +65,15 @@ def numeric(idx, p, w, h, hv, edges, dtype_g, dtype_b, mode, stage, ctx):
         opt['dt_bias'] = (bias if logits else bias.flatten()).npu()
     batch = [q, k, v, g, beta]
     cuts = [int(idx[i-1])+1 for i in ctx.metadata.cu_seqlens[1:]]
+    seeds = mask = None
+    if stage == 40 and "joint" in sys.argv[1]:
+        seeds = torch.randn(len(edges)-1, hv, 128, 128) * .125
+        mask = torch.arange(len(seeds)) % 3 != 1
+        seeds[~mask] = float("nan")
+        seed = seeds if logits else seeds.transpose(-1, -2)
+        opt.update(initial_state=seed.contiguous().npu(), has_initial_state=mask.npu())
     gold, states = reference(*batch, edges, raw=raw, bound=bound, logits=logits, alpha=alpha,
-                             bias=bias,cuts=set(cuts))
+                             bias=bias, seeds=seeds, mask=mask, cuts=set(cuts))
     state = torch.stack([states[i] for i in cuts])
     if stage >= 40:
         opt.update(output_final_state=True,state_v_first=not logits)
@@ -175,6 +182,14 @@ def chained(ctx,s,idx,hv,vk):
 
 
 def suite(p, stage, quick):
+    if stage == 40 and "joint" in sys.argv[1]:
+        for w, h, hv in [(33, 1, 3), (65, 2, 8)]:
+            n = 2*p*w
+            for edges in ([0, n], [0, 1, w+1, p*w+5, n-1, n]):
+                for a in range(4):
+                    for mode in range(3):
+                        yield w, h, hv, edges, a, mode
+        return
     if stage >= 40:
         for w,h,hv in [(1,1,1),(31,1,3),(32,2,4),(65,1,8),(128,4,24),(2048,1,2),(5121,1,1),(16385,1,1)]:
             if quick and w>2048:
@@ -211,8 +226,33 @@ def suite(p, stage, quick):
             yield 3, 1, hv, [0,1,3*p,6*p], 1+hv%3, -1
 
 
+def invalid_options(session, world, pe):
+    ctx = build_flash_kda_cp_context([0, 8*world], session=session)
+    q = torch.zeros(1, 8, 128, dtype=torch.bfloat16).npu()
+    b = torch.zeros(1, 8, dtype=torch.bfloat16).npu()
+    initial = torch.zeros(1, 1, 128, 128).npu()
+    invalid = [
+        (torch.zeros(1,8,128,dtype=torch.float16).npu(), b, {}), (q, torch.zeros(1,8,dtype=torch.float16).npu(), {}),
+        (q, b, dict(initial_state=q)), (q, b, dict(initial_state=torch.zeros_like(initial.cpu(),dtype=torch.bfloat16).npu())),
+        (q, b, dict(initial_state=initial, has_initial_state=b)),
+        (q, b, dict(has_initial_state=torch.ones(1,dtype=torch.bool).npu())),
+        (q, b, dict(use_gate_in_kernel=True, lower_bound=-5., dt_bias=q)),
+        (q, b, dict(use_gate_in_kernel=True, lower_bound=-5., dt_bias=torch.zeros(1,8).npu())),
+        (q, b, dict(output_final_state=1)), (q, b, dict(state_v_first=0)),
+    ]
+    for gate, beta, opts in invalid:
+        try:
+            flash_kda_cp(q, q, q, gate, beta, layout="NTD", cp_context=ctx, **opts)
+        except ValueError:
+            continue
+        raise AssertionError("invalid Extended option accepted")
+    print("REJECTED", pe, len(invalid), flush=True)
+
+
 def check_ext(s,p,r,pe):
     stage = int(sys.argv[1][:2])
+    if "joint" in sys.argv[1]:
+        invalid_options(s, p, pe)
     success = True
     for j,(w,h,hv,edges,a,mode) in enumerate(suite(p,stage,'quick' in sys.argv[1])):
         for layout in ['contiguous','zigzag']:
@@ -304,7 +344,7 @@ def run():
             lib.FlashKdaCpOpen=open_with_pe
             return lib
         _native.library=mapped
-    public = sys.argv[1].startswith('public')
+    public = 'public_' in sys.argv[1]
     if public:
         import torch.distributed as dist
         from fla_npu.cp import create_flash_kda_cp_session
