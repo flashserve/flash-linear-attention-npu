@@ -35,8 +35,6 @@ enum SeqTaskWindowMode : int32_t {
     SEQ_TASK_WINDOW_MODE_DECODE2D = 2,
 };
 
-inline constexpr int32_t INIT_STATE_SYNCALL_NEED_SIZE = 8;
-
 struct SeqTaskWindow {
     bool valid = false;
     int32_t start = 0;
@@ -223,7 +221,6 @@ protected:
     GlobalTensor<int64_t> numAcceptedTokensGm;
     GlobalTensor<int32_t> numAcceptedTokensI32Gm;
     GlobalTensor<T> yGm;
-    GlobalTensor<int32_t> initStateSyncGm_;
     GlobalTensor<T> initStateWorkspaceGm_;
 
     const CausalConv1dTilingData *tilingData_{nullptr};

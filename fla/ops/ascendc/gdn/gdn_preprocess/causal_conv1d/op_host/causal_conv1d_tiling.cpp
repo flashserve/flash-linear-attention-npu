@@ -168,12 +168,9 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     const uint32_t widthKey = NormalizeWidthTilingKey(runModeKey, static_cast<int32_t>(tiling->width));
     if (isFn && tiling->numCacheLines > 0 && tiling->hasInitialState != 0) {
         constexpr int64_t kDtypeSize = 2;
-        constexpr int64_t kSyncBytesPerBlock = 32;
         const int64_t historyCount = (tiling->width - 1 > 0) ? tiling->width - 1 : 0;
-        const int64_t syncWorkspaceSize = static_cast<int64_t>(blockDim) * kSyncBytesPerBlock;
         const int64_t snapshotWorkspaceSize = tiling->batch * historyCount * tiling->dim * kDtypeSize;
-        const int64_t workspaceSize =
-            static_cast<int64_t>(libApiWorkspaceSize) + syncWorkspaceSize + snapshotWorkspaceSize;
+        const int64_t workspaceSize = static_cast<int64_t>(libApiWorkspaceSize) + snapshotWorkspaceSize;
         if (SetWorkspaceSize(context, static_cast<size_t>(workspaceSize)) != ge::GRAPH_SUCCESS) {
         // SetWorkspaceSize 内部已在 workspace 为空时上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
