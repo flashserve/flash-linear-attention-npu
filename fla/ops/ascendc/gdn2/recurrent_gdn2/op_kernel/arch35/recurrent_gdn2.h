@@ -25,6 +25,13 @@ constexpr uint16_t GDN2_FP32_LANES = 64;
 constexpr uint16_t GDN2_DIM_U16 = 128;
 constexpr uint32_t GDN2_BT = 4;
 constexpr uint32_t GDN2_STATE_BANKS = 3;
+constexpr uint32_t GDN2_ALOG_UB_MAX = 512;
+
+// Compile-time 512B-aligned helper for flat UB layout
+__aicore__ constexpr uint32_t Gdn2Align512(uint32_t x)
+{
+    return (x + 511u) & ~511u;
+}
 
 constexpr CastTrait GDN2_B16_TO_FP32_ZERO = {RegLayout::ZERO, SatMode::SAT, MaskMergeMode::ZEROING,
                                              RoundMode::CAST_NONE};
@@ -263,6 +270,165 @@ __simd_vf__ inline void Gdn2PrepBwEzVf(
         }
         StoreAlign<float, StoreDist::DIST_INTLV_B32>(we + off, e0, e1, maskFp32);
         StoreAlign<float, StoreDist::DIST_INTLV_B32>(wz + off, z0, z1, maskFp32);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-VF fused preprocessing for the hot production path:
+//   QkL2Norm=true, GateMode=1 (softplus), HasBias=true, HasALog=true, BwMode=1 (sigmoid).
+// Eliminates 2 VF launches, 2 internal PipeBarriers, and 4 UB reloads/token (wk & wa stay
+// live in registers across e = b * k (* d)). FixedBt4=true unrolls the BT=4 main loop.
+// ---------------------------------------------------------------------------
+template <typename GateT, typename BwT, bool StateVFirst, bool ReuseQk, bool FixedBt4>
+__simd_vf__ inline void Gdn2PrepFusedFastVf(
+    __ubuf__ float * __restrict__ wq, __ubuf__ float * __restrict__ wk,
+    __ubuf__ float * __restrict__ wa, __ubuf__ float * __restrict__ we,
+    __ubuf__ float * __restrict__ wz,
+    __ubuf__ bfloat16_t * __restrict__ qRaw, __ubuf__ bfloat16_t * __restrict__ kRaw,
+    __ubuf__ bfloat16_t * __restrict__ vRaw, __ubuf__ GateT * __restrict__ gRaw,
+    __ubuf__ BwT * __restrict__ bRaw, __ubuf__ BwT * __restrict__ wRaw,
+    __ubuf__ float * __restrict__ biasRaw, float scale, float aLog, int32_t cur_bt)
+{
+    MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
+    MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
+    MaskReg maskFirst = CreateMask<float, MaskPattern::VL1>();
+
+    RegTensor<float> one, zero, negAVec, bias0, bias1;
+    Duplicate(one, 1.0f, maskFp32);
+    Duplicate(zero, 0.0f, maskFp32);
+    LoadAlign<float, LoadDist::DIST_DINTLV_B32>(bias0, bias1, biasRaw);
+    Duplicate(negAVec, aLog, maskFp32);
+    Exp(negAVec, negAVec, maskFp32);
+    Muls(negAVec, negAVec, -1.0f, maskFp32);
+
+    const int32_t nTokens = FixedBt4 ? 4 : cur_bt;
+    #pragma unroll 4
+    for (int32_t bi = 0; bi < nTokens; ++bi) {
+        const int32_t off = bi * 128;
+
+        // 1) Q / K: bf16 -> fp32, 2-way L2Norm, scale q; keep k0, k1 live in registers
+        RegTensor<float> k0, k1;
+        if constexpr (!ReuseQk) {
+            RegTensor<bfloat16_t> qPacked, kPacked;
+            RegTensor<float> q0, q1;
+            LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(qPacked, qRaw + off);
+            LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(kPacked, kRaw + off);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(q0, qPacked, maskB16);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(q1, qPacked, maskB16);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(k0, kPacked, maskB16);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(k1, kPacked, maskB16);
+            {
+                RegTensor<float> qd0, qd1, kd0, kd1, qw, kw, qn, kn, qi, ki, qib, kib;
+                Mul(qd0, q0, q0, maskFp32);
+                Mul(kd0, k0, k0, maskFp32);
+                Mul(qd1, q1, q1, maskFp32);
+                Mul(kd1, k1, k1, maskFp32);
+                Add(qw, qd0, qd1, maskFp32);
+                Add(kw, kd0, kd1, maskFp32);
+                ReduceSum(qn, qw, maskFp32);
+                ReduceSum(kn, kw, maskFp32);
+                Adds(qn, qn, 1.0e-6f, maskFirst);
+                Adds(kn, kn, 1.0e-6f, maskFirst);
+                Sqrt(qn, qn, maskFirst);
+                Sqrt(kn, kn, maskFirst);
+                Div(qi, one, qn, maskFirst);
+                Div(ki, one, kn, maskFirst);
+                Duplicate(qib, qi, maskFp32);
+                Duplicate(kib, ki, maskFp32);
+                Mul(q0, q0, qib, maskFp32);
+                Mul(k0, k0, kib, maskFp32);
+                Mul(q1, q1, qib, maskFp32);
+                Mul(k1, k1, kib, maskFp32);
+            }
+            Muls(q0, q0, scale, maskFp32);
+            Muls(q1, q1, scale, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(wq + off, q0, q1, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(wk + off, k0, k1, maskFp32);
+        } else {
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(k0, k1, wk + off);
+        }
+
+        // 2) Gate: g + bias -> softplus -> * (-exp(aLog)) -> exp; keep d0, d1 live in registers
+        RegTensor<float> d0, d1;
+        {
+            RegTensor<float> g0, g1, sp0, sp1, t0, t1;
+            if constexpr (std::is_same<GateT, float>::value) {
+                LoadAlign<float, LoadDist::DIST_DINTLV_B32>(g0, g1, gRaw + off);
+            } else {
+                RegTensor<GateT> gPacked;
+                LoadAlign<GateT, LoadDist::DIST_NORM>(gPacked, gRaw + off);
+                Cast<float, GateT, GDN2_B16_TO_FP32_ZERO>(g0, gPacked, maskB16);
+                Cast<float, GateT, GDN2_B16_TO_FP32_ONE>(g1, gPacked, maskB16);
+            }
+            Add(g0, g0, bias0, maskFp32);
+            Add(g1, g1, bias1, maskFp32);
+            Abs(t0, g0, maskFp32);
+            Abs(t1, g1, maskFp32);
+            Muls(t0, t0, -1.0f, maskFp32);
+            Muls(t1, t1, -1.0f, maskFp32);
+            Exp(t0, t0, maskFp32);
+            Exp(t1, t1, maskFp32);
+            Adds(t0, t0, 1.0f, maskFp32);
+            Adds(t1, t1, 1.0f, maskFp32);
+            Ln(t0, t0, maskFp32);
+            Ln(t1, t1, maskFp32);
+            Max(sp0, g0, zero, maskFp32);
+            Max(sp1, g1, zero, maskFp32);
+            Add(sp0, sp0, t0, maskFp32);
+            Add(sp1, sp1, t1, maskFp32);
+            Mul(g0, negAVec, sp0, maskFp32);
+            Mul(g1, negAVec, sp1, maskFp32);
+            Exp(d0, g0, maskFp32);
+            Exp(d1, g1, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(wa + off, d0, d1, maskFp32);
+        }
+
+        // 3) B/W/V: 4-way sigmoid + v Cast, then e = b * k (* d if K-first), z = w * v
+        {
+            RegTensor<float> b0, b1, w0, w1, v0, v1, e0, e1, z0, z1;
+            RegTensor<bfloat16_t> vPacked;
+            if constexpr (std::is_same<BwT, float>::value) {
+                LoadAlign<float, LoadDist::DIST_DINTLV_B32>(b0, b1, bRaw + off);
+                LoadAlign<float, LoadDist::DIST_DINTLV_B32>(w0, w1, wRaw + off);
+            } else {
+                RegTensor<BwT> bPacked, wPacked;
+                LoadAlign<BwT, LoadDist::DIST_NORM>(bPacked, bRaw + off);
+                LoadAlign<BwT, LoadDist::DIST_NORM>(wPacked, wRaw + off);
+                Cast<float, BwT, GDN2_B16_TO_FP32_ZERO>(b0, bPacked, maskB16);
+                Cast<float, BwT, GDN2_B16_TO_FP32_ONE>(b1, bPacked, maskB16);
+                Cast<float, BwT, GDN2_B16_TO_FP32_ZERO>(w0, wPacked, maskB16);
+                Cast<float, BwT, GDN2_B16_TO_FP32_ONE>(w1, wPacked, maskB16);
+            }
+            LoadAlign<bfloat16_t, LoadDist::DIST_NORM>(vPacked, vRaw + off);
+            Muls(b0, b0, -1.0f, maskFp32);
+            Muls(b1, b1, -1.0f, maskFp32);
+            Muls(w0, w0, -1.0f, maskFp32);
+            Muls(w1, w1, -1.0f, maskFp32);
+            Exp(b0, b0, maskFp32);
+            Exp(b1, b1, maskFp32);
+            Exp(w0, w0, maskFp32);
+            Exp(w1, w1, maskFp32);
+            Adds(b0, b0, 1.0f, maskFp32);
+            Adds(b1, b1, 1.0f, maskFp32);
+            Adds(w0, w0, 1.0f, maskFp32);
+            Adds(w1, w1, 1.0f, maskFp32);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ZERO>(v0, vPacked, maskB16);
+            Cast<float, bfloat16_t, GDN2_B16_TO_FP32_ONE>(v1, vPacked, maskB16);
+            Div(b0, one, b0, maskFp32);
+            Div(b1, one, b1, maskFp32);
+            Div(w0, one, w0, maskFp32);
+            Div(w1, one, w1, maskFp32);
+            Mul(e0, b0, k0, maskFp32);
+            Mul(z0, w0, v0, maskFp32);
+            Mul(e1, b1, k1, maskFp32);
+            Mul(z1, w1, v1, maskFp32);
+            if constexpr (!StateVFirst) {
+                Mul(e0, e0, d0, maskFp32);
+                Mul(e1, e1, d1, maskFp32);
+            }
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(we + off, e0, e1, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(wz + off, z0, z1, maskFp32);
+        }
     }
 }
 
@@ -696,11 +862,12 @@ public:
         inplaceFinal_ = (flags_ & GDN2_FLAG_INPLACE_FINAL) != 0u;
     }
 
-    __aicore__ inline void Init(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR g,
-                                GM_ADDR b, GM_ADDR w, GM_ADDR initialState,
-                                GM_ADDR cuSeqlens, GM_ADDR ssmStateIndices, GM_ADDR aLog,
-                                GM_ADDR dtBias, GM_ADDR numAcceptedTokens, GM_ADDR attnOut,
-                                GM_ADDR stateOut, GM_ADDR finalStateOut)
+    __aicore__ inline __attribute__((always_inline)) void Init(
+        GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR g,
+        GM_ADDR b, GM_ADDR w, GM_ADDR initialState,
+        GM_ADDR cuSeqlens, GM_ADDR ssmStateIndices, GM_ADDR aLog,
+        GM_ADDR dtBias, GM_ADDR numAcceptedTokens, GM_ADDR attnOut,
+        GM_ADDR stateOut, GM_ADDR finalStateOut)
     {
         blockIdx_ = GetBlockIdx();
         queryGm_.SetGlobalBuffer((__gm__ bfloat16_t *)query);
@@ -709,18 +876,40 @@ public:
         gGm_.SetGlobalBuffer((__gm__ GateType *)g);
         bGm_.SetGlobalBuffer((__gm__ BwType *)b);
         wGm_.SetGlobalBuffer((__gm__ BwType *)w);
-        initStateGm_.SetGlobalBuffer((__gm__ StateType *)initialState);
-        cuSeqlens32Gm_.SetGlobalBuffer((__gm__ int32_t *)cuSeqlens);
-        cuSeqlens64Gm_.SetGlobalBuffer((__gm__ int64_t *)cuSeqlens);
-        sidx32Gm_.SetGlobalBuffer((__gm__ int32_t *)ssmStateIndices);
-        sidx64Gm_.SetGlobalBuffer((__gm__ int64_t *)ssmStateIndices);
-        accepted32Gm_.SetGlobalBuffer((__gm__ int32_t *)numAcceptedTokens);
-        accepted64Gm_.SetGlobalBuffer((__gm__ int64_t *)numAcceptedTokens);
-        aLogGm_.SetGlobalBuffer((__gm__ float *)aLog);
+        if (hasInitState_) {
+            initStateGm_.SetGlobalBuffer((__gm__ StateType *)initialState);
+        }
+        if (varlen_) {
+            if ((flags_ & GDN2_FLAG_CU_INT64) != 0u) {
+                cuSeqlens64Gm_.SetGlobalBuffer((__gm__ int64_t *)cuSeqlens);
+            } else {
+                cuSeqlens32Gm_.SetGlobalBuffer((__gm__ int32_t *)cuSeqlens);
+            }
+        }
+        if (hasSidx_) {
+            if ((flags_ & GDN2_FLAG_SIDX_INT64) != 0u) {
+                sidx64Gm_.SetGlobalBuffer((__gm__ int64_t *)ssmStateIndices);
+            } else {
+                sidx32Gm_.SetGlobalBuffer((__gm__ int32_t *)ssmStateIndices);
+            }
+        }
+        if (hasAccepted_) {
+            if ((flags_ & GDN2_FLAG_ACCEPTED_INT64) != 0u) {
+                accepted64Gm_.SetGlobalBuffer((__gm__ int64_t *)numAcceptedTokens);
+            } else {
+                accepted32Gm_.SetGlobalBuffer((__gm__ int32_t *)numAcceptedTokens);
+            }
+        }
+        if ((flags_ & GDN2_FLAG_HAS_A_LOG) != 0u) {
+            aLogGm_.SetGlobalBuffer((__gm__ float *)aLog);
+        }
         dtBiasAddr_ = dtBias;
         outGm_.SetGlobalBuffer((__gm__ bfloat16_t *)attnOut);
-        stateOutGm_.SetGlobalBuffer((__gm__ StateType *)stateOut);
-        finalStateGm_.SetGlobalBuffer((__gm__ StateType *)finalStateOut);
+        if (inplaceFinal_) {
+            stateOutGm_.SetGlobalBuffer((__gm__ StateType *)stateOut);
+        } else if (storeFinal_) {
+            finalStateGm_.SetGlobalBuffer((__gm__ StateType *)finalStateOut);
+        }
         InitBuffers();
     }
 
@@ -758,8 +947,8 @@ private:
     }
 
     // Scalar dispatch to branchless (__simd_vf__, 100% if constexpr) preprocessing VFs.
-    __aicore__ inline void RunPrepBlock(uint32_t slot, uint32_t biasSlot, uint32_t curBt,
-                                        float aLog, bool reuseQk)
+    __aicore__ inline __attribute__((always_inline)) void RunPrepBlock(
+        uint32_t slot, uint32_t biasSlot, uint32_t curBt, float aLog, bool reuseQk)
     {
         const int32_t bt = static_cast<int32_t>(curBt);
         __ubuf__ float *wq = (__ubuf__ float *)wq_.GetPhyAddr();
@@ -774,6 +963,48 @@ private:
         __ubuf__ BwType *bRaw = (__ubuf__ BwType *)bLocal_[slot].GetPhyAddr();
         __ubuf__ BwType *wRaw = (__ubuf__ BwType *)wLocal_[slot].GetPhyAddr();
         __ubuf__ float *biasRaw = (__ubuf__ float *)biasLocal_[biasSlot].GetPhyAddr();
+
+        // Hot production path: single-VF fused Qk+Gate+BwEz (eliminates 2 VF launches,
+        // 2 PipeBarriers, and 4 UB reloads/token).
+        constexpr uint32_t kFastMask = GDN2_FLAG_QK_L2NORM | GDN2_FLAG_GATE |
+                                       GDN2_FLAG_HAS_DT_BIAS | GDN2_FLAG_HAS_A_LOG |
+                                       GDN2_FLAG_LOWER_BOUND | GDN2_FLAG_BW_SIGMOID |
+                                       GDN2_FLAG_ALLOW_NEG;
+        constexpr uint32_t kFastVal = GDN2_FLAG_QK_L2NORM | GDN2_FLAG_GATE |
+                                      GDN2_FLAG_HAS_DT_BIAS | GDN2_FLAG_HAS_A_LOG |
+                                      GDN2_FLAG_BW_SIGMOID;
+        if ((flags_ & kFastMask) == kFastVal) {
+            if (stateVFirst_) {
+                if (reuseQk) {
+                    Gdn2PrepFusedFastVf<GateType, BwType, true, true, false>(
+                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
+                        scale_, aLog, bt);
+                } else if (curBt == GDN2_BT) {
+                    Gdn2PrepFusedFastVf<GateType, BwType, true, false, true>(
+                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
+                        scale_, aLog, 4);
+                } else {
+                    Gdn2PrepFusedFastVf<GateType, BwType, true, false, false>(
+                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
+                        scale_, aLog, bt);
+                }
+            } else {
+                if (reuseQk) {
+                    Gdn2PrepFusedFastVf<GateType, BwType, false, true, false>(
+                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
+                        scale_, aLog, bt);
+                } else if (curBt == GDN2_BT) {
+                    Gdn2PrepFusedFastVf<GateType, BwType, false, false, true>(
+                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
+                        scale_, aLog, 4);
+                } else {
+                    Gdn2PrepFusedFastVf<GateType, BwType, false, false, false>(
+                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
+                        scale_, aLog, bt);
+                }
+            }
+            return;
+        }
 
         if (!reuseQk) {
             if ((flags_ & GDN2_FLAG_QK_L2NORM) != 0u) {
@@ -854,6 +1085,18 @@ private:
         uint32_t biasSlot = 0u;
         int64_t prevBatchQk = -1;
 
+        // Batch-DMA A_log[0..HV-1] into UB once per core (eliminates per-task synchronous GM scalar read)
+        bool aLogPending = false;
+        if (((flags_ & GDN2_FLAG_HAS_A_LOG) != 0u) && (valueHeads_ <= GDN2_ALOG_UB_MAX)) {
+            const DataCopyPadExtParams<float> padALog{false, 0, 0, 0.0f};
+            DataCopyPad(aLogUb_, aLogGm_[0],
+                        DataCopyExtParams{1, valueHeads_ * static_cast<uint32_t>(sizeof(float)), 0, 0, 0},
+                        padALog);
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID7);
+            aLogPending = true;
+            aLogCached_ = true;
+        }
+
         for (uint64_t taskIdx = tStart; taskIdx < tEnd; ++taskIdx) {
             const uint64_t batch = taskIdx / valueHeads_;
             const uint64_t hv = taskIdx % valueHeads_;
@@ -883,9 +1126,9 @@ private:
             }
             const uint64_t tokenCount = static_cast<uint64_t>(seqEnd_ - seqStart_);
             const uint64_t slotIn = ResolveInitialSlot(batch);
-            const float aLog = ReadALog(hv);
 
-            // Double-buffered dt_bias DMA (protects previous task's PIPE_V read via V_MTE2)
+            // Critical-path Prologue DMA FIRST: fire dt_bias + initial_state + blk0 immediately
+            // without stalling on A_log scalar read.
             if (hasDtBias_) {
                 WaitFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
                 LoadBiasAsync(biasSlot, hv);
@@ -910,6 +1153,13 @@ private:
             WaitFlag<HardEvent::V_MTE2>(BufEvt(inSlot));
             LoadBlockInputs(inSlot, batch, 0, bt0, qkHead, hv, reuseQk);
             SetFlag<HardEvent::MTE2_V>(BufEvt(inSlot));
+
+            // Finish one-time A_log UB DMA wait (already in flight since entry) and read from UB
+            if (aLogPending) {
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID7);
+                aLogPending = false;
+            }
+            const float aLog = ReadALog(hv);
 
             // Finish dt_bias wait (+ bf16->fp32 cast on PIPE_V if needed) once per task
             if (hasDtBias_) {
@@ -1090,6 +1340,9 @@ private:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID6);
+        if (aLogPending) {
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID7);
+        }
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -1228,63 +1481,66 @@ private:
         }
     }
 
-    __aicore__ inline static uint32_t Align512(uint32_t x)
+    // Flattened compile-time UB layout: zero runtime loops or offset arithmetic in Init()
+    __aicore__ inline __attribute__((always_inline)) void InitBuffers()
     {
-        return (x + 511u) & ~511u;
-    }
+        constexpr uint32_t kBtElems = GDN2_BT * GDN2_DIM;
+        constexpr uint32_t kStateEnd = std::is_same<StateType, float>::value
+            ? (GDN2_STATE_BANKS * GDN2_STATE_ELEMS * sizeof(float))
+            : (GDN2_STATE_ELEMS * sizeof(StateType) + GDN2_STATE_ELEMS * sizeof(float));
 
-    __aicore__ inline void InitBuffers()
-    {
-        uint32_t offset = 0;
         if constexpr (std::is_same<StateType, float>::value) {
-            for (uint32_t b = 0; b < GDN2_STATE_BANKS; ++b) {
-                stateBanks_[b] = LocalTensor<float>(TPosition::VECCALC, offset, GDN2_STATE_ELEMS);
-                offset += GDN2_STATE_ELEMS * sizeof(float); // 64 KB each, 192 KB total
-            }
+            stateBanks_[0] = LocalTensor<float>(TPosition::VECCALC, 0u, GDN2_STATE_ELEMS);
+            stateBanks_[1] = LocalTensor<float>(TPosition::VECCALC, 65536u, GDN2_STATE_ELEMS);
+            stateBanks_[2] = LocalTensor<float>(TPosition::VECCALC, 131072u, GDN2_STATE_ELEMS);
         } else {
-            stateIo_ = LocalTensor<StateType>(TPosition::VECCALC, offset, GDN2_STATE_ELEMS);
-            offset += GDN2_STATE_ELEMS * sizeof(StateType); // 32 KB
-            stateFp32_ = LocalTensor<float>(TPosition::VECCALC, offset, GDN2_STATE_ELEMS);
-            offset += GDN2_STATE_ELEMS * sizeof(float); // 64 KB
+            stateIo_ = LocalTensor<StateType>(TPosition::VECCALC, 0u, GDN2_STATE_ELEMS);
+            stateFp32_ = LocalTensor<float>(TPosition::VECCALC, GDN2_STATE_ELEMS * sizeof(StateType), GDN2_STATE_ELEMS);
         }
-        const uint32_t btElems = GDN2_BT * GDN2_DIM;
-        for (uint32_t s = 0; s < 2; ++s) {
-            qLocal_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(bfloat16_t));
-            kLocal_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(bfloat16_t));
-            vLocal_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(bfloat16_t));
-            gLocal_[s] = LocalTensor<GateType>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(GateType));
-            bLocal_[s] = LocalTensor<BwType>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(BwType));
-            wLocal_[s] = LocalTensor<BwType>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(BwType));
-            oBf16_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, btElems);
-            offset = Align512(offset + btElems * sizeof(bfloat16_t));
-        }
-        for (uint32_t s = 0; s < 2; ++s) {
-            biasLocal_[s] = LocalTensor<float>(TPosition::VECCALC, offset, GDN2_DIM);
-            offset = Align512(offset + GDN2_DIM * sizeof(float));
-            biasRaw_[s] = LocalTensor<bfloat16_t>(TPosition::VECCALC, offset, GDN2_DIM);
-            offset = Align512(offset + GDN2_DIM * sizeof(bfloat16_t));
-        }
-        wq_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
-        offset = Align512(offset + btElems * sizeof(float));
-        wk_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
-        offset = Align512(offset + btElems * sizeof(float));
-        wa_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
-        offset = Align512(offset + btElems * sizeof(float));
-        we_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
-        offset = Align512(offset + btElems * sizeof(float));
-        wz_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
-        offset = Align512(offset + btElems * sizeof(float));
-        oF32_ = LocalTensor<float>(TPosition::VECCALC, offset, btElems);
-        offset = Align512(offset + btElems * sizeof(float));
+
+        constexpr uint32_t kB16Sz = Gdn2Align512(kBtElems * sizeof(bfloat16_t));
+        constexpr uint32_t kGateSz = Gdn2Align512(kBtElems * sizeof(GateType));
+        constexpr uint32_t kBwSz = Gdn2Align512(kBtElems * sizeof(BwType));
+        constexpr uint32_t kF32BtSz = Gdn2Align512(kBtElems * sizeof(float));
+        constexpr uint32_t kSlotStride = kB16Sz * 4u + kGateSz + kBwSz * 2u;
+
+        constexpr uint32_t kSlot0 = kStateEnd;
+        constexpr uint32_t kSlot1 = kSlot0 + kSlotStride;
+        qLocal_[0] = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot0, kBtElems);
+        kLocal_[0] = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot0 + kB16Sz, kBtElems);
+        vLocal_[0] = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot0 + kB16Sz * 2u, kBtElems);
+        gLocal_[0] = LocalTensor<GateType>(TPosition::VECCALC, kSlot0 + kB16Sz * 3u, kBtElems);
+        bLocal_[0] = LocalTensor<BwType>(TPosition::VECCALC, kSlot0 + kB16Sz * 3u + kGateSz, kBtElems);
+        wLocal_[0] = LocalTensor<BwType>(TPosition::VECCALC, kSlot0 + kB16Sz * 3u + kGateSz + kBwSz, kBtElems);
+        oBf16_[0]  = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot0 + kB16Sz * 3u + kGateSz + kBwSz * 2u, kBtElems);
+
+        qLocal_[1] = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot1, kBtElems);
+        kLocal_[1] = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot1 + kB16Sz, kBtElems);
+        vLocal_[1] = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot1 + kB16Sz * 2u, kBtElems);
+        gLocal_[1] = LocalTensor<GateType>(TPosition::VECCALC, kSlot1 + kB16Sz * 3u, kBtElems);
+        bLocal_[1] = LocalTensor<BwType>(TPosition::VECCALC, kSlot1 + kB16Sz * 3u + kGateSz, kBtElems);
+        wLocal_[1] = LocalTensor<BwType>(TPosition::VECCALC, kSlot1 + kB16Sz * 3u + kGateSz + kBwSz, kBtElems);
+        oBf16_[1]  = LocalTensor<bfloat16_t>(TPosition::VECCALC, kSlot1 + kB16Sz * 3u + kGateSz + kBwSz * 2u, kBtElems);
+
+        constexpr uint32_t kBiasBase = kSlot1 + kSlotStride;
+        biasLocal_[0] = LocalTensor<float>(TPosition::VECCALC, kBiasBase, GDN2_DIM);
+        biasRaw_[0]   = LocalTensor<bfloat16_t>(TPosition::VECCALC, kBiasBase + 512u, GDN2_DIM);
+        biasLocal_[1] = LocalTensor<float>(TPosition::VECCALC, kBiasBase + 1024u, GDN2_DIM);
+        biasRaw_[1]   = LocalTensor<bfloat16_t>(TPosition::VECCALC, kBiasBase + 1536u, GDN2_DIM);
+
+        constexpr uint32_t kWorkBase = kBiasBase + 2048u;
+        wq_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase, kBtElems);
+        wk_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz, kBtElems);
+        wa_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 2u, kBtElems);
+        we_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 3u, kBtElems);
+        wz_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 4u, kBtElems);
+        oF32_ = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 5u, kBtElems);
+
+        constexpr uint32_t kALogBase = kWorkBase + kF32BtSz * 6u;
+        aLogUb_ = LocalTensor<float>(TPosition::VECCALC, kALogBase, GDN2_ALOG_UB_MAX);
     }
 
-    __aicore__ inline void UpdateSeq(uint64_t batch)
+    __aicore__ inline __attribute__((always_inline)) void UpdateSeq(uint64_t batch)
     {
         if (batch == seqBatch_ && seqValid_) {
             return;
@@ -1355,15 +1611,18 @@ private:
         return ReadSidx(batch, initPos);
     }
 
-    __aicore__ inline float ReadALog(uint64_t hv) const
+    __aicore__ inline __attribute__((always_inline)) float ReadALog(uint64_t hv) const
     {
         if ((flags_ & GDN2_FLAG_HAS_A_LOG) == 0u) {
             return 0.0f;
         }
+        if (aLogCached_) {
+            return aLogUb_.GetValue(hv);
+        }
         return aLogGm_.GetValue(hv);
     }
 
-    __aicore__ inline void LoadBiasAsync(uint32_t slot, uint64_t hv)
+    __aicore__ inline __attribute__((always_inline)) void LoadBiasAsync(uint32_t slot, uint64_t hv)
     {
         const uint64_t off = hv * GDN2_DIM;
         if ((flags_ & GDN2_FLAG_DT_BIAS_BF16) != 0u) {
@@ -1385,10 +1644,9 @@ private:
     static constexpr uint64_t kMax2dStrideBytes = (1ull << 40) - 1ull;
 
     template <typename ElemT>
-    __aicore__ inline void LoadTensorBlock2D(const LocalTensor<ElemT> &dst,
-                                             const GlobalTensor<ElemT> &src,
-                                             const uint64_t *strides, uint64_t batch,
-                                             int64_t blkStart, uint32_t curBt, uint64_t head)
+    __aicore__ inline __attribute__((always_inline)) void LoadTensorBlock2D(
+        const LocalTensor<ElemT> &dst, const GlobalTensor<ElemT> &src,
+        const uint64_t *strides, uint64_t batch, int64_t blkStart, uint32_t curBt, uint64_t head)
     {
         const DataCopyPadExtParams<ElemT> pad{false, 0, 0, static_cast<ElemT>(0)};
         constexpr uint32_t blockLen = GDN2_DIM * sizeof(ElemT);
@@ -1417,9 +1675,9 @@ private:
         }
     }
 
-    __aicore__ inline void LoadBlockInputs(uint32_t slot, uint64_t batch, int64_t blkStart,
-                                           uint32_t curBt, uint64_t qkHead, uint64_t hv,
-                                           bool reuseQk)
+    __aicore__ inline __attribute__((always_inline)) void LoadBlockInputs(
+        uint32_t slot, uint64_t batch, int64_t blkStart,
+        uint32_t curBt, uint64_t qkHead, uint64_t hv, bool reuseQk)
     {
         if (!reuseQk) {
             LoadTensorBlock2D(qLocal_[slot], queryGm_, qStrides_, batch, blkStart, curBt, qkHead);
@@ -1431,8 +1689,8 @@ private:
         LoadTensorBlock2D(wLocal_[slot], wGm_, wStrides_, batch, blkStart, curBt, hv);
     }
 
-    __aicore__ inline void StoreOutBlock(const LocalTensor<bfloat16_t> &src, uint64_t blkStart,
-                                         uint32_t curBt, uint64_t hv)
+    __aicore__ inline __attribute__((always_inline)) void StoreOutBlock(
+        const LocalTensor<bfloat16_t> &src, uint64_t blkStart, uint32_t curBt, uint64_t hv)
     {
         constexpr uint32_t blockLen = GDN2_DIM * sizeof(bfloat16_t);
         const uint64_t dstGapBytes = (valueHeads_ - 1u) * static_cast<uint64_t>(blockLen);
@@ -1454,8 +1712,8 @@ private:
         }
     }
 
-    __aicore__ inline uint64_t InputOffset(const uint64_t *strides, uint64_t batch,
-                                           int64_t tokenPos, int64_t globalToken, uint64_t head) const
+    __aicore__ inline __attribute__((always_inline)) uint64_t InputOffset(
+        const uint64_t *strides, uint64_t batch, int64_t tokenPos, int64_t globalToken, uint64_t head) const
     {
         if (varlen_) {
             return static_cast<uint64_t>(globalToken) * strides[1] + head * strides[2];
@@ -1463,13 +1721,14 @@ private:
         return batch * strides[0] + static_cast<uint64_t>(tokenPos) * strides[1] + head * strides[2];
     }
 
-    __aicore__ inline uint64_t StateOffset(const uint64_t *st, uint64_t slot, uint64_t hv) const
+    __aicore__ inline __attribute__((always_inline)) uint64_t StateOffset(
+        const uint64_t *st, uint64_t slot, uint64_t hv) const
     {
         return slot * st[0] + hv * st[1];
     }
 
-    __aicore__ inline void LoadStateFp32Async(const LocalTensor<float> &dstBank,
-                                              uint64_t slot, uint64_t hv)
+    __aicore__ inline __attribute__((always_inline)) void LoadStateFp32Async(
+        const LocalTensor<float> &dstBank, uint64_t slot, uint64_t hv)
     {
         if constexpr (std::is_same<StateType, float>::value) {
             const uint64_t off = StateOffset(stateStrides_, slot, hv);
@@ -1479,8 +1738,8 @@ private:
         }
     }
 
-    __aicore__ inline void StoreStateFp32Async(const LocalTensor<float> &srcBank,
-                                               uint64_t slot, uint64_t hv)
+    __aicore__ inline __attribute__((always_inline)) void StoreStateFp32Async(
+        const LocalTensor<float> &srcBank, uint64_t slot, uint64_t hv)
     {
         if constexpr (std::is_same<StateType, float>::value) {
             if (inplaceFinal_) {
@@ -1558,6 +1817,7 @@ private:
     LocalTensor<float> we_;
     LocalTensor<float> wz_;
     LocalTensor<float> oF32_;
+    LocalTensor<float> aLogUb_;
 
     uint32_t batchSize_;
     uint32_t totalTokens_;
@@ -1594,6 +1854,7 @@ private:
     int64_t seqStart_;
     int64_t seqEnd_;
     bool seqValid_ = false;
+    bool aLogCached_ = false;
 };
 
 } // namespace RecurrentGdn2
