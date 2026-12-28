@@ -257,3 +257,12 @@ For P ranks, W head waves and local length T, compare longest_chain + (W-1)*T
 with 2*W*T to decide whether to pipeline direct recurrence. Longer chains
 use directional scan. This first-order model does not account for every
 topology or communication cost. No per-shape measured lookup table is used.
+
+
+### Zigzag 依赖和槽位
+
+- 每个方向由自然序列边界独立切段，每个方向的本地分片至多有一个入边和一个出边。跨中点的请求只在最后一个 Rank 本地折返。若中点为序列边界，两条链可以独立执行。
+- C1 直接传递状态。DB 在两个方向分别执行倍增，折返点把正向入口应用到折叠段摘要，保留原入口供输出计算。先做本地 Prepare。每个工作组常驻 160 个 64-token 块，超过容量的发送段按窗口重新准备。
+- 自动策略比较最长请求与本卡 (Head 波次 + 1) 倍长度。短链使用 C1。其余情况下，P 和工作组数均为 8 的倍数、W 不超过 10,240 且仅有单链或两条恰好在中点分开的链时可用 MR，其他走 DB。独立链由相邻的八组从不同方向开始。链间存在状态依赖时必须先正向再反向。
+- 正反向状态移动各有两条向量通道，Ready 和 Ack 分开占用缓存行。C1、DB 的正反方向分别使用正负票号，票号绝对值为 (epoch−1)×128+head+1。正向倍增复用原通道，反向倍增有独立收件槽。MR 使用两个方向的独立摘要、载荷和信号，按八组共享根票号。等待所有读者归还 Ack 后方可复用。每个工作组按顺序复用 Prepare 缓冲。
+- 同一个 Session 可以交替调用两种分片布局。Session 创建时统一预留双向窗口，纯连续调用也会承担该对称堆开销。可用 estimate_flash_kda_cp_memory_bytes 估算，不含输入、输出、布局变换和运行时自身开销。

@@ -227,11 +227,13 @@ def build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contigu
             raise ValueError("inconsistent local length")
         if session.max_tokens_per_rank is not None and m.num_tokens > session.max_tokens_per_rank:
             raise ValueError("session token capacity exceeded")
-        if m.num_tokens > MAX_I32 - 64 or any(
+        # Zigzag has already checked the two pieces owned by each rank.
+        # Adjacent global slices can have more than 64 segments in total.
+        if not zigzag and (m.num_tokens > MAX_I32 - 64 or any(
             bisect_left(m.global_cu_seqlens, (r + 1) * m.num_tokens)
             - bisect_right(m.global_cu_seqlens, r * m.num_tokens) + 1 > 64
             for r in range(session.world_size)
-        ):
+        )):
             raise ValueError("A3 supports up to 64 local segments")
         signature = partition_layout, m.global_cu_seqlens
     except (ValueError, TypeError, NotImplementedError) as exc:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """NPU Zigzag checks. Launch one worker per PE with the session environment."""
 from pathlib import Path
-import os, sys, types, json, hashlib, ctypes
+import os, sys, types, json, math, ctypes
 import torch
 import torch_npu
 
@@ -108,6 +108,7 @@ def run():
             return lib
         _native.library=mapped
     s=FlashKdaCpSession(None,r,p,width,128,None,False,os.environ['BOOTSTRAP'])
+    success=True
     try:
         jobs=list(cases(p))
         if p<=4: jobs.extend([('random'+t,w,h,hv,e) for t,w,h,hv,e in jobs[:4]])
@@ -130,11 +131,15 @@ def run():
                 stable=all(torch.equal(y,z) for z in outs[1:])
                 finite=bool(torch.isfinite(y).all())
                 rel=float((y.double()-gold.double()).norm()/gold.double().norm().clamp_min(1e-40))
-                valid=finite and stable and (make is random_case or torch.equal(y,gold))
+                # Random probes report the FP64 discrepancy separately, as in test_gva.
+                valid=finite and stable and math.isfinite(rel) and (make is random_case or torch.equal(y,gold))
                 if not valid:
+                    success=False
                     torch.save(dict(actual=y,expected=gold,edges=edges),f'fail{pe}_{tag}_{layout}.pt')
                 print('CHECK',json.dumps([pe,r,tag,layout,w,h,hv,stable,finite,valid,rel]),flush=True)
     finally:
         s.close()
+    if not success:
+        raise AssertionError('Zigzag output validation failed')
     print('validated',pe,flush=True)
 if __name__=='__main__':run()

@@ -90,9 +90,18 @@ A3 的 `commContext` 为连续设备 INT64 全局边界向量，`localCuSeqlens`
 首次绑定或更换边界时同步绑定流，校验边界并建立全局计划。同一对边界缓冲区按只读对象复用。**直接调用 ACLNN 时，在下一对边界成功绑定、显式 Prepare 或 Close 之前，须持有当前两块缓冲区，禁止原地改值或释放后复用地址。** Python 自动持有当前绑定。提交后仍需遵循流上的输入输出生命周期。H、缩放、门控等前向选项单独更新，不参与分区计划复用。
 
 ## Zigzag
-The default remains contiguous. With partition_layout="zigzag", divide the natural sequence
-into 2P equal nonempty parts and concatenate parts r and 2P-1-r in token order on rank r.
-The output follows this local order. Each rank has at most 64 pieces including the midpoint
-split. The ACLNN layout id is 1, frontNumSeqs counts front pieces, the local prefix offsets
-include the half boundary once, and pre/post each contain two logical-part spans. All ranks
-provide the same strictly increasing global offsets. The legacy C shape API stays contiguous.
+
+在所有 Rank 上使用同一个全局自然顺序的前缀和。调用方将 Q、K、V、门控和 beta 按相同方式分片。
+
+```python
+ctx = build_flash_kda_cp_context(cu_seqlens, session=session, partition_layout="zigzag")
+out = flash_kda_cp(q, k, v, g, beta, cp_context=ctx, layout="NTD", **options).out
+```
+
+设 P 为 CP 大小，T 为全局 token 数。要求 T 能被 2P 整除，分片宽度 W = T / (2P) 且 W > 0。按自然顺序给 2P 个分片从零编号，Rank r 的本地顺序是 r、2P−1−r。两个分片内部均按 token 递增排列。输出与本地输入同序。W 可以不对齐 32 或 64。全局序列边界必须从零开始且严格递增。包含半段切点在内，每卡两个分片合计最多 64 段。即使前后段来自同一序列，也要给出切点。
+
+以 CP4、T=32 为例，8 个分片各 4 个 token。Rank 0 持有 [0,4) 和 [28,32)，Rank 3 持有 [12,16) 和 [16,20)。若 16 不是请求边界，Rank 3 本地传递状态。若 16 恰好结束一个请求，后一请求从零开始。其他 Rank 的两半即使属于同一请求也不能在本地直接相接。
+
+ACLNN 将 partitionLayout 设为 1，frontNumSeqs 为前半段的段数，localCuSeqlens 只包含一次本地半段切点。pre 和 post 各为长度 2 的数组，以 2P 个逻辑分片为单位，分别记录两半的前驱和后继跨度。默认 partitionLayout=0 保留连续分片语义。旧版 C 形状接口只处理连续分片。
+
+公开 Python Session 仍使用默认 Rank 顺序。测试中的非顺序映射通过原生 FlashKdaCpOpen 拓扑传入。图捕获、训练、初态输入和末状态输出仍不支持。使用 TND 或 BSND 时请保证运行环境包含 Transpose 算子及其依赖。
