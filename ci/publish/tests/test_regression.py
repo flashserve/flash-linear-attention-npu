@@ -172,7 +172,7 @@ esac
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
-        for host, arch, atk in (("fla-npu-a2-179-176-3-3", "arm", "1"),
+        for host, arch, atk in (("fla-npu-a2-179-183-5-2", "arm", "1"),
                                 ("fla-npu-a5-179-228-2-2", "x86", "1"),
                                 ("fla-npu-a5-179-228-2-2", "x86", "0")):
             expected = ["2", "3", "5", "8"] if atk == "1" else ["2"]
@@ -255,7 +255,7 @@ esac
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body)
             stub.chmod(0o755)
-        env = dict(os.environ, DAILY_ARCH="arm", RUNNER_NAME="fla-npu-a2-179-176-3-3",
+        env = dict(os.environ, DAILY_ARCH="arm", RUNNER_NAME="fla-npu-a2-179-183-5-2",
                    REPORTS=str(self.root / "report"), CI_NPU_LOCK_DIR=str(self.root),
                    GITHUB_RUN_ID="1", PATH=f"{self.root}:{os.environ['PATH']}")
         result = subprocess.run(["bash", (Path(__file__).resolve().parents[1] / "run_regression.sh")],
