@@ -233,6 +233,7 @@ private:
         if (meta.validTokens < tiling_->chunkSize) {
             ClearL1(l1K);
             ClearL1(l1Q);
+            AscendC::PipeBarrier<PIPE_MTE2>();
         }
         copyK(l1KBlock, gmK);
         copyQ(l1QBlock, gmQ);

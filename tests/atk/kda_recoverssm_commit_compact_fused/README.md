@@ -35,7 +35,7 @@ ID 192–248 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每�
 | 192–194 | 空 state 列表 | 161001 |
 | 195–197 | conv 层数不一致 | 561002 |
 | 198–200 | state 的 K 为 127 | 561002 |
-| 201–203 | commit_lens 比 state_indices 短 1 | 561002 |
+| 201–203 | state_commit_lens 比 state_indices 短 1 | 561002 |
 | 204–206 | state 跨层 dtype 不一致 | 561002 |
 | 207–209 | normalized_key 使用 FP32 | 161002 |
 | 210–212 | correction 使用 BF16 | 161002 |
@@ -44,7 +44,7 @@ ID 192–248 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每�
 | 219–221 | HV 不是 HK 的整数倍 | 561002 |
 | 222–224 | 对齐模式缺少边界向量 | 161001 |
 | 225–227 | state_indices 的秩非法 | 561002 |
-| 228–230 | commit_lens 使用 INT64 | 161002 |
+| 228–230 | state_commit_lens 使用 INT64 | 161002 |
 | 231–233 | Verify 记录数 R 小于 B | 561002 |
 | 234–236 | 卷积时间槽 W 小于 S | 561002 |
 | 237–239 | state 尾轴 stride 为 2 | 561002 |

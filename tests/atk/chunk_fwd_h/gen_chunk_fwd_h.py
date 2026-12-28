@@ -607,6 +607,79 @@ for _, matrix_specs in ACCURACY_TEMPLATE_MATRIX_GROUPS:
     POSITIVE_SPECS.extend(matrix_specs)
 
 
+def _cp_accuracy_specs() -> list[dict]:
+    # Keep the same seed for paired BF16 and FP32 state inputs.
+    specs = []
+
+    def add(
+        seed: int, mode: str, gate_dtype: str, batch: int, hk: int, hv: int, tokens: int,
+        *, paired: bool = False, vk: bool = False, exp2: bool = False, final: bool = True,
+        seqlens: str = "", explicit: bool = False,
+    ) -> None:
+        layout = "vk" if vk else "kv"
+        kind = "varlen" if seqlens else "dense"
+        for state in ("bf16", "fp32") if paired else ("bf16",):
+            specs.append(
+                _positive(
+                    f"cp_{kind}_{mode}_{gate_dtype}_{state}_{layout}_b{batch}_hk{hk}_hv{hv}_t{tokens}",
+                    tags=f"accuracy,cp,{kind}",
+                    B=batch,
+                    HK=hk,
+                    HV=hv,
+                    T=tokens,
+                    mode=mode,
+                    gate_dtype=gate_dtype,
+                    state_dtype=state,
+                    state_v_first=vk,
+                    use_exp2=exp2,
+                    output_final_state=final,
+                    seqlens=seqlens,
+                    explicit_chunk_indices=explicit,
+                    seed=seed,
+                )
+            )
+
+    add(20261223, "g", "bf16", 3, 1, 2, 8193, paired=True, vk=True, exp2=True)
+    add(20261224, "gk", "fp32", 1, 2, 2, 5120)
+    add(20261225, "gk", "bf16", 1, 2, 2, 8193, paired=True, vk=True, exp2=True, final=False)
+    add(20261226, "g", "fp32", 1, 1, 2, 10303, seqlens="5120,5183")
+    add(20261245, "g", "fp32", 3, 1, 3, 8129, paired=True)
+    add(2026122300, "gk", "bf16", 1, 1, 1, 5120)
+    add(2026122301, "g", "bf16", 1, 1, 1, 5120)
+    add(2026122302, "gk", "fp32", 1, 2, 2, 5121, paired=True)
+    add(2026122303, "g", "fp32", 1, 1, 2, 5121, paired=True)
+    add(2026122308, "gk", "bf16", 1, 4, 4, 8193, paired=True, exp2=True)
+    add(2026122309, "g", "bf16", 1, 1, 4, 8193, paired=True, exp2=True)
+    add(2026122312, "gk", "bf16", 1, 7, 7, 8129, paired=True, vk=True, exp2=True)
+    add(2026122313, "g", "bf16", 1, 7, 7, 8129, paired=True, vk=True, exp2=True)
+    add(2026122314, "gk", "fp32", 1, 8, 8, 11265, paired=True, vk=True, exp2=True)
+    add(2026122315, "g", "fp32", 1, 1, 8, 11265, paired=True, vk=True, exp2=True)
+    add(2026122318, "gk", "fp32", 1, 10, 10, 16384)
+    add(2026122319, "g", "fp32", 1, 10, 10, 16384)
+    add(2026122320, "gk", "bf16", 1, 1, 1, 32768, vk=True)
+    add(2026122321, "g", "bf16", 1, 1, 1, 32768, vk=True)
+    add(2026122322, "gk", "fp32", 1, 2, 2, 16385, paired=True, vk=True)
+    add(2026122323, "g", "fp32", 1, 1, 2, 16385, paired=True, vk=True)
+    add(2026122326, "gk", "fp32", 1, 5, 5, 6145, paired=True, exp2=True)
+    add(2026122327, "g", "fp32", 1, 1, 5, 6145, paired=True, exp2=True)
+    add(2026122328, "gk", "bf16", 2, 1, 1, 8191, vk=True, exp2=True)
+    add(2026122329, "g", "bf16", 2, 1, 1, 8191, vk=True, exp2=True)
+    add(2026122332, "gk", "bf16", 1, 2, 2, 10241, seqlens="5120,5121")
+    add(2026122333, "g", "bf16", 1, 1, 2, 10241, seqlens="5120,5121")
+    add(2026122334, "gk", "fp32", 1, 1, 1, 16640, seqlens="8192,8448", explicit=True)
+    add(2026122336, "gk", "bf16", 1, 2, 2, 16385, vk=True, seqlens="8193,8192")
+    add(2026122337, "g", "bf16", 1, 2, 2, 16385, vk=True, seqlens="8193,8192")
+    add(2026122338, "gk", "fp32", 1, 3, 3, 16448, vk=True, seqlens="8192,8256", explicit=True)
+    add(2026122339, "g", "fp32", 1, 1, 3, 16448, vk=True, seqlens="8192,8256", explicit=True)
+    add(2026122340, "gk", "bf16", 1, 1, 1, 17409, exp2=True, seqlens="5120,6144,6145")
+    add(2026122341, "g", "bf16", 1, 1, 1, 17409, exp2=True, seqlens="5120,6144,6145")
+    add(2026122344, "gk", "bf16", 1, 2, 2, 25601, vk=True, exp2=True, seqlens="8192,8193,9216")
+    return specs
+
+
+POSITIVE_SPECS.extend(_cp_accuracy_specs())
+
+
 VARLEN_65_CU = (
     "0,2365,2409,2536,3008,3681,6545,8416,11615,12599,12844,12982,13209,"
     "15561,16291,16669,17755,21365,21416,25267,26084,26364,26833,27900,"
@@ -899,8 +972,8 @@ def build_accuracy_specs() -> list[dict]:
     for matrix_name, matrix_specs in ACCURACY_TEMPLATE_MATRIX_GROUPS:
         _assert_complete_template_matrix(f"accuracy/{matrix_name}", matrix_specs)
     specs = deepcopy(POSITIVE_SPECS)
-    if len(specs) != 200:
-        raise AssertionError(f"accuracy: expected 200 cases, got {len(specs)}")
+    if len(specs) != 250:
+        raise AssertionError(f"accuracy: expected 250 cases, got {len(specs)}")
     _assert_unique_specs("accuracy", specs)
     for case_id, spec in enumerate(specs):
         spec["case_id"] = case_id

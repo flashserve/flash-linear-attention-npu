@@ -486,9 +486,7 @@ jobs:
     needs: [prepare, route-runners]
     if: needs.prepare.outputs.should_run == 'true'
     strategy:
-      # A2 and A5 jointly form one aggregate gate. Once either platform fails,
-      # the sibling job can no longer make the gate pass and should stop early.
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - platform: a2

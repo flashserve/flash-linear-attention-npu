@@ -42,11 +42,11 @@ def quiet_obs_logger() -> None:
     lg.setLevel(logging.CRITICAL)
 
 
-def build_client(endpoint, ak, sk):
+def build_client(endpoint, ak, sk, **options):
     from obs import ObsClient
 
     quiet_obs_logger()
-    client = ObsClient(access_key_id=ak, secret_access_key=sk, server=endpoint, timeout=30)
+    client = ObsClient(access_key_id=ak, secret_access_key=sk, server=endpoint, timeout=30, **options)
     quiet_obs_logger()
     return client
 

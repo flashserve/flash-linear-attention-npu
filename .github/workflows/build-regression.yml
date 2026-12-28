@@ -75,12 +75,36 @@ jobs:
           fetch-depth: 0
       - name: Prepare the native environment
         run: bash ci/publish/prepare_runner.sh
-      - name: Build regression wheels first and publish each validated wheel
-        env:
+      - name: Daily smoke / ${{ matrix.platform }} / ${{ matrix.arch }}
+        id: smoke
+        if: inputs.channel == 'daily'
+        env: &publish_env
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+          PACKAGES_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_AK || '' }}
+          PACKAGES_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_SK || '' }}
+          STAGING_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_AK || '' }}
+          STAGING_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_SK || '' }}
           CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
           CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py smoke'
+      - name: Publish this runner's Daily smoke results
+        if: ${{ !cancelled() && steps.smoke.outputs.planned == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ env.REPORTS }}
+          path: ${{ steps.smoke.outputs.state }}/reports
+          retention-days: 14
+          if-no-files-found: error
+      - name: Complete Daily builds and check both upload queues
+        if: ${{ !cancelled() && steps.smoke.outputs.state != '' }}
+        env:
+          DAILY_STATE: ${{ steps.smoke.outputs.state }}
+          DAILY_OFFSET: ${{ steps.smoke.outputs.offset }}
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py finish'
+      - name: Build, publish and regress Release wheels
+        if: inputs.channel == 'release'
+        env: *publish_env
         run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'
       - name: Publish per-branch results
         if: always()
@@ -102,3 +126,63 @@ jobs:
           path: ${{ env.REPORTS }}
           retention-days: 14
           if-no-files-found: warn
+
+  verdict:
+    name: Check CPU builds and A2 ARM and A5 x86 regressions
+    needs: [plan, native]
+    if: >-
+      always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
+      needs.plan.outputs.attempt == github.run_attempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      approved: ${{ steps.decide.outputs.approved }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: daily-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: native-reports
+      - name: Decide which groups passed
+        id: decide
+        env:
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+        run: python3 ci/publish/finalize_daily.py decide
+
+  finalize:
+    name: Archive approved Daily wheels / ${{ matrix.arch }}
+    needs: [plan, verdict]
+    if: >-
+      always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
+      needs.plan.outputs.attempt == github.run_attempt && needs.verdict.result == 'success' &&
+      needs.verdict.outputs.approved != '{}' && needs.verdict.outputs.approved != ''
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: [self-hosted, linux, "${{ matrix.cpu }}", "${{ matrix.runner }}"]
+    environment: daily-mirror
+    timeout-minutes: 30
+    steps:
+      - name: Require the original native runner
+        env:
+          EXPECTED_RUNNER: ${{ matrix.runner }}
+        run: test "$RUNNER_NAME" = "$EXPECTED_RUNNER"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Upload approved native wheels to the historical directory
+        env:
+          DAILY_ARCH: ${{ matrix.arch }}
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          APPROVED_JSON: ${{ needs.verdict.outputs.approved || '{}' }}
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+        run: |
+          export FLA_PKG_RUN_ROOT="$HOME/.local/state/fla-daily"
+          "$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/finalize_daily.py

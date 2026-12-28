@@ -24,6 +24,29 @@ class DailyImageTests(unittest.TestCase):
         self.assertFalse(supported_torch("x86_64", "2.7.1", "2.7.1.post5"))
 
 
+@unittest.skipUnless(shutil.which('nproc') and shutil.which('bash'), 'Requires Linux build tools')
+class BuildParallelismTests(unittest.TestCase):
+    def test_default_uses_all_available_cpus_and_respects_explicit_job_count(self):
+        env = dict(os.environ, OMP_NUM_THREADS='1', OMP_THREAD_LIMIT='1', MAX_JOBS='1', OPS_CPU_NUMBER='1')
+        env.pop('FLA_PKG_BUILD_JOBS', None)
+        available = subprocess.check_output(
+            ['env', '-u', 'OMP_NUM_THREADS', '-u', 'OMP_THREAD_LIMIT', 'nproc'], text=True).strip()
+        show = 'echo "$FLA_NPU_BUILD_ARGS $OPS_CPU_NUMBER $CMAKE_BUILD_PARALLEL_LEVEL $MAX_JOBS $MAKEFLAGS"'
+        for override in (None, '7'):
+            if override:
+                env['FLA_PKG_BUILD_JOBS'] = override
+            n = override or available
+            output = subprocess.check_output(
+                ['bash', '-ec', build_wheels.BUILD_PARALLELISM + show], env=env, text=True)
+            self.assertEqual(output.splitlines()[-1], f'-j{n} {n} {n} {n} -j{n}')
+
+    def test_invalid_job_count_fails_before_build(self):
+        for jobs in ('0', '-2', 'auto'):
+            result = subprocess.run(['bash', '-ec', build_wheels.BUILD_PARALLELISM],
+                                    env=dict(os.environ, FLA_PKG_BUILD_JOBS=jobs), capture_output=True)
+            self.assertEqual(result.returncode, 2)
+
+
 class SharedImageBuildTests(unittest.TestCase):
     def exercise(self, build_rc=0, cleanup_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +88,10 @@ class SharedImageBuildTests(unittest.TestCase):
                     self.assertEqual(len(result), 1)
             self.assertIn('sha256:immutable-ci-id', build_calls[0])
             self.assertNotIn('shared-ci:mutable', build_calls[0])
+            self.assertNotIn('--cpus', build_calls[0])
+            self.assertNotIn('--cpuset-cpus', build_calls[0])
+            command = build_calls[0][-1]
+            self.assertLess(command.index(build_wheels.BUILD_PARALLELISM), command.index('scripts/build_wheel.py'))
             self.assertEqual(build_calls[0][build_calls[0].index('--user') + 1], '0:0')
             source = '/workspace/daily-src'
             self.assertIn(f'{repo}:{source}', build_calls[0])
@@ -298,17 +325,44 @@ class InstallGateTests(unittest.TestCase):
         self.assertFalse(commands[0].exists())
         self.assertEqual(json.loads((self.root / 'plan-runtime.json').read_text()), build_env.EXPECTED_RUNTIME)
 
-    def test_receipt_is_bound_to_bytes_and_policy(self):
+    def test_both_channels_use_the_cann_entrypoint_for_cpu_install(self):
+        with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='base', FLA_PKG_RUN_ROOT=str(self.root)), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
+                patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
+                patch.object(build_env.subprocess, 'check_output', return_value='sha256:test'), \
+                patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('probe')) as run:
+            for channel in ('daily', 'release'):
+                with self.subTest(channel=channel), self.assertRaisesRegex(RuntimeError, 'probe'):
+                    build_env.ensure_cpu_install(self.wheel, 'arm', channel, '9.3.0')
+                command = run.call_args.args[0]
+                self.assertNotIn('--entrypoint', command)
+                self.assertEqual(command[-5:-3], ['sha256:test', 'python3'])
+
+    def test_receipt_is_bound_to_bytes_policy_and_environment(self):
         receipt = {'policy': build_env.POLICY, 'policy_sha256': build_env.policy_digest(),
+                   'channel': 'daily', 'cann_version': '9.3.0', 'image_id': 'sha256:daily',
                    'wheel': self.wheel.name, 'sha256': build_env.digest(self.wheel), 'arch': 'arm', 'status': 'success'}
-        self.wheel.with_suffix('.cpu-install.json').write_text(json.dumps(receipt))
-        with patch.object(build_env.platform, 'machine', return_value='aarch64'), patch.object(build_env.subprocess, 'check_output', side_effect=RuntimeError('must revalidate')):
-            self.assertEqual(build_env.ensure_cpu_install(self.wheel, 'arm'), receipt)
+        path = self.wheel.with_suffix('.cpu-install.json')
+        path.write_text(json.dumps(receipt))
+        with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='daily', FLA_PKG_RUN_ROOT=str(self.root)), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.subprocess, 'check_output', return_value='sha256:daily'), \
+                patch.object(build_env.os, 'getuid', create=True, return_value=1000), \
+                patch.object(build_env.os, 'getgid', create=True, return_value=1000), \
+                patch.object(build_env.subprocess, 'run', side_effect=RuntimeError('must revalidate')):
+            args = (self.wheel, 'arm', 'daily', '9.3.0')
+            self.assertEqual(build_env.ensure_cpu_install(*args), receipt)
+            for key in ('policy_sha256', 'channel', 'image_id', 'cann_version'):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'must revalidate'):
+                    path.write_text(json.dumps(dict(receipt, **{key: 'old'})))
+                    build_env.ensure_cpu_install(*args)
+            path.write_text(json.dumps(receipt))
             self.wheel.write_bytes(b'replaced')
             with self.assertRaisesRegex(RuntimeError, 'must revalidate'):
-                build_env.ensure_cpu_install(self.wheel, 'arm')
+                build_env.ensure_cpu_install(*args)
 
     def test_cross_arch_refused(self):
         with patch.object(build_env.platform, 'machine', return_value='x86_64'):
             with self.assertRaisesRegex(RuntimeError, 'native architecture'):
-                build_env.ensure_cpu_install(self.wheel, 'arm')
+                build_env.ensure_cpu_install(self.wheel, 'arm', 'daily', '9.3.0')

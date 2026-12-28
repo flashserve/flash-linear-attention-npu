@@ -20,7 +20,7 @@ namespace
 using namespace KdaRecoverssm;
 
 constexpr const char *Names[] = {"state", "correction", "conv", "normalized_key", "decay",
-                                 "state_indices", "commit_lens", "final_state_indices", "state_commit_lens",
+                                 "state_indices", "state_commit_lens", "final_state_indices",
                                  "boundary_commit_lens", "boundary_state_indices", "boundary_recovery_lens"};
 
 // 校验张量页列表中第一层张量或请求向量的逻辑形状。

@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-
 #include "../op_kernel/chunk_fwd_h_struct.h"
 
 namespace optiling {
@@ -33,6 +32,19 @@ static constexpr int64_t CHUNK_FWD_H_ROUND_HEAD_SLOTS = 4;
 static constexpr int64_t CHUNK_FWD_H_CHUNK_SIZE = 64;
 static constexpr int64_t CHUNK_FWD_H_K_DIM = 128;
 static constexpr int64_t CHUNK_FWD_H_V_DIM = 128;
+// A2 CP admission and segment planning.
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_MIN_BASE_CHUNKS = 16;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_MIN_SCAN_CHUNKS = 80;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_LONG_SCAN_CHUNKS = 128;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_MIN_SEGMENTS = 3;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_MIN_CORES_PER_CHAIN = 2;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_MAX_HEADS_PER_CORE = 2;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_CHAIN_RATIO_NUM = 3;
+static constexpr uint32_t CHUNK_FWD_H_A2_CP_CHAIN_RATIO_DEN = 10;
+// P1 均衡分区的序列数上限：超此值回退均分（大 N 下各核窗口覆盖上百序列，
+// 长度按大数定律自然平均化，均衡收益趋零；同时封顶 attr 序列化与 host tiling 延迟）
+static constexpr int64_t CHUNK_FWD_H_MAX_SEQ_COUNTS = 65536;
+
 // Plain, framework-agnostic inputs needed to compute the tiling.
 struct ChunkFwdHTilingContext {
     // shapes
@@ -50,12 +62,20 @@ struct ChunkFwdHTilingContext {
     bool storeFinalState;
     int64_t layout = GDN::FwdHLayout::BNSD;
     int64_t chunkSize;
+    // P1: per-sequence chunk counts read from cu_seqlens on host (aclnn/l0op layer);
+    // nullptr / zero count means dense path — kernel keeps uniform head partition.
+    const int64_t *seqChunkCounts;
+    int64_t seqCount;
     // platform
     uint32_t aicCoreNum;
     size_t libApiWorkSpaceSize;
     // gated 复用 eligible（与 kernel 侧 FwdHGatedReusable 同条件）；eligible 时
     // blockDim 恒 aicCoreNum（gated 调度要求全核参与，收缩会致 flag 配对残缺）。
     bool gatedEligible = false;
+    bool cpEligible = false;
+    bool cpStateFp32 = true;
+    // 链摊满 soc 门控：由 tiling.cpp 注入（DAV_2201 白名单，A5 恒 false）。
+    bool spreadChainsAllowed = false;
 };
 
 class ChunkFwdHTilingProcessor {
@@ -64,7 +84,7 @@ public:
 
     // Fills the plain tiling struct, the block dim and the total workspace size.
     void Process(::ChunkFwdHPlainTilingData &tiling,
-                 uint32_t &blockDim, size_t &workspaceSize) const
+                 uint32_t &blockDim, size_t &workspaceSize, uint64_t *cpMinChunks = nullptr) const
     {
         tiling.layout = ctx_.layout;
         int64_t isVariedLen;
@@ -90,22 +110,40 @@ public:
         const uint64_t physicalAicCores = static_cast<uint64_t>(ctx_.aicCoreNum);
         const uint64_t headsPerCore =
             (totalHeadTasks + physicalAicCores - 1) / physicalAicCores;
-        // Use the validated uniform head-task partition. The experimental
-        // variable-length rebalancer is intentionally disabled because its
-        // generalized A3 regression still contains slow cases.
+        // Keep the verified uniform launch policy. The experimental F variable-length
+        // spread partition is disabled. Upstream compact-packing (CP) may still
+        // reduce blockDim below this value after its own admission checks.
         blockDim = ctx_.gatedEligible
             ? static_cast<uint32_t>(physicalAicCores)
             : static_cast<uint32_t>((totalHeadTasks + headsPerCore - 1) / headsPerCore);
-        const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
         constexpr int64_t chunkSize = CHUNK_FWD_H_CHUNK_SIZE;
         constexpr int64_t kHeadDim = CHUNK_FWD_H_K_DIM;
         constexpr int64_t vHeadDim = CHUNK_FWD_H_V_DIM;
 
+        tiling.cpSegments = 0;
+        // F variable-length core bounds are intentionally disabled. Clear the
+        // compatibility fields before CP planning so a failed CP admission
+        // always falls back to the uniform partition.
         tiling.coreBoundCount = 0;
         for (int64_t &bound : tiling.coreTaskBounds) {
             bound = 0;
         }
+        // Only CP compacts the scan batch. tokenBatch always retains the
+        // original packed sequence count for empty-state output and checks.
+        tiling.batch = batch;
+        uint64_t minChunks = 0;
+        if (ctx_.cpEligible && ctx_.kHeadDim == kHeadDim && ctx_.vHeadDim == vHeadDim &&
+            ctx_.chunkSize == chunkSize &&
+            (ctx_.layout == GDN::FwdHLayout::BNSD || ctx_.layout == GDN::FwdHLayout::BSND)) {
+            PlanCpArch22(tiling, batch, blockDim, minChunks);
+        }
+        // No experimental F partition is generated when CP is not selected.
+        // coreBoundCount remains zero, which preserves the uniform kernel path.
+        if (cpMinChunks != nullptr) {
+            *cpMinChunks = minChunks;
+        }
 
+        const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
         size_t workspaceOffset = ctx_.libApiWorkSpaceSize;
         workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
 
@@ -125,10 +163,21 @@ public:
         workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
                                                         kHeadDim * vHeadDim * sizeof(float)));
 
+        tiling.cpWorkspaceOffset = static_cast<int64_t>(AlignUp(workspaceOffset));
+        if (tiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS) {
+            const size_t segments = tiling.cpSegments;
+            const size_t chainBytes = static_cast<size_t>(tiling.batch) * ctx_.vNumHead *
+                kHeadDim * vHeadDim * sizeof(float);
+            // FP32: M, B and seeds per segment, plus identity and product.
+            // BF16: M/B for internal segments, FP32 seeds, identity and product.
+            const size_t matrices = ctx_.cpStateFp32 ? (3 * segments + 2) * chainBytes
+                : (2 * (segments - 2) + (segments - 1) + 2) * chainBytes;
+            const size_t zeroUBytes = ctx_.cpStateFp32 ? chunkSize * vHeadDim * sizeof(uint16_t) : 0;
+            workspaceOffset = static_cast<size_t>(tiling.cpWorkspaceOffset) + matrices + zeroUBytes;
+        }
         workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
         workspaceSize = workspaceOffset;
 
-        tiling.batch = batch;
         tiling.seqlen = ctx_.seqlen;
         tiling.kNumHead = ctx_.kNumHead;
         tiling.vNumHead = ctx_.vNumHead;
@@ -141,12 +190,84 @@ public:
         tiling.shapeBatch = shapeBatch;
         tiling.tokenBatch = tokenBatch;
         // gated 引擎启用位：与 blockDim/workspace 同源决策（ctx_.gatedEligible）
-        // 原样落盘，kernel 分派以此为充分条件——必设字段，漏设会让 gated
+        // 非 CP 路径上原样落盘，kernel 分派以此为充分条件，漏设会让 gated
         // 用例静默降级通用路径（精度不敏感、perf 掉 ~30%，只有 perf canary 能发现）。
-        tiling.gatedEngine = ctx_.gatedEligible ? 1 : 0;
+        tiling.gatedEngine = ctx_.gatedEligible && tiling.cpSegments == 0 ? 1 : 0;
     }
 
 private:
+    // Empty sequences have no scan work. Keep original indices for user state
+    // and packed H, and use compact indices for all intermediate matrices.
+    void PlanCpArch22(::ChunkFwdHPlainTilingData &tiling, int64_t batch, uint32_t &blockDim,
+                      uint64_t &minChunks) const
+    {
+        const uint64_t cores = ctx_.aicCoreNum;
+        const uint64_t heads = ctx_.vNumHead;
+        uint64_t active = 0;
+        if (ctx_.hasCuSeqlens) {
+            if (ctx_.seqChunkCounts == nullptr || ctx_.seqCount != batch || batch > UINT32_MAX) {
+                return;
+            }
+            // CP never uses the ordinary per-core partition. Each pair stores
+            // (original sequence, global chunk prefix). Fallback resets the table.
+            uint64_t prefix = 0;
+            for (int64_t i = 0; i < batch; ++i) {
+                const int64_t count = ctx_.seqChunkCounts[i];
+                if (count < 0 || count > ctx_.seqlen) {
+                    return;
+                }
+                if (count == 0) {
+                    continue;
+                }
+                if (active >= CHUNK_FWD_H_MAX_CORE_BOUNDS / 2 || prefix + count > UINT32_MAX) {
+                    return;
+                }
+                tiling.coreTaskBounds[2 * active] = i;
+                tiling.coreTaskBounds[2 * active + 1] = static_cast<int64_t>(prefix);
+                prefix += count;
+                const uint64_t chunks = static_cast<uint64_t>(count);
+                minChunks = active == 0 || chunks < minChunks ? chunks : minChunks;
+                ++active;
+            }
+        } else {
+            active = static_cast<uint64_t>(batch);
+            minChunks = (static_cast<uint64_t>(ctx_.seqlen) + CHUNK_FWD_H_CHUNK_SIZE - 1) /
+                CHUNK_FWD_H_CHUNK_SIZE;
+        }
+        // C cores, A non-empty sequences, H value heads, L = A * H independent chains.
+        // At least two groups must fit. Check before multiplying A and H.
+        if (active == 0 || heads == 0 || active > cores / CHUNK_FWD_H_A2_CP_MIN_CORES_PER_CHAIN / heads) {
+            return;
+        }
+        const uint64_t chains = active * heads;
+        // Above L/C = 3/10, require a longer scan to amortize the CP overhead.
+        const bool requireLongScan = chains * CHUNK_FWD_H_A2_CP_CHAIN_RATIO_DEN >
+            cores * CHUNK_FWD_H_A2_CP_CHAIN_RATIO_NUM;
+        const uint64_t minScanChunks = requireLongScan ? CHUNK_FWD_H_A2_CP_LONG_SCAN_CHUNKS
+                                                       : CHUNK_FWD_H_A2_CP_MIN_SCAN_CHUNKS;
+        if (minChunks < minScanChunks) {
+            return;
+        }
+        // FP32: reserve Q = A * ceil(H / 2) cores per group and cap J at floor(C / Q).
+        // BF16: each of the J - 1 groups uses L cores, so J <= 1 + floor(C / L).
+        constexpr uint64_t headsPerCore = CHUNK_FWD_H_A2_CP_MAX_HEADS_PER_CORE;
+        const uint64_t pairCores = active * ((heads + headsPerCore - 1) / headsPerCore);
+        const uint64_t byCores = ctx_.cpStateFp32 ? cores / pairCores : 1 + cores / chains;
+        // The first segment spans two base lengths. For the shortest sequence of N chunks,
+        // q = floor(N / (J + 1)) >= q_min implies J <= floor(N / q_min) - 1.
+        const uint64_t byLength = minChunks / CHUNK_FWD_H_A2_CP_MIN_BASE_CHUNKS - 1;
+        const uint64_t segments = byCores < byLength ? byCores : byLength;
+        if (segments < CHUNK_FWD_H_A2_CP_MIN_SEGMENTS) {
+            return;
+        }
+        // Summary and replay each use J - 1 groups of up to L cores: blockDim = min(C, (J - 1) * L).
+        const uint64_t scanCores = (segments - 1) * chains;
+        blockDim = static_cast<uint32_t>(cores < scanCores ? cores : scanCores);
+        tiling.cpSegments = segments;
+        tiling.batch = active;
+        tiling.coreBoundCount = 0;
+    }
+
     // Mirrors the original "(x + GM_ALIGN) / GM_ALIGN * GM_ALIGN" alignment.
     static size_t AlignUp(size_t x)
     {
