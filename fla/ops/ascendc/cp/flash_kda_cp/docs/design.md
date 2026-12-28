@@ -230,3 +230,9 @@ Scan 的 Finish 处理中，当前完整块已完成 Prepare 和必要的后缀�
 改变编译选项、工具链或加载顺序均有可能改变时间分布。诊断使用的额外设备屏障、内核地址查询和实验模式分派都没有进入候选。验收必须区分普通调用、同流连续调用和额外同步下的结果。
 
 如需回退，整组完成同步与状态检查，关闭会话并退出进程，再统一恢复同版本的库、会话封装与工作区布局，避免在同一通信组中混用版本。
+
+## Zigzag recurrence
+Map neighbors from logical parts to ranks and only then to PEs. Retain the split in the API
+but fuse adjacent pieces of one request on the turning rank. Window carry is FP32. Independent
+directional payloads and control lines isolate the two passes and the contiguous session.
+Wait for the peer copy credit before reusing a payload. Private segments always start at zero.

@@ -40,14 +40,15 @@ constexpr int Poisoned = -10;
 // retain an executor descriptor or addresses of Q/K/V or other activations.
 struct Binding {
     uintptr_t globalId = 0, localId = 0;
-    int hv, tokens, count, length, pre, post;
+    int hv, tokens, count, length, pre, post, front, preBack, postBack;
 
     bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
     {
         return globalId == reinterpret_cast<uintptr_t>(x.global) &&
                localId == reinterpret_cast<uintptr_t>(x.local) &&
                hv == x.hv && tokens == x.tokens && count == x.count &&
-               length == x.length && pre == x.pre && post == x.post;
+               length == x.length && pre == x.pre && post == x.post &&
+            front == x.front && preBack == x.preBack && postBack == x.postBack;
     }
 };
 struct Session {
@@ -155,7 +156,7 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
     return 0;
 }
 
-int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
+static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const ZigzagBinding *zig)
 {
     session.binding = {};
     session.route = 0;
@@ -164,7 +165,9 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     if (session.error) return session.error;
     Plan plan;
     try {
-        if (!BuildPlan(session.topology, *shape, plan, session.groups)) return -1;
+        const bool valid = zig ? BuildZigzag(session.topology, *shape, *zig, plan, session.groups)
+                               : BuildPlan(session.topology, *shape, plan, session.groups);
+        if (!valid) return -1;
     } catch (...) {
         return -2;
     }
@@ -196,6 +199,11 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     session.heads = shape->heads;
     session.route = plan.route;
     return 0;
+}
+
+int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
+{
+    return PreparePlan(shape, info, nullptr);
 }
 
 namespace {
@@ -259,17 +267,20 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     const int64_t start = int64_t(rank) * x.tokens, stop = start + x.tokens;
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
-    const auto *first = std::upper_bound(edges, edges + x.count, start) - 1;
-    const auto *end = std::lower_bound(edges, edges + x.count, stop);
-    if (end - first + 1 != x.length || local[0] || local[x.length - 1] != x.tokens ||
-        rank - *first / x.tokens != x.pre || (*end - 1) / x.tokens - rank != x.post) return -1;
-    for (int j = 1; j < x.length - 1; ++j) if (local[j] != first[j] - start) return -1;
+    ZigzagBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}};
+    if (!x.front) {
+        const auto *first = std::upper_bound(edges, edges + x.count, start) - 1;
+        const auto *end = std::lower_bound(edges, edges + x.count, stop);
+        if (end - first + 1 != x.length || local[0] || local[x.length - 1] != x.tokens ||
+            rank - *first / x.tokens != x.pre || (*end - 1) / x.tokens - rank != x.post) return -1;
+        for (int j = 1; j < x.length - 1; ++j) if (local[j] != first[j] - start) return -1;
+    }
     FlashKdaCpInfo info{};
     FlashKdaCpShape shape{x.hv, x.tokens, x.count, edges};
-    int rc = FlashKdaCpPrepare(&shape, &info);
+    int rc = PreparePlan(&shape, &info, x.front ? &zig : nullptr);
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
-                           x.hv, x.tokens, x.count, x.length, x.pre, x.post};
+                           x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack};
     }
     return rc;
 }

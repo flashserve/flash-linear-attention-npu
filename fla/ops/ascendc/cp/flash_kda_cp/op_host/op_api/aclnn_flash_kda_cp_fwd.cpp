@@ -50,7 +50,7 @@ aclnnStatus Launch(void*, const op::OpArgContext* args, aclrtStream stream) noex
     auto *out = static_cast<aclTensor*>(args->GetOpArg(op::OP_OUTPUT_ARG)->args[0].value.data.pointer);
     ForwardArgs x{input(0), input(1), input(2), input(3), input(4), input(5), input(6), input(7), out->GetData(),
                   attr(0), attr(1), attr(2), attr(3), attr(4), attr(5), attr(6), attr(7),
-                  attrs[8].value.data.fvalue, attrs[9].value.data.fvalue};
+                  attrs[8].value.data.fvalue, attrs[9].value.data.fvalue, attr(10), attr(11), attr(12)};
     if (!x.q || !x.k || !x.v || !x.g || !x.beta || !x.local || !x.global || !x.out ||
         ((x.mode & HasAlpha) && !x.alpha)) return ACLNN_ERR_PARAM_NULLPTR;
     return RunForward(stream, x) == 0 ? ACLNN_SUCCESS : ACLNN_ERR_INNER;
@@ -76,8 +76,9 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     *executor = nullptr;
     *workspaceSize = 0;
     if (initialState || bias || finalState || H0 || aqk || akk || gk || w || qg || kg || vNew || h ||
-        qHat || kHat || qRstd || kRstd || betaEff || disableRecompute || globalSeqStart || partitionLayout ||
-        frontNumSeqs || epoch < 1 || epoch > INT32_MAX ||
+        qHat || kHat || qRstd || kRstd || betaEff || disableRecompute || globalSeqStart ||
+        (partitionLayout != 0 && partitionLayout != 1) ||
+        (partitionLayout ? (frontNumSeqs <= 0 || frontNumSeqs >= MaxSegments) : frontNumSeqs != 0) || epoch < 1 || epoch > INT32_MAX ||
         (exchangeMode != 0 && exchangeMode != 2 && exchangeMode != 5 && exchangeMode != 6) ||
         !std::isfinite(static_cast<float>(scale))) return ACLNN_ERR_PARAM_INVALID;
     const float bound = useGateInKernel ? static_cast<float>(lowerBound) : 0.f;
@@ -105,9 +106,14 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         !op::IsContiguous(out) || (aLog && (!Shape(aLog, DT::DT_FLOAT, {hv}) || !op::IsContiguous(aLog))) ||
         !Vector(localCuSeqlens, DT::DT_INT32, MaxSegments + 1) ||
         !Vector(commContext, DT::DT_INT64, MaxRanks * MaxSegments + 1) ||
-        preNumRanksByPart->Size() != 1 || postNumRanksByPart->Size() != 1) return ACLNN_ERR_PARAM_INVALID;
+        preNumRanksByPart->Size() != 1 + partitionLayout || postNumRanksByPart->Size() != 1 + partitionLayout ||
+        (partitionLayout && (t % 2 || frontNumSeqs + 1 >= localCuSeqlens->GetViewShape().GetDim(0)))) return ACLNN_ERR_PARAM_INVALID;
     const auto pre = preNumRanksByPart->GetData()[0], post = postNumRanksByPart->GetData()[0];
-    if (pre < 0 || pre >= MaxRanks || post < 0 || post >= MaxRanks) return ACLNN_ERR_PARAM_INVALID;
+    const auto preBack = partitionLayout ? preNumRanksByPart->GetData()[1] : 0;
+    const auto postBack = partitionLayout ? postNumRanksByPart->GetData()[1] : 0;
+    const int limit = partitionLayout ? 2 * MaxRanks : MaxRanks;
+    if (pre < 0 || pre >= limit || post < 0 || post >= limit ||
+        preBack < 0 || preBack >= limit || postBack < 0 || postBack >= limit) return ACLNN_ERR_PARAM_INVALID;
 
     auto e = CREATE_EXECUTOR();
     if (!e.get()) return ACLNN_ERR_INNER;
@@ -129,7 +135,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const auto length = localCuSeqlens->GetViewShape().GetDim(0), count = commContext->GetViewShape().GetDim(0);
     const float factor = static_cast<float>(scale);
     auto *args = op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext),
-        OP_OUTPUT(out), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound));
+        OP_OUTPUT(out), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound,frontNumSeqs,preBack,postBack));
     if (!args) return ACLNN_ERR_INNER;
     const auto rc = op::AddDirectInvokeTask("FlashKdaCpFwd", FlashKdaCpFwdOpTypeId(), Prepare, Launch, Destroy,
                                             e.get(), args);

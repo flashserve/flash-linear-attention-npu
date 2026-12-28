@@ -88,3 +88,11 @@ finally:
 A3 的 `commContext` 为连续设备 INT64 全局边界向量，`localCuSeqlens` 为连续设备 INT32 本地边界向量。pre/post 各为长度 1 的 aclIntArray，指定首段向前、末段向后跨越的 rank 数。使用连续分区，globalSeqStart、partitionLayout、frontNumSeqs 置零，epoch 为正 INT32 值，exchangeMode 使用 0、2、5 或 6，实际路径由 A3 计划决定。仅传 out，其余输出和不支持的可选输入置空。
 
 首次绑定或更换边界时同步绑定流，校验边界并建立全局计划。同一对边界缓冲区按只读对象复用。**直接调用 ACLNN 时，在下一对边界成功绑定、显式 Prepare 或 Close 之前，须持有当前两块缓冲区，禁止原地改值或释放后复用地址。** Python 自动持有当前绑定。提交后仍需遵循流上的输入输出生命周期。H、缩放、门控等前向选项单独更新，不参与分区计划复用。
+
+## Zigzag
+The default remains contiguous. With partition_layout="zigzag", divide the natural sequence
+into 2P equal nonempty parts and concatenate parts r and 2P-1-r in token order on rank r.
+The output follows this local order. Each rank has at most 64 pieces including the midpoint
+split. The ACLNN layout id is 1, frontNumSeqs counts front pieces, the local prefix offsets
+include the half boundary once, and pre/post each contain two logical-part spans. All ranks
+provide the same strictly increasing global offsets. The legacy C shape API stays contiguous.

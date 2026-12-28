@@ -2,6 +2,9 @@
 // Compile each device specialization independently, then link a single session library.
 #include "acl/acl.h"
 #include "../op_kernel/c3.h"
+#ifdef FLA_CP_ZIGZAG
+#include "../op_kernel/zigzag.h"
+#endif
 #include "launch_variant.h"
 
 namespace FlashKdaCp {

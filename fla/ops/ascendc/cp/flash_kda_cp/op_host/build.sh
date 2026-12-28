@@ -25,7 +25,8 @@ compile_variant() {
 objects=()
 pids=()
 for assisted in 0 1; do
-    for route in SCAN DIRECT PAIRED COLUMNS; do
+    for route in SCAN DIRECT PAIRED COLUMNS ZIGZAG; do
+        if [[ $route == ZIGZAG && $assisted == 1 ]]; then continue; fi
         modes=(normal)
         if [[ $route == SCAN ]]; then modes+=(multi); fi
         if [[ $route == PAIRED || $route == COLUMNS ]]; then modes+=(ragged); fi
@@ -34,6 +35,7 @@ for assisted in 0 1; do
             mr=0
             ragged=0
             opts=()
+            if [[ $route == ZIGZAG ]]; then opts+=(-DFLA_CP_ZIGZAG -DFLA_CP_SCAN_VARIANT); fi
             if [[ $route != DIRECT ]]; then opts+=(-DFLA_CP_GROUP_POLL); fi
             if [[ $route == SCAN ]]; then opts+=(-DFLA_CP_SCAN_VARIANT); fi
             if [[ $mode == multi ]]; then

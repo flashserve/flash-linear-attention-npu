@@ -24,15 +24,23 @@ class KcpBatchMetadata:
     exchange_mode: int
     span_all_ranks_tolerant: bool
     global_seq_start: int  # Includes a leading continuation, if any.
+    part_pre: tuple = ()
+    part_post: tuple = ()
+    local_ids: tuple = ()
+    local_final: tuple = ()
+    front_count: int = 0
 
     @property
     def local_seg_seq_ids(self) -> tuple[int, ...]:
         """Global request IDs in final_state row order, including continuations."""
+        if self.local_ids:
+            return self.local_ids
         return tuple(range(self.global_seq_start, self.global_seq_start + self.num_segments))
 
     @property
     def local_seg_is_final(self) -> tuple[bool, ...]:
-        """Only the last local segment can extend beyond this shard."""
+        if self.local_ids:
+            return self.local_final
         return tuple(i + 1 < self.num_segments or self.is_last_rank for i in range(self.num_segments))
 
     @property
@@ -107,6 +115,31 @@ def build_contiguous_metadata(cu_seqlens, *, rank, world_size, partition_layout=
         KCP_EXCHANGE_ALL_GATHER if has_remote_dependency else KCP_EXCHANGE_NONE,
         span_all_ranks_tolerant, first,
     )
+
+
+def build_zigzag_metadata(cu_seqlens, *, rank, world_size):
+    """Concatenate two natural-order slices, keeping the split even at a local turn."""
+    if not 2 <= world_size <= 128 or not 0 <= rank < world_size:
+        raise ValueError("invalid Zigzag topology")
+    edges = global_boundary_offsets(cu_seqlens)
+    n = 2 * world_size
+    width, rem = divmod(edges[-1], n)
+    if rem or not 0 < width <= (MAX_I32 - 64) // 2:
+        raise ValueError("Zigzag requires a positive total length divisible by twice CP")
+    counts = [bisect_left(edges, (j + 1) * width) - bisect_right(edges, j * width) + 1
+              for j in range(n)]
+    if any(counts[i] + counts[-1-i] > 64 for i in range(world_size)):
+        raise ValueError("Zigzag supports up to 64 local pieces across both halves")
+    front, back = (build_contiguous_metadata(edges, rank=j, world_size=n)
+                   for j in (rank, n - 1 - rank))
+    local = front.cu_seqlens + tuple(width + x for x in back.cu_seqlens[1:])
+    return KcpBatchMetadata(
+        edges, local, rank, front.pre_num_ranks, back.post_num_ranks,
+        front.num_chunks + back.num_chunks, front.exchange_mode, front.span_all_ranks_tolerant,
+        front.global_seq_start, (front.pre_num_ranks, back.pre_num_ranks),
+        (front.post_num_ranks, back.post_num_ranks),
+        front.local_seg_seq_ids + back.local_seg_seq_ids,
+        front.local_seg_is_final + back.local_seg_is_final, front.num_segments)
 
 
 @dataclass(frozen=True)
@@ -184,7 +217,11 @@ def build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contigu
             edges = (0, length * session.world_size)
         else:
             edges = _context_cpu_boundaries(cu_seqlens, cu_seqlens_cpu)
-        m = build_contiguous_metadata(edges, rank=session.rank, world_size=session.world_size,
+        zigzag = partition_layout == "zigzag"
+        if zigzag:
+            m = build_zigzag_metadata(edges, rank=session.rank, world_size=session.world_size)
+        else:
+            m = build_contiguous_metadata(edges, rank=session.rank, world_size=session.world_size,
                                       partition_layout=partition_layout)
         if tokens_per_rank is not None and tokens_per_rank != m.num_tokens:
             raise ValueError("inconsistent local length")
@@ -196,7 +233,7 @@ def build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contigu
             for r in range(session.world_size)
         ):
             raise ValueError("A3 supports up to 64 local segments")
-        signature = m.global_cu_seqlens
+        signature = partition_layout, m.global_cu_seqlens
     except (ValueError, TypeError, NotImplementedError) as exc:
         error = exc
     if session.strict_agree:
@@ -206,8 +243,9 @@ def build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contigu
     session._batch_id += 1
     return FlashKdaCpContext(
         session, m, torch.tensor(m.cu_seqlens, dtype=torch.int32, device=session.device),
-        torch.tensor([m.pre_num_ranks], dtype=torch.int64, device="cpu"),
-        torch.tensor([m.post_num_ranks], dtype=torch.int64, device="cpu"),
+        torch.tensor(m.part_pre or [m.pre_num_ranks], dtype=torch.int64, device="cpu"),
+        torch.tensor(m.part_post or [m.post_num_ranks], dtype=torch.int64, device="cpu"),
+        partition_layout=int(zigzag), front_num_seqs=m.front_count,
         exchange_mode=6 if m.exchange_mode else 0, batch_id=session._batch_id,
         _comm=torch.tensor(m.global_cu_seqlens, dtype=torch.int64, device=session.device),
     )

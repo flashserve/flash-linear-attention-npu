@@ -46,6 +46,12 @@ struct Plan {
     }
 };
 
+struct ZigzagBinding {
+    const int32_t *local;
+    int length, front, pre[2], post[2];
+};
+bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ZigzagBinding&, Plan&, int);
+
 // Classify the placement as one, two or three-or-more hosts.
 bool ValidTopology(const FlashKdaCpTopology &topology, int &hosts);
 bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan, int groups = 24);

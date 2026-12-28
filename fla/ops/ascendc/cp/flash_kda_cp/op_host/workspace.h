@@ -43,7 +43,8 @@ SessionPlan Symmetric(int world, int mask)
 #endif
     size_t stride = RoundUp(slots + shift + direct + multi, 512);
     size_t channels = RoundUp(TreeOffset + ((mask & 2) ? TEST_GROUPS * sizeof(TreeScratch) : 0), 4096);
-    size_t bytes = channels + ArenaGroups * stride;
+    // Dedicated symmetric inboxes; do not alias R28 scan or paired-head credits.
+    size_t bytes = channels + ArenaGroups * stride + ArenaGroups * 4ULL * LANE_BYTES;
     return {mask, levels, slots, shift, direct, multi, stride, channels, bytes, RoundUp(bytes, ACLSHMEM_PAGE_SIZE)};
 }
 
@@ -281,7 +282,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
     const int configured = HELPERS;
 #endif
-    if (!arena || scan < 1 || scan == 5 || scan > 6 || !(session.mask & Route(scan)) || !result ||
+    if (!arena || scan < 1 || scan == 5 || scan > 7 || (scan != 7 && !(session.mask & Route(scan))) || !result ||
         tokens < 1 ||
         longest < 1 || longest > tokens || (single != (tokens == longest))) return -1;
     int tiles = 1 + (longest - 1) / FlashKdaCp::BT;

@@ -29,7 +29,8 @@ typedef enum {
     FLASH_KDA_CP_DIRECT = 3,
     FLASH_KDA_CP_PAIRED = 4,
     // Value 5 is retired. Keep the remaining route IDs stable.
-    FLASH_KDA_CP_COLUMNS = 6
+    FLASH_KDA_CP_COLUMNS = 6,
+    FLASH_KDA_CP_ZIGZAG = 7
 } FlashKdaCpRoute;
 
 typedef struct {

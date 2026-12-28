@@ -1407,3 +1407,64 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     return true;
 }
 } // namespace FlashKdaCp::Host
+
+namespace FlashKdaCp::Host {
+// Keep global sequence numbers and logical part numbers distinct. The two
+// pieces touching the midpoint are adjacent on the same physical rank.
+bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
+                 const ZigzagBinding &b, Plan &plan, int groups)
+{
+    int hosts;
+    const auto *e = s.cuSeqlens;
+    const int n = s.boundaryCount, w = s.tokens / 2;
+    if (!ValidTopology(t, hosts) || (groups != 20 && groups != 24) || !e || !b.local ||
+        s.tokens % 2 || w <= 0 || s.tokens > INT32_MAX - 64 || n < 2 || n > t.world * MaxSegments + 1 ||
+        s.heads < 24 || s.heads > 128 || s.heads % 8 || e[0] || e[n-1] != int64_t(t.world) * s.tokens ||
+        b.length < 3 || b.length > MaxSegments + 1 || b.front < 1 || b.front >= b.length-1 || b.local[0]) return false;
+    for (int k = 1; k < n; ++k) if (e[k] <= e[k-1]) return false;
+    const int total = 2 * t.world;
+    auto owner = [&](int j) { return std::min(j, total - 1 - j); };
+    auto pe = [&](int j) { return t.rankToPe[owner(j)]; };
+    int counts[MaxRanks]{};
+    for (int j = 0; j < total; ++j) {
+        auto lo = std::upper_bound(e, e+n, int64_t(j)*w) - 1;
+        auto hi = std::lower_bound(lo, e+n, int64_t(j+1)*w);
+        if ((counts[owner(j)] += int(hi-lo)) > MaxSegments) return false;
+    }
+    plan = {};
+    plan.route = FLASH_KDA_CP_ZIGZAG;
+    plan.primary = groups;
+    plan.words = HeaderWords;
+    auto *m = plan.meta;
+    m[0] = s.tokens;
+    m[1] = s.heads;
+    int pos = 0;
+    for (int side : {0, 1}) {
+        const int j = side ? total-1-t.rank : t.rank;
+        const int64_t base = int64_t(j)*w, end = base+w;
+        auto first = std::upper_bound(e, e+n, base)-1;
+        auto last = std::lower_bound(first, e+n, end);
+        if (j - *first/w != b.pre[side] || (*last-1)/w - j != b.post[side]) return false;
+        for (auto q = first; q < last; ++q) {
+            const int begin = side*w + int(std::max(*q, base)-base);
+            const int stop = side*w + int(std::min(q[1], end)-base);
+            if (++pos >= b.length || b.local[pos] != stop) return false;
+            const int from = *q < base ? pe(j-1) : -1;
+            const int to = q[1] > end ? pe(j+1) : -1;
+            const bool turn = side && from == pe(j);
+            if (!turn) ++m[2];
+            auto d = m + 3 + 5*(m[2]-1);
+            if (!turn) {
+                d[0] = begin;
+                d[2] = from;
+            }
+            d[1] = stop;
+            d[3] = to;
+            d[4] = turn ? 2 : side;
+            plan.longest = std::max(plan.longest, stop - d[0]);
+        }
+        if (!side && pos != b.front) return false;
+    }
+    return pos + 1 == b.length;
+}
+} // namespace FlashKdaCp::Host

@@ -56,7 +56,7 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
         return obj
 
     def array(x):
-        obj = lib.aclCreateIntArray((L * 1)(x), 1)
+        obj = lib.aclCreateIntArray((L * len(x))(*x), len(x))
         if not obj:
             raise RuntimeError("aclCreateIntArray failed")
         owned.append((lib.aclDestroyIntArray, obj))
@@ -68,7 +68,8 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
     try:
         check(lib.aclnnFlashKdaCpFwdGetWorkspaceSize(
             *(tensor(x) for x in inputs), tensor(alpha), None, tensor(ctx.local_cu_seqlens),
-            array(ctx.metadata.pre_num_ranks), array(ctx.metadata.post_num_ranks), tensor(ctx._comm),
+            array(ctx.metadata.part_pre or (ctx.metadata.pre_num_ranks,)),
+            array(ctx.metadata.part_post or (ctx.metadata.post_num_ranks,)), tensor(ctx._comm),
             None, 0, ctx.partition_layout, ctx.front_num_seqs, ctx.exchange_mode, session._epoch + 1,
             layout.encode(), scale, bound, False, safe, gate, norm, sigmoid, False,
             tensor(out), *([None] * 15), C.byref(size), C.byref(executor)),

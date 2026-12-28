@@ -212,7 +212,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 #endif
     if (!arena || !stream || !q || !k || !v || !g || !beta || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan == 5 || scan > 6) {
+        scan == 5 || scan > 7) {
         return -1;
     }
 #ifdef FLA_CP_MIX
@@ -225,6 +225,13 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     args.aux = mixBudget - currentPrimary;
     args.policy = static_cast<int>(currentSplit);
     const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged));
+    if (scan == FLASH_KDA_CP_ZIGZAG) {
+        if (key != GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0)) return -1;
+        args.extension = arena + session.channels + ArenaGroups * session.stride;
+        LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, false, false>(args);
+        ++nextEpoch;
+        return 0;
+    }
     return args.aux ? LaunchMix<true>(key, args) : LaunchMix<false>(key, args);
 #else
 #ifdef FLA_CP_COLUMNS

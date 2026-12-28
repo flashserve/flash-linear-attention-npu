@@ -20,6 +20,11 @@ void LaunchVariant(const ForwardArgs &a)
 {
     static_assert(!UseMultiRoot || (RouteId == FLASH_KDA_CP_SCAN));
     static_assert(!Ragged || RouteId == FLASH_KDA_CP_COLUMNS || RouteId == FLASH_KDA_CP_PAIRED);
+#ifdef FLA_CP_ZIGZAG
+    static_assert(RouteId == FLASH_KDA_CP_ZIGZAG && !Assisted && !Ragged);
+    KdaCpZigzag<TEST_GATE><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g,
+        a.beta, a.aLog, a.out, a.meta, a.epoch, a.primary, a.extension);
+#else
     if constexpr (RouteId == FLASH_KDA_CP_COLUMNS) {
         KdaCpColumns<TEST_GATE, Assisted, Ragged>
             <<<a.primary + a.aux, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
@@ -35,6 +40,7 @@ void LaunchVariant(const ForwardArgs &a)
 #endif
                                                 );
     }
+#endif
 }
 #else
 ;
