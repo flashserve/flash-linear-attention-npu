@@ -2,6 +2,7 @@
 """A3 Extended checks. Launch one worker per PE with the session environment."""
 from pathlib import Path
 import os, sys, types, json, math, ctypes
+import hashlib
 import torch
 import torch_npu
 
@@ -249,6 +250,78 @@ def invalid_options(session, world, pe):
     print("REJECTED", pe, len(invalid), flush=True)
 
 
+def tensor_digest(*values):
+    h = hashlib.sha256()
+    for t in values:
+        if t is not None:
+            h.update(t.contiguous().view(torch.uint8).numpy())
+    return h.hexdigest()
+
+
+def grid(session, world, rank, pe, path):
+    """Analytic oracle on the original lengths, GVA and global boundaries.
+
+    At a marked token beta=1 replaces row 7 with a small integer vector.
+    All other steps keep that row. Compute the last mark from the global
+    position, independently of the Host fragments and their visit order.
+    Limit temporary CPU tensors to a few heads even on long sequences.
+    """
+    cases = [json.loads(line) for line in path.open()]
+    success = True
+    seq = 0
+    for case in cases:
+        t, h, v = case["t_local"], case["H"], case["hv"]
+        edges = case["global_cu_seqlens_int64"]
+        assert case["cp"] == world and case["rank_to_pe"][rank] == pe
+        for layout in ("contiguous", "zigzag"):
+            if layout == "zigzag" and t % 2:
+                try:
+                    build_flash_kda_cp_context(edges, session=session, partition_layout=layout)
+                except ValueError as err:
+                    assert "divisible" in str(err)
+                    print("ODD", case["case_id"], flush=True)
+                    continue
+                raise AssertionError("unequal halves accepted")
+            ctx = build_flash_kda_cp_context(edges, session=session, partition_layout=layout)
+            idx = torch.arange(rank*t, (rank+1)*t) if layout == "contiguous" else indices(world,rank,t//2,layout)
+            period = 3*t//2+1
+            first = torch.tensor(edges)[torch.bucketize(idx, torch.tensor(edges[1:]), right=True)]
+            last = idx - (idx-1) % period
+            mark = (idx % period == 1).bfloat16().npu()
+            q = torch.zeros(h,t,128,dtype=torch.bfloat16,device="npu")
+            q[:,:,7] = 1
+            g = q.new_zeros((v,t,128))
+            b = mark.expand(v,-1).contiguous()
+            val = torch.empty_like(g)
+            def columns(pos, start, end):
+                base = ((pos * 7) % 127).int()[None,:,None]
+                offset = 31*torch.arange(start,end,dtype=torch.int32)[:,None,None]
+                return ((base+offset+torch.arange(128,dtype=torch.int32))%127-63).bfloat16()
+            step = max(1, min(16, 262144 // t))
+            for i in range(0,v,step):
+                j = min(i+step,v)
+                val[i:j].copy_(columns(idx,i,j))
+            y = flash_kda_cp(q,q,val,g,b,layout="NTD",cp_context=ctx,scale=1.).out
+            session.check_completion()
+            ok = True
+            for i in range(0,v,step):
+                j = min(i+step,v)
+                actual = y[:,i:j].transpose(0,1).cpu()
+                expect = columns(last,i,j)
+                expect[:,last < first] = 0
+                if not torch.equal(actual,expect):
+                    if ok:
+                        torch.save(dict(actual=actual,expected=expect,case=case,head=i),
+                                   f"grid{pe}_{seq}_{layout}.pt")
+                    ok = False
+            print("GRID", case["case_id"], layout, ok, flush=True)
+            print("CHECK",json.dumps([pe,rank,seq,layout,t,h,v,-4,0,None,None,ok,0 if ok else 1]),flush=True)
+            seq += 1
+            success &= ok
+            del q, g, val, y, b
+    return success
+
+
 def check_ext(s,p,r,pe):
     stage = int(sys.argv[1][:2])
     if "joint" in sys.argv[1]:
@@ -281,6 +354,7 @@ def check_ext(s,p,r,pe):
             rel=float((y.double()-gold.double()).norm()/gold.double().norm().clamp_min(1e-40))
             finite=bool(y.isfinite().all())
             ok=finite and stable and math.isfinite(rel) and (mode>=0 or torch.equal(y,gold))
+            fs = None
             if opt.get('output_final_state'):
                 fs, duplicate = [x.final_state.cpu() for x in pair]
                 delta = float((fs.double()-state.double()).norm()/state.double().norm().clamp_min(1e-40))
@@ -295,6 +369,9 @@ def check_ext(s,p,r,pe):
             if not ok:
                 success=False
                 torch.save(dict(actual=y,expected=gold,edges=edges),f'fail{pe}_{j}_{layout}.pt')
+            if mode >= 0:
+                print('FINGER', j, layout, tensor_digest(*batch), tensor_digest(gold,state),
+                      tensor_digest(y), tensor_digest(fs), flush=True)
             print('CHECK',json.dumps([pe,r,j,layout,w,h,hv,mode,a,stable,finite,ok,rel]),flush=True)
     if stage >= 40:
         for layout in ('contiguous','zigzag','contiguous'):
@@ -327,8 +404,17 @@ def run():
     path=Path.cwd()/('shmem'+str(pe))
     path.mkdir()
     os.environ.update(SHMEM_LOG_PATH=str(path),SHMEM_LOG_LEVEL='WARN')
-    perm='perm' in sys.argv[1]
-    r=pe^1 if perm else pe
+    dataset = None
+    if sys.argv[1].startswith('grid'):
+        dataset = build.parent / (sys.argv[1]+'.jsonl')
+        with dataset.open() as f:
+            first = json.loads(next(f))
+        order, hosts = first['rank_to_pe'], first['host_by_pe']
+    else:
+        order = [i^1 if 'perm' in sys.argv[1] else i for i in range(p)]
+        hosts = [i//min(16,p) for i in range(p)]
+    perm = order != list(range(p)) or hosts != [i//min(16,p) for i in range(p)]
+    r=order.index(pe)
     width=min(16,p)
     if perm:
         # Supply a genuine nonidentity topology to the public native session.
@@ -337,8 +423,8 @@ def run():
             lib=original()
             open_session=lib.FlashKdaCpOpen
             def open_with_pe(ptr,endpoint,stream):
-                a=(_native.I*p)(*(i^1 for i in range(p)))
-                hosts=(_native.I*p)(*(i//width for i in range(p)))
+                a=(_native.I*p)(*order)
+                hosts=(_native.I*p)(*hosts)
                 topology=_native.Topology(p,r,a,hosts)
                 return open_session(ctypes.byref(topology),endpoint,stream)
             lib.FlashKdaCpOpen=open_with_pe
@@ -362,7 +448,7 @@ def run():
     success=True
     try:
         assert 2<=p<=64
-        success=check_ext(s,p,r,pe)
+        success = grid(s,p,r,pe,dataset) if dataset else check_ext(s,p,r,pe)
     finally:
         s.close()
         if public:
