@@ -163,3 +163,13 @@ print("FWD_DONE", flush=True)
 torch.npu.synchronize()
 print("BWD_DONE", flush=True)
 ```
+
+## DAV_2201 Chunk64 Prepare 门控布局
+
+g 和 beta 默认使用 [B,T,Hv]。Prepare 路径也允许两者同时传入连续的
+FP32 [B,Hv,T]，直接复用门控输入，省去两次转置。T 与 Hv 相等时仍按
+[B,T,Hv] 解释。其他平台、非 Prepare 路径和其他数据类型保持原契约。
+Python 调用方需同时检查设备、算子路径和函数属性
+`supports_chunk64_bht`，并配套安装同版本的 Python 包和 OPP。
+
+在 A3 上运行 `python test/compare_gate_layouts.py` 比较输出和最终状态。
