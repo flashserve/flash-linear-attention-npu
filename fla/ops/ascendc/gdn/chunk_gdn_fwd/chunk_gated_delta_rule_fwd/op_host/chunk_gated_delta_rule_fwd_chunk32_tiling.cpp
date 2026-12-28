@@ -3,7 +3,7 @@
  * CANN Open Software License Agreement Version 2.0.
  */
 #include "graph/utils/type_utils.h"
-#include "../../../op_kernel/internal/common/chunk_gated_delta_rule_fwd_32_tiling_data.h"
+#include "../op_kernel/internal/common/chunk_gated_delta_rule_fwd_32_tiling_data.h"
 
 #include "platform/platform_ascendc.h"
 #include "register/op_impl_registry.h"

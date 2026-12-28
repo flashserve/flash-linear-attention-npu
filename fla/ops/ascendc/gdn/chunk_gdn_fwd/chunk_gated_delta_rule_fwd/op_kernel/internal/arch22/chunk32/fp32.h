@@ -4,7 +4,7 @@
  */
 #pragma once
 #include "vector.h"
-#include "kernel_utils/tile/gdn_c32_products.h"
+#include "gdn_c32_products.h"
 
 namespace GdnC32Arch22::Training {
 using Tile = LocalTensor<float>;

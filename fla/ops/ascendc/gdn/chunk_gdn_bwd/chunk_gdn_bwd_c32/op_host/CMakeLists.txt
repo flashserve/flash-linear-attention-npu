@@ -14,4 +14,9 @@ add_ops_compile_options(
     OP_NAME ChunkGdnBwdC32
     OPTIONS --cce-auto-sync=off
             -Wno-deprecated-declarations
+            -I${CMAKE_CURRENT_SOURCE_DIR}/../../../common
 )
+
+# Installed kernels no longer share the source tree's gdn/common include path.
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../../common/gdn_c32_products.h
+    DESTINATION ${IMPL_INSTALL_DIR}/ascendc/chunk_gdn_bwd_c32)

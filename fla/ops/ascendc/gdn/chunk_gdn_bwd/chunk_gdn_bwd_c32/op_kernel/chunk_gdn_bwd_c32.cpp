@@ -6,7 +6,7 @@
 #ifndef CATLASS_ARCH
 #define CATLASS_ARCH 2201
 #endif
-#include "kernel_utils/tile/gdn_c32_products.h"
+#include "gdn_c32_products.h"
 
 namespace GdnBwd32 {
 using namespace AscendC;

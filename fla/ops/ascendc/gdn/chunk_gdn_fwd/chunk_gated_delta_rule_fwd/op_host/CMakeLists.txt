@@ -60,6 +60,7 @@ add_ops_compile_options(
     OP_NAME ChunkGatedDeltaRuleFwd
     OPTIONS --cce-auto-sync=off
             -Wno-deprecated-declarations
+            -I${CMAKE_CURRENT_SOURCE_DIR}/../../../common
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/coefficient_generation
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/coefficient_generation/gated_delta_rule_solve_tri
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel
@@ -72,3 +73,7 @@ add_ops_compile_options(
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/arch22/stages/fwd_o/op_kernel
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/arch22/stages/recompute_wu/op_kernel
 )
+
+# Installed kernels no longer share the source tree's gdn/common include path.
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../../common/gdn_c32_products.h
+    DESTINATION ${IMPL_INSTALL_DIR}/ascendc/chunk_gated_delta_rule_fwd/internal/arch22/chunk32)
