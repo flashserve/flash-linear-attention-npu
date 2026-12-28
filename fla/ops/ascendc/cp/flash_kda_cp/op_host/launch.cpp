@@ -85,7 +85,20 @@ extern "C" int kda_column_tiles()
 #endif
 
 #ifdef FLA_CP_DYNAMIC
-extern "C" int kda_open(int rank, int world, const char* endpoint, int routes, int budget)
+// Each PE owns one cache line at every destination. No Forward
+// mailboxes are active before the session has published its seed.
+__global__ __mix__(1, 2) void PublishBudget(GM_ADDR buffer, int budget, int rank, int world)
+{
+    if ASCEND_IS_AIC { return; }
+    if (GetSubBlockIdx()) return;
+    auto* dst = reinterpret_cast<__gm__ int32_t*>(buffer + rank * LINE_BYTES);
+    for (int i = 0; i < world; ++i) {
+        aclshmemx_signal_op(dst, budget, ACLSHMEM_SIGNAL_SET, (rank + i) % world);
+    }
+    aclshmem_quiet();
+}
+
+extern "C" int kda_open(int rank, int world, const char* endpoint, int routes, int budget, aclrtStream stream)
 #else
 extern "C" int kda_init(int rank, int world, const char* endpoint)
 #endif
@@ -127,16 +140,14 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
     auto* exchange = arena + SeedOffset;
     constexpr int pitch = LINE_BYTES;
     static_assert((Host::MaxRanks + 1) * pitch <= STATE_BYTES);
-    rc = aclrtMemcpy(exchange, pitch, &mixBudget, sizeof(int), ACL_MEMCPY_HOST_TO_DEVICE);
     aclshmem_barrier_all();
-    for (int pe = 0; pe < world; ++pe) {
-        if (pe != rank) aclshmem_getmem(exchange + (pe + 1) * pitch, exchange, pitch, pe);
-    }
+    PublishBudget<<<1, nullptr, stream>>>(exchange, mixBudget, rank, world);
+    rc = aclrtSynchronizeStream(stream);
+    aclshmem_barrier_all();
     int limits[Host::MaxRanks][pitch / sizeof(int)]{};
-    if (!rc) rc = aclrtMemcpy(limits, sizeof(limits), exchange + pitch, world * pitch, ACL_MEMCPY_DEVICE_TO_HOST);
-    aclshmem_barrier_all();
+    if (!rc) rc = aclrtMemcpy(limits, sizeof(limits), exchange, world * pitch, ACL_MEMCPY_DEVICE_TO_HOST);
     for (int pe = 0; pe < world; ++pe) {
-        if (pe != rank && limits[pe][0] < mixBudget) mixBudget = limits[pe][0];
+        if (limits[pe][0] < mixBudget) mixBudget = limits[pe][0];
     }
     if (rc || mixBudget <= 0) {
         aclshmem_free(arena);
@@ -199,7 +210,7 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
     int64_t cube, vec;
     if (aclrtGetDevice(&dev) || aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_CUBE_CORE_NUM, &cube) ||
         aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vec)) return -3;
-    return kda_open(rank, world, endpoint, 7, cube < vec / 2 ? cube : vec / 2);
+    return kda_open(rank, world, endpoint, 7, cube < vec / 2 ? cube : vec / 2, nullptr);
 }
 #endif
 

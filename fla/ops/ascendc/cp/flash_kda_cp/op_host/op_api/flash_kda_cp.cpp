@@ -8,7 +8,7 @@
 #include "acl/acl.h"
 
 extern "C" {
-int kda_open(int rank, int world, const char *endpoint, int routes, int budget);
+int kda_open(int rank, int world, const char *endpoint, int routes, int budget, aclrtStream stream);
 int kda_agreed_budget();
 int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, int longest, int single,
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
@@ -135,7 +135,7 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
     const auto available = std::min(limit(ACL_RT_DEV_RES_CUBE_CORE, cube),
                                     limit(ACL_RT_DEV_RES_VECTOR_CORE, vector) / 2);
     session.groups = static_cast<int>(available);
-    int rc = kda_open(t->rankToPe[t->rank], t->world, endpoint, mask, session.groups);
+    int rc = kda_open(t->rankToPe[t->rank], t->world, endpoint, mask, session.groups, stream);
     if (rc) return rc;
     session.groups = kda_agreed_budget();
     rc = aclrtMalloc(&session.meta, CopyBytes, ACL_MEM_MALLOC_NORMAL_ONLY);
