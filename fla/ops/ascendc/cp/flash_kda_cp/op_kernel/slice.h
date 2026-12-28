@@ -95,7 +95,11 @@ template<uint32_t Gate>
 #endif
 __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch,
-    int groups, GM_ADDR wire, int levels)
+    int groups, GM_ADDR wire, int levels
+#ifdef FLA_CP_EXTENDED
+    , GM_ADDR bias
+#endif
+    )
 {
     util_set_ffts_config(ffts);
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
@@ -108,6 +112,9 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto& seed = *reinterpret_cast<__gm__ Summary*>(banks + ArenaGroups);
     Inputs inputs{q,k,v,gate,beta,aLog,output,view.tokens,view.heads,view.qkGroup,
                   view.mode,view.scale,view.bound};
+#ifdef FLA_CP_EXTENDED
+    inputs.bias = bias;
+#endif
     const int h = worker / pt;
     const int sub = worker % pt;
     auto& g = banks[worker];

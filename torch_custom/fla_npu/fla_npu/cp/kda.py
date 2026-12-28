@@ -174,17 +174,19 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
     error = signature = None
     try:
         if (initial_state is not None or has_initial_state is not None or allow_neg_eigval or
-                output_final_state or return_intermediate_states or disable_recompute or dt_bias is not None):
-            raise NotImplementedError("A3 supports stateless inference without bias or training caches")
+                output_final_state or return_intermediate_states or disable_recompute):
+            raise NotImplementedError("A3 supports stateless inference without training caches")
         if layout not in _LAYOUT_IDS:
             raise ValueError("expected BSND, BNSD, TND or NTD")
-        alpha, _, bound = _normalize_gate(use_gate_in_kernel, safe_gate, lower_bound, A_log, dt_bias)
+        alpha, bias, bound = _normalize_gate(use_gate_in_kernel, safe_gate, lower_bound, A_log, dt_bias)
         inputs = (q, k, v, g, beta)
         hv, factor = _validate_fast_inputs(_LAYOUT_IDS[layout], session.device, session.num_heads,
-                                           cp_context.metadata.num_tokens, *inputs, alpha, None, scale)
+                                           cp_context.metadata.num_tokens, *inputs, alpha, bias, scale)
+        if bias is not None:
+            bias = bias.view(hv, 128)
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
                      use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None,
-                     g.dtype, beta.dtype)
+                     g.dtype, beta.dtype, bias is not None)
     except (ValueError, TypeError, NotImplementedError, OverflowError) as exc:
         error = exc
     if session.strict_agree:
@@ -193,7 +195,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         raise error
     def submit(tensors, order):
         return _native.forward(cp_context, tuple(x.contiguous() for x in tensors), alpha, order, factor, bound,
-                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv)
+                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias)
 
     def transposed():
         axis = int(layout == "BSND")

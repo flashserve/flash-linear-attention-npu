@@ -8,34 +8,34 @@
 
 namespace FlashKdaCp {
 template<int RouteId, bool Roots, bool Extended>
-static void Dispatch(const ForwardArgs &a)
+static void Dispatch(const ForwardArgs &a, uint8_t *bias)
 {
     static_assert(Extended);
     if constexpr (RouteId == FLASH_KDA_CP_SLICE) {
         KdaCpSlice<TEST_GATE, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
-            a.epoch, a.primary, a.extension, a.policy);
+            a.epoch, a.primary, a.extension, a.policy, bias);
     } else if constexpr (RouteId == FLASH_KDA_CP_ZIGZAG_C1) {
         KdaCpZigzagC1<TEST_GATE, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
-            a.epoch, a.primary, a.extension, a.policy);
+            a.epoch, a.primary, a.extension, a.policy, bias);
     } else {
         KdaCpZigzag<TEST_GATE, Roots, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
-            a.epoch, a.primary, a.extension, a.policy);
+            a.epoch, a.primary, a.extension, a.policy, bias);
     }
 }
 
-bool LaunchExtended(uint64_t key, const ForwardArgs &a)
+bool LaunchExtended(uint64_t key, const ForwardArgs &a, uint8_t *bias)
 {
     if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_SLICE, false, true>(a);
+        Dispatch<FLASH_KDA_CP_SLICE, false, true>(a, bias);
     } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_ZIGZAG_C1, false, true>(a);
+        Dispatch<FLASH_KDA_CP_ZIGZAG_C1, false, true>(a, bias);
     } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 1, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_ZIGZAG, true, true>(a);
+        Dispatch<FLASH_KDA_CP_ZIGZAG, true, true>(a, bias);
     } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0, 1)) {
-        Dispatch<FLASH_KDA_CP_ZIGZAG, false, true>(a);
+        Dispatch<FLASH_KDA_CP_ZIGZAG, false, true>(a, bias);
     } else {
         return false;
     }

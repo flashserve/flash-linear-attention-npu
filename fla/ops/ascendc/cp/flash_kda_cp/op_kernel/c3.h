@@ -1581,6 +1581,9 @@ struct Inputs {
     int mode;
     float scale;
     float bound;
+#ifdef FLA_CP_EXTENDED
+    GM_ADDR bias = nullptr;
+#endif
 };
 
 #ifdef FLA_CP_OVERLAP_SCAN
@@ -1726,6 +1729,8 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.k = src.k + qkBytes;
     a.v = src.v + offsetBytes;
 #ifdef FLA_CP_EXTENDED
+    a.tiling.hasDtBias = src.bias != nullptr;
+    if (a.tiling.hasDtBias) a.dtBias = src.bias + uint64_t(h) * K * sizeof(float);
     a.gateFloat = (src.mode & 16) != 0;
     a.betaFloat = (src.mode & 32) != 0;
     a.rawGate = src.gate + row * K * (a.gateFloat ? sizeof(float) : sizeof(bfloat16_t));

@@ -117,3 +117,6 @@ Contiguous 的 Python 入口优先保留 ACLNN 的布局转换。仅当序列优
 g 和 beta 分别接受 BF16 或 FP32，四种组合均可。Q/K/V 和 out 保持 BF16。
 类型不决定是否激活。仅在 use_beta_sigmoid_in_kernel 开启时做一次 sigmoid。
 use_gate_in_kernel 关闭时，传入的是对数衰减。原始 C 裸指针接口仍只支持 BF16。
+
+原始门控可提供同设备连续 FP32 dt_bias，形状为 [HV,128] 或 [HV*128]。
+偏置在门控激活前按通道相加。预计算 log 衰减时忽略 dt_bias，与 A5 Python 一致。

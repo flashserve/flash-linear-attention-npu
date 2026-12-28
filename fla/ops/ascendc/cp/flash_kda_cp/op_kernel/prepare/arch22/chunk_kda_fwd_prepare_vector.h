@@ -763,7 +763,14 @@ public:
         BindTensor(v_,bytes,UbV,UbSmall-UbV);BindTensor(small_,bytes,UbSmall,UbMask-UbSmall);
         BindTensor(triangle_,bytes,UbMask,UbBytes-UbMask);
         BindTensor(qr_,bytes,UbSmall,256);BindTensor(kr_,bytes,UbSmall+256,256);
-        BindTensor(beta_,bytes,UbSmall+512,256);BindTensor(bias_,bytes,UbSmall+1024,512);
+        BindTensor(beta_,bytes,UbSmall+512,256);
+#ifdef FLA_CP_EXTENDED
+        // small_[256..319] is reused for -beta. Keep the cached vector
+        // in [512,640), disjoint from this scratch and blocks_ at 1024.
+        BindTensor(bias_,bytes,UbSmall+2048,512);
+#else
+        BindTensor(bias_,bytes,UbSmall+1024,512);
+#endif
         BindTensor(blocks_,bytes,UbSmall+4096,2048);
         if(core_<a_.tiling.usedCoreNum){
 #if defined(FLA_CP_SESSION)
@@ -780,6 +787,14 @@ public:
                          Gm<uint32_t>(table + MaskBytes), IndexCount);
                 Mte2ToV();
                 InitALogCache();
+#ifdef FLA_CP_EXTENDED
+                // One physical head per batch, including the two virtual
+                // time lanes. Refresh the bias when a new batch is bound.
+                if (a_.tiling.hasDtBias) {
+                    Read(bias_,a_.dtBias,0,1,128,1,false);
+                    Mte2ToV();
+                }
+#endif
                 return;
             }
 #endif

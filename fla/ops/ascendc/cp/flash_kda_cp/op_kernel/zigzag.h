@@ -58,7 +58,11 @@ template<uint32_t Gate, bool Extended>
 template<uint32_t Gate>
 #endif
 __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
-    GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels)
+    GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels
+#ifdef FLA_CP_EXTENDED
+    , GM_ADDR bias
+#endif
+    )
 {
     util_set_ffts_config(ffts);
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
@@ -71,6 +75,9 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
     auto& g = workers[worker];
     Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
                   view.mode, view.scale, view.bound};
+#ifdef FLA_CP_EXTENDED
+    inputs.bias = bias;
+#endif
     auto channels = wire + worker * (1 + levels) * 4 * LANE_BYTES;
     for (int h = worker; h < view.heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
@@ -111,7 +118,11 @@ template<uint32_t Gate, bool Roots, bool Extended>
 template<uint32_t Gate, bool Roots>
 #endif
 __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
-    GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels)
+    GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels
+#ifdef FLA_CP_EXTENDED
+    , GM_ADDR bias
+#endif
+    )
 {
     util_set_ffts_config(ffts);
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
@@ -124,6 +135,9 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
     auto& g = workers[worker];
     Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
                   view.mode, view.scale, view.bound};
+#ifdef FLA_CP_EXTENDED
+    inputs.bias = bias;
+#endif
     auto channels = wire + worker * (1 + levels) * 4 * LANE_BYTES;
     const auto* links = reinterpret_cast<__gm__ Links*>(meta + sizeof(View));
     for (int h = worker; h < view.heads; h += groups) {

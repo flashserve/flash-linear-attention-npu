@@ -19,7 +19,8 @@ constexpr int BoundWord = ScaleWord + 1;
 constexpr int HeaderWords = BoundWord + 1;
 constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
 constexpr int GateFloat = 16, BetaFloat = 32;
-constexpr int ExtendedMask = GateFloat | BetaFloat;
+constexpr int WithBias = 64;
+constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias;
 constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
 constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
 

@@ -36,7 +36,7 @@ class LayoutPreparationError(RuntimeError):
     """Sequence-major executor creation failed before task submission."""
 
 
-def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid, heads):
+def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid, heads, bias=None):
     import torch
     session = ctx.session
     # Fetch the raw stream after materializing all input views. torch_npu
@@ -71,7 +71,7 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
     size, executor = U(), P()
     try:
         rc = lib.aclnnFlashKdaCpFwdGetWorkspaceSize(
-            *(tensor(x) for x in inputs), tensor(alpha), None, tensor(ctx.local_cu_seqlens),
+            *(tensor(x) for x in inputs), tensor(alpha), tensor(bias), tensor(ctx.local_cu_seqlens),
             array(ctx.metadata.part_pre or (ctx.metadata.pre_num_ranks,)),
             array(ctx.metadata.part_post or (ctx.metadata.post_num_ranks,)), tensor(ctx._comm),
             None, 0, ctx.partition_layout, ctx.front_num_seqs, ctx.exchange_mode, session._epoch + 1,

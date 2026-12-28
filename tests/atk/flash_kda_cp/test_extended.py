@@ -7,6 +7,10 @@ import torch_npu
 
 root = Path(__file__).resolve().parents[3]
 pkg = types.ModuleType("fla_npu")
+if 'FLASH_KDA_CP_LIB' in os.environ:
+    build = Path(os.environ['FLASH_KDA_CP_LIB']).resolve().parents[1]
+    if (build/'tree').is_file():
+        root = build.parent/(build/'tree').read_text().strip()
 pkg.__path__ = [str(root / 'torch_custom/fla_npu/fla_npu')]
 sys.modules['fla_npu'] = pkg
 from fla_npu.cp import build_flash_kda_cp_context, flash_kda_cp
@@ -74,7 +78,7 @@ def suite(p, stage, quick):
                     continue
                 yield w, h, hv, edges, a, mode
     for w,h,hv in [(1,1,1), (33,3,6), (128,4,8), (257,4,24), (1024,1,1),
-                    (2048,2,3), (5121,1,1), (8193,1,1), (129,1,25), (65,4,128)]:
+                    (2048,1,3), (5121,1,1), (8193,1,1), (129,1,25), (65,4,128)]:
         n = 2*p*w
         if quick and w > 1024:
             continue
