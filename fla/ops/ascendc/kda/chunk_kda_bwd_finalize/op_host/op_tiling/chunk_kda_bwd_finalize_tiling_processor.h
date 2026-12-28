@@ -37,6 +37,7 @@ struct ChunkKdaBwdFinalizeTilingContext {
     bool stateVFirst;
     uint32_t aicCoreNum;
     size_t sysWorkspaceSize;
+    bool arch92;
 };
 
 class ChunkKdaBwdFinalizeTilingProcessor {
@@ -166,7 +167,8 @@ public:
             return ge::GRAPH_FAILED;
         }
         tiling_.chunkTaskNum = tiling_.totalChunkNum;
-        tiling_.headWindowNum = (tiling_.NV + 1) / 2;
+        // arch92 (A6) maps one AIV per head so 1 head/window; arch35 keeps 2 heads/window.
+        tiling_.headWindowNum = ctx_.arch92 ? tiling_.NV : (tiling_.NV + 1) / 2;
         tiling_.workTaskNum = tiling_.headWindowNum * tiling_.chunkTaskNum;
         tiling_.chunkSize = ctx_.chunkSize;
         tiling_.isVariable = variable ? 1U : 0U;
@@ -179,7 +181,8 @@ public:
         tiling_.lowerBound = static_cast<float>(ctx_.lowerBound);
         blockDim_ = static_cast<uint32_t>(std::min<int64_t>(
             ctx_.aicCoreNum == 0 ? 1U : ctx_.aicCoreNum, tiling_.workTaskNum));
-        const size_t slotBytes = static_cast<size_t>(blockDim_) * 4U * 160U * 1024U;
+        const size_t slotsPerCore = ctx_.arch92 ? 2U : 4U;
+        const size_t slotBytes = static_cast<size_t>(blockDim_) * slotsPerCore * 160U * 1024U;
         const size_t taskHeads = static_cast<size_t>(tiling_.totalChunkNum * tiling_.NV);
         // Give each concurrently written scalar partial a complete DMA block.
         const size_t gateBytes = Align512(taskHeads * 32U);

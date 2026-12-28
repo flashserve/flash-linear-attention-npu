@@ -11,6 +11,7 @@
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
 #include "../../../op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
+#include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 
 #include "securec.h"
 #include "tiling/tiling_api.h"
@@ -26,6 +27,7 @@ static constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwdArch35";
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingContext *context);
 ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *context);
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *context);
 
 namespace {
 
@@ -43,6 +45,7 @@ constexpr size_t OUTPUT_G_CUMSUM = 2;
 
 constexpr size_t ATTR_OUTPUT_FINAL_STATE = 0;
 constexpr size_t ATTR_CHUNK_SIZE = 1;
+constexpr size_t ATTR_FUSED_PREPARE = 12;
 
 constexpr int64_t SUPPORTED_K_DIM = 128;
 constexpr int64_t SUPPORTED_V_DIM_128 = 128;
@@ -142,6 +145,11 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
         context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
     if (requestedChunkSize != nullptr && *requestedChunkSize == CHUNK_32) {
         return TilingForChunkGatedDeltaRuleFwdChunk32(context);
+    }
+    const bool *fusedPrepare =
+        context->GetAttrs()->GetAttrPointer<bool>(ATTR_FUSED_PREPARE);
+    if (fusedPrepare != nullptr && *fusedPrepare) {
+        return TilingForChunkGatedDeltaRuleFwdChunk64(context);
     }
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);
     const auto *kShape = context->GetOptionalInputShape(INPUT_K);
@@ -393,8 +401,10 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
         return ge::GRAPH_FAILED;
     }
     rawTiling->SetDataSize(rawTilingSize);
-    const uint64_t tilingKey = useB30 ? TILING_KEY_B30 :
+    const uint64_t route = useB30 ? TILING_KEY_B30 :
         (vDim == SUPPORTED_V_DIM_256 ? TILING_KEY_V256 : TILING_KEY_V128);
+    const uint64_t qTplDtype = qDesc->GetDataType() == ge::DT_BF16 ? GDN_TPL_BF16 : GDN_TPL_FP16;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(qTplDtype, route);
     context->SetTilingKey(tilingKey);
     context->SetScheduleMode(1);
     OP_LOGD(context->GetNodeName(),

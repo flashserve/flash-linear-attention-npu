@@ -652,16 +652,20 @@ install_latest_arch_wheel() {
             return 2
             ;;
     esac
-    local wheel_index="https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/flash-linear-attention-npu-${package_tier}/latest/"
     local package_name="flash-linear-attention-npu-${package_tier}"
-    echo "[CI] Installing latest ${package_name} wheel from ${wheel_index}"
+    # main wheels now go to DevCloud. During migration the mirror parent still
+    # contains previous main builds. Its latest/ contains only version branches.
+    local nightly="https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/"
+    local legacy="https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/${package_name}/"
+    echo "[CI] Installing latest main ${package_name} wheel from ${nightly} or ${legacy}"
     PIP_DISABLE_PIP_VERSION_CHECK=1 python3 -m pip install \
         --pre \
         --force-reinstall \
         --no-cache-dir \
         --no-deps \
         --no-index \
-        --find-links "$wheel_index" \
+        --find-links "$nightly" \
+        --find-links "$legacy" \
         "${package_name}==0.*"
 }
 

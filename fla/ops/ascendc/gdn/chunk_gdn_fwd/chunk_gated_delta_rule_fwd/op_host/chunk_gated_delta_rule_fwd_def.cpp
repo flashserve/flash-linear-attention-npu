@@ -11,27 +11,29 @@ public:
     explicit ChunkGatedDeltaRuleFwd(const char *name) : OpDef(name)
     {
         const std::initializer_list<ge::DataType> inputTypes = {
-            ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16};
+            ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16};
         const std::initializer_list<ge::DataType> gateTypes = {
-            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT};
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> stateTypes = {
-            ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT};
+            ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> indexTypes = {
-            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64};
+            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64};
         const std::initializer_list<ge::Format> formats = {
-            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
 
+        const std::initializer_list<ge::DataType> gateInputTypes = {
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BF16};
         this->Input("q").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
         this->Input("k").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
         this->Input("v").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("beta").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
+        this->Input("beta").ParamType(REQUIRED).DataType(gateInputTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
         this->Input("a_storage").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("raw_g").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
+        this->Input("raw_g").ParamType(REQUIRED).DataType(gateInputTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
         this->Input("gk").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
             .UnknownShapeFormat(formats).AutoContiguous();
@@ -75,14 +77,14 @@ public:
         this->Attr("o_layout").AttrType(OPTIONAL).Int(0);
         this->Attr("state_v_first").AttrType(OPTIONAL).Bool(false);
         this->Attr("allow_neg_eigval").AttrType(OPTIONAL).Bool(false);
-        // Omitted stays false, matching graphs built before this attribute.
-        // The public wrappers default the argument to true and always pass it.
-        // Chunk 64/128 aclnn passes false here and does not read the attribute;
-        // only chunk 32 tiling consumes it. Those wrappers reject false for
-        // chunk 64 and 128 before launch.
+        // Optional preserves the original graph contract. Chunk32 and fixed
+        // key64 consume the export switch; legacy Phase6 leaves it false.
         this->Attr("is_out_l2norm").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_beta_eff").AttrType(OPTIONAL).Bool(false);
+        this->Attr("fused_prepare").AttrType(OPTIONAL).Bool(false);
+        this->Attr("output_a").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_qk_l2norm").AttrType(OPTIONAL).Bool(true);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

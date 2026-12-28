@@ -896,6 +896,250 @@ class TestCausalConv1d(unittest.TestCase):
             atol=2e-1,
         )
 
+    def test_causal_conv1d_fn_x_stride_views_match_cpu_golden(self):
+        dim, width, batch, seqlen, total_tokens = 64, 4, 2, 4, 8
+        weight = make_tensor((width, dim), start=101.0)
+        bias = make_tensor((dim,), start=201.0)
+        weight_ref = op_weight_to_ref(weight)
+        bias_ref = bias.detach().cpu().float()
+        # Cache line 0 is the null block; keep valid lines at 1..batch.
+        cache_indices = [1, 2]
+        query_start_loc = [0, 3, total_tokens]
+
+        cases = {
+            # 2D varlen: dim slice with a nonzero storage offset.
+            "2d_dim_offset": (
+                make_tensor((total_tokens + 1, dim + 64), start=1.0)[1:, :dim],
+                False,
+            ),
+            # 2D varlen: tokens strided by three rows.
+            "2d_token_stride": (
+                make_tensor((3 * total_tokens, dim), start=1.0)[::3],
+                False,
+            ),
+            # 3D batch: dim slice with a nonzero storage offset.
+            "3d_dim_offset": (
+                make_tensor((batch + 1, seqlen, dim + 64), start=1.0)[1:, :, :dim],
+                True,
+            ),
+            # 3D batch: every other token, keeping batch stride == seqlen * row stride.
+            "3d_seq_stride": (
+                make_tensor((batch, 2 * seqlen, dim + 64), start=1.0)[:, ::2, :dim],
+                True,
+            ),
+        }
+
+        for case, (x, is_3d) in cases.items():
+            with self.subTest(case=case):
+                conv_states = make_tensor((batch + 1, width - 1, dim), start=301.0)
+                conv_states_ref = op_conv_states_to_ref(conv_states)
+
+                y = ascendc_ops.causal_conv1d_fn(
+                    x,
+                    weight,
+                    bias,
+                    conv_states,
+                    activation="silu",
+                    query_start_loc=(
+                        None
+                        if is_3d
+                        else torch.tensor(
+                            query_start_loc, dtype=torch.int32, device=x.device
+                        )
+                    ),
+                    cache_indices=torch.tensor(
+                        cache_indices, dtype=torch.int32, device=x.device
+                    ),
+                    has_initial_state=torch.zeros(
+                        batch, dtype=torch.bool, device=x.device
+                    ),
+                )
+
+                outputs = []
+                if is_3d:
+                    x_ref = op_batch_x_to_ref(x)
+                    for seq_idx in range(batch):
+                        y_seq, _ = causal_conv1d_ref(
+                            x_ref[seq_idx : seq_idx + 1],
+                            weight_ref,
+                            bias_ref,
+                            initial_states=None,
+                            return_final_states=True,
+                            final_states_out=conv_states_ref[
+                                cache_indices[seq_idx]
+                            ].unsqueeze(0),
+                            activation="silu",
+                        )
+                        outputs.append(y_seq)
+                    y_ref = torch.cat(outputs, dim=0).permute(0, 2, 1).contiguous()
+                else:
+                    x_ref = x.detach().cpu().float()
+                    for seq_idx, (start, end) in enumerate(
+                        zip(query_start_loc[:-1], query_start_loc[1:])
+                    ):
+                        y_seq, _ = causal_conv1d_ref(
+                            x_ref[start:end].transpose(0, 1).unsqueeze(0),
+                            weight_ref,
+                            bias_ref,
+                            initial_states=None,
+                            return_final_states=True,
+                            final_states_out=conv_states_ref[
+                                cache_indices[seq_idx]
+                            ].unsqueeze(0),
+                            activation="silu",
+                        )
+                        outputs.append(y_seq.squeeze(0).transpose(0, 1))
+                    y_ref = torch.cat(outputs, dim=0)
+
+                self.assertTensorClose(y, y_ref, rtol=1e-1, atol=2e-1)
+                self.assertTensorClose(
+                    conv_states,
+                    ref_conv_states_to_op(conv_states_ref),
+                    rtol=1e-1,
+                    atol=2e-1,
+                )
+
+    def test_causal_conv1d_update_x_stride_view_matches_cpu_golden(self):
+        dim, width, batch = 64, 4, 2
+        weight = make_tensor((width, dim), start=101.0)
+        bias = make_tensor((dim,), start=201.0)
+        base = make_tensor((batch + 1, dim + 64), start=1.0)
+        x = base[1:, :dim]
+        x_before = x.detach().cpu().float().clone()
+        conv_state = make_tensor((batch + 1, width - 1, dim), start=301.0)
+        conv_state_ref = op_conv_states_to_ref(conv_state)
+        # Cache line 0 is the null block; keep valid lines at 1..batch.
+        indices = [1, 2]
+
+        y = ascendc_ops.causal_conv1d_update(
+            x,
+            conv_state,
+            weight,
+            bias,
+            activation="silu",
+            conv_state_indices=torch.tensor(
+                indices, dtype=torch.int32, device=x.device
+            ),
+        )
+
+        selected_states = conv_state_ref[indices].clone()
+        y_ref = causal_conv1d_update_ref(
+            x_before,
+            selected_states,
+            op_weight_to_ref(weight),
+            bias=bias.detach().cpu().float(),
+            activation="silu",
+        )
+        conv_state_ref[indices[0]].copy_(selected_states[0])
+        conv_state_ref[indices[1]].copy_(selected_states[1])
+
+        self.assertTensorClose(y, y_ref, rtol=1e-1, atol=2e-1)
+        self.assertTensorClose(
+            conv_state,
+            ref_conv_states_to_op(conv_state_ref),
+            rtol=1e-1,
+            atol=2e-1,
+        )
+
+    def test_causal_conv1d_rejects_invalid_x_strides(self):
+        dim, width, batch, seqlen, total_tokens = 64, 4, 2, 4, 8
+        weight = make_tensor((width, dim), start=101.0)
+        bias = make_tensor((dim,), start=201.0)
+        query_start_loc = torch.tensor(
+            [0, 3, total_tokens], dtype=torch.int32, device=weight.device
+        )
+
+        row_cases = {
+            "row_gap": make_tensor((total_tokens, dim + 8), start=1.0)[:, :dim],
+            "dim_stride": make_tensor((total_tokens, 2 * dim), start=1.0)[..., ::2],
+        }
+        for case, x in row_cases.items():
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(RuntimeError, "32B-aligned row stride"):
+                    ascendc_ops.causal_conv1d_fn(
+                        x,
+                        weight,
+                        bias,
+                        activation="silu",
+                        query_start_loc=query_start_loc,
+                    )
+                    torch.npu.synchronize()
+
+        batch_cases = {
+            "seq_crop": make_tensor(
+                (batch, 2 * seqlen, dim + 64), start=1.0
+            )[:, :seqlen, :dim],
+            "batch_jump": make_tensor(
+                (2 * batch, seqlen, dim + 64), start=1.0
+            )[::2, :, :dim],
+        }
+        for case, x in batch_cases.items():
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(
+                    RuntimeError, r"batch stride == seqlen \* row stride"
+                ):
+                    ascendc_ops.causal_conv1d_fn(
+                        x,
+                        weight,
+                        bias,
+                        activation="silu",
+                    )
+                    torch.npu.synchronize()
+
+
+    def _assert_update_matches_ref(self, batch, seqlen, dim, width):
+        """Run one update shape and compare both the output and the new state.
+
+        ``seqlen`` above the update window size exercises the multi-window path:
+        the kernel walks the tokens in several blocks and each block rebuilds
+        its history from the previous block, so a stale read there shows up as
+        a wrong tail token.
+        """
+        x = make_tensor((batch, seqlen, dim), start=1.0)
+        x_before = x.clone()
+        weight = make_tensor((width, dim), start=101.0)
+        bias = make_tensor((dim,), start=201.0)
+        conv_state = make_tensor((batch, width - 1, dim), start=301.0)
+        conv_state_ref = op_conv_states_to_ref(conv_state)
+
+        returned = ascendc_ops.causal_conv1d_update(
+            x, conv_state, weight, bias, activation="silu")
+        torch.npu.synchronize()
+
+        # The reference rolls conv_state in place and returns only the output.
+        expected_out = causal_conv1d_update_ref(
+            op_batch_x_to_ref(x_before),
+            conv_state_ref.clone(),
+            op_weight_to_ref(weight),
+            bias=bias.detach().cpu().float(),
+            activation="silu")
+        # The default path copies the aclnn result into ``x`` and returns it
+        # (the same contract as upstream), so the caller sees the output in x.
+        self.assertEqual(returned.data_ptr(), x.data_ptr())
+        self.assertTrue(
+            torch.allclose(
+                x.detach().cpu().float(),
+                expected_out.permute(0, 2, 1).contiguous().float(),
+                rtol=1e-1, atol=2e-1))
+        self.assertTrue(
+            torch.allclose(
+                conv_state.detach().cpu().float(),
+                ref_conv_states_to_op(conv_state_ref).float(),
+                rtol=1e-1, atol=2e-1))
+
+    def test_causal_conv1d_update_default_path_matches_ref(self):
+        """Single-window decode shape (one token per sequence is the common
+        case) and a multi-window shape that crosses the update window size."""
+        for seqlen in (3, 10):
+            with self.subTest(seqlen=seqlen):
+                self._assert_update_matches_ref(
+                    batch=2, seqlen=seqlen, dim=16, width=3)
+
+    def test_causal_conv1d_update_multi_window_tail(self):
+        """Tokens past the first window must not read the previous window's
+        output instead of its input (regression for the aliased write path)."""
+        self._assert_update_matches_ref(batch=4, seqlen=17, dim=32, width=4)
+
 
 if __name__ == "__main__":
     unittest.main()

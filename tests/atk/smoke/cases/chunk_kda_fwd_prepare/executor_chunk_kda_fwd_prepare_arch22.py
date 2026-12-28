@@ -1003,8 +1003,6 @@ class FunctionApi(BaseApi):
                     )
                 if not nonfinite_inputs:
                     raise RuntimeError("output contains NaN or Inf")
-            if self.device == "cpu" and output.dtype == torch.float64:
-                output = output.to(torch.float32)
             visible.append(output)
         return tuple(visible)
 

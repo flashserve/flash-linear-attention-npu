@@ -34,7 +34,7 @@ const std::array<const aclTensor *, 5> ChunkKdaBwdRecompute(
     L0_DFX(ChunkKdaBwdRecompute, q, k, v, g, beta, a, aLogOptional, dtBiasOptional, cuSeqlensOptional,
            chunkIndicesOptional, chunkSize, useGateInKernel, useExp2, lowerBound, inputLayout,
            wOut, uOut, qgOut, kgOut, gkOut);
-    // Reserved attribute: tensors still use the existing rank-4 BNSD contract.
+    // inputLayout describes the canonical view. modelLayout controls mixed input reads.
     if (!inputLayout || (std::strcmp(inputLayout, "BNSD") != 0 &&
                          std::strcmp(inputLayout, "NTD") != 0)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

@@ -1457,7 +1457,7 @@ class ChunkKdaFwdApi(BaseApi):
             )
         selected_names = _selected_output_names()
         named_visible = tuple(
-            (name, _published_output(output))
+            (name, output if self.high_precision else _published_output(output))
             for name, output in zip(_OUTPUT_NAMES, outputs)
             if isinstance(output, torch.Tensor)
             and (selected_names is None or name in selected_names)

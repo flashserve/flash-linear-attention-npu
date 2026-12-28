@@ -98,10 +98,8 @@ Python 和 ACLNN 层拒绝。前反向须配套：A5/A6 若需要 sigmoid，应�
   独立小接口仍默认 head-major。三维变长为 TND，四维为 BSND，BNSD/NTD 的内部缓存布局不变。
   A2/A3 和 A6 总是在总接口转置为 head-major 后由 Prepare/Dhu 复用。
 - 普通 beta 仍在 ACLNN 内转一次 head-major，供 Recompute/Finalize 共用；融合时直接复用 beta_eff。
-  A5 的 raw_g/qkv 按实际布局直接读入片上，梯度按约定布局写出。
-- A6 重算将 token-major q/k/v 按需转置为 head-major，有 rstd 的 q/k 直接复用；
-  raw_g 转为 head-major，保留原 dtype，再以空 model_layout 调用 Recompute。
-  Finalize 继续接收原始 q/k/v/raw_g，按 model_layout 读取，直接生成公开梯度。
+- A5/A6 V2 的 Recompute 和 Finalize 直接读取原始 q/k/v/raw_g。模型布局由
+  `model_layout` 指定，有 rstd 时 q/k 固定 head-major，raw_g 始终为 token-major。
 - Finalize 在片上转换 raw_g/beta，dg/db 直接按输入 dtype 写出。
   Recompute 同样直接接收 BF16/FP32 raw_g，片上升精度，不创建独立 Cast 的 FP32 临时张量。
 

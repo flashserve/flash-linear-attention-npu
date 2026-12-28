@@ -87,11 +87,12 @@ def reference(data, spec, chunks, high_precision=True):
     variable = spec['lengths'] is not None
     heads = spec['H']
     shape = data['q'].shape
-    # Round the FP64 golden directly to the interface dtype. An intervening
-    # FP32 store can turn a near-midpoint value into a BF16 tie.
-    out = {n: torch.empty(shape, dtype=torch.bfloat16) for n in ('dq', 'dk', 'dv')}
-    out['dg'] = torch.empty(shape, dtype=data['raw_g'].dtype)
-    out['db'] = torch.empty(shape[:-1], dtype=data['beta'].dtype)
+    # Golden must reach ATK before any ABI rounding; Bench keeps its original
+    # output dtypes and intermediate handoffs.
+    out = {n: torch.empty(shape, dtype=dtype if high_precision else torch.bfloat16)
+           for n in ('dq', 'dk', 'dv')}
+    out['dg'] = torch.empty(shape, dtype=dtype if high_precision else data['raw_g'].dtype)
+    out['db'] = torch.empty(shape[:-1], dtype=dtype if high_precision else data['beta'].dtype)
     da = torch.zeros(heads, dtype=dtype)
     bias = torch.zeros(heads, 128, dtype=dtype)
 
@@ -148,8 +149,7 @@ def reference(data, spec, chunks, high_precision=True):
             if spec['beta_mode']:
                 db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
             for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*dvb, db, dg)):
-                out[n][region] = (round_bfloat16(value) if high_precision and out[n].dtype == torch.bfloat16
-                                   else value.to(out[n].dtype))
+                out[n][region] = value.to(out[n].dtype)
             da[head] += (dg * x).sum()
             bias[head] += dg.sum(0)
     for n in ('dq', 'dk', 'dv', 'dg'):
@@ -157,7 +157,7 @@ def reference(data, spec, chunks, high_precision=True):
             out[n] = out[n].transpose(-3, -2).contiguous()
     if spec['output_layout'] in ('BSND', 'TND'):
         out['db'] = out['db'].transpose(-2, -1).contiguous()
-    out['da_log'], out['ddt_bias'] = da.float(), bias.float()
+    out['da_log'], out['ddt_bias'] = (da, bias) if high_precision else (da.float(), bias.float())
     return interface_outputs(tuple(out[n] for n in NAMES), spec)
 
 

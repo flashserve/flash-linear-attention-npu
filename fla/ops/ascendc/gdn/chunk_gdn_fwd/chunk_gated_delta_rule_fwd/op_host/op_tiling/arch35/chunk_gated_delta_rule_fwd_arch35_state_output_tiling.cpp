@@ -46,8 +46,6 @@ constexpr int64_t SUPPORTED_V128 = 128;
 constexpr int64_t SUPPORTED_V256 = 256;
 constexpr int64_t CHUNK_64 = 64;
 constexpr int64_t CHUNK_128 = 128;
-constexpr uint32_t TILING_KEY_V128 = 1;
-constexpr uint32_t TILING_KEY_V256 = 2;
 constexpr size_t TILING_ALIGNMENT = 8;
 constexpr size_t WORKSPACE_ALIGNMENT = 512;
 constexpr size_t WORKSPACE_RESERVE = 16 * 1024 * 1024;
@@ -493,7 +491,6 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     }
     rawTiling->SetDataSize(rawTilingSize);
 
-    context->SetTilingKey(vHeadDim > SUPPORTED_V128 ? TILING_KEY_V256 : TILING_KEY_V128);
     context->SetBlockDim(hBlockDim);
     size_t *workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);

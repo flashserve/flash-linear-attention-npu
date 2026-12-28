@@ -518,28 +518,6 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
     const aclTensor *w = wOptional, *qg = qgOptional, *kg = kgOptional;
     const aclTensor *vNew = vNewOptional, *h = hOptional;
     if (!disableRecompute) {
-        // Recompute promotes BF16 raw gates to FP32 on-chip.
-        const aclTensor *qRecompute = q, *kRecompute = k, *vRecompute = v;
-        const aclTensor *rawRecompute = rawGOptional;
-        if (isA6) {
-            // arch92 Recompute consumes canonical head-major inputs. Keep the
-            // original model pointers for Finalize's mixed-layout reader.
-            if (inputTokenMajor) {
-                if (qRstdOptional == nullptr) {
-                    qRecompute = SwapHeadToken(q, packed, ex);
-                    kRecompute = SwapHeadToken(k, packed, ex);
-                }
-                vRecompute = SwapHeadToken(v, packed, ex);
-            }
-            rawRecompute = SwapHeadToken(rawGOptional, packed, ex);
-        }
-        const auto *logRecompute = aLog;
-        const auto *biasRecompute = dtBias;
-        if (!(qRecompute && kRecompute && vRecompute && rawRecompute && logRecompute && biasRecompute)) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                OP_NAME, "Recompute inputs", "failed to create canonical head-major input views");
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
         w = alloc(token, DataType::DT_BF16);
         qg = alloc(token, DataType::DT_BF16);
         kg = alloc(token, DataType::DT_BF16);
@@ -553,13 +531,14 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
                 "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
+        // Recompute reads model inputs directly. Saved q_hat/k_hat stay head-major.
         const auto result = l0op::ChunkKdaBwdRecompute(
-            BatchView(qRecompute, packed, ex), BatchView(kRecompute, packed, ex), BatchView(vRecompute, packed, ex),
-            BatchView(rawRecompute, packed, ex), BatchView(betaHead, packed, ex), BatchView(akk, packed, ex),
-            logRecompute, biasRecompute, cuSeqlensOptional, chunkIndicesOptional, chunkSize, useGateInKernel,
+            BatchView(q, packed, ex), BatchView(k, packed, ex), BatchView(v, packed, ex),
+            BatchView(rawGOptional, packed, ex), BatchView(betaHead, packed, ex), BatchView(akk, packed, ex),
+            aLog, dtBias, cuSeqlensOptional, chunkIndicesOptional, chunkSize, useGateInKernel,
             useExp2, lowerBound, packed ? "NTD" : "BNSD", BatchView(w, packed, ex), BatchView(u, packed, ex),
             BatchView(qg, packed, ex), BatchView(kg, packed, ex), BatchView(gk, packed, ex), ex,
-            isA6 ? "" : layout, !isA6 && qRstdOptional != nullptr);
+            layout, qRstdOptional != nullptr);
         for (const auto *value : result) {
             if (!(value)) {
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

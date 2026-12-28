@@ -53,7 +53,11 @@ __aicore__ inline void DispatchKernel(
     using BetaT = typename IntraAuxType<BETA_KEY>::type;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
     (void)workspace;
-    if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME && G_KEY != G_KEY_GT4) {
+    // G_KEY=0 reads the actual GVA ratio from tiling->groupSize.
+    // A6 runtime G is BF16-only; key 5 is A5-only.
+    if constexpr (G_KEY != G_KEY_GT4 &&
+                  (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME ||
+                   MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_BF16)) {
         if ASCEND_IS_AIC {
             Arch92::ChunkGdnBwdIntraCube<MainT, G_KEY> kernel;
             kernel.Init(q, k, w, u, dvLocal, cuSeqlens, chunkIndices, tiling);

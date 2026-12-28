@@ -516,7 +516,7 @@ public:
 	// 任务空头 = len<=0:不进流水,仅在请求时写 final=initial(或 0)。
 	uint64_t is_varlen = 0, nheads_qk = 0, total_tokens = 0;  // total_tokens = varlen 的 T_total(beta 头连续行距)
 	uint64_t out_token_major = 0;  // dense BNSD 直接写 BSND attnOut，省去 host 大转置
-	uint64_t cu_base = 0;          // tiling GM 上 cu_seqlens 数组的裸地址
+	uint64_t cu_base = 0;          // 原始输入 GM 上 cu_seqlens 数组的裸地址
 	uint64_t task_empty = 0;       // BindTask 产出:本任务是否空序列
 	uint64_t task_tokens = 0;      // 本任务 token 起点(packed 空间)
 	uint32_t qk_group = 1;
@@ -1021,7 +1021,7 @@ __aicore__ inline void Run(
     GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
     GM_ADDR qgScaled, GM_ADDR uSeed, GM_ADDR workspace, GM_ADDR tiling)
 {
-    (void)cuSeqlens; (void)chunkIndices; (void)gk; (void)aqk; (void)akk;
+    (void)chunkIndices; (void)gk; (void)aqk; (void)akk;
     (void)w; (void)u; (void)qg; (void)kg; (void)vNew; (void)h;
     (void)qgScaled; (void)uSeed;
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
@@ -1034,7 +1034,7 @@ __aicore__ inline void Run(
     kda.block_num = td->blockNum;
     kda.is_varlen = td->varlenMode;
     kda.hv_real = td->hvNumReal;
-    kda.cu_base = (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData));
+    kda.cu_base = (uint64_t)cuSeqlens;
     kda.Init();
     kda.Process((int)td->nChunks);
 #elif defined(__DAV_C310_VEC__)
@@ -1045,7 +1045,7 @@ __aicore__ inline void Run(
                         initialState, finalState, td->hasInitialState, td->outputFinalState,
                         td->seqLen, td->qkGroup, td->taskCount, td->hvNumReal, td->blockNum,
                         td->varlenMode,
-                        (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
+                        (uint64_t)cuSeqlens,
                         td->epsilonBits, td->gateFlags);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
@@ -1056,7 +1056,7 @@ __aicore__ inline void Run(
                         initialState, finalState, td->hasInitialState, td->outputFinalState,
                         td->seqLen, td->qkGroup, td->taskCount, td->hvNumReal, td->blockNum,
                         td->varlenMode,
-                        (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
+                        (uint64_t)cuSeqlens,
                         td->epsilonBits, td->gateFlags);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
@@ -1067,7 +1067,7 @@ __aicore__ inline void Run(
                         initialState, finalState, td->hasInitialState, td->outputFinalState,
                         td->seqLen, td->qkGroup, td->taskCount, td->hvNumReal, td->blockNum,
                         td->varlenMode,
-                        (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
+                        (uint64_t)cuSeqlens,
                         td->epsilonBits, td->gateFlags);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);

@@ -16,28 +16,29 @@
 #define CAUSAL_CONV1D_COMMON_H
 
 #include "kernel_operator.h"
+#include "causal_conv1d_tiling_data.h"
 
 namespace NsCausalConv1dCommon {
 
-constexpr int32_t MAX_WIDTH = 4;
-constexpr int32_t MAX_BLOCK_DIM = 4096;
-
-constexpr int32_t RING_SLOTS = 5;
+constexpr int32_t MAX_WIDTH = kMaxWidth;
+constexpr int32_t TILE_STEP_ALIGN = 16;
 
 __aicore__ inline int32_t SlotCurr(int32_t t)
 {
-    return (t + 3) % RING_SLOTS;
+    return (t + 3) % kRingSlotCnt;
 }
 
 __aicore__ inline int32_t SlotHist(int32_t t, int32_t i)
 {
-    return (t + 3 - i) % RING_SLOTS;
+    return (t + 3 - i) % kRingSlotCnt;
 }
 
 __aicore__ inline int32_t SlotPrefetch(int32_t t)
 {
-    return (t + 4) % RING_SLOTS;
+    return (t + 4) % kRingSlotCnt;
 }
+
+static_assert(kCalcSlotCnt >= MAX_WIDTH + 3, "CalcBufLayout addresses at least the first three float tiles");
 
 struct CalcBufLayout {
     AscendC::LocalTensor<float> weightF;
@@ -48,15 +49,16 @@ struct CalcBufLayout {
 
     __aicore__ inline CalcBufLayout() = default;
 
-    __aicore__ static inline CalcBufLayout FromCalcBuf(AscendC::TBuf<AscendC::QuePosition::VECCALC> &calcBuf)
+    __aicore__ static inline CalcBufLayout FromCalcBuf(AscendC::TBuf<AscendC::QuePosition::VECCALC> &calcBuf,
+                                                       int32_t tileStep)
     {
         CalcBufLayout layout;
         AscendC::LocalTensor<float> calc = calcBuf.template Get<float>();
         layout.weightF = calc;
-        layout.biasF = calc[MAX_WIDTH * MAX_BLOCK_DIM];
-        layout.accF = layout.biasF[MAX_BLOCK_DIM];
-        layout.tmpF = layout.accF[MAX_BLOCK_DIM];
-        layout.currF = layout.tmpF[MAX_BLOCK_DIM];
+        layout.biasF = calc[MAX_WIDTH * tileStep];
+        layout.accF = layout.biasF[tileStep];
+        layout.tmpF = layout.accF[tileStep];
+        layout.currF = layout.tmpF[tileStep];
         return layout;
     }
 };

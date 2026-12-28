@@ -17,13 +17,13 @@ _LENGTHS = (65, 95, 96, 97, 127, 128)
 _DTYPES = ("fp32", "bf16")
 
 
-def accuracy_cases(op):
+def accuracy_cases(op, *, max_ratio=16):
     finalize = op == "chunk_gated_delta_rule_bwd_finalize"
     backward = op == "chunk_gated_delta_rule_bwd"
     fused_flags = op != "chunk_gdn_bwd_intra"
     gate_pairs = [(dtype, dtype) for dtype in _DTYPES] if finalize else list(itertools.product(_DTYPES, repeat=2))
     rows = []
-    for group_index in range(16):
+    for group_index in range(max_ratio):
         ratio = group_index + 1
         for packed in (False, True):
             for variant, (g_dtype, beta_dtype) in enumerate(gate_pairs):
@@ -69,6 +69,7 @@ def main(op):
     parser.add_argument("--smoke-arch", choices=("arch35",), required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    rows = accuracy_cases(op)
+    # The A5 smoke suite also runs on 26.11.0. Standalone ATK retains the wider matrix.
+    rows = accuracy_cases(op, max_ratio=4)
     group = make_group(f"{op}-A5-upstream", f"executor_{op}.py", "native", rows)
     write_manifest(args.output, [group])

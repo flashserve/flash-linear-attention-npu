@@ -15,17 +15,19 @@ cmp "$dir/$arch/cases.json" "$dest"
 
 | 算子 | arch22 | arch35 |
 | --- | ---: | ---: |
-| `chunk_gated_delta_rule_bwd` | — | 128 |
-| `chunk_gated_delta_rule_bwd_finalize` | — | 64 |
+| `chunk_gated_delta_rule_bwd` | — | 32 |
+| `chunk_gated_delta_rule_bwd_finalize` | — | 16 |
 | `chunk_gated_delta_rule_fwd_h` | — | 506 |
-| `chunk_gdn_bwd_intra` | — | 128 |
+| `chunk_gdn_bwd_intra` | — | 32 |
 | `merge_fwd_bwd_kernel` | 84 | 82 |
 | `pre_process_bwd_kernel_merged` | 200 | 200 |
 | `pre_process_fwd_kernel_merged` | 206 | 206 |
 | `recurrent_gated_delta_rule` | 190 | 192 |
-| **合计** | **680** | **1,506** |
+| **合计** | **680** | **1,266** |
 
-上述按架构生成的冒烟组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/fwd_h_cpu.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
+为兼容 26.11.0，GDN 反向整链、反向 finalize 和 intra 的 `--smoke-arch arch35` 只生成 HV/HK 为 1 到 4 的组合。独立 ATK 插件保留 1 到 16 的矩阵，供支持更大比例的版本验证。按原始 ID 选取的整链和 finalize 冒烟子集不再覆盖核内 L2Norm 或 beta sigmoid 开启的组合。
+
+上述按架构生成的冒烟组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/executor_chunk_fwd_h.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
 
 完整 GDN 反向按当前用例的 K、累计门控和 beta 分块构造前向保存矩阵 A。开启 L2Norm 时，完整反向和独立 finalize 都使用前向归一化后的 BF16 Q/K 及 FP32 rstd。开启 beta sigmoid 时，beta 从同一条用例的 beta_raw 计算。
 

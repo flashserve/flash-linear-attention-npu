@@ -2,89 +2,111 @@
 #define CHUNK_GATED_DELTA_RULE_BWD_FINALIZE_ARCH92_POLICY_H
 #include <cstdint>
 namespace GDN::FinalizeArch92 {
-constexpr uint32_t HEAD_COUNT = 3;
-constexpr uint32_t SLOT_COUNT = 3;
-constexpr uint32_t WINDOW_COUNT = 3;
-constexpr uint32_t WORKSPACE_BUFFER_COUNT = HEAD_COUNT * WINDOW_COUNT;
-constexpr uint32_t WORKSPACE_REGION_COUNT = 7;
-constexpr uint32_t VECTOR_ELEMS = 64 * 128;
-constexpr uint32_t VECTOR_BYTES = VECTOR_ELEMS * sizeof(uint16_t);
-constexpr uint32_t MATRIX_BYTES = 64 * 64 * sizeof(uint16_t);
-constexpr uint32_t STATE_BYTES = 128 * 128 * sizeof(uint16_t);
-constexpr uint32_t SMALL_SLOT_BYTES = 64 * sizeof(float);
-constexpr uint32_t SMALL_GROUP_BYTES = HEAD_COUNT * SMALL_SLOT_BYTES;
-constexpr uint32_t UB_TOTAL_BYTES = 0x5D000;
-constexpr uint32_t L1_TOTAL_BYTES = 0x72000;
-// Reuse the same closed event for stage aliases, rather than allocating per alias.
-constexpr uint32_t L1_EVENT_COUNT = 2 * HEAD_COUNT;
-constexpr uint32_t MTE3_MTE2_EVENT_COUNT = 2 * SLOT_COUNT + 1;
-constexpr uint32_t V_MTE2_EVENT_COUNT = SLOT_COUNT + 2;
-constexpr uint32_t REQUIRED_EVENT_CAPACITY = 8;
-// Each mode-4 counter carries one stage hand-off, in local head order.
-enum class FinalizeCvFlag : uint16_t {
-    S0Ready,  // AIV -> AIC: vb/kbg
-    S1Ready,  // AIC -> AIV: dAu
-    S3Ready,  // AIC -> AIV: dAw0/dvb
-    S4Ready,  // AIV -> AIC: dA0
-    S7Ready,  // AIC -> AIV: a2/dA2/dkbg0
-    S8Ready,  // AIV -> AIC: dA
-    S11Ready, // AIC -> AIV: dkb/dkbT/ds0
-    S12Ready, // AIV -> AIC: ds/doG/vDecay
-    S13Ready, // AIC -> AIV: dqHv/dkIntra/dkBase
-    S14Free,  // AIV -> AIC: release the window
+template <uint32_t CG>
+struct FinalizePolicy {
+    static_assert(CG >= 1 && CG <= 3);
+    static constexpr uint32_t HEAD_COUNT = CG;
+    static constexpr uint32_t SLOT_COUNT = CG;
+    static constexpr uint32_t WINDOW_COUNT = 3;
+    static constexpr uint32_t WORKSPACE_BUFFER_COUNT = CG * WINDOW_COUNT;
+    static constexpr uint32_t WORKSPACE_REGION_COUNT = 7;
+    static constexpr uint32_t VECTOR_ELEMS = 64 * 128;
+    static constexpr uint32_t VECTOR_BYTES = VECTOR_ELEMS * sizeof(uint16_t);
+    static constexpr uint32_t MATRIX_BYTES = 64 * 64 * sizeof(uint16_t);
+    static constexpr uint32_t STATE_BYTES = 128 * 128 * sizeof(uint16_t);
+    static constexpr uint32_t SMALL_SLOT_BYTES = 64 * sizeof(float);
+    static constexpr uint32_t SMALL_GROUP_BYTES = CG * SMALL_SLOT_BYTES;
+    static constexpr bool PREFETCH_STATE = CG <= 2;
+    static constexpr uint32_t UB_MAIN_BYTES = CG * 124 * 1024;
+    static constexpr uint32_t UB_TOTAL_BYTES = UB_MAIN_BYTES + (PREFETCH_STATE ? 2 * CG * STATE_BYTES : 0);
+    static constexpr uint32_t MTE2_V_EVENT_COUNT = CG * (PREFETCH_STATE ? 2 : 1);
+    static constexpr uint32_t L1_TOTAL_BYTES = CG * 152 * 1024;
+    static constexpr uint32_t L1_EVENT_COUNT = 2 * CG;
+    static constexpr uint32_t MTE3_MTE2_EVENT_COUNT = 2 * CG + 1;
+    static constexpr uint32_t V_MTE2_EVENT_COUNT = CG + 2;
+    static constexpr uint32_t REQUIRED_EVENT_CAPACITY = 8;
+    struct UB {
+        static constexpr uint32_t K = 0;
+        static constexpr uint32_t V = CG * 16 * 1024;
+        static constexpr uint32_t GATE_DA = CG * 32 * 1024;
+        static constexpr uint32_t VB = CG * 40 * 1024;
+        static constexpr uint32_t DAU = CG * 56 * 1024;
+        static constexpr uint32_t KBG = CG * 64 * 1024;
+        static constexpr uint32_t KB = CG * 80 * 1024;
+        static constexpr uint32_t DA2 = CG * 96 * 1024;
+        static constexpr uint32_t DKBG0 = CG * 104 * 1024;
+        static constexpr uint32_t H_STATE = PREFETCH_STATE ? UB_MAIN_BYTES : CG * 40 * 1024;
+        static constexpr uint32_t DH_STATE = H_STATE + CG * STATE_BYTES;
+        static constexpr uint32_t DS = V;
+        static constexpr uint32_t DO_G = DAU;
+        static constexpr uint32_t V_DECAY = CG * 72 * 1024;
+        static constexpr uint32_t DKB = CG * 88 * 1024;
+        static constexpr uint32_t DK_BASE = V;
+        static constexpr uint32_t DQ_HV = VB;
+        static constexpr uint32_t DK_INTRA = V_DECAY;
+        static constexpr uint32_t DQ_ACC = K;
+        static constexpr uint32_t DK_ACC = DO_G;
+        static constexpr uint32_t DQ_PARTIAL = GATE_DA;
+        static constexpr uint32_t DK_PARTIAL = CG == 1 ? V : DKB;
+        static constexpr uint32_t NORM_Q = CG == 1 ? KB : DA2;
+        static constexpr uint32_t NORM_K = DKBG0;
+        static constexpr uint32_t BETA_RAW = CG * 122 * 1024;
+        static constexpr uint32_t DB_V = BETA_RAW + SMALL_GROUP_BYTES;
+        static constexpr uint32_t G = DB_V + SMALL_GROUP_BYTES;
+        static constexpr uint32_t BETA = G + SMALL_GROUP_BYTES;
+        static constexpr uint32_t G_EXP = BETA + SMALL_GROUP_BYTES;
+        static constexpr uint32_t G_LAST = G_EXP + SMALL_GROUP_BYTES;
+        static constexpr uint32_t DECAY = G_LAST + SMALL_GROUP_BYTES;
+        static constexpr uint32_t BG = DECAY + SMALL_GROUP_BYTES;
+    };
+    struct L1 {
+        static constexpr uint32_t A = 0;
+        static constexpr uint32_t DH = CG * 16 * 1024;
+        static constexpr uint32_t DA = CG * 48 * 1024;
+        static constexpr uint32_t H = CG * 56 * 1024;
+        static constexpr uint32_t DU = CG * 88 * 1024;
+        static constexpr uint32_t KBG = CG * 104 * 1024;
+        static constexpr uint32_t VB = CG * 120 * 1024;
+        static constexpr uint32_t DW0 = CG * 136 * 1024;
+    };
+    static_assert(UB::BG + SMALL_GROUP_BYTES == UB_MAIN_BYTES);
+    static_assert(UB::DKBG0 + CG * VECTOR_BYTES == CG * 120 * 1024);
+    static_assert(UB::H_STATE + CG * STATE_BYTES == UB::DH_STATE);
+    static_assert(PREFETCH_STATE ? UB::DH_STATE + CG * STATE_BYTES == UB_TOTAL_BYTES :
+        UB::DH_STATE + CG * STATE_BYTES == UB::DKBG0);
+    static_assert(CG == 1 || UB::DK_PARTIAL + VECTOR_ELEMS * sizeof(float) <= UB::DKBG0);
+    static_assert(UB::NORM_Q + VECTOR_BYTES <= UB::NORM_K);
+    static_assert(L1::DW0 + CG * VECTOR_BYTES == L1_TOTAL_BYTES);
+    static_assert(MTE2_V_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
+    static_assert(MTE3_MTE2_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
+    static_assert(V_MTE2_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
+    static_assert(L1_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
+    static_assert(UB_TOTAL_BYTES <= 376 * 1024 && L1_TOTAL_BYTES <= 512 * 1024);
 };
-namespace UB {
-constexpr uint32_t K = 0x00000;
-constexpr uint32_t V = 0x0C000;
-constexpr uint32_t GATE_DA = 0x18000;
-constexpr uint32_t VB = 0x1E000;
-constexpr uint32_t DAU = 0x2A000;
-constexpr uint32_t KBG = 0x30000;
-constexpr uint32_t KB = 0x3C000;
-constexpr uint32_t DA2 = 0x48000;
-constexpr uint32_t DKBG0 = 0x4E000;
-constexpr uint32_t H_STATE = 0x1E000;
-constexpr uint32_t DH_STATE = 0x36000;
-constexpr uint32_t DS = 0x0C000;
-constexpr uint32_t DO_G = 0x2A000;
-constexpr uint32_t V_DECAY = 0x36000;
-constexpr uint32_t DKB = 0x42000;
-constexpr uint32_t DK_BASE = V;
-constexpr uint32_t DQ_HV = VB;
-constexpr uint32_t DK_INTRA = V_DECAY;
-constexpr uint32_t DQ_ACC = K;
-constexpr uint32_t DK_ACC = DO_G;
-constexpr uint32_t DQ_PARTIAL = GATE_DA;
-constexpr uint32_t DK_PARTIAL = DKB;
-constexpr uint32_t NORM_Q = DA2;
-constexpr uint32_t NORM_K = DKBG0;
-constexpr uint32_t BETA_RAW = 0x5B800;
-constexpr uint32_t DB_V = BETA_RAW + SMALL_GROUP_BYTES;
-constexpr uint32_t G = DB_V + SMALL_GROUP_BYTES;
-constexpr uint32_t BETA = G + SMALL_GROUP_BYTES;
-constexpr uint32_t G_EXP = BETA + SMALL_GROUP_BYTES;
-constexpr uint32_t G_LAST = G_EXP + SMALL_GROUP_BYTES;
-constexpr uint32_t DECAY = G_LAST + SMALL_GROUP_BYTES;
-constexpr uint32_t BG = DECAY + SMALL_GROUP_BYTES;
-}
-namespace L1 {
-constexpr uint32_t A = 0x00000;
-constexpr uint32_t DH = 0x0C000;
-constexpr uint32_t DA = 0x24000;
-constexpr uint32_t H = 0x2A000;
-constexpr uint32_t DU = 0x42000;
-constexpr uint32_t KBG = 0x4E000;
-constexpr uint32_t VB = 0x5A000;
-constexpr uint32_t DW0 = 0x66000;
-}
-static_assert(UB::BG + SMALL_GROUP_BYTES == UB_TOTAL_BYTES);
-static_assert(UB::DKBG0 + HEAD_COUNT * VECTOR_BYTES == 0x5A000);
-static_assert(UB::H_STATE + HEAD_COUNT * STATE_BYTES == UB::DH_STATE);
-static_assert(UB::DH_STATE + HEAD_COUNT * STATE_BYTES == UB::DKBG0);
-static_assert(UB::DK_PARTIAL + VECTOR_ELEMS * sizeof(float) < UB::DKBG0);
-static_assert(L1::DW0 + HEAD_COUNT * VECTOR_BYTES == L1_TOTAL_BYTES);
-static_assert(MTE3_MTE2_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
-static_assert(V_MTE2_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
-static_assert(L1_EVENT_COUNT <= REQUIRED_EVENT_CAPACITY);
+using DefaultPolicy = FinalizePolicy<3>;
+constexpr uint32_t HEAD_COUNT = DefaultPolicy::HEAD_COUNT;
+constexpr uint32_t SLOT_COUNT = DefaultPolicy::SLOT_COUNT;
+constexpr uint32_t WINDOW_COUNT = DefaultPolicy::WINDOW_COUNT;
+constexpr uint32_t WORKSPACE_BUFFER_COUNT = DefaultPolicy::WORKSPACE_BUFFER_COUNT;
+constexpr uint32_t WORKSPACE_REGION_COUNT = DefaultPolicy::WORKSPACE_REGION_COUNT;
+constexpr uint32_t VECTOR_ELEMS = DefaultPolicy::VECTOR_ELEMS;
+constexpr uint32_t VECTOR_BYTES = DefaultPolicy::VECTOR_BYTES;
+constexpr uint32_t MATRIX_BYTES = DefaultPolicy::MATRIX_BYTES;
+constexpr uint32_t STATE_BYTES = DefaultPolicy::STATE_BYTES;
+constexpr uint32_t SMALL_SLOT_BYTES = DefaultPolicy::SMALL_SLOT_BYTES;
+constexpr uint32_t SMALL_GROUP_BYTES = DefaultPolicy::SMALL_GROUP_BYTES;
+constexpr uint32_t UB_TOTAL_BYTES = DefaultPolicy::UB_TOTAL_BYTES;
+constexpr uint32_t L1_TOTAL_BYTES = DefaultPolicy::L1_TOTAL_BYTES;
+constexpr uint32_t L1_EVENT_COUNT = DefaultPolicy::L1_EVENT_COUNT;
+constexpr uint32_t MTE3_MTE2_EVENT_COUNT = DefaultPolicy::MTE3_MTE2_EVENT_COUNT;
+constexpr uint32_t V_MTE2_EVENT_COUNT = DefaultPolicy::V_MTE2_EVENT_COUNT;
+constexpr uint32_t REQUIRED_EVENT_CAPACITY = DefaultPolicy::REQUIRED_EVENT_CAPACITY;
+using UB = DefaultPolicy::UB;
+using L1 = DefaultPolicy::L1;
+// AIV-only SyncAll reserves downward flag 14; stage handoffs use 0..9.
+enum class FinalizeCvFlag : uint16_t {
+    S0Ready, S1Ready, S3Ready, S4Ready, S7Ready,
+    S8Ready, S11Ready, S12Ready, S13Ready, S14Free,
+};
 } // namespace GDN::FinalizeArch92
 #endif

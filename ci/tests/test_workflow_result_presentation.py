@@ -883,10 +883,10 @@ globalThis.core = {
         self.assertIn('mount_args+=(-v "$host_tmpdir:$container_tmpdir")', container_script)
         self.assertIn('CI_TMPDIR must be an absolute container path', container_script)
 
-    def test_npu_matrix_enables_fail_fast(self):
+    def test_npu_matrix_disables_fail_fast(self):
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
         job = workflow["jobs"]["ascend-npu"]
-        self.assertTrue(job["strategy"]["fail-fast"])
+        self.assertIs(job["strategy"]["fail-fast"], False)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux shell test")
     def test_proxy_values_reach_later_steps_and_reject_newlines(self):
@@ -1420,6 +1420,22 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
         self.assertIn("install_latest_arch_wheel", tests_only_body)
         self.assertNotIn("test.sh", tests_only_body)
         self.assertIn("existing GDR/Example-ST stage", tests_only_body)
+
+    def test_main_wheel_searches_devcloud_and_legacy_parent_only(self):
+        script = RUN_CHECKS_PATH.read_text(encoding="utf-8")
+        install = script[script.index("install_latest_arch_wheel()"):script.index("build_opp_run_package()")]
+        for soc, tier in (("ascend910b", "a2"), ("ascend910_93", "a3"), ("ascend950", "a5")):
+            with self.subTest(soc=soc):
+                command = install + '\npython3() { printf "%s\\n" "$@"; }\ninstall_latest_arch_wheel'
+                output = subprocess.check_output(["bash", "-ec", command], env=dict(os.environ, ci_soc=soc), text=True)
+                args = output.splitlines()[1:]
+                package = f"flash-linear-attention-npu-{tier}"
+                self.assertIn("--no-index", args)
+                self.assertEqual(args[-1], f"{package}==0.*")
+                self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--find-links"], [
+                    "https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/",
+                    f"https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/{package}/",
+                ])
 
     def test_ci_contract_tests_run_outside_the_npu_environment_stage(self):
         run_checks = RUN_CHECKS_PATH.read_text(encoding="utf-8")

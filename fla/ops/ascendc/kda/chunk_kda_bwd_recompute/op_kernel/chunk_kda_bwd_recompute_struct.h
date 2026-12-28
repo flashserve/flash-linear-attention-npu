@@ -12,6 +12,11 @@ namespace KDA {
 constexpr uint32_t RECOMPUTE_HEADS_PER_GROUP = 4;
 constexpr uint32_t RECOMPUTE_PAGE_COUNT = 2;
 
+// Token-major input mask in ChunkKdaBwdRecomputeTilingData::reserved.
+constexpr int64_t RECOMPUTE_G_TOKEN_MAJOR = 1;
+constexpr int64_t RECOMPUTE_QK_TOKEN_MAJOR = 2;
+constexpr int64_t RECOMPUTE_V_TOKEN_MAJOR = 4;
+
 // All int64_t so host and CCE layouts match (no 4-byte float padding).
 // sizeof must stay a multiple of 16 to equal kernel opParaSize.
 struct ChunkKdaBwdRecomputeTilingData {

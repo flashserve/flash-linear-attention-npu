@@ -149,15 +149,15 @@ aclnnStatus Check(const Params &p)
     const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
     const bool isAscend950 = arch == NpuArch::DAV_3510;
     const bool arch22 = arch == NpuArch::DAV_2201;
-    const int64_t gvaLimit = arch22 || isAscend950 ? optiling::IntraMaxGvaRatio(arch22) : GVA_RATIO_MAX_OTHER;
+    const bool arch92 = arch == NpuArch::DAV_9201;
+    const int64_t gvaLimit = arch22 || isAscend950 || arch92 ?
+        optiling::IntraMaxGvaRatio(arch22, arch92) : GVA_RATIO_MAX_OTHER;
     const int64_t ratio = hv / hk;
     if (hv % hk != 0 || ratio < 1 || ratio > gvaLimit) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "hv/hk",
             std::to_string(hv) + "/" + std::to_string(hk),
-            isAscend950 ? "HV/HK ratio must be an integer in [1, 16] on DAV_3510 (A5)." :
-                "HV/HK ratio must be an integer in [1, 16] on DAV_2201 (A2/A3), "
-                "or [1, 4] on other SoC archs.");
+            "HV/HK ratio must be an integer in [1, " + std::to_string(gvaLimit) + "] on this SoC.");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(gShape.GetDim(0) == b && gShape.GetDim(1) == hv && gShape.GetDim(2) == t)) {
@@ -187,10 +187,10 @@ aclnnStatus Check(const Params &p)
     }
 
     const DataType mainType = p.q->GetDataType();
-    if (isAscend950 && ratio > 4 && mainType != DataType::DT_BF16) {
+    if ((isAscend950 || arch92) && ratio > 4 && mainType != DataType::DT_BF16) {
         const std::string actual = "HK=" + std::to_string(hk) + ", HV=" + std::to_string(hv) +
             ", q dtype=" + (mainType == DataType::DT_FLOAT16 ? "FP16" : std::to_string(static_cast<int>(mainType)));
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "q dtype", actual, "BF16 for HV/HK > 4 on A5");
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "q dtype", actual, "BF16 for HV/HK > 4 on A5/A6");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(mainType == DataType::DT_BF16 || mainType == DataType::DT_FLOAT16)) {

@@ -35,11 +35,13 @@ token `x[t-(W-1)]`。该索引方向与 `fla/ops/triton/triton_core/causal_conv1
 
 卷积宽度支持 2、3、4，`D` 必须是 16 的倍数，数据 dtype 支持 FP16 和 BF16。
 
+`x` 允许 dim 尾轴连续的非连续 view 直接进入算子：行距（2D 的 `stride(0)`、3D 的 `stride(1)`）必须 ≥ `D` 且为 16 元素（32B）的整数倍；3D 且 `B > 1` 时还要求 `stride(0) == S × 行距`。序列轴裁剪、批轴跳跃和非 32B 对齐行距会被算子拒绝。连续输入与历史行为、性能一致。
+
 ## 输入与属性
 
 | 名称 | 类型 | 说明 |
 | --- | --- | --- |
-| `x` | Tensor | dim-last 数据。 |
+| `x` | Tensor | dim-last 数据；支持 dim 尾轴连续的非连续 view，行距约束见上。 |
 | `weight` | Tensor | `(W,D)`。 |
 | `bias` | Optional Tensor | `(D,)`。 |
 | `convStates` | Optional mutable Tensor | `(N,L,D)`；FN 可省略或传空 Tensor，UPDATE 必须提供。 |

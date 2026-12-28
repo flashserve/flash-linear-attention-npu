@@ -5,6 +5,7 @@
 #include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "chunk_gated_delta_rule_fwd_32_tiling_data.h"
+#include "../../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 
 #include "platform/platform_ascendc.h"
 #include "register/op_impl_registry.h"
@@ -42,7 +43,6 @@ constexpr size_t ATTR_OUTPUT_BETA_EFF = 11;
 constexpr int64_t CHUNK_SIZE = 32;
 constexpr int64_t HEAD_DIM = 128;
 constexpr uint64_t DEFAULT_WORKSPACE_BYTES = 16ULL * 1024ULL * 1024ULL;
-constexpr uint64_t TILING_KEY = 32;
 
 bool IsShape(const gert::StorageShape *shape, std::initializer_list<int64_t> dims)
 {
@@ -316,7 +316,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = workspaceBytes;
-    context->SetTilingKey(TILING_KEY);
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(CHUNK_SIZE)));
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;

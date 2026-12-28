@@ -158,7 +158,7 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
                                "%s: only DAV_2201, DAV_3510 and DAV_9201 are supported.", __func__);
         return ge::GRAPH_FAILED;
     }
-    // A6 uses fixed GVA keys; A2/A3 and A5 also support runtime GVA.
+    // Ratios above 4 use the runtime G path on A2/A3, A5 and A6.
     const int64_t maxRatio = IntraMaxGvaRatio(arch22, arch92);
     const int64_t headRatio = valueHeads / qkHeads;
     if (valueHeads % qkHeads != 0 || headRatio < 1 || headRatio > maxRatio) {
@@ -173,7 +173,7 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
         const std::string actual = "HK=" + std::to_string(qkHeads) + ", HV=" + std::to_string(valueHeads) +
             ", q dtype=" + DtypeName(mainDtype);
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-            context->GetNodeName(), "q dtype", actual, "BF16 for HV/HK > 4 on A5");
+            context->GetNodeName(), "q dtype", actual, "BF16 for HV/HK > 4 on A5/A6");
         return ge::GRAPH_FAILED;
     }
     if (keyDim != 128 || valueDim != 128) {
@@ -289,11 +289,11 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     tiling->scale = static_cast<float>(*scale);
     tiling->reserved = arch22 ? 2201 : 0;
     tiling->groupSize = headRatio;
-    const bool isA5RuntimeGroup = !arch22 && headRatio > static_cast<int64_t>(kGTemplateMax);
+    const bool isA5RuntimeGroup = arch35 && headRatio > static_cast<int64_t>(kGTemplateMax);
     const uint64_t strategyKey = isVarlen && !isA5RuntimeGroup ?
         CHUNK_GDN_BWD_INTRA_VARLEN : CHUNK_GDN_BWD_INTRA_FIXED;
     const uint64_t gKey = headRatio <= static_cast<int64_t>(kGTemplateMax) ? static_cast<uint64_t>(headRatio) :
-        (arch22 ? CHUNK_GDN_BWD_INTRA_G_RUNTIME : G_KEY_GT4);
+        ((arch22 || arch92) ? CHUNK_GDN_BWD_INTRA_G_RUNTIME : G_KEY_GT4);
     const uint64_t mainKey = mainDtype == ge::DT_BF16 ?
         CHUNK_GDN_BWD_INTRA_MAIN_BF16 : CHUNK_GDN_BWD_INTRA_MAIN_FP16;
     const uint64_t gateKey = DataTypeKey(

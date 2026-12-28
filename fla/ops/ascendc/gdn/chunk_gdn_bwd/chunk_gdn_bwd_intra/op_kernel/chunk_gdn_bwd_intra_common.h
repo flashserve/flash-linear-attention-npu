@@ -23,8 +23,9 @@ constexpr uint32_t INTRA_SCORE_UB_BASE = 0;
 constexpr uint32_t INTRA_MATRIX_HALF_BYTES = 4 * 1024;
 constexpr uint32_t INTRA_VDO_INPUT_HALF_BYTES = 8 * 1024;
 
-// 运行时 G 桶（G_KEY=0，仅 A2）的除数：ccec 禁止 aicore 函数访问全局可变
-// 变量，因此比例必须以参数形式传入调用链。G_KEY 1~4 时返回编译期常量。
+// G=0 时从参数读取实际 GVA 比例，供各架构的运行时 G 路径复用。
+// ccec 禁止 aicore 函数访问全局可变变量，因此比例必须以参数形式传入调用链。
+// G=1~4 时返回编译期常量。
 template <uint32_t G>
 __aicore__ inline int64_t ChunkGdnBwdIntraGroup(int64_t runtimeGroup)
 {

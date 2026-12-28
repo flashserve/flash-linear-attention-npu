@@ -96,7 +96,6 @@ __aicore__ inline void CubeInit(CubeContext &ctx, GM_ADDR v, GM_ADDR akk, GM_ADD
                                 const ChunkKdaBwdFinalizeTilingData *tiling);
 __aicore__ inline GM_ADDR CubeStreamingInput(CubeContext &ctx, GM_ADDR address);
 __aicore__ inline void CubeProcess(CubeContext &ctx);
-__aicore__ inline void CubeReleaseTaskL1(CubeContext &ctx);
 template <typename TileCopy, typename GmLayout>
 __aicore__ inline void CubeLoadGmToL1A(CubeContext &ctx, AscendC::LocalTensor<bfloat16_t> dst, GM_ADDR src, uint32_t m,
                                        uint32_t k, uint32_t validM = 0, uint32_t validK = 0);
@@ -168,7 +167,7 @@ __aicore__ inline void CubeProcess(CubeContext &ctx)
     AscendC::SetHF32Mode(false);
     Catlass::Arch::Resource<ArchTag> resource;
     CubeInitEvents(ctx);
-    CubeReleaseTaskL1(ctx);
+    AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE1>(KDA_FINALIZE_TASK_L1_FREE);
     const int64_t coreIdx = AscendC::GetBlockIdx();
     const int64_t coreNum = AscendC::GetBlockNum();
     uint64_t groupGeneration = 0;
@@ -230,14 +229,9 @@ __aicore__ inline void CubeProcess(CubeContext &ctx)
         }
         // Next task's streams alias this task's LocalOperand owners.
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2);
-        CubeReleaseTaskL1(ctx);
+        AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE1>(KDA_FINALIZE_TASK_L1_FREE);
     }
     CubeDrainEvents(ctx);
-}
-
-__aicore__ inline void CubeReleaseTaskL1(CubeContext &ctx)
-{
-    AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE1>(KDA_FINALIZE_TASK_L1_FREE);
 }
 
 template <typename TileCopy, typename GmLayout>

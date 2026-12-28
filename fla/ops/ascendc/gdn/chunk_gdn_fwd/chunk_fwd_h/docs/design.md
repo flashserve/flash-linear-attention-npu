@@ -31,7 +31,10 @@ gk-only:
   R_next[k,v] = E(gk_last[k]) * R_c[k,v] + D_c[k,v]
 ```
 
-最终 chunk 不请求 `final_state` 时，只生成当前 `H` 和 `V_new`，跳过 Stage2/Stage3。
+普通路径未请求 `final_state` 时，最后一个 chunk 只生成 `H` 和 `V_new`，跳过 Stage2/Stage3。
+
+第 3～6 节描述普通扫描。A2 的 CP 路径复用上述逐块递推，分核、精度、存储和同步的
+差异见[第 10 节](#10-a2-cp-时间轴切分)。
 
 ## 3. head round 规划
 
@@ -78,6 +81,11 @@ value-head consumer，则该份 `K` 只从 GM 读取一次并使用 bypass；con
 AIV 读取 `U` 和 P，计算 `V_new`；g-only 同时生成带相对 gate 的 BF16 right，gk-only
 直接以 BF16 `V_new` 作为 right。`V_new` 写 GM。right 必须经 MTE3 写 GM workspace，禁止
 UB 直搬 L1。
+
+arch22 的分块路径 `ConsumeStage1Head` 在 FP32 state 无初态时写出全零的首块 H。
+每个 head 在 `raw_[slot]` 的 buf 0 中只生成一次 BF16 零块，经一次 `V_MTE3` 同步后，
+MTE3 重复读取该块，按每次 8 行或 16 行写满 128 行。整组搬运只消费一次
+`IoFreeEvent(slot, 0)`，最后一次搬运后才通过 `MTE3_MTE2` 归还，供后续装载复用。
 
 A5 从 MTE2 后开始的全部向量计算由 RegBase VF 完成。g-only 的完整 chunk 先将 64 个
 `exp(g_last-g_i)` 一次性向量化写入 gate-scale bank，Stage1 逐行广播该结果，不再重复执行
@@ -304,7 +312,12 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 
 ## 7. 变长序列
 
-变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且严格递增；
+变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且非递减。
+A2 只用非空序列计算 CP 链数与最短扫描长度。普通路径仍按原始序列数分核。
+空序列没有 chunk 和 token，递推为恒等映射。
+若请求末态，在 CP、gated 或通用扫描开始前，由每个 AIC 组的第一个 AIV
+按原序列编号轮转处理，逐 head 原样复制物理初态或补零。临时 UB 至多 64 KiB，
+写回完成后才交给扫描器复用。该步骤与非空序列写回区间互斥，无需跨核同步。
 `chunk_indices` 若存在，必须是 sequence-major canonical `(seq_id, chunk_id)`。连续 head task
 区间跨 sequence 时按边界拆为独立 work unit；同一 sequence 的不同 value head 也可分配到
 不同核。state/final_state 的首维是 sequence 数，H 的 chunk 维使用全局 chunk 前缀，各 head
@@ -319,7 +332,8 @@ head round 的展开数组。kernel 在进入 chunk 循环前，按 `kNumHead/vN
 
 | 字段 | 语义 |
 | --- | --- |
-| `batch` | dense 时为逻辑 batch 数，varlen 时为 sequence 数 |
+| `batch` | dense 时为逻辑 batch 数。变长时普通路径为原序列数，A2 CP 为非空序列数 |
+| `coreTaskBounds` | 普通扫描可存分核边界。A2 变长 CP 时按非空序列顺序存放原序号和全局 chunk 前缀，`coreBoundCount=0` |
 | `seqlen` | k/w/u 容器的 token 维长度 |
 | `kNumHead` / `vNumHead` | Hk/Hv 数；g-only 要求 `vNumHead % kNumHead == 0` |
 | `kHeadDim` / `vHeadDim` | 当前均固定为 128 |
@@ -333,6 +347,8 @@ head round 的展开数组。kernel 在进入 chunk 循环前，按 `kNumHead/vN
 | `vUpdateWorkspaceOffset` | Stage1 BF16 right 的 GM workspace，形状为 `[blockDim,4,64,128]` |
 | `kDecayWorkspaceOffset` | FP32 rolling state 的 GM workspace，形状为 `[blockDim,4,128,128]`；A5 使用每 AIV 两份常驻 state，不访问该段 |
 | `hWorkspaceOffset` | A2/A3 D 的 FP32 GM scratch，形状为 `[blockDim,4,128,128]` |
+| `cpSegments` | CP 段数，普通路径为 0 |
+| `cpWorkspaceOffset` | CP 专用区域相对用户 workspace 的字节偏移，位于 D scratch 之后，按 512 B 对齐 |
 
 workspace 的 core 维使用实际 `blockDim`，各段按 512 Byte 对齐，并在 CANN lib-api workspace
 之后额外保留运行时安全区。
@@ -341,19 +357,20 @@ A5 的 P/D 走 L0C->AIV UB，不消费对应的 P/D GM scratch；为保持跨架
 
 ## 9. 模板参数与 TilingKey
 
-`ChunkFwdH` 的 kernel 全局入口按以下顺序声明六个编译期模板参数：
+全局入口和 `GET_TPL_TILING_KEY` 共用九个模板参数，顺序为 `D_T_G`、`V_DIM`、
+`USE_GK`、`USE_EXP2`、`STATE_FP32`、`STATE_V_FIRST`、`STORE_FINAL`、`DENSE_T16`、`USE_CP`。
+`V_DIM` 始终表示物理维度 128。Host 仅在 `DAV_2201` 上且 CP 计划成立时设置 `USE_CP=1`。
+设备入口通过 `FwdHKernelTraits` 统一生成 `CompilePolicy`，A2 的 `RunFwdHTyped`
+通过 `if constexpr (USE_CP)` 分派到 CP 或普通扫描。
 
-1. `D_T_G`：g/gk dtype，支持 BF16、FP32；
-2. `V_DIM`：value head dim，当前仅注册 128；
-3. `USE_GK`：scalar-g 或 key-gk；
-4. `USE_EXP2`：exp 或 exp2；
-5. `STATE_FP32`：rolling/final state 为 BF16 或 FP32；
-6. `STATE_V_FIRST`：state 布局为 `[K,V]` 或 `[V,K]`。
+| 路径 | `USE_CP` | `STORE_FINAL` | `DENSE_T16` | 模板组合数 |
+| --- | --- | --- | --- | ---: |
+| 普通扫描 | 0 | 用户是否请求末态 | 按定长单 slot 条件选择 | 128 |
+| FP32 state CP | 1 | 1 | 1 | 16 |
+| BF16 state CP | 1 | 1 | 0 | 16 |
 
-模板声明共注册 `2 x 1 x 2 x 2 x 2 x 2 = 32` 个可达实例。host 在完成 dtype、shape、
-gate 模式和 state 输出校验后，以完全相同的参数顺序调用 `GET_TPL_TILING_KEY`；kernel 直接由
-对应实例构造 `GateT`、`FwdHCompilePolicy` 和 state offset，不再读取 tiling 数据做 gate mode、
-指数函数、state dtype 或 state layout 的运行时分派。
+两条 CP 路径均需计算内部段状态，因此 `STORE_FINAL` 固定为 1。原始
+`tiling.storeFinalState` 仍控制空序列补写和末段的公开末态输出。
 
 state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 时取 initial dtype；无 initial
 但写 final state 时取 final output dtype；二者都不存在时 rolling state 固定选择 FP32。
@@ -362,3 +379,120 @@ state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 
 代码不维护手写数值 key，也不在 kernel 内使用 `TILING_KEY_IS` 做二次分派。TilingKey 数值由
 目标 CANN 根据模板声明编码，只用于 host、binary metadata 和 runtime 之间的选择闭环，不作为
 公开接口或跨版本稳定语义。
+
+## 10. A2 CP 时间轴切分
+
+当独立的 `(sequence, value head)` 递推链较少、每条链较长时，CP 沿 chunk 边界切段，
+用空闲核并行扫描不同段。段内保持顺序递推，段间通过前缀计算传递状态。
+
+### 准入与分核
+
+Host 仅在 `DAV_2201` 上调用 [PlanCpArch22](../op_host/chunk_fwd_h_tiling_processor.h)。
+设 `C` 为可用 AIC 数，`A` 为非空序列数（定长时为 B），`L=A*HV` 为链数，
+`N_min` 为最短非空序列的 chunk 数，`J` 为段数。g 和 gk 使用相同的准入条件。
+
+```text
+0 < L ≤ floor(C/2) 且 N_min ≥ 80 且 (10*L ≤ 3*C 或 N_min ≥ 128)
+Q = A * ceil(HV/2)
+J = min(floor(N_min/16) - 1, floor(C/Q))       # FP32 state
+J = min(floor(N_min/16) - 1, 1 + floor(C/L))   # BF16 state
+J ≥ 3，blockDim = min(C, (J-1)*L)
+```
+
+变长时要求 L0 提供有效的逐序列 chunk 计数表。`coreTaskBounds` 最多容纳 16 条非空
+序列的映射。摘要与段入口按非空序列编号 `seq` 寻址，公开初态和末态按原序号寻址。
+每段的 `h` 起点为全局 chunk 前缀加上段起始块号。L0 内部采用 BSND 时，仅 `k` 改用
+BSND 寻址，token 步长为 `HK*128` 个元素，`w/u/g/gk` 保持 head-major 布局。
+
+准入失败时沿用普通分核，scalar-g 走 gated preload，gk 走通用扫描。命中时设置
+`SetScheduleMode(1)`，按第 9 节的 TilingKey 分派。[设备调度](../op_kernel/arch22/chunk_fwd_h_cp.h)
+按每条序列自身的 chunk 数 `N` 计算 `q=floor(N/(J+1))`。首段长 `2q`，中间段各长
+`q`（`J=5` 时为 `q-2`），尾段接收余量和可能的非整块。
+
+摘要与重算各分 `J-1` 组，组号 `r` 从 0 开始，分别处理段 `r` 和 `r+1`。
+
+- **FP32 state** 每组先分 `Q` 个 AIC，每核处理同一序列的一个或两个连续 head。
+  余核用于把双 head 拆为单 head，摘要优先扩首组，重算优先扩尾组。每个 AIV
+  至多处理一个 head，定长与变长扫描内部均使用 T16。
+- **BF16 state** 每组分 `L` 个 AIC，每核处理一条链，`core=r*L+seq*HV+hv`。
+  [混合精度扫描](../op_kernel/arch22/chunk_fwd_h_cp_mixed_vec.h) 中，两个 AIV 各负责最多
+  32 个 token 和 64 行物理状态。尾块中没有有效 token 的 AIV 仍参与同步和状态更新。
+
+以 g-only 的 `C=20, B=1, HK=4, HV=8, T=11264` 为例，`N=176`，`L=8`，`Q=4`。
+
+| StateT | 段长（chunk） | blockDim | 摘要各组 AIC 数 | 重算各组 AIC 数 |
+| --- | --- | ---: | --- | --- |
+| FP32 | 58 / 27 / 27 / 27 / 37 | 20 | 8 / 4 / 4 / 4 | 4 / 4 / 4 / 8 |
+| BF16 | 88 / 44 / 44 | 16 | 8 / 8 | 8 / 8 |
+
+### 段摘要、前缀与重算
+
+忽略舍入，固定 K、W 和门控后，每段对入口状态的作用是仿射变换。记 `S_p` 为段 `p`
+的入口状态，`Scan_p(S,U)` 为从状态 S 开始、使用输入 U 扫描该段得到的末态。
+
+```text
+B_p = Scan_p(0, U_p)               # 零初态下的输入贡献
+M_p = Scan_p(I, 0)                 # 单位阵初态、零 U 下的状态变换
+S_{p+1}   = M_p @ S_p + B_p        # KV
+S_{p+1}^T = S_p^T @ M_p^T + B_p^T  # VK，按物理顺序计算
+```
+
+1. **摘要阶段**从用户初态或零开始扫描段 0，直接输出 `h/v_new` 并保存 `S_1`。
+   中间段 `1..J-2` 并行计算，各段先求 `B_p` 再求 `M_p`，不写 `v_new`。尾段无需摘要。
+2. **前缀阶段**由前 `L` 个 AI Core 各负责一条链，按 `p=1..J-2` 依次计算下一段入口。
+   [MergeCpFp32](../op_kernel/arch22/chunk_fwd_h_cube.h) 关闭 HF32，使用 FP32 输入和累加，
+   将 `128×128` 的乘积分为四个 `64×64` 输出块，Fixpipe 写回 GM。同核的两个 AIV
+   分别处理物理行 `[0,64)` 和 `[64,128)`，用 FP32 加上对应的 `B_p` 并写回下一段入口。
+   KV 和 VK 布局均按连续地址平分，两个 AIV 始终处理同一条链。
+3. **重算阶段**从各段入口（seed）并行扫描段 `1..J-1` 的真实输入，写本段 `h/v_new`。
+   仅尾段在请求时写公开末态。即使未请求末态，段内扫描也执行最后一块的 Stage2/Stage3。
+
+| StateT | 首段与重算 | 中间段摘要 | 前缀乘法与段入口 |
+| --- | --- | --- | --- |
+| FP32 | FP32 递推 | FP32 递推 | Cube 直接读取 `M[p]` 和 `seed[p]`。AIV 将加法结果写入 FP32 `seed[p+1]`，供下一轮和重算读取 |
+| BF16 | 初态扩为 FP32，段内按 FP32 递推，H 和公开末态写回 BF16 | P 与递推状态均为 FP32 | 首段直接输出 FP32 的 `S_1`，前缀结果以 FP32 供下一轮和重算读取 |
+
+两条路径的摘要均将 H 和 right 舍入为 BF16，段变换只近似满足仿射关系。
+BF16 state 的 CP 路径与普通扫描的逐块状态舍入不同。误差可能随段长和门控放大，
+影响 `h`、`v_new` 和 `final_state`。
+
+### 存储与同步
+
+令 `F=L*128*128*4` 字节，表示所有链各存一份 FP32 矩阵的大小。下表各区从
+`cpWorkspaceOffset` 起顺序排列，每槽按 `seq*HV+hv` 索引。仅 FP32 state 路径在末尾
+另预留 16 KiB 零 U，BF16 state 路径直接在 UB 中生成零值。
+
+| StateT | 各区大小（按地址递增） | 槽号与复用 |
+| --- | --- | --- |
+| FP32 | `M/B/seed` 各 `J*F`，单位阵 `F`，乘积 `F` | 各槽按段号 `p` 索引。摘要暂用本段 `h` 存快照，重算时覆盖。前缀结束后 `B[p]` 可接收丢弃的段末态 |
+| BF16 | `M/B` 各 `(J-2)*F`，FP32 seed `(J-1)*F`，单位阵和乘积各 `F` | 段 p 的摘要和入口按 `p-1` 索引。另复用每核 kDecay 区的前 64 KiB，交替存放两份 BF16 H 快照 |
+
+[Host Tiling](../op_host/chunk_fwd_h_tiling_processor.h) 按实际启动的 `blockDim` 计算公共
+workspace。每核预留 4 个 head 槽，P、right、kDecay 和 D 分别占 128、64、256 和
+256 KiB，合计 704 KiB。BF16 state 复用的 H 快照已计入 kDecay 区。
+
+下式以字节为单位，`W_lib` 为平台返回的 `GetLibApiWorkSpaceSize()`，
+`AlignUp512` 表示向上对齐到 512 字节。公共区前和 CP 专用区后各预留 16 MiB。
+
+```text
+W_common = blockDim * 704 * 1024
+cpWorkspaceOffset = AlignUp512(W_lib + 16 * 1024 * 1024 + W_common)
+W_cp = (3*J + 2) * F + 16 * 1024    # FP32 state
+W_cp = (3*J - 3) * F                # BF16 state
+workspaceSize = cpWorkspaceOffset + W_cp + 16 * 1024 * 1024
+```
+
+BF16 state 路径的扫描每个 AIV 使用 120 KiB UB，摘要的两次扫描间使用 ID 8
+完成 DONE/ACK 后复用私有 H。两条路径的前缀同步方式相同。
+
+扫描和前缀分时复用片上空间。前缀每个 AIV 使用 64 KiB UB，半片乘积和 `B_p` 各占
+32 KiB，加法结果覆盖 UB 中的乘积。前缀矩阵乘使用 128 KiB L1、各 32 KiB L0A/L0B 和 16 KiB L0C。
+
+段内 mode 2 的 P、D、right 和 H 分别使用 ID 0、2、4、6。前缀每轮使用同核 mode 2 双向同步。
+AIC 在 Fixpipe 写完全部乘积后发送 ID 9，两个 AIV 各等待一次再读取乘积。
+两个 AIV 在 MTE3 写完各自的半片入口后分别发送 ID 10，AIC 等待两者完成后才可读取
+下一段入口并复用乘积区。最后一轮也完成配对，避免遗留信号。
+
+所有启动核在常量初始化、段摘要和前缀结束后各执行一次 `SyncAll<false>()`，共 3 次。
+未分配前缀任务的核跳过局部同步，仍参加全核同步。重算按段重新分核，须等所有链的入口
+写回且 `B_p` 读取结束后才能开始。

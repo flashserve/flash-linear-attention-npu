@@ -12,8 +12,14 @@
 
 namespace GDN::FinalizeArch92 {
 
-template <typename DT>
+template <typename DT, uint32_t CG = 3>
 class ChunkGatedDeltaRuleBwdFinalizeCube {
+    using Policy = FinalizePolicy<CG>;
+    using UB = typename Policy::UB;
+    using L1 = typename Policy::L1;
+    static constexpr uint32_t HEAD_COUNT = CG;
+    static constexpr uint32_t SLOT_COUNT = CG;
+    static constexpr uint32_t L1_EVENT_COUNT = Policy::L1_EVENT_COUNT;
 public:
     __aicore__ inline void Init(
         GM_ADDR q, GM_ADDR k, GM_ADDR vNew, GM_ADDR dO, GM_ADDR du, GM_ADDR h, GM_ADDR dh, GM_ADDR a,
@@ -54,7 +60,7 @@ public:
 
     __aicore__ inline void Process()
     {
-        if (tiling_->headRatio > HEAD_COUNT) {
+        if (!IsSplitGva(*tiling_) && tiling_->headRatio > HEAD_COUNT) {
             ProcessImpl<true>();
         } else {
             ProcessImpl<false>();
@@ -71,10 +77,10 @@ public:
             inputFixToMte2_[slot] = eventPipe.AllocEventID<AscendC::HardEvent::FIX_MTE2>();
         }
         // Two resident-event groups and two L0 slots.
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             MTE1_MTE2Events_[i] = eventPipe.AllocEventID<AscendC::HardEvent::MTE1_MTE2>();
         }
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             MTE2_MTE1Events_[i] = eventPipe.AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
         }
         for (uint32_t i = 0; i < HEAD_COUNT; ++i) {
@@ -267,6 +273,10 @@ public:
                         chunk, hvBase + headOffset, headOffset);
                     SetReady<PIPE_FIX>(FinalizeCvFlag::S11Ready);
                 }
+                for (headOffset = 0; headOffset < taskCount; ++headOffset) {
+                    PrefetchStage13Inputs(
+                        qStage13L1, dhStage13L1, chunk, hvBase + headOffset, headOffset);
+                }
                 // S13 dk_base spans the compact ds slots of adjacent heads.
                 // All S12 MTE3 consumers must finish before any of these CV writes.
                 for (headOffset = 0; headOffset < taskCount; ++headOffset) {
@@ -277,8 +287,12 @@ public:
                         qStage13L1, dhStage13L1, dsStage13L1,
                         kStage5L1, hL1, vNewStage11L1, vbL1, l0A, l0B, l0C,
                         dk0Cv, dqIntraCv, dkIntraCv,
-                        chunk, hvBase + headOffset, headOffset);
+                        chunk, headOffset);
                     SetReady<PIPE_FIX>(FinalizeCvFlag::S13Ready);
+                }
+                if (ShareQkWithinWindow()) {
+                    // Slot zero also owns the q/k reads of the other heads.
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[0]);
                 }
                 WaitReady<PIPE_FIX>(FinalizeCvFlag::S14Free);
                 ++windowBank;
@@ -295,10 +309,10 @@ public:
         for (eventIndex = 0; eventIndex < L0_SLOT_COUNT; ++eventIndex) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(FIX_MEvents_[eventIndex]);
         }
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             eventPipe.ReleaseEventID<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[i]);
         }
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             eventPipe.ReleaseEventID<AscendC::HardEvent::MTE2_MTE1>(MTE2_MTE1Events_[i]);
         }
         for (uint32_t i = 0; i < HEAD_COUNT; ++i) {
@@ -421,12 +435,12 @@ private:
     static constexpr auto UB_DVB_LAYOUT = tla::MakeLayout<DT, LayoutRowMajor>(
         tla::Int<CHUNK_SIZE_64>{}, tla::Int<V_SIZE_128>{});
 
-    static_assert(UB_TOTAL_BYTES <= ArchTag::UB_SIZE);
-    static_assert(L1_TOTAL_BYTES <= ArchTag::L1_SIZE);
+    static_assert(Policy::UB_TOTAL_BYTES <= ArchTag::UB_SIZE);
+    static_assert(Policy::L1_TOTAL_BYTES <= ArchTag::L1_SIZE);
     static_assert(L0_A_BYTES * L0_SLOT_COUNT <= ArchTag::L0A_SIZE);
     static_assert(L0_B_BYTES * L0_SLOT_COUNT <= ArchTag::L0B_SIZE);
     static_assert(L0_C_BYTES * L0_SLOT_COUNT <= ArchTag::L0C_SIZE);
-    static_assert(L1_DW0_OFFSET + HEAD_COUNT * VECTOR_BYTES == L1_TOTAL_BYTES);
+    static_assert(L1_DW0_OFFSET + HEAD_COUNT * VECTOR_BYTES == Policy::L1_TOTAL_BYTES);
     static_assert(UB_DAU_OFFSET + HEAD_COUNT * MATRIX_BYTES == UB::KBG);
 
     __aicore__ inline void ProcessStage1Head(
@@ -768,6 +782,7 @@ private:
         constexpr uint32_t tileBatch = 1;
         const uint32_t localHv = static_cast<uint32_t>(headOffset);
         const uint32_t l1Event = static_cast<uint32_t>(headOffset);
+        const uint32_t kSlot = ShareQkWithinWindow() ? 0U : static_cast<uint32_t>(headOffset);
         const int64_t hk = hv / tiling_->headRatio;
         const int64_t kBase = (tiling_->layout == FinalizeLayout::BSND)
                                   ? ((chunk.bIdx * tiling_->T + chunk.tokenStart) * tiling_->HK + hk) * tiling_->K
@@ -793,12 +808,14 @@ private:
             tla::MakeLayout<DT, typename TileCopyDw0::LayoutTagL1A>(
                 CHUNK_SIZE_64, CHUNK_SIZE_64), Catlass::Arch::PositionL1{});
         auto tensorL1K = tla::MakeTensor(
-            kStage5L1[headOffset],
+            kStage5L1[kSlot],
             tla::MakeLayout<DT, typename TileCopyDau::LayoutTagL1A>(
                 CHUNK_SIZE_64, K_SIZE_128), Catlass::Arch::PositionL1{});
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[l1Event]);
-        typename TileCopyDau::template CopyGmToL1A<decltype(blockGmK)>{}(
-            tensorL1K, blockGmK);
+        if (headOffset == 0 || !ShareQkWithinWindow()) {
+            typename TileCopyDau::template CopyGmToL1A<decltype(blockGmK)>{}(
+                tensorL1K, blockGmK);
+        }
         WaitVectorInput(FinalizeCvFlag::S4Ready, l1Event);
         typename TileCopyDw0::template CopyGmToL1A<decltype(blockGmDA0)>{}(
             tensorL1DA0, blockGmDA0);
@@ -865,7 +882,7 @@ private:
         l0BSlot_ ^= 1U;
         l0CSlot_ ^= 1U;
         auto tensorL1KT = tla::MakeTensor(
-            kStage5L1[headOffset],
+            kStage5L1[kSlot],
             tla::MakeLayout<DT, typename TileCopyDau::LayoutTagL1B>(
                 K_SIZE_128, CHUNK_SIZE_64), Catlass::Arch::PositionL1{});
         auto tensorA2L0A = tla::MakeTensor(
@@ -1027,6 +1044,7 @@ private:
         const uint32_t chunkLen = static_cast<uint32_t>(chunk.chunkLen);
         const uint32_t mActual = chunkLen == 1 ? 16 : chunkLen;
         const uint32_t l1Event = static_cast<uint32_t>(headOffset);
+        const uint32_t kSlot = ShareQkWithinWindow() ? 0U : static_cast<uint32_t>(headOffset);
         const int64_t workspaceBase = WorkspaceHeadOffset(headOffset);
 
         AscendC::GlobalTensor<DT> gmDA;
@@ -1076,7 +1094,7 @@ private:
         l0BSlot_ ^= 1U;
         l0CSlot_ ^= 1U;
         auto tensorL1K = tla::MakeTensor(
-            kL1[headOffset],
+            kL1[kSlot],
             tla::MakeLayout<DT, typename TileCopyDw0::LayoutTagL1B>(
                 CHUNK_SIZE_64, K_SIZE_128), Catlass::Arch::PositionL1{});
         auto tensorDkbL0A = tla::MakeTensor(
@@ -1247,6 +1265,69 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[doEvent]);
     }
 
+    __aicore__ inline bool ShareQkWithinWindow() const
+    {
+        // Every non-split GVA window belongs to one HK. G=1 can group
+        // different HKs, and split tasks cannot share another core's L1.
+        return tiling_->headRatio > 1 && !IsSplitGva(*tiling_);
+    }
+
+    __aicore__ inline void PrefetchStage13Inputs(
+        AscendC::LocalTensor<DT> (&qL1)[SLOT_COUNT],
+        AscendC::LocalTensor<DT> (&dhL1)[SLOT_COUNT],
+        const ChunkInfo &chunk, int64_t hv, int64_t headOffset)
+    {
+        const uint32_t dsEvent = static_cast<uint32_t>(headOffset);
+        const uint32_t qSlot = ShareQkWithinWindow() ? 0U : static_cast<uint32_t>(headOffset);
+        const uint32_t chunkLen = static_cast<uint32_t>(chunk.chunkLen);
+        const int64_t hk = hv / tiling_->headRatio;
+        const int64_t qBase = (tiling_->layout == FinalizeLayout::BSND)
+                                  ? ((chunk.bIdx * tiling_->T + chunk.tokenStart) * tiling_->HK + hk) * K_SIZE_128
+                                  : ((chunk.bIdx * tiling_->HK + hk) * tiling_->T + chunk.tokenStart) * K_SIZE_128;
+        AscendC::GlobalTensor<DT> gmQ;
+        gmQ.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(q_) + qBase);
+        auto tensorGmQ = tla::MakeTensor(
+            gmQ,
+            MakePublicQkLayout(),
+            Catlass::Arch::PositionGM{});
+        auto blockGmQ = tla::GetTile(
+            tensorGmQ, tla::MakeCoord(0, 0), tla::MakeShape(chunkLen, K_SIZE_128));
+        auto tensorL1Q = tla::MakeTensor(
+            qL1[qSlot], tla::MakeLayout<DT, typename TileCopyDw0::LayoutTagL1B>(
+                CHUNK_SIZE_64, K_SIZE_128), Catlass::Arch::PositionL1{});
+        const int64_t stateBase =
+            ((chunk.bIdx * stateChunkNum_ + chunk.stateChunkIdx) * tiling_->HV + hv) *
+            K_SIZE_128 * V_SIZE_128;
+        AscendC::GlobalTensor<DT> gmDh;
+        gmDh.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dh_) + stateBase);
+        auto tensorL1DhTranspose = tla::MakeTensor(
+            dhL1[headOffset], L1_STATE_TRANSPOSE_LAYOUT, Catlass::Arch::PositionL1{});
+        auto tensorL1DhVFirst = tla::MakeTensor(
+            dhL1[headOffset], L1_STATE_V_FIRST_LAYOUT, Catlass::Arch::PositionL1{});
+        // S11 has released the per-head L1 credit. q/dh are immutable and
+        // their L1 regions are independent of every S12 UB destination.
+        // Hold the credit until S13 finishes all of this head's L1 reads.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[dsEvent]);
+        if (tiling_->stateVFirst != 0) {
+            auto tensorGmDh = tla::MakeTensor(
+                gmDh, GM_STATE_V_FIRST_LAYOUT, Catlass::Arch::PositionGM{});
+            auto blockGmDh = tla::GetTile(
+                tensorGmDh, tla::MakeCoord(0, 0), tla::MakeShape(V_SIZE_128, K_SIZE_128));
+            typename TileCopyStateVFirst::template CopyGmToL1B<decltype(blockGmDh)>{}(
+                tensorL1DhVFirst, blockGmDh);
+        } else {
+            auto tensorGmDh = tla::MakeTensor(
+                gmDh, GM_STATE_TRANSPOSE_LAYOUT, Catlass::Arch::PositionGM{});
+            auto blockGmDh = tla::GetTile(
+                tensorGmDh, tla::MakeCoord(0, 0), tla::MakeShape(V_SIZE_128, K_SIZE_128));
+            typename TileCopyDau::template CopyGmToL1B<decltype(blockGmDh)>{}(
+                tensorL1DhTranspose, blockGmDh);
+        }
+        if (headOffset == 0 || !ShareQkWithinWindow()) {
+            typename TileCopyDw0::template CopyGmToL1B<decltype(blockGmQ)>{}(tensorL1Q, blockGmQ);
+        }
+    }
+
     __aicore__ inline void ProcessStage13Head(
         AscendC::LocalTensor<DT> (&qL1)[SLOT_COUNT],
         AscendC::LocalTensor<DT> (&dhL1)[SLOT_COUNT],
@@ -1261,42 +1342,26 @@ private:
         AscendC::LocalTensor<DT> (&dk0Cv)[SLOT_COUNT],
         AscendC::LocalTensor<DT> (&dqIntraCv)[SLOT_COUNT],
         AscendC::LocalTensor<DT> (&dkIntraCv)[SLOT_COUNT],
-        const ChunkInfo &chunk, int64_t hv, int64_t headOffset)
+        const ChunkInfo &chunk, int64_t headOffset)
     {
         const uint32_t chunkLen = static_cast<uint32_t>(chunk.chunkLen);
         const uint32_t mActual = chunkLen == 1 ? 16 : chunkLen;
         const uint32_t localHv = static_cast<uint32_t>(headOffset);
-        const int64_t hk = hv / tiling_->headRatio;
-        const uint32_t qSlot = static_cast<uint32_t>(headOffset);
+        const uint32_t qSlot = ShareQkWithinWindow() ? 0U : static_cast<uint32_t>(headOffset);
+        const uint32_t kSlot = qSlot;
         const uint32_t dhSlot = static_cast<uint32_t>(headOffset);
         const uint32_t dsEvent = static_cast<uint32_t>(headOffset);
-        const int64_t qBase = (tiling_->layout == FinalizeLayout::BSND)
-                                  ? ((chunk.bIdx * tiling_->T + chunk.tokenStart) * tiling_->HK + hk) * K_SIZE_128
-                                  : ((chunk.bIdx * tiling_->HK + hk) * tiling_->T + chunk.tokenStart) * K_SIZE_128;
         const int64_t workspaceBase = WorkspaceHeadOffset(headOffset);
-        const int64_t stateBase =
-            ((chunk.bIdx * stateChunkNum_ + chunk.stateChunkIdx) * tiling_->HV + hv) *
-            K_SIZE_128 * V_SIZE_128;
 
-        AscendC::GlobalTensor<DT> gmQ;
-        AscendC::GlobalTensor<DT> gmDh;
         AscendC::GlobalTensor<DT> gmDs;
         AscendC::GlobalTensor<DT> gmDoG;
         AscendC::GlobalTensor<DT> gmVDecay;
-        gmQ.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(q_) + qBase);
-        gmDh.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dh_) + stateBase);
         gmDs.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dsIn_) + workspaceBase);
         gmDoG.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(doGIn_) + workspaceBase);
         gmVDecay.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(vDecayIn_) + workspaceBase);
-        auto tensorGmQ = tla::MakeTensor(
-            gmQ,
-            MakePublicQkLayout(),
-            Catlass::Arch::PositionGM{});
         auto tensorGmDs = tla::MakeTensor(gmDs, GM_A_LAYOUT, Catlass::Arch::PositionGM{});
         auto tensorGmDoG = tla::MakeTensor(gmDoG, GM_DU_LAYOUT, Catlass::Arch::PositionGM{});
         auto tensorGmVDecay = tla::MakeTensor(gmVDecay, GM_DU_LAYOUT, Catlass::Arch::PositionGM{});
-        auto blockGmQ = tla::GetTile(
-            tensorGmQ, tla::MakeCoord(0, 0), tla::MakeShape(chunkLen, K_SIZE_128));
         auto blockGmDs = tla::GetTile(
             tensorGmDs, tla::MakeCoord(0, 0), tla::MakeShape(chunkLen, chunkLen));
         auto blockGmDoG = tla::GetTile(
@@ -1323,31 +1388,15 @@ private:
             vDecayL1[headOffset], tla::MakeLayout<DT, typename TileCopyDau::LayoutTagL1A>(
                 CHUNK_SIZE_64, V_SIZE_128), Catlass::Arch::PositionL1{});
 
-        // S12 tokens were acquired for every active head at the stage boundary.
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[dsEvent]);
-        if (tiling_->stateVFirst != 0) {
-            auto tensorGmDh = tla::MakeTensor(
-                gmDh, GM_STATE_V_FIRST_LAYOUT, Catlass::Arch::PositionGM{});
-            auto blockGmDh = tla::GetTile(
-                tensorGmDh, tla::MakeCoord(0, 0), tla::MakeShape(V_SIZE_128, K_SIZE_128));
-            typename TileCopyStateVFirst::template CopyGmToL1B<decltype(blockGmDh)>{}(
-                tensorL1DhVFirst, blockGmDh);
-        } else {
-            auto tensorGmDh = tla::MakeTensor(
-                gmDh, GM_STATE_TRANSPOSE_LAYOUT, Catlass::Arch::PositionGM{});
-            auto blockGmDh = tla::GetTile(
-                tensorGmDh, tla::MakeCoord(0, 0), tla::MakeShape(V_SIZE_128, K_SIZE_128));
-            typename TileCopyDau::template CopyGmToL1B<decltype(blockGmDh)>{}(
-                tensorL1DhTranspose, blockGmDh);
-        }
-        typename TileCopyDw0::template CopyGmToL1B<decltype(blockGmQ)>{}(tensorL1Q, blockGmQ);
+        // PrefetchStage13Inputs acquired this head's L1 credit. The existing
+        // MTE2_MTE1 event below covers q/dh and these S12-dependent loads together.
         typename TileCopyDw0::template CopyGmToL1A<decltype(blockGmDs)>{}(tensorL1Ds, blockGmDs);
         typename TileCopyDau::template CopyGmToL1A<decltype(blockGmDoG)>{}(tensorL1DoG, blockGmDoG);
         typename TileCopyDau::template CopyGmToL1A<decltype(blockGmVDecay)>{}(tensorL1VDecay, blockGmVDecay);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(MTE2_MTE1Events_[dsEvent]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(MTE2_MTE1Events_[dsEvent]);
         auto tensorL1K = tla::MakeTensor(
-            kL1[headOffset], tla::MakeLayout<DT, typename TileCopyDw0::LayoutTagL1B>(
+            kL1[kSlot], tla::MakeLayout<DT, typename TileCopyDw0::LayoutTagL1B>(
                 CHUNK_SIZE_64, K_SIZE_128), Catlass::Arch::PositionL1{});
         auto tileDsL1 = tla::GetTile(
             tensorL1Ds, tla::MakeCoord(0, 0), tla::MakeShape(mActual, chunkLen));
@@ -1517,7 +1566,9 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(M_FIXEvents_[dkL0CSlot]);
         CopyL0CToUb<decltype(blockDkCv)>{}(blockDkCv, tensorDkL0C, false, uint8_t{0});
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(FIX_MEvents_[dkL0CSlot]);
-        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[dsEvent]);
+        if (headOffset != 0 || !ShareQkWithinWindow()) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[dsEvent]);
+        }
     }
 
     __aicore__ static inline uint32_t FixpipeBf16Columns(uint32_t validColumns)
@@ -1546,12 +1597,12 @@ private:
 
     __aicore__ inline int64_t WorkspaceHeadOffset(int64_t headOffset) const
     {
-        return GetWorkspaceHeadOffset(coreIdx_, workspaceGroupRound_, headOffset);
+        return GetWorkspaceHeadOffset<CG>(coreIdx_, workspaceGroupRound_, headOffset);
     }
 
     AscendC::TEventID inputFixToMte2_[HEAD_COUNT];
-    AscendC::TEventID MTE1_MTE2Events_[6];
-    AscendC::TEventID MTE2_MTE1Events_[6];
+    AscendC::TEventID MTE1_MTE2Events_[L1_EVENT_COUNT];
+    AscendC::TEventID MTE2_MTE1Events_[L1_EVENT_COUNT];
     AscendC::TEventID FIX_MTE1Events_[HEAD_COUNT];
     AscendC::TEventID FIX_MEvents_[L0_SLOT_COUNT];
     AscendC::TEventID M_MTE1Events_[2 * L0_SLOT_COUNT];
