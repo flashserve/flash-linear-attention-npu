@@ -97,8 +97,6 @@ public:
         if constexpr (phase == Drain) {
             if (steps > 1) {
                 Wait<PIPE_MTE3, MTE1toMTE3_L1Release>();
-            }
-            if (steps > 1) {
                 Wait<PIPE_MTE3, MTE1toMTE3_L1Release>();
             }
         }
@@ -698,6 +696,13 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(s2_ub_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss2_ub_h0);
+        // With no steady step, retire the final two releases after all L1 writes.
+        if constexpr (phase == Drain) {
+            if (steps == 1) {
+                Wait<PIPE_MTE3, MTE1toMTE3_L1Release>();
+                Wait<PIPE_MTE3, MTE1toMTE3_L1Release>();
+            }
+        }
     }
     __aicore__ inline void RunPairs(int count)
     {
