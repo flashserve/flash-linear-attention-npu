@@ -42,6 +42,11 @@ python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --json /tmp/flashgdn.
 python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 178326 --repeat 50 \
     --case reuse128 --case reuse64 --case reuse32 --json /tmp/flashgdn-reuse.json
 
+# 超过 40 条状态链，覆盖同一 AIV 多轮复用、同槽/异槽、空段及 HT→h 转置
+python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 178326 --repeat 50 \
+    --case state_fp32_vk --case state_bf16_vk --case state_bf16_kv --case state_zero_vk \
+    --case state_seed --json /tmp/flashgdn-states.json
+
 # 供 msprof 包裹；仅调用 DUT，不算 CPU 标杆，不做 D2H 对比
 python tests/atk/flashgdn_fwd/scripts/verify.py --mode route --device 0 \
     --case default --case initial --case full32 --case full64 --case full128 \

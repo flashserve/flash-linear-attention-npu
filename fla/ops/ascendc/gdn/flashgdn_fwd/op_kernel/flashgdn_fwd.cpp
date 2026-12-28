@@ -13,12 +13,6 @@
 
 namespace FlashGdn {
 
-__aicore__ inline void FinishStage()
-{
-    AscendC::PipeBarrier<PIPE_ALL>();
-    AscendC::SyncAll<false>();
-}
-
 __aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR cu,
                                       GM_ADDR initialState, GM_ADDR finalState)
 {
@@ -30,11 +24,10 @@ __aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, G
         AscendC::GlobalTensor<float> source, destination;
         if (t.hasInitialState) source.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(initialState));
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(finalState));
-        AscendC::TPipe pipe;
-        AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
         constexpr uint32_t TILE = 1024;
-        pipe.InitBuffer(storage, TILE * sizeof(float));
-        auto state = storage.Get<float>();
+        auto state = AscendC::LocalTensor<float>(AscendC::TPosition::VECCALC, 0, TILE);
+        // 可选的 A 导出以 MTE3→V 交出 UB 低地址；读初态的 MTE2 也要等它释放。
+        if (t.hasInitialState) Features::Fence<AscendC::HardEvent::V_MTE2>();
         const uint64_t tasks = t.sequenceCount * t.valueHeads;
         for (uint64_t task = aiv; task < tasks; task += aivs) {
             const uint64_t sequence = task / t.valueHeads;
@@ -43,23 +36,21 @@ __aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, G
                 const uint64_t offset = task * kHeadDim * kHeadDim + row;
                 if (t.hasInitialState) {
                     AscendC::DataCopy(state, source[offset], TILE);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                    Features::Fence<AscendC::HardEvent::MTE2_MTE3>();
                 } else {
                     AscendC::Duplicate(state, 0.0f, TILE);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    Features::Fence<AscendC::HardEvent::V_MTE3>();
                 }
                 AscendC::DataCopy(destination[offset], state, TILE);
                 if (t.hasInitialState) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                    Features::Fence<AscendC::HardEvent::MTE3_MTE2>();
                 } else {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                    Features::Fence<AscendC::HardEvent::MTE3_V>();
                 }
             }
         }
+        // Stream32::Initialize 的首条向量指令会覆盖同一段 UB。
+        if (t.hasInitialState) Features::Fence<AscendC::HardEvent::MTE3_V>();
     }
 }
 
@@ -82,6 +73,8 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
                                 GM_ADDR v, GM_ADDR initialState, GM_ADDR output, GM_ADDR finalState, GM_ADDR user)
 {
     using namespace Features;
+    // 各阶段均使用显式 UB 视图及配对事件，共用一个 TPipe，避免阶段析构时重复排空。
+    AscendC::TPipe pipe;
     const uint64_t flags = t.features;
     const bool vk = flags & kVFirst;
     const bool bf16 = flags & kBf16State;
@@ -101,26 +94,21 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
     // 变换只在有消费者时发生。两个核型必须以完全相同的条件进入全局屏障。
     if ((flags & (kNorm | kGate | kSigmoid | kKeep)) || seed != initialState) {
 #if defined(__DAV_C220_VEC__)
-        AscendC::TPipe pipe;
         if (seed != initialState) {
             if (bf16) ConvertStates<true, false>(initialState, seed, chains, vk);
             else ConvertStates<false, false>(initialState, seed, chains, true);
         }
         if (flags & (kNorm | kGate | kSigmoid | kKeep)) PrepareInputs(t, x);
 #endif
-        FinishStage();
+        AscendC::SyncAll<false>();
     }
-    if (flags & kKeep) {
 #if defined(__DAV_C220_VEC__)
-        AscendC::TPipe pipe;
-        ExportA(t, x);
+    // A 只导出给调用方，递推不读它。ProcessTile 已用 MTE3→V 交出本核 UB，
+    // 全核会合延至 Stream32 初始化完成，不能推迟输入变换后的同步。
+    if (flags & kKeep) ExportA(t, x);
 #endif
-        FinishStage();
-    }
     if (storeFinal && t.hasEmptySequences) StoreEmptyStates(t, x.cu, seed, ht);
     {
-        // CreateVecIndex 等基础 API 通过当前 TPipe 获取临时事件。
-        AscendC::TPipe pipe;
         Stream32::Plan stream;
         stream.q = flags & kNorm ? x.qHat : x.q;
         stream.k = flags & kNorm ? x.kHat : x.k;
@@ -134,9 +122,8 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
         stream.Run();
     }
     if ((storeFinal && (vk || bf16)) || (vk && (flags & kHistory))) {
-        FinishStage();
+        AscendC::SyncAll<false>();
 #if defined(__DAV_C220_VEC__)
-        AscendC::TPipe pipe;
         if (storeFinal) {
             if (bf16) ConvertStates<false, true>(ht, finalState, chains, vk);
             else ConvertStates<false, false>(ht, finalState, chains, true);

@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
-#include "kernel_operator.h"
-#include "flashgdn_fwd_tiling_data.h"
+#include "flashgdn_features.h"
 
 namespace FlashGdn::Stream32 {
 constexpr uint32_t NEGK = 0, QG = 8192, VB = 16384, KRES = 24576;
@@ -164,57 +163,60 @@ struct Plan {
 #if defined(__DAV_C220_VEC__)
     __aicore__ inline void Initialize(uint32_t id)
     {
+        using AscendC::HardEvent;
+        using Features::Fence;
         constexpr uint32_t tile = 16384;
         auto x = AscendC::LocalTensor<float>(AscendC::TPosition::VECCALC, 0, tile);
         auto y = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::VECCALC, tile * 4, tile);
-        AscendC::GlobalTensor<float> clear, src, dst;
+        AscendC::GlobalTensor<float> clear, src;
         AscendC::GlobalTensor<bfloat16_t> seedGm, identity;
         clear.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(flags));
         const uint64_t count = flagsBytes / 4 + 8192;
         AscendC::Duplicate(x, 0.0f, tile);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        Fence<HardEvent::V_MTE3>();
         for (uint64_t i = uint64_t(id) * tile; i < count; i += 2 * total * tile) {
             AscendC::DataCopy(clear[i], x, static_cast<uint32_t>(count - i > tile ? tile : count - i));
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
         if (id == 0) {
+            // 只有 0 号 AIV 需要把清零搬出源改为单位阵。
+            Fence<HardEvent::MTE3_S>();
             for (uint32_t i = 0; i < 32; ++i) x.SetValue(33 * i, 1.0f);
-            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            Fence<HardEvent::S_V>();
             AscendC::Cast(y, x, AscendC::RoundMode::CAST_RINT, 1024);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            Fence<HardEvent::V_MTE3>();
             identity.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(eye));
             AscendC::DataCopy(identity, y, 1024);
-            AscendC::PipeBarrier<PIPE_ALL>();
         }
-        if (hasSeed || history) {
+        if ((!hasSeed && !history) || id >= chains) return;
+        if (hasSeed) {
+            // 初态首次搬入会覆盖 x；0 号核还需等单位阵写回完才能复用 y。
+            Fence<HardEvent::MTE3_MTE2>();
             seedGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(seeds));
+            src.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(init));
+        } else {
+            // 没有初态时，每个首块只读同一个零矩阵，不需要逐链等搬出。
+            if (id == 0) Fence<HardEvent::MTE3_V>();
+            AscendC::Duplicate(y.template ReinterpretCast<uint16_t>(), uint16_t{0}, tile);
+            Fence<HardEvent::V_MTE3>();
+        }
+        const uint32_t stride = 2 * total;
+        for (uint64_t ch = id; ch < chains; ch += stride) {
             if (hasSeed) {
-                src.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(init));
-            } else {
-                AscendC::Duplicate(y.template ReinterpretCast<uint16_t>(), uint16_t{0}, tile);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::DataCopy(x, src[ch * tile], tile);
+                Fence<HardEvent::MTE2_V>();
+                AscendC::Cast(y, x, AscendC::RoundMode::CAST_RINT, tile);
+                Fence<HardEvent::V_MTE3>();
+                AscendC::DataCopy(seedGm[ch * tile], y, tile);
             }
-            for (uint64_t ch = id; ch < chains; ch += 2 * total) {
-                if (hasSeed) {
-                    AscendC::DataCopy(x, src[ch * tile], tile);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                    AscendC::Cast(y, x, AscendC::RoundMode::CAST_RINT, tile);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                    AscendC::DataCopy(seedGm[ch * tile], y, tile);
-                }
-                // 每段的首个块首状态是种子，而不是首块更新后的状态。
-                if (history && Length(ch / hv) != 0) {
-                    AscendC::GlobalTensor<bfloat16_t> first;
-                    first.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(FirstHistory(ch / hv, ch % hv)));
-                    AscendC::DataCopy(first, y, tile);
-                }
-                AscendC::PipeBarrier<PIPE_ALL>();
+            if (history && Length(ch / hv) != 0) {
+                AscendC::GlobalTensor<bfloat16_t> first;
+                first.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(FirstHistory(ch / hv, ch % hv)));
+                AscendC::DataCopy(first, y, tile);
+            }
+            if (hasSeed && ch + stride < chains) {
+                // MTE2 可先复用 x，下一次 Cast 必须等 y 的两个读者结束。
+                Fence<HardEvent::V_MTE2>();
+                Fence<HardEvent::MTE3_V>();
             }
         }
     }
@@ -483,7 +485,7 @@ struct Plan {
 #if defined(__DAV_C220_VEC__)
         Initialize(id);
 #endif
-        AscendC::PipeBarrier<PIPE_ALL>();
+        // 所有核等 flags、eye、seed 和首块 h 发布；DAV220 的 SyncAll 已含本核屏障。
         AscendC::SyncAll<false>();
 #if defined(__DAV_C220_CUBE__)
         if (id < scores) {
@@ -505,7 +507,7 @@ struct Plan {
             Process<PrepareVec, true>(kernel, cid, id / states, (2 * total + states - 1 - cid) / states);
         }
 #endif
-        AscendC::PipeBarrier<PIPE_ALL>();
+        // 后续跨核读状态由调用者同步，否则由本次发射的 TPipe 统一收尾。
     }
 };
 } // namespace FlashGdn::Stream32

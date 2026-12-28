@@ -48,8 +48,7 @@ __aicore__ inline LocalTensor<T> Ub(uint32_t offset, uint32_t count)
 __aicore__ inline void InitRowIndex()
 {
     auto index = Ub<int32_t>(kIndex, kRows);
-    SetFlag<HardEvent::V_S>(EVENT_ID0);
-    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    Fence<HardEvent::V_S>();
     CreateVecIndex(index, int32_t{0}, kRows);
     PipeBarrier<PIPE_V>();
     Muls(index, index, int32_t{32}, kRows);
@@ -147,13 +146,6 @@ __aicore__ inline GlobalTensor<T> Gm(GM_ADDR ptr)
     return tensor;
 }
 
-template <HardEvent Event>
-__aicore__ inline void Fence()
-{
-    SetFlag<Event>(EVENT_ID0);
-    WaitFlag<Event>(EVENT_ID0);
-}
-
 template <typename T, uint32_t Width>
 __aicore__ inline void LoadRows(uint32_t ubOffset, GlobalTensor<T> src, uint64_t stride, uint32_t valid)
 {
@@ -237,7 +229,6 @@ __aicore__ inline void ExportA(const __gm__ FlashGdnFwdTilingData &t, const Buff
         tile.valid = static_cast<uint32_t>(left < t.chunkSize ? left : t.chunkSize);
         Solve::ProcessTile(t, x, tile);
     }
-    AscendC::PipeBarrier<PIPE_ALL>();
 }
 } // namespace FlashGdn::Features
 #endif

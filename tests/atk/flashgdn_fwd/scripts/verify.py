@@ -21,6 +21,15 @@ REUSE_CASES = {
                      sigmoid=True, save=True, v_first=True, output_final_state=False),
     "reuse64": Case(259, "BSND", batch=2, hk=2, hv=10, chunk=64, save=True, states=True),
     "reuse32": Case(131, "TND", hv=16, cu=(0, 1, 34, 131), chunk=32, norm=True, save=True),
+    # More than 40 independent chains so a 910B3 AIV must reuse both state slots.
+    "state_fp32_vk": Case(65, "BSND", batch=3, hk=4, hv=16, initial="fp32", v_first=True,
+                          states=True, norm=True, gate=True, sigmoid=True, save=True),
+    "state_bf16_vk": Case(67, "NTD", hk=4, hv=16, cu=(0, 0, 3, 4, 20, 20, 67), chunk=64,
+                          initial="bf16", v_first=True, states=True, save=True, norm=True),
+    "state_bf16_kv": Case(69, "TND", hk=4, hv=16, cu=(0, 3, 3, 31, 34, 69),
+                          initial="bf16", states=True, save=True, gate=True, sigmoid=True),
+    "state_zero_vk": Case(71, "BNSD", batch=3, hk=4, hv=16, v_first=True, states=True),
+    "state_seed": Case(33, "BSND", batch=3, hk=4, hv=16, initial="fp32"),
 }
 
 # (atol, rtol), applied to every element. No mismatch-rate allowance.

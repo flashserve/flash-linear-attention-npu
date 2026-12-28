@@ -23,13 +23,6 @@ __aicore__ inline GlobalTensor<T> Gm(GM_ADDR ptr)
     return tensor;
 }
 
-template <HardEvent Event>
-__aicore__ inline void Fence()
-{
-    SetFlag<Event>(EVENT_ID0);
-    WaitFlag<Event>(EVENT_ID0);
-}
-
 // 两侧行距均以元素计。GM 只传有效字节，UB 侧按 32B 补齐后再跳过整块。
 template <bool Store, class T>
 __aicore__ inline void CopyRows(GlobalTensor<T> gm, LocalTensor<T> ub, uint32_t rows, uint32_t cols,
@@ -348,7 +341,6 @@ __aicore__ inline void PrepareInputs(const __gm__ FlashGdnFwdTilingData &t, cons
     const uint64_t workers = static_cast<uint64_t>(AscendC::GetBlockNum()) * AscendC::GetSubBlockNum();
     if (t.features & kNorm) InputStage::PrepareQk(t, x, workers);
     if (t.features & (kGate | kKeep | kSigmoid)) InputStage::PrepareGates(t, x, workers);
-    AscendC::PipeBarrier<PIPE_ALL>(); // 外层 SyncAll 后才能用 Stream32 覆盖 UB 并消费结果。
 }
 } // namespace FlashGdn::Features
 #endif
