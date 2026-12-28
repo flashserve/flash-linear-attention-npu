@@ -264,7 +264,7 @@ def grid(session, world, rank, pe, path):
     At a marked token beta=1 replaces row 7 with a small integer vector.
     All other steps keep that row. Compute the last mark from the global
     position, independently of the Host fragments and their visit order.
-    Limit temporary CPU tensors to a few heads even on long sequences.
+    Compute expected columns a few heads at a time on long sequences.
     """
     cases = [json.loads(line) for line in path.open()]
     success = True
@@ -287,12 +287,15 @@ def grid(session, world, rank, pe, path):
             period = 3*t//2+1
             first = torch.tensor(edges)[torch.bucketize(idx, torch.tensor(edges[1:]), right=True)]
             last = idx - (idx-1) % period
-            mark = (idx % period == 1).bfloat16().npu()
-            q = torch.zeros(h,t,128,dtype=torch.bfloat16,device="npu")
-            q[:,:,7] = 1
-            g = q.new_zeros((v,t,128))
-            b = mark.expand(v,-1).contiguous()
-            val = torch.empty_like(g)
+            # Only plain contiguous transfers on the device. Some standalone
+            # OPPs do not register the framework's strided InplaceCopy.
+            mark = (idx % period == 1).bfloat16()
+            unit = torch.zeros(128,dtype=torch.bfloat16)
+            unit[7] = 1
+            q = unit.expand(h,t,128).contiguous().npu()
+            g = torch.zeros(v,t,128,dtype=torch.bfloat16).npu()
+            b = mark.expand(v,-1).contiguous().npu()
+            val = torch.empty(v,t,128,dtype=torch.bfloat16)
             def columns(pos, start, end):
                 base = ((pos * 7) % 127).int()[None,:,None]
                 offset = 31*torch.arange(start,end,dtype=torch.int32)[:,None,None]
@@ -301,12 +304,13 @@ def grid(session, world, rank, pe, path):
             for i in range(0,v,step):
                 j = min(i+step,v)
                 val[i:j].copy_(columns(idx,i,j))
-            y = flash_kda_cp(q,q,val,g,b,layout="NTD",cp_context=ctx,scale=1.).out
+            val = val.npu()
+            y = flash_kda_cp(q,q,val,g,b,layout="NTD",cp_context=ctx,scale=1.).out.cpu()
             session.check_completion()
             ok = True
             for i in range(0,v,step):
                 j = min(i+step,v)
-                actual = y[:,i:j].transpose(0,1).cpu()
+                actual = y[:,i:j].transpose(0,1)
                 expect = columns(last,i,j)
                 expect[:,last < first] = 0
                 if not torch.equal(actual,expect):
