@@ -653,8 +653,7 @@ install_latest_arch_wheel() {
             ;;
     esac
     local package_name="flash-linear-attention-npu-${package_tier}"
-    # main wheels now go to DevCloud. During migration the mirror parent still
-    # contains previous main builds. Its latest/ contains only version branches.
+    # Keep the mirror parent as a fallback for historical main builds during migration.
     local nightly="https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/"
     local legacy="https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/${package_name}/"
     echo "[CI] Installing latest main ${package_name} wheel from ${nightly} or ${legacy}"

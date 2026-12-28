@@ -1,13 +1,13 @@
 # Daily 和 Release 包发布与安装说明
 
-Daily 将 A2、A3、A5 的 ARM 和 x86 包上传到 staging 桶。下游同步后，可从 [DevCloud 构建目录](https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/) 下载。原[华为云镜像](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/)保留版本分支的最新构建和通过回归的历史包。
+Daily 将 A2、A3、A5 的 ARM 和 x86 包上传到 staging 桶。下游同步后，可从 [DevCloud 构建目录](https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/) 下载。原[华为云镜像](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/)保留 `main` 和版本分支的最新构建，以及版本分支通过回归的历史包。
 
 ## 1. 发布渠道与流程
 
 | 渠道 | 写入条件 | 目录 |
 | --- | --- | --- |
 | Daily 构建 | 每个 wheel 编译和 CPU 安装验证通过 | staging 桶的 `nightly/flash-linear-attention-npu/`，所有分支和机型平铺 |
-| Daily 最新构建 | 版本分支的每个 wheel 编译和 CPU 安装验证通过 | 原镜像 `nightly/<项目>/latest/` |
+| Daily 最新构建 | `main` 和入选版本分支的每个 wheel 编译和 CPU 安装验证通过 | 原镜像 `nightly/<项目>/latest/` |
 | Daily 历史归档 | 版本分支安排了 ATK，同组包齐全且计划内回归通过 | 原镜像 `nightly/<项目>/`，即 `latest/` 的父目录 |
 | Release | 指定版本并开启发布开关后手动触发 | GitHub Releases 和[镜像正式目录](https://mirrors.huaweicloud.com/ascend/repos/pypi/) |
 
@@ -27,7 +27,7 @@ Daily 和 Release 都在生成计划时锁定 CANN 9.3.0 的最新快照。各�
 
 Daily 先查询新站已发布的同名包。文件大小和 ETag 均匹配时复用，否则按原文件名上传到 staging 桶。工作流校验源端对象，公开下载取决于下游同步。
 
-Daily 的两路上传和本地回归独立执行。单路上传失败会导致工作流报错，其他队列继续执行。`main` 只上传到 staging 桶。版本分支的 `latest/` 无需等待回归，冒烟失败时仍保留已更新的包。
+Daily 的两路上传和本地回归独立执行。单路上传失败会导致工作流报错，其他队列继续执行。`main` 和入选的版本分支（如 `v26.12.0`）分别更新 `latest/`，无需等待回归。冒烟失败时仍保留已更新的包。`main` 不写入历史目录。
 
 历史归档按分支分为两组。A2 ARM 通过后放行 A2、A3 双架构共四个包。A5 x86 通过后放行 A5 双架构共两个包。如果某组缺包、缺少报告，或计划内的模型回归、ATK 有一项失败，则跳过该组的历史归档。另一组可独立归档。
 
@@ -39,7 +39,7 @@ flowchart TD
     C -->|是| V["记录构建清单和 SHA-256"]
     V -->|Daily 全部分支| D["上传 staging 桶的平铺目录"]
     D -->|下游同步| DC["DevCloud 构建目录"]
-    V -->|Daily 版本分支| L["更新原镜像 latest"]
+    V -->|Daily 全部分支| L["更新原镜像 latest"]
     V -->|Release| R["上传正式目录"]
     V -->|需要回归的 A2 ARM 或 A5 x86| H["安装本机 wheel，按计划执行回归"]
     H -->|Daily 有 ATK 的版本分支| G{"该组构建完整且回归通过？"}
@@ -92,9 +92,9 @@ python -m pip install --upgrade --no-deps --no-index --find-links "$BUILDS" \
 
 指定 `.dev日期` 时 pip 会接受开发版本，并匹配该日期下的本地版本（`+` 后的部分），无需写完整提交号。同一天有多次不同提交构建时，pip 按版本号排序，SHA 不代表构建时间先后。复现特定构建时请指定完整版本号。
 
-### 3.3 从 latest 安装 Daily 版本分支包
+### 3.3 从 latest 安装 Daily 构建包
 
-`latest/` 提供通过编译和 CPU 安装验证的版本分支包，可能尚未通过真机冒烟。需要回归通过的包时使用下一节的历史目录。以 A2 的 `v26.12.0` 为例。
+`latest/` 提供通过编译和 CPU 安装验证的 `main` 和版本分支包，可能尚未通过真机冒烟。需要回归通过的版本分支包时使用下一节的历史目录。以下以 A2 为例，安装 `main` 时使用 `==0.*`，安装 `v26.12.0` 时使用 `==26.12.0.*`。
 
 ```sh
 python -m pip install --pre --force-reinstall --no-cache-dir --no-deps --no-index \
@@ -176,4 +176,4 @@ pypi/
         └── latest/
 ```
 
-DevCloud 平铺存放各项目的 wheel。原镜像按项目存放，每个版本分支、每种架构分别更新 `latest/`。同名同内容直接复用，同名不同内容直接覆盖。确认新包大小和 ETag 后才清理对应旧日期的包。若存在更晚日期或同日不同提交的包，任务会报错并保留原包。镜像同步可能有延迟。
+DevCloud 平铺存放各项目的 wheel。原镜像按项目存放，每个分支、每种架构分别更新 `latest/`。同名同内容直接复用，同名不同内容直接覆盖。确认新包大小和 ETag 后才清理对应旧日期的包。若存在更晚日期或同日不同提交的包，任务会报错并保留原包。镜像同步可能有延迟。

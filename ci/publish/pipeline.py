@@ -53,8 +53,8 @@ def run():
     reports = Path(env["REPORTS"]).resolve()
     built = {r["branch"]: [] for r in rows}
     validated = {branch: [] for branch in built}
-    uploaded = {branch: {dest: [] for dest in build_destinations(plan["channel"], branch)}
-                for branch in built}
+    destinations = build_destinations(plan["channel"])
+    uploaded = {branch: {dest: [] for dest in destinations} for branch in built}
     failed = False
     pending = []
     smoke = {}

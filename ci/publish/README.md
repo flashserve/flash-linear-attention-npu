@@ -53,9 +53,9 @@ Daily 和 Release 每次生成计划时都从 `obs://ascend-cann-open/version_co
 
 A2、A5 都可使用空闲且状态为 `OK` 或 `Warning` 的匹配设备。A2 固定机器限 3、4 卡，每台机器最多锁定两张卡。
 
-每个 Daily wheel 编译和 CPU 安装验证通过后，先用 PACKAGES 凭证在新站平铺目录查询同名对象。大小和 ETag 都与本地 wheel 一致时跳过重复上传，否则用 STAGING 凭证上传到暂存桶。版本分支同时独立更新原镜像的 `latest/`。`main` 只上传到 staging 桶。两路上传与本地回归并行，任一路失败都会标记任务失败，其余队列继续执行。
+每个 Daily wheel 编译和 CPU 安装验证通过后，先用 PACKAGES 凭证在新站平铺目录查询同名对象。大小和 ETag 都与本地 wheel 一致时跳过重复上传，否则用 STAGING 凭证上传到暂存桶。`main` 和入选的版本分支同时独立更新原镜像的 `latest/`，各分支和 CPU 架构分别保留最新构建。两路上传与本地回归并行，任一路失败都会标记任务失败，其余队列继续执行。
 
-`verdict` 使用本次运行的构建清单和回归报告，按[两组回归结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)决定历史归档范围。`finalize` 回到原构建机，从 `$HOME/.local/state/fla-daily` 核对当次清单和 wheel 的 SHA-256，将通过的包写入 `latest/` 的父目录。冒烟失败不改变已发布的 `latest/`。
+`verdict` 使用本次运行的构建清单和回归报告，按[两组回归结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)决定历史归档范围。`finalize` 回到原构建机，从 `$HOME/.local/state/fla-daily` 核对当次清单和 wheel 的 SHA-256，将通过的包写入 `latest/` 的父目录。`main` 不写入历史目录。冒烟失败不改变已发布的 `latest/`。
 
 | 目标 | Actions 凭证 | 路径与权限 |
 | --- | --- | --- |

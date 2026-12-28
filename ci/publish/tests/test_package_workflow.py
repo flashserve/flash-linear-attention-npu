@@ -203,7 +203,7 @@ class PipelineTests(unittest.TestCase):
                         if branches[0] in queued:
                             self.assertTrue(started_test.wait(5))
                         self.assertTrue(started_upload.wait(5))
-                        if plan["channel"] == "daily" and branches[0] != "main":
+                        if plan["channel"] == "daily":
                             self.assertTrue(started_latest.wait(5))
                     next_build.set()
                 builds.append((row["branch"], row["soc"]))
@@ -256,8 +256,7 @@ class PipelineTests(unittest.TestCase):
                     expected.append((branch, soc, "release"))
                 else:
                     expected.append((branch, soc, "staging"))
-                    if branch != "main":
-                        expected.append((branch, soc, "latest"))
+                    expected.append((branch, soc, "latest"))
             self.assertCountEqual(uploads, expected)
             self.assertEqual(tests, [(b, arch) for b in queued if (b, target) in valid])
             if "main" in branches:
@@ -311,7 +310,7 @@ class PipelineTests(unittest.TestCase):
     def test_independent_failures_do_not_cancel_other_work(self):
         plan = dict(daily(MONDAY), channel="daily")
         plan["branches"].append({"branch": "v26.12.0", "sha": "b" * 40})
-        for failure in ("target", "other", "staging", "regression"):
+        for failure in ("target", "other", "staging", "latest", "regression"):
             with self.subTest(failure=failure):
                 self.exercise(plan, "x86", ["v26.12.0"], failure)
                 self.exercise(dict(plan, run_models=True), "x86", ["main", "v26.12.0"], failure)
@@ -573,9 +572,9 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(self.puts)
 
     def test_flat_staging_and_latest_have_separate_destinations(self):
-        self.assertEqual(upload_plan.build_destinations("daily", "main"), ("staging",))
-        self.assertEqual(upload_plan.build_destinations("daily", "v26.11.0"), ("staging", "latest"))
-        self.assertEqual(upload_plan.build_destinations("release", "v26.11.0"), ("release",))
+        self.assertEqual(upload_plan.build_destinations("daily"), ("staging", "latest"))
+        self.assertEqual(upload_plan.build_destinations("release"), ("release",))
+        expected = set()
         for package in wheels.SOC_TO_PACKAGE.values():
             for arch in wheels.ARCH_TO_WHEEL.values():
                 name = wheels.wheel_name(package, "main", "20261214", SHA, arch)
@@ -583,14 +582,23 @@ class SourceTests(unittest.TestCase):
                 file.write_bytes(self.wheel.read_bytes())
                 info = dict(self.info, package=package)
                 upload_plan.publish(self, file, info, "staging", packages_client=self.published)
-                with self.assertRaises(ValueError):
-                    upload_plan.publish(self, file, info, "latest")
+                upload_plan.publish(self, file, info, "latest")
+                expected.add(f"{obs.NIGHTLY_PREFIX}/flash-linear-attention-npu/{name}")
+                expected.add(f"{obs.NIGHTLY_PREFIX}/{package.replace('_', '-')}/latest/{name}")
                 with self.assertRaises(ValueError):
                     upload_plan.publish(self, file, info, "history")
-        self.assertEqual(set(self.buckets), {"ascend-ci-artifacts-staging"})
-        self.assertEqual(len(self.objects), 6)
-        self.assertEqual({k.rsplit("/", 1)[0] for k in self.objects},
-                         {obs.NIGHTLY_PREFIX + "/flash-linear-attention-npu"})
+        self.assertEqual(self.buckets, ["ascend-ci-artifacts-staging", obs.DEFAULT_BUCKET] * 6)
+        self.assertEqual(set(self.objects), expected)
+
+    def test_main_latest_replaces_only_the_same_branch_and_architecture(self):
+        prefix = f"{obs.NIGHTLY_PREFIX}/flash-linear-attention-npu-a2/latest/"
+        old = prefix + self.wheel.name.replace("20261214", "20261213")
+        other_arch = old.replace("aarch64", "x86_64")
+        version = prefix + wheels.wheel_name(self.package, "v26.12.0", "20261213", SHA, "aarch64")
+        self.objects.update(dict.fromkeys([old, other_arch, version], obs.RemoteObject(3, "0" * 32)))
+        upload_plan.publish(self, self.wheel, self.info, "latest")
+        self.assertEqual(self.removed, [old])
+        self.assertEqual(set(self.objects), {prefix + self.wheel.name, other_arch, version})
 
     def stage_daily(self, a2=True, a5=True):
         self.branch = "v26.12.0"

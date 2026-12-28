@@ -12,12 +12,12 @@ STAGING_ENDPOINT = "https://obs.cn-southwest-2.myhuaweicloud.com"
 STAGING_PREFIX = f"{obs.NIGHTLY_PREFIX}/flash-linear-attention-npu"
 
 
-def build_destinations(channel, branch):
+def build_destinations(channel):
     if channel == "release":
         return ("release",)
     if channel != "daily":
         raise ValueError(f"Unknown package channel: {channel}")
-    return ("staging",) if branch == "main" else ("staging", "latest")
+    return ("staging", "latest")
 
 
 def listing(client, bucket, prefix):
@@ -64,7 +64,7 @@ def obsolete(client, prefix, name):
 
 def publish(client, wheel, info, destination, *, packages_client=None):
     channel = info["channel"]
-    if destination not in build_destinations(channel, info["branch"]) and not (
+    if destination not in build_destinations(channel) and not (
             destination == "history" and channel == "daily" and info["branch"] != "main"):
         raise ValueError(f"Invalid destination for {channel}: {destination}")
     # Only a single PUT gives the MD5 ETag used as the source-side receipt.
