@@ -73,11 +73,13 @@ struct Plan {
     }
 };
 
-struct ZigzagBinding {
+// A front count of zero denotes the single directed Contiguous shard.
+struct ShardBinding {
     const int32_t *local;
     int length, front, pre[2], post[2];
     bool splitTurn = false;
 };
+using ZigzagBinding = ShardBinding;
 bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ZigzagBinding&, Plan&, int);
 
 // Classify the placement as one, two or three-or-more hosts.

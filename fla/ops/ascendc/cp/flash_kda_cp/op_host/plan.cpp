@@ -14,6 +14,7 @@ namespace FlashKdaCp::Host {
 namespace {
 // One translation unit keeps the cost model private. Dependencies run top to bottom.
 #include "planner/partition.inc"
+#include "planner/segments.inc"
 #include "planner/direct_cost.inc"
 #include "planner/scan_cost.inc"
 #include "planner/topology_cost.inc"
@@ -153,12 +154,11 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         const int index = rotate ? (i ? i - 1 : meta[2] - 1) : reverse ? meta[2] - 1 - i : i;
         const auto &s = Ordered(parts, rank, index, out.route, out.localFirst);
         out.longest = std::max(out.longest, s.Length());
-        auto *desc = meta + 3 + 5 * i;
-        desc[0] = s.begin;
-        desc[1] = s.end;
-        desc[2] = rank > s.first ? t.rankToPe[rank - 1] : -1;
-        desc[3] = rank < s.last ? t.rankToPe[rank + 1] : -1;
-        // Contiguous partitions use the front half only.
+        auto *desc = Descriptor(meta, i);
+        StoreSegment(desc, {s.begin, s.end,
+                            rank > s.first ? t.rankToPe[rank - 1] : Contract::Boundary,
+                            rank < s.last ? t.rankToPe[rank + 1] : Contract::Boundary, 0});
+        // Standard SCAN uses the last word as a scheduling role.
         if (out.route == FLASH_KDA_CP_SCAN) {
             if (multi && edges.Uses(rank, s)) desc[4] = ScanPiece::Stripe;
             for (int dir : {-1, 1}) {
@@ -174,7 +174,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     }
     if (slice.Width() == 1 && !multi && out.route == FLASH_KDA_CP_SCAN && meta[2] > 1) {
         const auto role = AssignPrivate(parts, rank, reverse, Groups, out.primary, shape.heads);
-        for (int i = 0; i < meta[2]; ++i) meta[7 + 5 * i] = role[i];
+        for (int i = 0; i < meta[2]; ++i) Descriptor(meta, i)[4] = role[i];
     }
     if (multi) PlanMultiRoot(t, p, edges, out);
     if (slice.Width() > 1) slice.Bind(out);
@@ -186,7 +186,7 @@ namespace FlashKdaCp::Host {
 // Keep global sequence numbers and logical part numbers distinct. The two
 // pieces touching the midpoint are adjacent on the same physical rank.
 bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
-                 const ZigzagBinding &b, Plan &plan, int groups)
+                 const ShardBinding &b, Plan &plan, int groups)
 {
     int hosts;
     const auto *e = s.cuSeqlens;
@@ -230,16 +230,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
             const int from = *q < base ? pe(j-1) : -1;
             const int to = q[1] > end ? pe(j+1) : -1;
             const bool turn = side && from == pe(j);
-            if (turn && b.splitTurn) m[3 + 5*(m[2]-1) + 3] = -2;
-            if (!turn || b.splitTurn) ++m[2];
-            auto d = m + 3 + 5*(m[2]-1);
-            if (!turn || b.splitTurn) {
-                d[0] = begin;
-                d[2] = turn ? -2 : from;
-            }
-            d[1] = stop;
-            d[3] = to;
-            d[4] = turn ? 2 : side;
+            const auto *d = AppendDirected(m, {begin, stop, from, to, side}, turn, b.splitTurn);
             // Each half is a directed chain. A folded piece publishes the
             // first backward prefix only after applying its forward entry.
             const int origin = std::max(side * t.world, int(*q / w));

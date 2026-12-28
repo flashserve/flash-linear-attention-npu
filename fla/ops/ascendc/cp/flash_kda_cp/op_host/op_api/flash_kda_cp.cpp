@@ -159,7 +159,7 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
     return 0;
 }
 
-static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const ZigzagBinding *zig)
+static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const ShardBinding *zig)
 {
     session.binding = {};
     session.route = 0;
@@ -264,7 +264,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     const int64_t start = int64_t(rank) * x.tokens, stop = start + x.tokens;
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
-    ZigzagBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, bool(x.mode & StateMask)};
+    ShardBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, bool(x.mode & StateMask)};
     if (!x.front) {
         const auto *first = std::upper_bound(edges, edges + x.count, start) - 1;
         const auto *end = std::lower_bound(edges, edges + x.count, stop);
