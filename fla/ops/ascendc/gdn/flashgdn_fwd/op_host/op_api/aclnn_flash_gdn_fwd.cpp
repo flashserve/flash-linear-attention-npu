@@ -27,7 +27,7 @@ using namespace op;
 namespace l0op {
 OP_TYPE_REGISTER(FlashGdnFwd);
 
-static aclnnStatus Launch(const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
+static aclnnStatus FlashGdnFwd(const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
                           const aclTensor *beta, const aclTensor *cu, const aclTensor *h0, const aclTensor *indices,
                           const aclTensor *aLog, const aclTensor *dtBias, float scale, const aclIntArray *counts,
                           int64_t tokenMajorMask, int64_t layout, int64_t chunkSize, int64_t features,
@@ -521,7 +521,7 @@ aclnnStatus BuildExecutor(Params &p, const Dimensions &d, uint64_t *workspaceSiz
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
-    const auto status = l0op::Launch(
+    const auto status = l0op::FlashGdnFwd(
         p.in[Q], p.in[K], p.in[V], p.in[G], p.in[BETA], p.in[CU], p.in[INITIAL_STATE], p.in[INDICES], p.in[A_LOG],
         p.in[DT_BIAS], static_cast<float>(p.scale), counts, tokenMajorMask, p.layout, p.chunkSize,
         static_cast<int64_t>(p.features), p.out[O], p.out[HT], p.out[G_CUMSUM], p.out[A], p.out[BETA_EFF], p.out[H],
