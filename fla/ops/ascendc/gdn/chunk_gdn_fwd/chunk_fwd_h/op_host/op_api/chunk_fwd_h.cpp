@@ -17,7 +17,6 @@
 #include "chunk_fwd_h.h"
 
 #include <initializer_list>
-#include <vector>
 
 #include "aclnn/acl_meta.h"
 
