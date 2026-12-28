@@ -366,7 +366,9 @@ __aicore__ inline void RetirePrefix(__gm__ ScanGroup& group, const __gm__ Links&
 // C2 uses all four control pairs, C3 uses two. C1 in the shared build has independent channels.
 static_assert(4 * LANE_BYTES == sizeof(Summary) + 8 * LINE_BYTES);
 
-__aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
+template<bool Folded = false>
+__aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links,
+                                   Segment seg, int ticket, GM_ADDR mail = nullptr)
 {
     for (int d = 0; d < LEVELS; ++d) {
         const int left = links.left[d], right = links.right[d];
@@ -378,7 +380,7 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
         // receiver offset < 2^(d+1). Lane zero owns that entire B message.
         const bool sendState = PipelineScan && left < 0;
         const bool readState = PipelineScan && (d + 1 == LEVELS || links.left[d + 1] < 0);
-        auto slot = Bytes(Channels(group).slots[d]);
+        auto slot = Folded ? mail + d * 4 * LANE_BYTES : Bytes(Channels(group).slots[d]);
         auto& incoming = *reinterpret_cast<__gm__ Summary*>(slot);
         const int lane = GetSubBlockIdx();
         StateChannel channel(slot, sizeof(Summary) + lane * 2 * LINE_BYTES);
@@ -416,7 +418,18 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
                 if (!readState || lane == 0) channel.Release(left, ticket);
             }
         }
+        if constexpr (Folded) {
+            // Each directional level has exactly one source. Drain after
+            // the receiver's last matrix read, before issuing another head.
+            if ASCEND_IS_AIV {
+                if (right >= 0 && (!sendState || lane == 0) &&
+                    !channel.Wait(channel.ack, ticket, SessionFailure(group))) {
+                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+                }
+            }
+        }
     }
+    if constexpr (Folded) return; // separate directed shift below the fold
     Shift(group, zero, seg.from, seg.to, ticket, PipelineScan);
     if constexpr (!PipelineScan) RetirePrefix(group, links, seg, ticket);
 }

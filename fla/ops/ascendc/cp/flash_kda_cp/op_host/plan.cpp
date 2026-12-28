@@ -1461,6 +1461,17 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
             d[1] = stop;
             d[3] = to;
             d[4] = turn ? 2 : side;
+            // Each half is a directed chain. A folded piece publishes the
+            // first backward prefix only after applying its forward entry.
+            const int origin = std::max(side * t.world, int(*q / w));
+            const int final = std::min((side+1)*t.world - 1, int((q[1]-1)/w));
+            auto *links = m + HeaderWords + (m[2]-1)*2*Levels;
+            for (int level = 0; level < Levels; ++level) {
+                const int delta = 1 << level;
+                links[level] = j < final && j-delta >= origin ? pe(j-delta) : -1;
+                links[Levels+level] = j+delta < final ? pe(j+delta) : -1;
+            }
+            plan.words = HeaderWords + m[2]*2*Levels;
             plan.longest = std::max(plan.longest, stop - d[0]);
         }
         if (!side && pos != b.front) return false;

@@ -236,3 +236,10 @@ Map neighbors from logical parts to ranks and only then to PEs. Retain the split
 but fuse adjacent pieces of one request on the turning rank. Window carry is FP32. Independent
 directional payloads and control lines isolate the two passes and the contiguous session.
 Wait for the peer copy credit before reusing a payload. Private segments always start at zero.
+
+## Folded doubling
+The forward and backward halves have independent doubling links. The forward chain uses
+the existing increasing-rank scan slots. Reverse distances have a separate symmetric bank.
+A crossing sequence has one merged midpoint summary. Apply the forward entry once to B,
+publish it as the origin of the backward chain and preserve the entry for local outputs.
+Prepare precedes the receive. Resident windows reuse it and larger windows replay by chunk.

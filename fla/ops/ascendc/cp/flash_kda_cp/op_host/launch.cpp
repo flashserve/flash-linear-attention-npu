@@ -227,6 +227,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged));
     if (scan == FLASH_KDA_CP_ZIGZAG) {
         if (key != GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0)) return -1;
+        args.policy = session.levels;
         args.extension = arena + session.channels + ArenaGroups * session.stride;
         LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, false, false>(args);
         ++nextEpoch;

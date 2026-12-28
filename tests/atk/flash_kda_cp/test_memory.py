@@ -25,7 +25,7 @@ class TestSessionStorage(unittest.TestCase):
             with self.subTest(world=world, local=local):
                 estimate = estimate_flash_kda_cp_memory_bytes(
                     world_size=world, num_heads=24, local_world_size=local, max_tokens_per_rank=10240)
-                window += 24 * 4 * (32768 + 128)
+                window += 24 * 4 * (1 + (world - 2).bit_length()) * (32768 + 128)
                 self.assertEqual(estimate["shmem_window_bytes"], window)
                 self.assertEqual(estimate["workspace_bytes_est"], fixed)
                 self.assertEqual(estimate["workspace_growth_peak_bytes"], fixed)

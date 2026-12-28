@@ -44,7 +44,7 @@ SessionPlan Symmetric(int world, int mask)
     size_t stride = RoundUp(slots + shift + direct + multi, 512);
     size_t channels = RoundUp(TreeOffset + ((mask & 2) ? TEST_GROUPS * sizeof(TreeScratch) : 0), 4096);
     // Dedicated symmetric inboxes; do not alias R28 scan or paired-head credits.
-    size_t bytes = channels + ArenaGroups * stride + ArenaGroups * 4ULL * LANE_BYTES;
+    size_t bytes = channels + ArenaGroups * stride + ArenaGroups * (4ULL + 4ULL * levels) * LANE_BYTES;
     return {mask, levels, slots, shift, direct, multi, stride, channels, bytes, RoundUp(bytes, ACLSHMEM_PAGE_SIZE)};
 }
 
