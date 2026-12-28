@@ -15,25 +15,25 @@ uint64_t ffts = 0;
 int nextEpoch = 0;
 int mixBudget = 0;
 #ifndef FLA_CP_DYNAMIC
-constexpr size_t HEAP_BYTES = (TEST_SCAN ? (TEST_PREP_HELPERS == 8 ? 196ULL : 192ULL) : 64ULL) << 20;
-constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
-    (TEST_SCAN == 2 ? sizeof(TreeScratch) : 0) : GROUP_BYTES;
+constexpr size_t HEAP_BYTES = (FLA_CP_SCAN_VARIANT_ID ? (FLA_CP_HELPER_BANKS == 8 ? 196ULL : 192ULL) : 64ULL) << 20;
+constexpr size_t BYTES_PER_GROUP = FLA_CP_SCAN_VARIANT_ID ? sizeof(ScanGroup) +
+    (FLA_CP_SCAN_VARIANT_ID == 2 ? sizeof(TreeScratch) : 0) : GROUP_BYTES;
 #endif
-static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
-constexpr int HELPERS = TEST_PREP_HELPERS;
-static_assert(HELPERS == 0 || ((HELPERS == 4 || HELPERS == 8) && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
+static_assert(FLA_CP_BASE_BANKS > 0 && FLA_CP_BASE_BANKS <= LegacyScratchBanks);
+constexpr int HELPERS = FLA_CP_HELPER_BANKS;
+static_assert(HELPERS == 0 || ((HELPERS == 4 || HELPERS == 8) && FLA_CP_SCAN_VARIANT_ID != 0 && FLA_CP_BASE_BANKS == HELPERS * FANOUT));
 #ifdef FLA_CP_COLUMNS
 constexpr size_t COLUMN_EYE_BYTES = FlashKdaCp::BT * FlashKdaCp::BT * sizeof(uint16_t);
 #else
 constexpr size_t COLUMN_EYE_BYTES = 0;
 #endif
 #ifndef FLA_CP_DYNAMIC
-constexpr size_t ALLOCATION = COLUMN_EYE_BYTES + TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
-                              (TEST_SCAN ? sizeof(Summary) : 0);
+constexpr size_t ALLOCATION = COLUMN_EYE_BYTES + FLA_CP_BASE_BANKS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
+                              (FLA_CP_SCAN_VARIANT_ID ? sizeof(Summary) : 0);
 static_assert(ALLOCATION < HEAP_BYTES);
 #endif
 #ifdef FLA_CP_MIX
-static_assert(TEST_GROUPS + HELPERS <= ArenaGroups);
+static_assert(FLA_CP_BASE_BANKS + HELPERS <= ArenaGroups);
 #endif
 }
 
@@ -48,7 +48,7 @@ static_assert(MAX_SEGMENTS == Host::MaxSegments && LEVELS == Host::Levels);
 
 #ifdef FLA_CP_FAMILY
 constexpr bool FAMILY = true;
-static_assert(TEST_SCAN == 2 && TEST_CUT_PARTS == 2 && EARLY_WEIGHTS && OVERLAP_SCAN);
+static_assert(FLA_CP_SCAN_VARIANT_ID == 2 && FLA_CP_CUT_PARTS == 2 && EARLY_WEIGHTS && OVERLAP_SCAN);
 extern "C" size_t kda_family_bytes()
 {
 #ifdef FLA_CP_DYNAMIC
@@ -61,7 +61,7 @@ extern "C" size_t kda_family_bytes()
 constexpr bool FAMILY = false;
 #endif
 
-#if (TEST_SCAN == 3 || defined(FLA_CP_FAMILY)) && TEST_CUT_PARTS == 2 && TEST_SCAN_PIPELINE == 2
+#if (FLA_CP_SCAN_VARIANT_ID == 3 || defined(FLA_CP_FAMILY)) && FLA_CP_CUT_PARTS == 2 && FLA_CP_SCAN_PIPELINE == 2
 extern "C" int kda_whole_cut()
 {
     return 1;
@@ -159,7 +159,7 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         return rc ? rc : -3;
     }
 #endif
-    if constexpr (TEST_SCAN) {
+    if constexpr (FLA_CP_SCAN_VARIANT_ID) {
         float eye[K * K] = {};
         for (int i = 0; i < K; ++i) {
             eye[i * (K + 1)] = 1.0f;
@@ -264,7 +264,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 #ifdef FLA_CP_SESSION
     args.extension = currentExtra;
 #endif
-    if (gate != TEST_GATE || (multiRoot && currentPrimary % MultiRootLayout::Width)) return -1;
+    if (gate != FLA_CP_GATE_VARIANT || (multiRoot && currentPrimary % MultiRootLayout::Width)) return -1;
     args.primary = currentPrimary;
     args.aux = currentAux;
     args.policy = static_cast<int>(currentSplit);
@@ -291,59 +291,59 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     return args.aux ? LaunchMix<true>(key, args) : LaunchMix<false>(key, args);
 #else
 #ifdef FLA_CP_COLUMNS
-    if (scan == 6 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
+    if (scan == 6 && gate == FLA_CP_GATE_VARIANT && (heads == 32 || heads == 64 || heads == 96)) {
         const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
-        if (key != GET_TPL_TILING_KEY(TEST_GATE, 6, HELPERS)) {
+        if (key != GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, 6, HELPERS)) {
             return -1;
         }
-        KdaCpColumns<TEST_GATE><<<TEST_GROUPS + HELPERS, nullptr, stream>>>(
+        KdaCpColumns<FLA_CP_GATE_VARIANT><<<FLA_CP_BASE_BANKS + HELPERS, nullptr, stream>>>(
             ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
         return 0;
     }
 #endif
 #ifdef FLA_CP_PAIR
-    if (scan == 4 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
+    if (scan == 4 && gate == FLA_CP_GATE_VARIANT && (heads == 32 || heads == 64 || heads == 96)) {
         const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
-        if (key != GET_TPL_TILING_KEY(TEST_GATE, 4, HELPERS)) {
+        if (key != GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, 4, HELPERS)) {
             return -1;
         }
-        KdaCpScan<TEST_GATE, 0, true, HELPERS, true>
-            <<<TEST_GROUPS + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,
-                                                         nextEpoch++, TEST_GROUPS);
+        KdaCpScan<FLA_CP_GATE_VARIANT, 0, true, HELPERS, true>
+            <<<FLA_CP_BASE_BANKS + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,
+                                                         nextEpoch++, FLA_CP_BASE_BANKS);
         return 0;
     }
 #endif
-    if (scan != TEST_SCAN && !(TEST_SCAN == 2 && scan == 1) && !(FAMILY && scan == 3)) {
+    if (scan != FLA_CP_SCAN_VARIANT_ID && !(FLA_CP_SCAN_VARIANT_ID == 2 && scan == 1) && !(FAMILY && scan == 3)) {
         return -1;
     }
     const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
-    if (key != GET_TPL_TILING_KEY(TEST_GATE, TEST_SCAN, HELPERS) &&
-        !(TEST_SCAN == 2 && key == GET_TPL_TILING_KEY(TEST_GATE, 1, HELPERS)) &&
-        !(FAMILY && key == GET_TPL_TILING_KEY(TEST_GATE, 3, HELPERS))) {
+    if (key != GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, FLA_CP_SCAN_VARIANT_ID, HELPERS) &&
+        !(FLA_CP_SCAN_VARIANT_ID == 2 && key == GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, 1, HELPERS)) &&
+        !(FAMILY && key == GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, 3, HELPERS))) {
         return -1;
     }
-    const int groups = heads < TEST_GROUPS ? heads : TEST_GROUPS;
+    const int groups = heads < FLA_CP_BASE_BANKS ? heads : FLA_CP_BASE_BANKS;
     const int epoch = nextEpoch++;
     if constexpr (FAMILY) {
-        if (key == GET_TPL_TILING_KEY(TEST_GATE, 3, HELPERS)) {
-            KdaCpScan<TEST_GATE, 0, true, HELPERS>
+        if (key == GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, 3, HELPERS)) {
+            KdaCpScan<FLA_CP_GATE_VARIANT, 0, true, HELPERS>
                 <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
             return 0;
         }
     }
-    if constexpr (TEST_SCAN == 2) {
-        if (key == GET_TPL_TILING_KEY(TEST_GATE, 2, HELPERS)) {
-            KdaCpScan<TEST_GATE, TEST_GROUPS, false, HELPERS>
+    if constexpr (FLA_CP_SCAN_VARIANT_ID == 2) {
+        if (key == GET_TPL_TILING_KEY(FLA_CP_GATE_VARIANT, 2, HELPERS)) {
+            KdaCpScan<FLA_CP_GATE_VARIANT, FLA_CP_BASE_BANKS, false, HELPERS>
                 <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
         } else {
-            KdaCpScan<TEST_GATE, 0, false, HELPERS>
+            KdaCpScan<FLA_CP_GATE_VARIANT, 0, false, HELPERS>
                 <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
         }
-    } else if constexpr (TEST_SCAN) {
-        KdaCpScan<TEST_GATE, 0, TEST_SCAN == 3, HELPERS>
+    } else if constexpr (FLA_CP_SCAN_VARIANT_ID) {
+        KdaCpScan<FLA_CP_GATE_VARIANT, 0, FLA_CP_SCAN_VARIANT_ID == 3, HELPERS>
             <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
     } else {
-        KdaC0<TEST_GATE><<<groups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,
+        KdaC0<FLA_CP_GATE_VARIANT><<<groups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,
                                                      nullptr, nullptr, epoch, groups);
     }
     return 0;
@@ -367,7 +367,7 @@ extern "C" int kda_close()
         for (int lane = 0; lane < 2; ++lane) {
             int code = 0;
             auto* src = arena + group * GROUP_BYTES + ARENA + lane * LINE_BYTES;
-            if constexpr (TEST_SCAN) {
+            if constexpr (FLA_CP_SCAN_VARIANT_ID) {
                 src = reinterpret_cast<uint8_t*>(reinterpret_cast<ScanGroup*>(arena)[group].error[lane]);
             }
             int rc = aclrtMemcpy(&code, sizeof(code), src, sizeof(code), ACL_MEMCPY_DEVICE_TO_HOST);

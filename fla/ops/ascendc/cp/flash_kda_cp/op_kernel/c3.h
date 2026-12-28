@@ -8,16 +8,16 @@
 #undef FLA_CP_DEVICE_SPLIT
 
 namespace FlashKdaCp {
-#ifndef TEST_CUT_PARTS
-#define TEST_CUT_PARTS 0
+#ifndef FLA_CP_CUT_PARTS
+#define FLA_CP_CUT_PARTS 0
 #endif
-#ifndef TEST_SCAN_PIPELINE
-#define TEST_SCAN_PIPELINE 0
+#ifndef FLA_CP_SCAN_PIPELINE
+#define FLA_CP_SCAN_PIPELINE 0
 #endif
-#ifndef TEST_LOCAL_X
-#define TEST_LOCAL_X 0
+#ifndef FLA_CP_LOCAL_X
+#define FLA_CP_LOCAL_X 0
 #endif
-constexpr bool LOCAL_X = TEST_LOCAL_X != 0;
+constexpr bool LOCAL_X = FLA_CP_LOCAL_X != 0;
 
 // Only the private CP Prepare instance produces -W. Apply its sign to all
 // products, including the FP32 summary and the partial-tile output path.
@@ -30,24 +30,24 @@ __aicore__ inline void ApplyWeight(LocalTensor<float> dst, LocalTensor<float> pr
     }
 }
 
-constexpr bool PREFETCH_SCAN = TEST_SCAN_PIPELINE != 0;
-constexpr bool EARLY_WEIGHTS = TEST_SCAN_PIPELINE == 2;
+constexpr bool PREFETCH_SCAN = FLA_CP_SCAN_PIPELINE != 0;
+constexpr bool EARLY_WEIGHTS = FLA_CP_SCAN_PIPELINE == 2;
 // A distance has its own pair of [B, A] channels per worker and per AIV.
 // SHMEM slots are disjoint across levels even for skewed producer progress.
 constexpr int LEVELS = 7;
 // Keep the seed, local mailboxes and remote channel addresses stable
 // across every plan in the same collective session.
 #ifdef FLA_CP_MIX
-constexpr int ArenaGroups = TEST_GROUPS + TEST_PREP_HELPERS; // Storage only.
+constexpr int ArenaGroups = FLA_CP_BASE_BANKS + FLA_CP_HELPER_BANKS; // Storage only.
 constexpr int HelperSlots = 5; // 20 producers share four helpers
 #else
-constexpr int ArenaGroups = TEST_GROUPS;
-constexpr int HelperSlots = TEST_PREP_HELPERS == 8 ? 2 : 4;
+constexpr int ArenaGroups = FLA_CP_BASE_BANKS;
+constexpr int HelperSlots = FLA_CP_HELPER_BANKS == 8 ? 2 : 4;
 #endif
-#ifndef TEST_CACHE_TILES
-#define TEST_CACHE_TILES 64
+#ifndef FLA_CP_RESIDENT_TILES
+#define FLA_CP_RESIDENT_TILES 64
 #endif
-constexpr int CACHE_TILES = TEST_CACHE_TILES;
+constexpr int CACHE_TILES = FLA_CP_RESIDENT_TILES;
 static_assert(CACHE_TILES == 64 || CACHE_TILES == 128);
 #ifdef FLA_CP_OVERLAP_SCAN
 constexpr bool OVERLAP_SCAN = true;
@@ -113,7 +113,7 @@ struct ScanGroup {
     uint8_t cutPadding[4096 - 8 * LINE_BYTES];
 #endif
 };
-static_assert(sizeof(ScanGroup) * TEST_GROUPS < (188ULL << 20));
+static_assert(sizeof(ScanGroup) * FLA_CP_BASE_BANKS < (188ULL << 20));
 static_assert(sizeof(ScanGroup) % 4096 == 0);
 
 #endif
@@ -1091,7 +1091,7 @@ __aicore__ inline void PublishWeights(__gm__ ScanGroup& group, LocalTensor<float
 
 // Each helper prepares one suffix for each of FANOUT workers in head order.
 // Ready and done have a single writer per AIV and per cache generation.
-constexpr int FANOUT = TEST_PREP_HELPERS == 8 ? 2 : 4;
+constexpr int FANOUT = FLA_CP_HELPER_BANKS == 8 ? 2 : 4;
 struct PrepHelper {
 #ifdef FLA_CP_DYNAMIC
     GM_ADDR prepare;
@@ -1147,10 +1147,10 @@ struct PrepareJoin {
     {
         if ASCEND_IS_AIV {
             LocalWait(helper->done[slot][GetSubBlockIdx()], ticket, group);
-            CrossCoreSetFlag<2, PIPE_MTE3>((TEST_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
+            CrossCoreSetFlag<2, PIPE_MTE3>((FLA_CP_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
         }
         if ASCEND_IS_AIC {
-            CrossCoreWaitFlag<2, PIPE_MTE2>((TEST_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
+            CrossCoreWaitFlag<2, PIPE_MTE2>((FLA_CP_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
         }
     }
 };
@@ -1346,7 +1346,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
             DataCopy(decay, Gm<float>(Bytes(s.gk))[slot * K + lane * K / 2], K / 2);
             DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[off], HALF_X);
-#if TEST_SCAN_PIPELINE
+#if FLA_CP_SCAN_PIPELINE
             const int begin = lane * (BT / 2);
             const int live = valid > begin ? (valid - begin) * K : 0;
             Fence<HardEvent::MTE2_V>(pipe);
@@ -1473,7 +1473,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                               int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr,
                               const PrepareJoin* incoming = nullptr, int alternate = 0,
                               GM_ADDR head = nullptr, int fromRows = 0, int perHead = 0,
-                              GM_ADDR entry = nullptr, GM_ADDR tail = nullptr, int primary = TEST_GROUPS,
+                              GM_ADDR entry = nullptr, GM_ADDR tail = nullptr, int primary = FLA_CP_BASE_BANKS,
                               __gm__ ScanCache* extra = nullptr
 #ifdef FLA_CP_EXTENDED
                                , GM_ADDR final = nullptr, bool vk = false
@@ -1602,7 +1602,7 @@ __aicore__ inline void FinishExtended(__gm__ ScanGroup& g, GM_ADDR dst, int stri
                                       int count, bool carry, GM_ADDR final, bool vk)
 {
     Finish(g,dst,stride,span,count,carry,0,nullptr,nullptr,0,nullptr,0,0,nullptr,nullptr,
-           TEST_GROUPS,nullptr,final,vk);
+           FLA_CP_BASE_BANKS,nullptr,final,vk);
 }
 #endif
 
@@ -1934,7 +1934,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
     const int len = seg.stop - seg.start;
     const int capacity = tiles ? CACHE_TILES * BT : DIRECT_TOKENS;
     const bool resident = len <= capacity;
-    constexpr bool allowWhole = TEST_CUT_PARTS == 2 && EARLY_WEIGHTS;
+    constexpr bool allowWhole = FLA_CP_CUT_PARTS == 2 && EARLY_WEIGHTS;
     const bool whole = allowWhole && tiles > 0 && tiles == 1 + (len - 1) / BT;
     const int prefix = whole ? len : tiles * BT;
     auto dst = output + RowBytes(seg.start, heads, h);
@@ -1965,7 +1965,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         }
     }
     // A cut ending at or before the handoff still owes the suffix join.
-    if constexpr (TEST_CUT_PARTS == 0) {
+    if constexpr (FLA_CP_CUT_PARTS == 0) {
         if (!whole && join) {
             join->Wait(group);
         }
@@ -1989,7 +1989,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         }
         Finish(group, dst + RowBytes(start, heads, 0), heads * K, span, (span + BT - 1) / BT,
                start + span < len || more || seg.to >= 0, resident ? tiles : 0, prefix ? nullptr : next,
-               TEST_CUT_PARTS ? join : nullptr);
+               FLA_CP_CUT_PARTS ? join : nullptr);
     }
     if ASCEND_IS_AIV {
         const int lane = GetSubBlockIdx();
@@ -2097,7 +2097,7 @@ __aicore__ inline PairEntry AcquireEntry(__gm__ ScanGroup& group, GM_ADDR zero, 
 template<int Width = K, bool Ragged = false, class Join = PrepareJoin>
 __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& owner, GM_ADDR output, int heads,
                                  int tiles, bool carry, int gap, const Join* join, GM_ADDR eye = nullptr,
-                                 int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = TEST_GROUPS,
+                                 int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = FLA_CP_BASE_BANKS,
                                  int lastRows = BT, PairEntry entry = {})
 {
     TPipe pipe;
@@ -2210,9 +2210,9 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
     auto groups = reinterpret_cast<__gm__ ScanGroup*>(arena);
     auto seed = reinterpret_cast<__gm__ Summary*>(groups + ArenaGroups);
-    auto eye = Bytes(seed + 1) + TEST_PREP_HELPERS * sizeof(PrepHelper)
+    auto eye = Bytes(seed + 1) + FLA_CP_HELPER_BANKS * sizeof(PrepHelper)
 #ifndef FLA_CP_DYNAMIC
-               + TEST_GROUPS * sizeof(TreeScratch)
+               + FLA_CP_BASE_BANKS * sizeof(TreeScratch)
 #endif
                ;
     const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
@@ -2220,7 +2220,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
     constexpr int width = K / 2, window = DIRECT_TOKENS / BT;
     static_assert(2 * (K / 2) * width * sizeof(float) == STATE_BYTES / 2);
     static_assert(window == 160 && (FANOUT == 4 || FANOUT == 2));
-    static_assert(TEST_GROUPS == 16 && LOCAL_X && OVERLAP_SCAN);
+    static_assert(FLA_CP_BASE_BANKS == 16 && LOCAL_X && OVERLAP_SCAN);
     int worker = GetBlockIdx();
     if ASCEND_IS_AIV {
         worker /= GetSubBlockNum();
@@ -2771,7 +2771,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         return;
     }
     int suffix = 0, front = 0, extent = n;
-    const bool splitParts = TEST_CUT_PARTS && Cut && groups == Primary &&
+    const bool splitParts = FLA_CP_CUT_PARTS && Cut && groups == Primary &&
                             (view.segments > 1 || (DIRECT_TOKENS > CACHE_TILES * BT && n > CACHE_TILES * BT));
     if constexpr (Assisted) {
         if (groups == Primary && view.segments == 1 && view.parts[0].start == 0 &&
@@ -2792,7 +2792,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             if constexpr (Cut && !OVERLAP_SCAN) {
                 // A nonzero cut releases the front during prefix replay only.
                 const int tiles = *reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
-                if constexpr (TEST_CUT_PARTS == 2) {
+                if constexpr (FLA_CP_CUT_PARTS == 2) {
                     if (tiles > 0) {
                         front = n / (2 * BT * 8) * (2 * BT);
                     }
@@ -2847,7 +2847,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     // pair per owner. This schedule never borrows an active head.
     constexpr bool lend = UseMultiRoot && !Assisted;
     const int residue = heads % groups;
-    const int donors = groups - residue < TEST_PREP_HELPERS ? groups - residue : TEST_PREP_HELPERS;
+    const int donors = groups - residue < FLA_CP_HELPER_BANKS ? groups - residue : FLA_CP_HELPER_BANKS;
     const int fanTail = residue ? (residue + donors - 1) / donors : 1;
     constexpr int smallTier = 2 * CACHE_TILES * BT;
     constexpr int prefetch = ScanTail::PrefetchTokens < smallTier ? ScanTail::PrefetchTokens : smallTier;
@@ -2900,7 +2900,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             const int len = seg.stop - seg.start;
             if constexpr (Cut) {
                 const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
-#if TEST_CUT_PARTS
+#if FLA_CP_CUT_PARTS
                 const bool direct = DIRECT_TOKENS > CACHE_TILES * BT && splitParts && cuts[i] == 0;
                 const int width = direct ? DIRECT_TOKENS : len;
                 for (int pos = seg.start, span = 0; pos < seg.stop; pos += span) {

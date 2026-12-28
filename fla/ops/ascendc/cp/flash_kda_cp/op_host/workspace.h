@@ -42,7 +42,7 @@ SessionPlan Symmetric(int world, int mask)
     if ((mask & 1) && MultiRootLayout::EligibleWorld(world)) multi = MR_BYTES;
 #endif
     size_t stride = RoundUp(slots + shift + direct + multi, 512);
-    size_t channels = RoundUp(TreeOffset + ((mask & 2) ? TEST_GROUPS * sizeof(TreeScratch) : 0), 4096);
+    size_t channels = RoundUp(TreeOffset + ((mask & 2) ? FLA_CP_BASE_BANKS * sizeof(TreeScratch) : 0), 4096);
     // Dedicated symmetric inboxes; do not alias R28 scan or paired-head credits.
     size_t bytes = channels + ArenaGroups * stride + ArenaGroups * (4ULL + 4ULL * levels) * LANE_BYTES;
     // Keep reverse roots disjoint from forward credits across launch skew.
@@ -296,7 +296,7 @@ extern "C" int kda_reserve_mix(int launch, int primary, int scan, int heads, int
         heads > 128) return -1;
     if ((configured == 0) != (policy == PrepPolicy::None)) return -1;
 #else
-    if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
+    if (primary != FLA_CP_BASE_BANKS || (heads != 32 && heads != 64 && heads != 96)) return -1;
     const int configured = HELPERS;
 #endif
     if (!arena || scan < 1 || scan == 5 || scan > FLASH_KDA_CP_SLICE || (scan < FLASH_KDA_CP_ZIGZAG && !(session.mask & Route(scan))) || !result ||
@@ -376,5 +376,5 @@ extern "C" int kda_reserve_mix(int launch, int primary, int scan, int heads, int
 extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int single, int summary,
                             uint64_t* result)
 {
-    return kda_reserve_mix(TEST_GROUPS + HELPERS, TEST_GROUPS, scan, heads, tokens, longest, single, summary, result, PrepPolicy::Mixed);
+    return kda_reserve_mix(FLA_CP_BASE_BANKS + HELPERS, FLA_CP_BASE_BANKS, scan, heads, tokens, longest, single, summary, result, PrepPolicy::Mixed);
 }

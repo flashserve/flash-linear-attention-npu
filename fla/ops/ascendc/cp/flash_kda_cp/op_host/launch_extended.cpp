@@ -12,15 +12,15 @@ static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint
 {
     static_assert(Extended);
     if constexpr (RouteId == FLASH_KDA_CP_SLICE) {
-        KdaCpSlice<TEST_GATE, Extended><<<a.primary, nullptr, a.stream>>>(
+        KdaCpSlice<FLA_CP_GATE_VARIANT, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
             a.epoch, a.primary, a.extension, a.policy, bias, initial, final);
     } else if constexpr (RouteId == FLASH_KDA_CP_ZIGZAG_C1) {
-        KdaCpZigzagC1<TEST_GATE, Extended><<<a.primary, nullptr, a.stream>>>(
+        KdaCpZigzagC1<FLA_CP_GATE_VARIANT, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
             a.epoch, a.primary, a.extension, a.policy, bias, initial, final);
     } else {
-        KdaCpZigzag<TEST_GATE, Roots, Extended><<<a.primary, nullptr, a.stream>>>(
+        KdaCpZigzag<FLA_CP_GATE_VARIANT, Roots, Extended><<<a.primary, nullptr, a.stream>>>(
             a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog, a.out, a.meta,
             a.epoch, a.primary, a.extension, a.policy, bias, initial, final);
     }

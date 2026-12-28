@@ -23,27 +23,27 @@ void LaunchVariant(const ForwardArgs &a)
     static_assert(!UseMultiRoot || RouteId == FLASH_KDA_CP_SCAN || RouteId == FLASH_KDA_CP_ZIGZAG);
     static_assert(!Ragged || RouteId == FLASH_KDA_CP_COLUMNS || RouteId == FLASH_KDA_CP_PAIRED);
 #ifdef FLA_CP_SLICE
-    KdaCpSlice<TEST_GATE><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
+    KdaCpSlice<FLA_CP_GATE_VARIANT><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
         a.out, a.meta, a.epoch, a.primary, a.extension, a.policy);
 #elif defined(FLA_CP_ZIGZAG)
     static_assert(!Assisted && !Ragged);
     if constexpr (RouteId == FLASH_KDA_CP_ZIGZAG_C1) {
-        KdaCpZigzagC1<TEST_GATE><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g,
+        KdaCpZigzagC1<FLA_CP_GATE_VARIANT><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g,
             a.beta, a.aLog, a.out, a.meta, a.epoch, a.primary, a.extension, a.policy);
     } else {
         static_assert(RouteId == FLASH_KDA_CP_ZIGZAG);
-        KdaCpZigzag<TEST_GATE, UseMultiRoot><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g,
+        KdaCpZigzag<FLA_CP_GATE_VARIANT, UseMultiRoot><<<a.primary, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g,
             a.beta, a.aLog, a.out, a.meta, a.epoch, a.primary, a.extension, a.policy);
     }
 #else
     if constexpr (RouteId == FLASH_KDA_CP_COLUMNS) {
-        KdaCpColumns<TEST_GATE, Assisted, Ragged>
+        KdaCpColumns<FLA_CP_GATE_VARIANT, Assisted, Ragged>
             <<<a.primary + a.aux, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
                                                 a.out, a.meta, a.epoch, a.primary, a.aux, a.policy);
     } else {
         constexpr bool cut = RouteId != FLASH_KDA_CP_SCAN;
         constexpr bool pair = RouteId == FLASH_KDA_CP_PAIRED;
-        KdaCpScan<TEST_GATE, 0, cut, Assisted, pair, UseMultiRoot, Ragged>
+        KdaCpScan<FLA_CP_GATE_VARIANT, 0, cut, Assisted, pair, UseMultiRoot, Ragged>
             <<<a.primary + a.aux, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
                                                 a.out, a.meta, a.epoch, a.primary, a.aux, a.policy
 #ifdef FLA_CP_SCAN_VARIANT

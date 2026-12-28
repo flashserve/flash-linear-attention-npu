@@ -26,7 +26,7 @@ __aicore__ inline bool WaitTicket(__gm__ int32_t* word, int32_t ticket, __gm__ i
 #ifdef FLA_CP_GROUP_POLL
         if (!remaining) {
             if (poison && !aclshmem_int32_test(poison, ACLSHMEM_CMP_EQ, 0)) return false;
-            remaining = TEST_GROUPS + TEST_PREP_HELPERS;
+            remaining = FLA_CP_BASE_BANKS + FLA_CP_HELPER_BANKS;
         }
         --remaining;
 #else
