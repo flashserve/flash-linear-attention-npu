@@ -58,23 +58,24 @@ fi
 
 mkdir -p "$CI_NPU_LOCK_DIR"
 devices=()
-# Share PR CI locks and only expose idle devices. CANN numbers the isolated nodes from zero.
+# Lock every usable card on this runner. CANN numbers the isolated nodes from zero.
 for attempt in {1..20}; do
     candidates=$(bash ci/detect_npu.sh --candidates)
     for id in $candidates; do
-        if [[ "$RUNNER_NAME" == fla-npu-a2-179-176-3-3 ]]; then
-            [[ "$id" == 3 || "$id" == 4 ]] || continue
-        fi
         exec {fd}>"$CI_NPU_LOCK_DIR/fla-npu-ci-npu-$id.lock"
         if flock -n "$fd"; then
-            status=$(bash ci/detect_npu.sh --env-for "$id")
-            if grep -qx "NPU_SOC=$soc" <<< "$status" && grep -qx NPU_SELECTED_FREE=1 <<< "$status" &&
+            if status=$(bash ci/detect_npu.sh --env-for "$id") &&
+                grep -qx "NPU_SOC=$soc" <<< "$status" && grep -qx NPU_SELECTED_FREE=1 <<< "$status" &&
                 grep -Eq '^NPU_SELECTED_HEALTH=(OK|Warning)$' <<< "$status"; then
                 devices+=("$id")
                 args+=(--device "/dev/davinci$id")
-                if (( ${#devices[@]} == 2 )); then break; fi
+                # A model-only run uses device zero and needs just one card.
+                if [[ ${RUN_ATK:-1} == 0 ]]; then break; fi
                 continue
             fi
+            echo "Skipping NPU $id after recheck: ${status//$'\n'/ }"
+        else
+            echo "Skipping NPU $id: locked"
         fi
         exec {fd}>&-
     done

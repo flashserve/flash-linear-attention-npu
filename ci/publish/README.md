@@ -22,7 +22,7 @@
 2. 在 Actions 左侧选择 **FLA NPU Release**，点击 **Run workflow**。
 3. 在 **Branch** 中选择 `main`，再次点击 **Run workflow** 确认。工作流会锁定版本分支（例如 `v26.11.0`）的最新提交来编包。
 
-**查看结果**　Daily 和 Release 都可以在本次运行的 **Summary** 查看上传、模型和 ATK 结果，在 **Artifacts** 下载各平台报告。
+**查看结果**　Daily 每台机器的本地冒烟结束后立即开始编译后续包，Actions 同时上传 `smoke-daily-<run_id>-<attempt>-A2` 或 `smoke-daily-<run_id>-<attempt>-A5` 冒烟报告。任何一路镜像上传失败都会在最终汇总时报错，已通过的冒烟结论保持不变。Daily 和 Release 的完整结果仍在本次运行的 **Summary** 和 **Artifacts** 中。
 
 ## 仓库变量
 
@@ -51,11 +51,11 @@ Daily 和 Release 每次生成计划时都从 `obs://ascend-cann-open/version_co
 
 ### 设备与上传
 
-A2、A5 都可使用空闲且状态为 `OK` 或 `Warning` 的匹配设备。A2 固定机器限 3、4 卡，每台机器最多锁定两张卡。
+A2、A5 冒烟都遍历本机全部 NPU，与 PR CI 共用设备锁。加锁后再次核对型号、空闲状态和健康状态。所有通过复查的 `OK` 或 `Warning` 卡都参与 ATK 分组执行。有一张可用就可以开始，无可用卡时才等待重试。仅执行模型回归时只锁一张卡。
 
-每个 Daily wheel 编译和 CPU 安装验证通过后，先用 PACKAGES 凭证在新站平铺目录查询同名对象。大小和 ETag 都与本地 wheel 一致时跳过重复上传，否则用 STAGING 凭证上传到暂存桶。版本分支同时独立更新原镜像的 `latest/`。`main` 只上传到 staging 桶。两路上传与本地回归并行，任一路失败都会标记任务失败，其余队列继续执行。
+每个 Daily wheel 编译和 CPU 安装验证通过后，先用 PACKAGES 凭证在新站平铺目录查询同名对象。大小和 ETag 都与本地 wheel 一致时跳过重复上传，否则用 STAGING 凭证上传到暂存桶。`main` 和入选的版本分支同时独立更新原镜像的 `latest/`，各分支和 CPU 架构分别保留最新构建。两路上传与本地回归并行，任一路失败都会标记任务失败，其余队列继续执行。
 
-`verdict` 使用本次运行的构建清单和回归报告，按[两组回归结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)决定历史归档范围。`finalize` 回到原构建机，从 `$HOME/.local/state/fla-daily` 核对当次清单和 wheel 的 SHA-256，将通过的包写入 `latest/` 的父目录。冒烟失败不改变已发布的 `latest/`。
+`verdict` 使用本次运行的构建清单和回归报告，按[两组回归结果](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)决定历史归档范围。`finalize` 回到原构建机，从 `$HOME/.local/state/fla-daily` 核对当次清单和 wheel 的 SHA-256，将通过的包写入 `latest/` 的父目录。`main` 不写入历史目录。冒烟失败不改变已发布的 `latest/`。
 
 | 目标 | Actions 凭证 | 路径与权限 |
 | --- | --- | --- |
@@ -90,7 +90,8 @@ Daily 上传超时后等待 30 秒，复查同名对象的大小和 ETag。若�
 
 | 文件 | 调用关系与职责 |
 | --- | --- |
-| [pipeline.py](pipeline.py) | 分别调度两路上传和本机回归，记录每个分支的构建、上传和回归结果。 |
+| [daily_steps.py](daily_steps.py) | 在同一台 Daily 构建机上启动一次流水线，先向 Actions 返回本机冒烟结果，再由最终步骤读取构建和上传状态。临时日志和状态在本次任务的 runner 临时目录中。 |
+| [pipeline.py](pipeline.py) | Daily 先在每台机器上构建并冒烟本机目标包，冒烟结束后立即编译其余包。两路上传在后台继续，最后按分支汇总。 |
 | [upload_plan.py](upload_plan.py) | 按目标选择 OBS 路径，校验 SHA-256、大小和 ETag，更新 `latest/` 后清理旧日期的包。 |
 | [finalize_daily.py](finalize_daily.py) | 汇总两个架构的 `upload.json`，按回归组放行并归档本机的包。 |
 | [obs_publish.py](obs_publish.py) | 创建 OBS 客户端，列举对象并解析响应。 |
