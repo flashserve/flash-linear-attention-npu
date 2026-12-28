@@ -1,7 +1,19 @@
 #pragma once
 
+#include "c_api/asc_cube.h"
+
 namespace KdaForward::Chunk32
 {
+template <int M>
+__aicore__ inline void CopyNzPair(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src)
+{
+    // Independent NZ tiles split along M. Keep the original per-tile completion events.
+    asc_copy_l0c2ub((__ubuf__ float *)dst.GetPhyAddr(), (__cc__ float *)src.GetPhyAddr(),
+                     32, M, M * 8, M, 1, false, 0, 0, static_cast<uint64_t>(QuantMode_t::NoQuant),
+                     0, false, false, static_cast<uint64_t>(QuantMode_post::NoConv),
+                     0, false, 0, false, false, false, false);
+}
+
 template <class Layout> class CubeOps : public ScheduleKernel
 {
 protected:

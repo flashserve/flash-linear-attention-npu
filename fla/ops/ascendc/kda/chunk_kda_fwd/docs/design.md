@@ -177,37 +177,17 @@ chunk32 使用自己的 `ChunkKdaFwdFusedTilingData` 与默认 TilingKey，kerne
 
 ### 128-token group 与任务划分
 
-kernel 常量 `chunk_size=32`、`tokens_per_group=4*chunk_size=128`：一个流水 group 包含
-4 个 32-token chunk，dense group 数为 `ceil(T/128)`，varlen 则逐序列计算。AIC:AIV 为
-1:2，两个 AIV subcore 按以下方式分担一个 group：
+每轮处理 4 个 32-token chunk。H1U2 对一个 head 连续处理 128 行，H2U1 对两个 head 各处理 64 行。
+长度为 T 的序列分别执行 `ceil(T/128)` 或 `ceil(T/64)` 轮。每个 AIC 配两个 AIV subcore。
 
-- q/k/g/beta prepare 每次由一个 subcore 处理一个完整 32-token chunk；一个 group 内每个
-  subcore 处理两个 chunk，subcore 0/1 分别对应行区间 0–31、64–95 与 32–63、96–127。
+- 每 64 行的 q/k/g/beta 由两个 subcore 各准备 32 行。
 - v 修正和 o 写回按每个 chunk 的 16 行半块分给两个 subcore。
 - state 按 K 维分成两个 64 行半幅，每个 subcore 独立持有和更新 `64x128`。
 
-每个 value head 对应一个任务，dense 共 `B × HV` 个任务，varlen 共 `nSeq × HV` 个任务。
-启动 `min(taskCount, AIC 核数)` 个 block。按 block 数跨步遍历任务编号，统计每个 block
-在同一序列内分到的 head 数，再按前缀和映射到相邻 head。每两头执行一次 H2U1，奇数尾头执行 H1U2。
-例如单序列、32 核时，HV=40 使用 8 个双头 block 和 24 个单头 block，HV=96 每个 block 依次执行 H2U1 和 H1U2。
-不同序列不配对。切换调度前先排空本地流水，再由同一组 Cube 和两个 AIV 双向确认，随后复用 UB 和 L1。
-组内编号选择 UB 槽，全局任务号用于定位输入输出和 state。
-
-| 调度 | 每轮处理 | 每个 AIV 的 FP32 state | Q/K/G/beta 槽数 |
-| --- | --- | --- | --- |
-| H1U2 | 同一头连续两步，共享 state | 32 KiB | 2 |
-| H2U1 | 交错推进两头 | 64 KiB | 2 |
-
-每步推进 64 行，两个 AIV 各准备 32 行，按 16 行半块写回。GVA 按各自的 value head 选取 Q/K。
-
-- TND 按头数跨步读取，NTD 按头连续读取。beta 在进入 L0 前已转成头连续布局。
-  尾块仅搬运有效行，Q/K/V 补零，原始 G 补负无穷，使无效行不更新状态。
-- BF16 G 和 beta 在 UB 中转 FP32。每个 AIV 为每头常驻半幅 FP32 state。
-  有初始状态时，将 ND 数据按 16 列分组读入，首次送往 Cube 时再生成 BF16 快照。
-  需要 final state 时，从 FP32 常驻区恢复 ND 布局。空序列跳过计算，保留初始值或输出零。
-- Q/K/G/beta 槽在最后一次读取后预取下一组输入，V 的两个槽按消费顺序复用。
-- Cube 与 Vector 使用同一份槽位表，按启动、稳态、排空三个阶段执行。
-  H2U1 中，头 0 的 KI 和头 1 的 QD 在对应搬运完成后提前通知 Cube。
+host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 为 `B*HV` 个，varlen 为
+`nSeq*HV` 个。`blockDim=min(taskCount, aicCoreNum)`。每个 block 在同一序列内将分到的
+相邻 head 两两配对执行 H2U1，剩余单头执行 H1U2。GVA 中 q/k head 由 value-head 任务号
+除以 `qkGroup=HV/H` 映射；`A_log/dt_bias` 始终按真实 `HV` 寻址，batch 间共享参数。
 
 dense、TND varlen、NTD varlen 分别使用 tiling `varlenMode=0/1/2`。varlen 的
 `cu_seqlens` 由 host 校验并非递减、首项为 0、末项为 `T_total`；kernel 直接从 GM 逐任务解析 `[tok0,tok1)`，所以 varlen 的 group 数不由 host 的
@@ -219,8 +199,10 @@ NTD varlen 不做整调用 TND 物化：q/k/v/g 以
 中都按 `[HV,T_total]` 头连续读取，TND 的 beta 由 host 先转置。公开 `attnOut` 即使输入为
 NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 
-### AIC 与 AIV 的分工
+### AIC/AIV Stage 职责
 
+`chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录
+`op_kernel/arch35/chunk_kda_fwd_fused/`，分别按 CUBE/VEC pass 编译实现。
 H1U2 和 H2U1 共用计算与搬运函数，各自的 `cube_schedule.h` 和 `vector_schedule.h`
 决定执行顺序。下表按数据依赖列出主要操作，独立的操作可以重叠执行。
 
@@ -234,20 +216,27 @@ H1U2 和 H2U1 共用计算与搬运函数，各自的 `cube_schedule.h` 和 `vec
 | AIC | `matmul_y`、`matmul_iter_out` | 计算 Y，累加得到 attention 输出，并生成 FP32 state 增量。 |
 | AIV | `vec_iter`、`ub_to_l1_state`、`ub_to_gm_out` | 更新 FP32 常驻 state，向 L1 提交 BF16 快照，按有效行写回输出。 |
 
-AIC 使用 BF16 输入，在 L0C 中以 FP32 累加。Fixpipe 向 AIV 写回 KDKI、QDKI 和 state 增量时保留 FP32，
-写回 KDS 和 attention 输出时转为 BF16。
+AIC 和 AIV 都按 prologue、steady、drain 组织跨 group 流水；Stage 的 `iter` 条件表达相邻
+group 的生产/消费重叠，而不是数学上的额外递推。
+
+### FP32 中间量与 BF16 cast 边界
+
+`vec_prepare_g` 计算归一化系数，`vec_prepare_qdkd_kikr` 在 FP32 寄存器内完成
+Q/K 归一化和门控变换，送往 Cube 时再转 BF16。
+
+AIC 接收 BF16 L0A/L0B 操作数，mmad 在 FP32 L0C 累积。跨回 AIV 时，kd/ki、qd/ki 乘积和
+state `score_delta` 采用 FP32 NoQuant fixpipe；attention out 与 k@state score 则在 fixpipe
+边界转为 BF16。
 
 ### state、workspace 与跨核 flag 协议
 
-每个 AIV 读取初始状态中属于自己的 64 行。未提供初始状态时将常驻区清零。
-UB 中按奇偶列拆分 FP32 state，按 16 列收集和写回 ND 数据。转换暂存区只在
-流水启动前和排空后使用。需要初始状态时，在对应槽位可写后生成首个 BF16 快照。
-后续每次状态更新保持 FP32，Cube 读取的快照单独转换为 BF16。
-公开状态为 K-first 的 [N,HV,K,V] FP32，Python 负责 state_v_first 布局转换。
+每个 AIV 为每个 head 在 UB 常驻 `64x128` 的 FP32 state，未提供初始状态时清零。
+递推保持 FP32，供 Cube 使用的副本单独转为 BF16。公开 state 仍是
+`[N,HV,K,V]` FP32；Python 的 `state_v_first=true` 在进入 L2 前后转置，fused L2/L0 只接收
+K-first。
 
-中间量驻留 UB/L1/L0，无需 GM workspace。生产侧调用 CrossCoreSetFlag，
-消费侧在调度中按依赖顺序直接调用 CrossCoreWaitFlag。各阶段的等待顺序已展开，
-同一槽位的复用由 Mutex 保护。
+中间量驻留 UB/L1/L0，无需 GM workspace。调度已按依赖顺序展开跨核等待。
+切换任务前，`FinishTask()` 使用 flag 11 和 2 完成核组内握手，再复用 UB 和 L1。
 
 | flag type | 方向 | 保护的资源/生命周期 |
 | --- | --- | --- |
