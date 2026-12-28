@@ -678,6 +678,31 @@ bool PreferChain(const Partition &p, const FlashKdaCpTopology &t, const FlashKda
     return direct < std::min(scan, rounds * wave) + links + reread;
 }
 
+struct Slice {
+    int time = 1;
+    int columns = 1;
+    int orderedTree = 0;
+    int Width() const { return time * columns; }
+    void Bind(Plan &p) const
+    {
+        p.launch = p.primary = p.meta[1] * Width();
+        p.route = FLASH_KDA_CP_SLICE;
+        p.meta[p.words++] = columns;
+        p.meta[p.words++] = time;
+        p.meta[p.words++] = orderedTree;
+    }
+};
+
+Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
+{
+    const int length = s.tokens / (folded ? 2 : 1);
+    if (s.boundaryCount != 2 || length % (2*Chunk) || s.tokens > DirectTiles*Chunk) return {};
+    const int capacity = groups / s.heads;
+    if (capacity >= 4) return {1,4};
+    if (capacity >= 2) return {1,2};
+    return {};
+}
+
 // Compare independent sequences, recurrence and scan in the same tile units.
 // Communication topology, not the local rank, determines the candidate set.
 void PlanNarrow(const Partition &p, const FlashKdaCpShape &s, int hosts, int budget, Plan &out)
@@ -1233,6 +1258,7 @@ StripeEdges PlanEdges(const FlashKdaCpTopology &t, const Partition &p, int heads
                       bool selected, bool &reverse, bool allow)
 {
     StripeEdges local{}, all{};
+    if (heads % MultiRootLayout::Width || owner % MultiRootLayout::Width) return {};
     constexpr int width = MultiRootLayout::Width;
     for (const auto &c : p.chains) {
         if (c.first == c.last || c.last >= t.world / width * width) continue;
@@ -1361,11 +1387,18 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     if (Groups <= 0 || Groups > MaxRanks) return false;
     if (!ValidTopology(t, hosts) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
+    const Slice slice = SlicePlan(shape, Groups, false);
     const bool simple = shape.heads < Groups || Groups <= HelperCapacity || (Groups & 1) ||
                         shape.heads % MultiRootLayout::Width;
     out.launch = Groups;
     if (simple) {
-        PlanNarrow(p, shape, hosts, Groups, out);
+        if (slice.Width() > 1) {
+            out.route = FLASH_KDA_CP_SCAN;
+            out.primary = shape.heads;
+            out.launch = out.primary;
+        } else {
+            PlanNarrow(p, shape, hosts, Groups, out);
+        }
         Groups = out.launch;
     }
     const bool selected = !simple && Select(Groups, p, shape, t, hosts, out);
@@ -1451,6 +1484,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         for (int i = 0; i < meta[2]; ++i) meta[7 + 5 * i] = role[i];
     }
     if (multi) PlanMultiRoot(t, p, edges, out);
+    if (slice.Width() > 1) slice.Bind(out);
     return true;
 }
 } // namespace FlashKdaCp::Host
@@ -1480,6 +1514,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     }
     plan = {};
     plan.route = FLASH_KDA_CP_ZIGZAG;
+    const Slice slice = SlicePlan(s, groups, true);
     groups = std::min(groups, s.heads);
     plan.launch = plan.primary = groups;
     plan.words = HeaderWords;
@@ -1525,6 +1560,10 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         if (!side && pos != b.front) return false;
     }
     if (pos + 1 != b.length) return false;
+    if (slice.Width() > 1) {
+        slice.Bind(plan);
+        return true;
+    }
     // In units of tokens on a single worker, a pipelined recurrence
     // pays for the longest dependency chain and the remaining head waves.
     // A scan pays for local summary and output passes in every wave.

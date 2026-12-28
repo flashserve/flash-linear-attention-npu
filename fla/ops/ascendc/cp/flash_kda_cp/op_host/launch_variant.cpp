@@ -5,6 +5,9 @@
 #ifdef FLA_CP_ZIGZAG
 #include "../op_kernel/zigzag.h"
 #endif
+#ifdef FLA_CP_SLICE
+#include "../op_kernel/slice.h"
+#endif
 #include "launch_variant.h"
 
 namespace FlashKdaCp {

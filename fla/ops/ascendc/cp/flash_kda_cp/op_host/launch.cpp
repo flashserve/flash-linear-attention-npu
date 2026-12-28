@@ -253,7 +253,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 #endif
     if (!arena || !stream || !q || !k || !v || !g || !beta || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan == 5 || scan > FLASH_KDA_CP_ZIGZAG_C1) {
+        scan == 5 || scan > FLASH_KDA_CP_SLICE) {
         return -1;
     }
 #ifdef FLA_CP_MIX
@@ -266,10 +266,12 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     args.aux = currentAux;
     args.policy = static_cast<int>(currentSplit);
     const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged));
-    if (scan == FLASH_KDA_CP_ZIGZAG || scan == FLASH_KDA_CP_ZIGZAG_C1) {
+    if (scan == FLASH_KDA_CP_SLICE || scan == FLASH_KDA_CP_ZIGZAG || scan == FLASH_KDA_CP_ZIGZAG_C1) {
         args.policy = session.levels;
         args.extension = arena + session.channels + ArenaGroups * session.stride;
-        if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0)) {
+        if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0)) {
+            LaunchVariant<FLASH_KDA_CP_SLICE, false, false, false>(args);
+        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0)) {
             LaunchVariant<FLASH_KDA_CP_ZIGZAG_C1, false, false, false>(args);
         } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 1, 0)) {
             LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, true, false>(args);

@@ -292,14 +292,14 @@ extern "C" int kda_reserve_mix(int launch, int primary, int scan, int heads, int
     if (primary <= 0 || launch > mixBudget) return -1;
     const int configured = launch - primary;
     if (configured < 0 || configured > HELPERS || (configured & 1) ||
-        (configured && primary > HelperSlots * configured) || heads < primary ||
+        (configured && primary > HelperSlots * configured) || (heads < primary && scan != FLASH_KDA_CP_SLICE) ||
         heads > 128) return -1;
     if ((configured == 0) != (policy == PrepPolicy::None)) return -1;
 #else
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
     const int configured = HELPERS;
 #endif
-    if (!arena || scan < 1 || scan == 5 || scan > FLASH_KDA_CP_ZIGZAG_C1 || (scan < FLASH_KDA_CP_ZIGZAG && !(session.mask & Route(scan))) || !result ||
+    if (!arena || scan < 1 || scan == 5 || scan > FLASH_KDA_CP_SLICE || (scan < FLASH_KDA_CP_ZIGZAG && !(session.mask & Route(scan))) || !result ||
         tokens < 1 ||
         longest < 1 || longest > tokens || (single != (tokens == longest))) return -1;
     int tiles = 1 + (longest - 1) / FlashKdaCp::BT;

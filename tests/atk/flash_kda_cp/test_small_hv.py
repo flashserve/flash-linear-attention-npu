@@ -19,6 +19,16 @@ def indices(p, r, w, layout):
     return torch.arange(2*p*w).reshape(2*p, w)[[r, -1-r]].flatten()
 
 def cases(p, suite):
+    if suite.startswith('split'):
+        for hv in (1,2,3,4,6,8,10,12):
+            for w in [64,128,257,512,1024,2048,4096]:
+                yield 'longcarry',w,1,hv,[0,2*p*w]
+                if w in (128,1024):
+                    yield 'dense',w,hv,hv,[0,2*p*w]
+            if hv in (1,4,8):
+                yield 'random',128,1,hv,[0,256*p]
+                if p==2: yield 'random',1024,1,hv,[0,2048*p]
+        return
     if suite.startswith('sweep'):
         heads=range(1,129)
     elif suite.startswith('smoke'):
