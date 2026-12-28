@@ -149,6 +149,9 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
     for (int pe = 0; pe < world; ++pe) {
         if (limits[pe][0] < mixBudget) mixBudget = limits[pe][0];
     }
+    // PublishBudget borrowed the zero part of the affine identity. Leaving
+    // the line heads in B would leak the group limits into FP32 states.
+    if (!rc) rc = aclrtMemset(exchange, STATE_BYTES, 0, world * pitch);
     if (rc || mixBudget <= 0) {
         aclshmem_free(arena);
         arena = nullptr;
@@ -244,7 +247,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
                            uint8_t* q, uint8_t* k,
                            uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta
 #ifdef FLA_CP_MIX
-                           , bool multiRoot, bool ragged, bool extended, uint8_t *bias, uint8_t *initial
+                           , bool multiRoot, bool ragged, bool extended, uint8_t *bias, uint8_t *initial, uint8_t *final
 #endif
                            )
 {
@@ -270,7 +273,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         args.policy = session.levels;
         args.extension = arena + session.channels + ArenaGroups * session.stride;
         if (extended) {
-            if (!LaunchExtended(key, args, bias, initial)) return -1;
+            if (!LaunchExtended(key, args, bias, initial, final)) return -1;
         } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0, 0)) {
             LaunchVariant<FLASH_KDA_CP_SLICE, false, false, false>(args);
         } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0, 0)) {

@@ -64,8 +64,15 @@ def numeric(idx, p, w, h, hv, edges, dtype_g, dtype_b, mode, stage, ctx):
         bias = torch.randn(hv, 128)
         opt['dt_bias'] = (bias if logits else bias.flatten()).npu()
     batch = [q, k, v, g, beta]
-    gold, _ = reference(*batch, edges, raw=raw, bound=bound, logits=logits, alpha=alpha, bias=bias)
-    return [x[idx] for x in batch], opt, gold[idx], None
+    cuts = [int(idx[i-1])+1 for i in ctx.metadata.cu_seqlens[1:]]
+    gold, states = reference(*batch, edges, raw=raw, bound=bound, logits=logits, alpha=alpha,
+                             bias=bias,cuts=set(cuts))
+    state = torch.stack([states[i] for i in cuts])
+    if stage >= 40:
+        opt.update(output_final_state=True,state_v_first=not logits)
+        if not logits:
+            state = state.transpose(-1,-2)
+    return [x[idx] for x in batch], opt, gold[idx], state
 
 
 
@@ -85,7 +92,10 @@ def seeded(idx,p,w,h,hv,edges,ctx,choice,stage):
     clean[~mask] = 0
     data[~mask] = float('nan')
     seed = (data if choice in (0,1) else data[starts]).contiguous()
-    opt = dict(initial_state=seed.npu(),scale=1.)
+    vk = stage >= 40 and choice in (0,1,3)
+    if vk:
+        seed = seed.transpose(-1,-2).contiguous()
+    opt = dict(initial_state=seed.npu(),scale=1.,state_v_first=vk,output_final_state=stage>=40)
     if choice:
         opt['has_initial_state']=(mask if choice in (2,3) else mask[starts]).npu()
     q = torch.zeros(len(idx),h,128,dtype=torch.bfloat16)
@@ -95,9 +105,85 @@ def seeded(idx,p,w,h,hv,edges,ctx,choice,stage):
     gold = clean[seq,:,rows,:].bfloat16()
     v = torch.zeros(len(idx),hv,128,dtype=torch.bfloat16)
     batch = [q,q.clone(),v,v.clone(),v[...,0].contiguous()]
-    return batch,opt,gold,clean[ids]
+    return batch,opt,gold,(clean[ids].transpose(-1,-2) if vk else clean[ids])
+
+
+def mixed(idx,p,w,h,hv,edges,ctx,choice,stage):
+    # A request carries H across the partition, regularly replacing one
+    # complete row. Errors in earlier or later shards cannot cancel.
+    base,opt,_,_ = seeded(idx,p,w,h,hv,edges,ctx,choice,stage)
+    q,k,v,g,b = base
+    n=len(edges)-1
+    init = ((torch.arange(n*hv*128*128).reshape(n,hv,128,128)*3 +
+             torch.arange(n)[:,None,None,None]*7) % 61 - 30).float()
+    if choice:
+        init[torch.arange(n)%3==1] = 0
+    if choice == 2:
+        init.zero_()
+    step = w+3
+    def val(t):
+        return ((t[:,None,None]*5 + 7*torch.arange(hv)[None,:,None] +
+                 torch.arange(128)[None,None,:]) % 113-56).bfloat16()
+    q.zero_()
+    q[:,:,7] = 1
+    k.copy_(q)
+    v=val(idx)
+    b=(idx%step==2)[:,None].expand(-1,hv).contiguous()
+    b=b.to(torch.float32 if choice%2 else torch.bfloat16)
+    if choice%2==0:
+        g=g.float()
+    seq=torch.bucketize(idx,torch.tensor(edges[1:]),right=True)
+    last=idx-(idx-2)%step
+    gold=val(last)
+    unseen=last<torch.tensor(edges)[seq]
+    gold[unseen]=init[seq[unseen],:,7,:].bfloat16()
+    cuts=torch.tensor(ctx.metadata.cu_seqlens[1:])-1
+    states=init[list(ctx.local_seg_seq_ids)]
+    states[:,:,7,:]=gold[cuts].float()
+    if opt['state_v_first']:
+        states=states.transpose(-1,-2)
+    return [q,k,v,g,b],opt,gold,states
+
+
+def chained(ctx,s,idx,hv,vk):
+    # Same session and context, change the mask and seed in between.
+    q=torch.zeros(hv,len(idx),128,dtype=torch.bfloat16)
+    q[:,:,7]=1
+    g=torch.zeros_like(q)
+    z=torch.zeros_like(q[...,0])
+    v=torch.ones_like(q)*13
+    inputs=[t.npu() for t in (q,q.clone(),v,g,z)]
+    seed=torch.zeros(1,hv,128,128,dtype=torch.float32).npu()
+    mask=torch.ones(1,dtype=torch.bool).npu()
+    def call(args,**kwargs):
+        return flash_kda_cp(*args,layout='NTD',cp_context=ctx,scale=1.,**kwargs)
+    legacy=call(inputs)
+    init=call([*inputs[:4],torch.ones_like(inputs[4])],output_final_state=True,state_v_first=vk)
+    # For a single dense request every shard ends with the same H.
+    replay=call(inputs,initial_state=init.final_state[:1],output_final_state=True,state_v_first=vk)
+    seed.copy_(init.final_state[:1])
+    seeded_out=call(inputs,initial_state=seed,has_initial_state=mask,state_v_first=vk)
+    seed.fill_(float('nan'))
+    mask.fill_(False)
+    reset=call(inputs,initial_state=seed,has_initial_state=mask,state_v_first=vk)
+    again=call(inputs)
+    torch.npu.synchronize()
+    s.check_completion()
+    assert torch.equal(legacy.out.cpu(),again.out.cpu()) and not legacy.out.cpu().count_nonzero()
+    assert torch.all(replay.out.cpu()==13) and torch.equal(init.final_state.cpu(),replay.final_state.cpu())
+    assert torch.equal(seeded_out.out.cpu(),replay.out.cpu()) and torch.equal(reset.out.cpu(),legacy.out.cpu())
+
 
 def suite(p, stage, quick):
+    if stage >= 40:
+        for w,h,hv in [(1,1,1),(31,1,3),(32,2,4),(65,1,8),(128,4,24),(2048,1,2),(5121,1,1),(16385,1,1)]:
+            if quick and w>2048:
+                continue
+            n=p*2*w
+            for choice in (0,1,2,3):
+                edges = [0,n] if choice == 0 else ([0,p*w,n] if choice == 2 else
+                         sorted(set([0,1,w+1,p*w+1,n-1,n])))
+                yield w,h,hv,edges,choice,-3
     if stage >= 39:
         for w,h,hv in [(1,1,1),(33,2,4),(64,1,8),(65,2,24),(2048,1,2),(5121,1,1)]:
             n = p*2*w
@@ -135,6 +221,8 @@ def check_ext(s,p,r,pe):
             types = [torch.float32 if a&bit else torch.bfloat16 for bit in (1,2)]
             batch,opt,gold,state = (exact_inputs(idx,p,w,h,hv,edges,*types) if mode < 0 else
                                     numeric(idx,p,w,h,hv,edges,*types,mode,stage,ctx))
+            if mode == -3:
+                batch,opt,gold,state = mixed(idx,p,w,h,hv,edges,ctx,a,stage)
             if mode == -2:
                 batch,opt,gold,state = seeded(idx,p,w,h,hv,edges,ctx,a,stage)
             order = ['BNSD','NTD','BSND','TND'][j%4]
@@ -153,10 +241,28 @@ def check_ext(s,p,r,pe):
             rel=float((y.double()-gold.double()).norm()/gold.double().norm().clamp_min(1e-40))
             finite=bool(y.isfinite().all())
             ok=finite and stable and math.isfinite(rel) and (mode>=0 or torch.equal(y,gold))
+            if opt.get('output_final_state'):
+                fs, duplicate = [x.final_state.cpu() for x in pair]
+                delta = float((fs.double()-state.double()).norm()/state.double().norm().clamp_min(1e-40))
+                print("STATE",j,layout,delta,flush=True)
+                ok = (ok and fs.dtype == torch.float32 and fs.shape == state.shape and
+                      torch.equal(fs,duplicate) and math.isfinite(delta) and
+                      (mode >= 0 or torch.equal(fs,state)))
+                if not ok:
+                    torch.save(dict(actual=fs,expected=state,edges=edges),f'state{pe}_{j}_{layout}.pt')
+            else:
+                ok = ok and all(x.final_state is None for x in pair)
             if not ok:
                 success=False
                 torch.save(dict(actual=y,expected=gold,edges=edges),f'fail{pe}_{j}_{layout}.pt')
             print('CHECK',json.dumps([pe,r,j,layout,w,h,hv,mode,a,stable,finite,ok,rel]),flush=True)
+    if stage >= 40:
+        for layout in ('contiguous','zigzag','contiguous'):
+            idx = indices(p,r,65,layout)
+            ctx = build_flash_kda_cp_context([0,130*p],session=s,partition_layout=layout)
+            for vk in (False,True):
+                chained(ctx,s,idx,8,vk)
+        print('REPLAY',pe,flush=True)
     return success
 
 def run():

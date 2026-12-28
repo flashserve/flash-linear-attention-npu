@@ -1440,12 +1440,45 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
 // Use the wait for X to compute Qg H,
 // then accumulate Aqk X in the same L0C and issue just one output Fixpipe.
 // The two vectors retain the FP32 state throughout this batch.
+#ifdef FLA_CP_EXTENDED
+template<bool Load>
+__aicore__ inline void TransposeState(TPipe& pipe, LocalTensor<float> src, LocalTensor<float> dst)
+{
+    constexpr int rows = Load ? K : K/2;
+    constexpr int cols = Load ? K/2 : K;
+    LocalTensor<uint32_t> offsets(TPosition::VECCALC, 65536, rows);
+    for (int r = 0; r < rows; ++r) offsets.SetValue(r, r * cols * sizeof(float));
+    Fence<HardEvent::S_V>(pipe);
+    for (int c = 0; c < cols; ++c) Gather(dst[c*rows], src, offsets, c*sizeof(float), rows);
+    Fence<HardEvent::V_MTE3>(pipe);
+}
+
+__aicore__ inline void ExportState(TPipe& pipe, GM_ADDR dst, LocalTensor<float> state,
+                                  LocalTensor<float> scratch, bool vk)
+{
+    const int lane = GetSubBlockIdx();
+    if (vk) {
+        TransposeState<false>(pipe, state, scratch);
+        DataCopy(Gm<float>(dst)[lane*K/2], scratch, DataCopyParams{K, K/16, 0, K/16});
+    } else {
+        Fence<HardEvent::V_MTE3>(pipe);
+        DataCopy(Gm<float>(dst)[lane*HALF_H], state, HALF_H);
+    }
+    Fence<HardEvent::MTE3_MTE2>(pipe);
+    Fence<HardEvent::MTE3_V>(pipe);
+}
+#endif
+
 __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int stride, int span,
                               int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr,
                               const PrepareJoin* incoming = nullptr, int alternate = 0,
                               GM_ADDR head = nullptr, int fromRows = 0, int perHead = 0,
                               GM_ADDR entry = nullptr, GM_ADDR tail = nullptr, int primary = TEST_GROUPS,
-                              __gm__ ScanCache* extra = nullptr)
+                              __gm__ ScanCache* extra = nullptr
+#ifdef FLA_CP_EXTENDED
+                               , GM_ADDR final = nullptr, bool vk = false
+#endif
+                               )
 {
     auto& s = extra ? *extra : group.cache;
     TPipe pipe;
@@ -1557,8 +1590,21 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             Fence<HardEvent::MTE3_MTE2>(pipe);
             Fence<HardEvent::MTE3_V>(pipe);
         }
+#ifdef FLA_CP_EXTENDED
+        // Residual storage is dead after the last completed state update.
+        if (final) ExportState(pipe,final,state,work,vk);
+#endif
     }
 }
+
+#ifdef FLA_CP_EXTENDED
+__aicore__ inline void FinishExtended(__gm__ ScanGroup& g, GM_ADDR dst, int stride, int span,
+                                      int count, bool carry, GM_ADDR final, bool vk)
+{
+    Finish(g,dst,stride,span,count,carry,0,nullptr,nullptr,0,nullptr,0,0,nullptr,nullptr,
+           TEST_GROUPS,nullptr,final,vk);
+}
+#endif
 
 // Both dimensions fit in the ABI's int32 fields. Their product and the
 // BF16 byte offset need 64 bits, including the first multiplication.

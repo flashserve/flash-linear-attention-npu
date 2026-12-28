@@ -10,6 +10,7 @@ struct ForwardArgs {
     float scale, bound;
     int front, preBack, postBack;
     const void *bias, *initial;
+    void *final;
 };
 int RunForward(aclrtStream stream, const ForwardArgs &x);
 } // namespace FlashKdaCp::Host

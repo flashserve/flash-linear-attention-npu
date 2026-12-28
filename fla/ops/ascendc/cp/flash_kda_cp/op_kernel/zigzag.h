@@ -38,6 +38,26 @@ __aicore__ inline GM_ADDR StateRow(GM_ADDR base, int segment, int heads, int hea
     return base ? base + (uint64_t(segment) * heads + head) * STATE_BYTES : nullptr;
 }
 
+// Only a true origin enters this function. The summary has finished,
+ // so its private temporary left.a is available until the entry is copied.
+__aicore__ inline GM_ADDR StateEntry(__gm__ ScanGroup& g, GM_ADDR src, bool vk)
+{
+    if (!vk) return src;
+    if ASCEND_IS_AIV {
+        TPipe pipe;
+        const int lane = GetSubBlockIdx();
+        LocalTensor<float> tile(TPosition::VECCALC,0,HALF_H);
+        LocalTensor<float> dest(TPosition::VECCALC,32768,HALF_H);
+        DataCopy(tile,Gm<float>(src)[lane*K/2],DataCopyParams{K,K/16,K/16,0});
+        Fence<HardEvent::MTE2_V>(pipe);
+        TransposeState<true>(pipe,tile,dest);
+        DataCopy(Gm<float>(Bytes(g.left.a))[lane*HALF_H],dest,HALF_H);
+        Fence<HardEvent::MTE3_MTE2>(pipe);
+        Fence<HardEvent::MTE3_V>(pipe);
+    }
+    return Bytes(g.left.a);
+}
+
 // Collapse the first leaf to a state before the first B-only transmission.
 // A continuation never observes an external seed, including a local turn.
 __aicore__ inline void CloseOrigin(__gm__ ScanGroup& g, GM_ADDR entry)
@@ -78,7 +98,7 @@ template<uint32_t Gate>
 __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels
 #ifdef FLA_CP_EXTENDED
-    , GM_ADDR bias, GM_ADDR initial
+    , GM_ADDR bias, GM_ADDR initial, GM_ADDR final
 #endif
     )
 {
@@ -107,7 +127,7 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
                 PrepareBatch<Gate>(g, inputs, h, pos, span);
 #ifdef FLA_CP_EXTENDED
                 if (pos == s.start && s.from != -2) {
-                    auto entry = initial && s.from < 0 ? StateRow(initial,i,view.heads,h) : Bytes(seed.b);
+                    auto entry = initial && s.from < 0 ? StateEntry(g,StateRow(initial,i,view.heads,h),view.mode & 512) : Bytes(seed.b);
                     ZigzagWire(g, channels, entry, s, ticket, true);
                 }
 #else
@@ -118,8 +138,14 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
 #else
                 const bool carry = pos + span < s.stop || s.to >= 0;
 #endif
+#ifdef FLA_CP_EXTENDED
+                FinishExtended(g, output + RowBytes(pos, view.heads, h), view.heads*K, span,
+                               (span+BT-1)/BT, carry,
+                               pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr, view.mode & 512);
+#else
                 Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
                        (span + BT - 1) / BT, carry);
+#endif
             }
             if (s.to >= 0) ZigzagWire(g, channels, Bytes(seed.b), s, ticket, false);
         }
@@ -149,7 +175,7 @@ template<uint32_t Gate, bool Roots>
 __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels
 #ifdef FLA_CP_EXTENDED
-    , GM_ADDR bias, GM_ADDR initial
+    , GM_ADDR bias, GM_ADDR initial, GM_ADDR final
 #endif
     )
 {
@@ -199,15 +225,15 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                 const int begin = side * width;
                 const int tiles = (width + BT - 1) / BT;
                 auto origin = Bytes(seed.b);
-#ifdef FLA_CP_EXTENDED
-                if (initial && root && !turn) origin = StateRow(initial,side,view.heads,h);
-#endif
                 PrepareBatch<Gate>(bank, inputs, h, begin, width);
                 if (!last) {
                     AdvanceSummary(bank, seed, 0, tiles, width);
                     if (turn) Combine<true, true>(bank, bank.right, g.left);
 #ifdef FLA_CP_EXTENDED
-                    else if (initial && root) CloseOrigin(bank, origin);
+                    else if (initial && root) {
+                        origin = StateEntry(bank,StateRow(initial,side,view.heads,h),view.mode & 512);
+                        CloseOrigin(bank,origin);
+                    }
 #endif
                 }
                 MultiRoot<Gate>(team, worker, origin, view, ticket, inputs, h, groups,
@@ -218,8 +244,13 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                         CopyHalf(Bytes(bank.left.b) + off, Bytes(g.left.b) + off);
                     }
                 }
+#ifdef FLA_CP_EXTENDED
+                FinishExtended(bank,output+RowBytes(begin,view.heads,h),view.heads*K,width,tiles,
+                               crossing && !side && last,StateRow(final,side,view.heads,h),view.mode & 512);
+#else
                 Finish(bank, output + RowBytes(begin, view.heads, h), view.heads * K, width,
                        tiles, crossing && !side && last);
+#endif
                 if ASCEND_IS_AIV {
                     DrainRoot(team, worker, ticket, m);
                 }
@@ -248,7 +279,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                         auto origin = Bytes(seed.b);
 #ifdef FLA_CP_EXTENDED
                         if (initial && s.from == -1) {
-                            origin = StateRow(initial,i,view.heads,h);
+                            origin = StateEntry(g,StateRow(initial,i,view.heads,h),view.mode & 512);
                             if (publish) CloseOrigin(g, origin);
                         }
 #endif
@@ -268,10 +299,12 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                             ZigzagShift(g, channels, origin, turn ? -1 : s.from, s.to, side, ticket, turn);
                         }
                     }
-                    Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
 #ifdef FLA_CP_EXTENDED
-                           tiles, pos + span < s.stop || s.to == -2);
+                    FinishExtended(g,output+RowBytes(pos,view.heads,h),view.heads*K,span,tiles,
+                                   pos+span < s.stop || s.to == -2,
+                                   pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & 512);
 #else
+                    Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
                            tiles, pos + span < s.stop);
 #endif
                 }

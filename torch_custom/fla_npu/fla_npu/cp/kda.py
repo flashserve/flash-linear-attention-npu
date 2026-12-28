@@ -221,7 +221,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
     error = signature = None
     try:
         if (allow_neg_eigval or
-                output_final_state or return_intermediate_states or disable_recompute):
+                return_intermediate_states or disable_recompute):
             raise NotImplementedError("unsupported A3 inference option")
         if layout not in _LAYOUT_IDS:
             raise ValueError("expected BSND, BNSD, TND or NTD")
@@ -231,24 +231,29 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                                            cp_context.metadata.num_tokens, *inputs, alpha, bias, scale)
         if bias is not None:
             bias = bias.view(hv, 128)
+        if type(output_final_state) is not bool or type(state_v_first) is not bool:
+            raise ValueError("state flags must be bool")
         seed, offset = None, 0
         if initial_state is not None or has_initial_state is not None:
-            if state_v_first:
-                raise NotImplementedError("VK input requires state layout support")
             seed, offset = _prepare_initial_state(initial_state, has_initial_state, cp_context.metadata,
                                                   hv, session.device)
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
                      use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None,
-                     g.dtype, beta.dtype, bias is not None, seed is not None)
+                     g.dtype, beta.dtype, bias is not None, seed is not None,
+                     output_final_state, state_v_first if output_final_state or seed is not None else False)
     except (ValueError, TypeError, NotImplementedError, OverflowError, RuntimeError) as exc:
         error = exc
     if session.strict_agree:
         _agree(session.group, signature, error)
     if error:
         raise error
+    final = (v.new_empty((cp_context.metadata.num_segments, hv, 128, 128),
+                         dtype=sys.modules["torch"].float32) if output_final_state else None)
+
     def submit(tensors, order):
         return _native.forward(cp_context, tuple(x.contiguous() for x in tensors), alpha, order, factor, bound,
-                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias, seed, offset)
+                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias, seed, offset,
+                               final, state_v_first)
 
     def transposed():
         axis = int(layout == "BSND")
@@ -266,4 +271,4 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         except _native.LayoutPreparationError:
             out = transposed()
             session._framework_transpose = True
-    return FlashKdaCpFwdResult(out, *([None] * 15))
+    return FlashKdaCpFwdResult(out, final, *([None] * 14))

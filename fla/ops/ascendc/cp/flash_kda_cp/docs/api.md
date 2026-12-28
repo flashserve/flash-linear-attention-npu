@@ -128,3 +128,10 @@ use_gate_in_kernel 关闭时，传入的是对数衰减。原始 C 裸指针接�
 按全局或本地新请求给出。关闭的行按零处理。续段只继承前驱，包括本卡折返。
 ACLNN 使用逐本地逻辑段对齐的初态，或为连续分片传入覆盖本地段的全局初态与
 globalSeqStart 偏移。Zigzag 原生入口要求段对齐、偏移为 0。旧 C 入口不传状态。
+
+### 末状态与轴序
+
+output_final_state=True 时返回 FP32 final_state，第一维按 local_seg_seq_ids 排列，
+包含所有本地逻辑段（折返点两段分别给出）。仅 local_seg_is_final 为真的行是全局
+请求末状态。state_v_first=True 将外部初态与末态的末两轴从 KV 改成 VK。
+内部状态和跨卡传输保持 KV。未请求时 final_state 为 None，不分配状态输出。

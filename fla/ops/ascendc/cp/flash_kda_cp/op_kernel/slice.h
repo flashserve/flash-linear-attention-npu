@@ -30,7 +30,7 @@ __aicore__ inline void AwaitSlice(__gm__ ScanGroup& owner, __gm__ ScanGroup& sou
 __aicore__ inline void SliceEntry(__gm__ ScanGroup& g, __gm__ Summary& seed,
     const __gm__ Links& links, Segment s, GM_ADDR channels, int ticket
 #ifdef FLA_CP_EXTENDED
-    , GM_ADDR initial
+    , GM_ADDR initial, bool vk
 #endif
     )
 {
@@ -39,7 +39,7 @@ __aicore__ inline void SliceEntry(__gm__ ScanGroup& g, __gm__ Summary& seed,
     auto origin = Bytes(seed.b);
 #ifdef FLA_CP_EXTENDED
     if (initial && s.from == -1) {
-        origin = initial;
+        origin = StateEntry(g,initial,vk);
         if (s.to >= 0) CloseOrigin(g,origin);
     }
 #endif
@@ -67,7 +67,7 @@ __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
     __gm__ Summary& seed, const __gm__ Links& links,
     Segment s, GM_ADDR channels, int ticket, int stamp
 #ifdef FLA_CP_EXTENDED
-    , GM_ADDR initial
+    , GM_ADDR initial, bool vk
 #endif
     )
 {
@@ -91,7 +91,7 @@ __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
     }
     if (sub+1 == pt) SliceEntry(g,seed,links,s,channels,ticket
 #ifdef FLA_CP_EXTENDED
-        ,initial
+        ,initial,vk
 #endif
         );
     for (level = level/2; level > 0; level = level/2) {
@@ -120,7 +120,7 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch,
     int groups, GM_ADDR wire, int levels
 #ifdef FLA_CP_EXTENDED
-    , GM_ADDR bias, GM_ADDR initial
+    , GM_ADDR bias, GM_ADDR initial, GM_ADDR final
 #endif
     )
 {
@@ -156,11 +156,12 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         if (s.to >= 0 || sub+1 < pt) AdvanceSummary(g,seed,0,tiles,span);
         SlicePrefix(banks+h*pt, sub, pt, seed, links[i], s, channels, ticket, stamp
 #ifdef FLA_CP_EXTENDED
-            , StateRow(initial,i,view.heads,h)
+            , StateRow(initial,i,view.heads,h),view.mode & 512
 #endif
             );
 #ifdef FLA_CP_EXTENDED
-        Finish(g,dst,view.heads*K,span,tiles,s.to == -2 && sub+1 == pt);
+        FinishExtended(g,dst,view.heads*K,span,tiles,s.to == -2 && sub+1 == pt,
+                       sub+1 == pt ? StateRow(final,i,view.heads,h) : nullptr,view.mode & 512);
 #else
         Finish(g,dst,view.heads*K,span,tiles,false);
 #endif
