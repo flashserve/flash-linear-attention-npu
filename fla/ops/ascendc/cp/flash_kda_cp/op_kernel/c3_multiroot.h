@@ -33,9 +33,14 @@ __aicore__ inline void MrState(__gm__ ScanGroup& group, __gm__ Summary& right, _
     }
 }
 
+__aicore__ inline const __gm__ int32_t* StripePlan(const __gm__ View& view)
+{
+    return reinterpret_cast<const __gm__ int32_t*>(reinterpret_cast<const __gm__ uint8_t*>(&view) + sizeof(View) + view.segments * sizeof(Links));
+}
+
 // A3 multi-root prefix. Eight adjacent ranks own eight head stripes. Each MIX
 // group transforms one leaf of its local stripe, then returns the exclusive
-// state to the original head owner. The host validates physical rank order.
+// state to the original head owner. Peers are resolved by the host.
 __aicore__ inline GM_ADDR MrSlot(__gm__ ScanGroup& g, int d)
 {
     return Bytes(g.cache.slots) - MR_BYTES + d * 4 * LANE_BYTES;
@@ -146,12 +151,13 @@ __aicore__ __attribute__((noinline)) void FuturePair(__gm__ ScanGroup& g, const 
 
 template<uint32_t Gate>
 __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR zero,
-                                 const __gm__ View& view, int ticket, const Inputs& src, int head, int groups, int look)
+                                 const __gm__ View& view, int ticket, const Inputs& src, int head, int groups, int look,
+                                 __gm__ ScanCache* entry, int rows)
 {
     namespace M = MultiRootLayout;
-    const auto* m = reinterpret_cast<const __gm__ int32_t*>(&view.parts[1]);
+    const auto* m = StripePlan(view);
     const int rank = m[M::Rank], nodes = m[M::Stripes], node = rank / 8, base = node * 8;
-    const int r = rank % 8, k = worker % 8, root = base + k;
+    const int r = rank % 8, k = worker % 8, root = m[M::Pe + k];
     // Each stripe advances as a unit. Every producer and consumer
     // uses the first head's ticket, including a partial final wave.
     const int token = ticket - k;
@@ -162,9 +168,18 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
     const int first = m[M::First + k], previous = m[M::Previous];
     const int mask = m[M::Active]; // bit i is set when leaf i sends to i+1
     const bool active = mask & (1 << k);
-    const bool carry = m[M::First] < 0;
+    const bool carry = m[M::Carry] != 0;
     const bool send = mask & (1 << r);
     if (send) MrForward(MrSlot(stripe[r], 0), g.right, root, token);
+#ifdef FLA_CP_SCAN_VARIANT
+    if (rows) {
+        // The transpose only uses summaries, send slots and a state.
+        // The terminal prefix has no predecessor in Prepare and writes
+        // only to its own output rows and to the idle optional cache.
+        PrepareBatch<Gate>(g, src, head, view.parts[1].start, rows, 0, Bytes(g.cache.prepare),
+                           nullptr, nullptr, entry);
+    }
+#endif
     // Each stripe handles one head at this root. Level d has four
     // right leaves. The set-bit worker computes A and its clear-bit
     // buddy computes B, independently for every live head in this wave.
@@ -214,7 +229,7 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         if ASCEND_IS_AIV {
             CrossCoreSetFlag<2, PIPE_MTE3>(6);
             CrossCoreWaitFlag<2, PIPE_MTE2>(7);
-            if (!lane || first < 0) MrSend(MrSlot(last, 3), local, rank + 8, token);
+            if (!lane || first < 0) MrSend(MrSlot(last, 3), local, m[M::After], token);
         }
         if ASCEND_IS_AIC {
             CrossCoreWaitFlag<2, PIPE_MTE2>(6);
@@ -233,13 +248,13 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
             if (m[M::Forward + d]) {
                 if (k == 6) {
                     if ASCEND_IS_AIV {
-                        if (lane == 1 && base - dist > previous) MrSend(slot, old, rank + dist, token);
+                        if (lane == 1 && base - dist > previous) MrSend(slot, old, m[M::After + d], token);
                     }
                 } else if (k == 7) {
                     if ASCEND_IS_AIV {
                         CrossCoreSetFlag<2, PIPE_MTE3>(6);
                         CrossCoreWaitFlag<2, PIPE_MTE2>(7);
-                        if (lane == 0) MrSend(slot, old, rank + dist, token);
+                        if (lane == 0) MrSend(slot, old, m[M::After + d], token);
                     }
                     if ASCEND_IS_AIC {
                         CrossCoreWaitFlag<2, PIPE_MTE2>(6);
@@ -276,7 +291,7 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
     }
     if (k < 7 && active && first < 0) {
         if ASCEND_IS_AIV { LocalWait(MrFlag(last, 3), token, g); }
-        MrState(g, local, MrData(stripe[resultIndex], 3), g.right);
+        MrState(g, local, MrData(stripe[resultIndex], 3), g.left);
     }
     // B is sent by lane 0 but consumed by both lanes. Join the two
     // retirement lists before returning any scatter or doubling credit.
@@ -285,12 +300,12 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         // the remote copy acknowledgement and retirement of local readers.
         const int dst = (k + 1) % 8;
         const bool publish = k == 7 ? carry : active;
-        const bool receive = view.parts[0].from >= 0;
+        const bool receive = m[M::Receive] != 0;
         StateChannel out(MrShift(stripe[r], lane), STATE_BYTES / 2);
         StateChannel in(MrShift(g, lane), STATE_BYTES / 2);
         if (publish) {
-            auto b = k == 7 ? MrSlot(stripe[resultIndex], 3) : (first < 0 ? Bytes(g.right.b) : Bytes(local.b));
-            out.Send(b + off, STATE_BYTES / 2, base + dst, token);
+            auto b = k == 7 ? MrSlot(stripe[resultIndex], 3) : (first < 0 ? Bytes(g.left.b) : Bytes(local.b));
+            out.Send(b + off, STATE_BYTES / 2, m[M::Pe + dst], token);
         }
         if (k != 7) LocalSignal(MrFlag(g, 4), token);
     }
@@ -307,7 +322,7 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
     if ASCEND_IS_AIV {
         const int dst=(k+1)%8;
         const bool publish=k == 7?carry:active;
-        const bool receive=view.parts[0].from>=0;
+        const bool receive=m[M::Receive] != 0;
         StateChannel out(MrShift(stripe[r], lane), STATE_BYTES / 2);
         StateChannel in(MrShift(g, lane), STATE_BYTES / 2);
         if (k != 7) {
@@ -317,11 +332,11 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
             CrossCoreSetFlag<2, PIPE_MTE3>(6);
             CrossCoreWaitFlag<2, PIPE_MTE2>(7);
             if (carry) {
-                if (!lane || base - 8 > previous) MrWire(MrSlot(last, 3)).Release(rank - 8, token);
+                if (!lane || base - 8 > previous) MrWire(MrSlot(last, 3)).Release(m[M::Before], token);
                 for (int d = 0; (1 << d) < nodes - 1; ++d) {
                     if (base - (8 << d) > previous) {
                         if (!lane || base - (16 << d) > previous) {
-                            MrWire(MrSlot(stripe[d], 3)).Release(rank - (8 << d), token);
+                            MrWire(MrSlot(stripe[d], 3)).Release(m[M::Before + d], token);
                         }
                     }
                 }
@@ -333,7 +348,14 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         if (active) MrWire(MrSlot(stripe[r], 0)).Release(root, token);
         if (receive) {
             LocalWait(in.ready, token, g);
-            CopyHalf(Bytes(g.left.b) + off, in.data);
+            if (view.parts[0].from >= 0) {
+                CopyHalf(Bytes(g.left.b) + off, in.data);
+            } else {
+                // The outgoing summary has retired. No subsequent segment
+                // on this rank can start a second summary in this wave.
+                CopyHalf(Bytes(g.left.a) + off, in.data);
+                CopyHalf(Bytes(g.left.b) + off, zero + off);
+            }
             // Data is indexed by source r at the receiver. Credits must
             // instead be indexed by destination r at the sender. A root
             // has up to eight live sends with the same token per lane.

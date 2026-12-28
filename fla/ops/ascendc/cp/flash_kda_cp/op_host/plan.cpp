@@ -41,6 +41,9 @@ using Pieces = std::vector<Piece>;
 struct Partition {
     std::vector<Pieces> parts;
     std::vector<Chain> chains;
+    // Every rank has at most one run of private pieces. Each piece
+    // retains its own tile rounding and state charge.
+    std::array<Work, MaxRanks> privateScan{};
     bool aligned = true;
 };
 
@@ -56,6 +59,7 @@ bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
         return false;
     }
     p.parts.resize(world);
+    p.chains.reserve(count - 1);
     for (int i = 1; i < count; ++i) {
         if (edges[i] <= edges[i - 1] || edges[i] > total) return false;
         const int64_t lo = edges[i - 1];
@@ -70,6 +74,9 @@ bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
             const int begin = static_cast<int>(std::max(lo, base) - base);
             const int end = static_cast<int>(std::min(hi, base + n) - base);
             p.parts[r].push_back({begin, end, first, last});
+            if (first == last && end - begin < n) {
+                p.privateScan[r] += Work(Tiles(end - begin)) * (W::Prepare + W::Direct) + 2 * W::State;
+            }
             p.aligned &= (end - begin) % (2 * Chunk) == 0;
         }
     }
@@ -232,6 +239,10 @@ Work Direct(int Groups, const Partition &p, int heads, int route, bool localFirs
             clocks[i].cursor = 0;
             left += static_cast<int>(p.parts[i].size());
         }
+        // With no predecessor, DirectPiece adds a duration independent
+        // of the incoming clock. Reuse only within this wave and route.
+        int length = 0;
+        Work duration = 0;
         while (left) {
             const int before = left;
             for (int i = 0; i < world; ++i) {
@@ -240,7 +251,16 @@ Work Direct(int Groups, const Partition &p, int heads, int route, bool localFirs
                 const auto &seg = Ordered(p.parts[i], i, r.cursor, route, localFirst);
                 auto *prev = i > seg.first ? &clocks[i - 1] : nullptr;
                 if (prev && !prev->pending) continue;
-                DirectPiece(r, prev, seg.Length(), wave, route, refine);
+                if (prev) {
+                    DirectPiece(r, prev, seg.Length(), wave, route, refine);
+                } else if (seg.Length() == length) {
+                    r.end += duration;
+                } else {
+                    const Work start = r.end;
+                    length = seg.Length();
+                    DirectPiece(r, nullptr, length, wave, route, refine);
+                    duration = r.end - start;
+                }
                 // For an unbroken chain an unpaired partial second bank
                 // leaves the main bank's Finish exposed before the state
                 // handoff. Model one bank of lost overlap per sender.
@@ -278,65 +298,118 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
 // sequences on that fixed DB team, the last reader can overlap Finish.
 enum class ScanOrder { Estimate, Forward, Reverse };
 
-Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
-          int summaryWork = W::Summary, ScanOrder order = ScanOrder::Estimate)
+struct ScanWork {
+    Work ready;
+    Work replay;
+};
+
+// Charge the helper join and spill before sending. Only evicted batches
+// need a new Prepare after the exclusive entry becomes available.
+ScanWork EstimateStep(const Wave &wave, int tokens, int n, bool single, bool outgoing, int summaryWork,
+                      ScanOrder order, bool cold)
 {
-    // Long scan chains can retain the outgoing piece even on a bridge
-    // rank. Count the optional bank when comparing team sizes. Compare
-    // traversal orders conservatively when a rank owns several pieces.
-    constexpr int minChainRanks = 8;
-    const bool whole = std::all_of(p.parts.begin(), p.parts.end(),
-                                   [](const Pieces &parts) { return parts.size() == 1; });
-    const bool deep = std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) {
-        return c.last - c.first + 1 >= minChainRanks;
-    });
+    const int primary = wave.primary;
+    const int blocks = Tiles(n);
+    const int summary = outgoing ? blocks : 0;
+    // Match KdaCpScan: only a single segment can prefetch.
+    // A long segment assists the first full bank, never a replay.
+    const int extent = n >= DirectTiles * Chunk ? DirectTiles * Chunk : n;
+    const bool bank = n <= MainTiles * Chunk;
+    PrepSplit split{};
+    if (single && (bank || extent == DirectTiles * Chunk)) {
+        split = wave.Split(extent, summary ? PrepUse::Summary : PrepUse::Entry, bank);
+    }
+    const int tail = split.tail / Chunk;
+    const int front = wave.first ? split.front / Chunk : 0;
+    // A rank-local allocation failure uses bounded replay. Never
+    // use the allocation result to select a collective route.
+    const bool retained = summary &&
+        ScanTail::ExtraTiles(n, Chunk, DirectTiles, MainTiles) != 0;
+    // Without helpers the long stream keeps both final slots,
+    // including a partially filled slot. Count only evicted batches.
+    constexpr int full = ScanTail::MaxBanks * MainTiles;
+    const bool rolling = primary == wave.Groups && summary > full;
+    const int saved = rolling ? full - SpareTiles : MainTiles;
+    const int evicted = !retained && summary > saved ?
+        (blocks - saved - 1) / SpareTiles : 0;
+    // The last active owner has the fewest future heads for spill banks.
+    const int future = (wave.heads - wave.first - wave.owners) / primary;
+    // TransferBank saves replay work only for the first two main
+    // windows, with an assisted first window and a later replay.
+    const bool canSave = tail && n > extent && n <= 2 * MainTiles * Chunk;
+    const int banks = canSave ? std::min(evicted, future * (tokens / BankRows)) : 0;
+    // The evicted batches would have been produced immediately
+    // before Finish. A retained batch is read much later, after
+    // Summary, possibly after all reusable inputs have left L2.
+    const Work again = Work(evicted - banks) * SpareTiles * W::Prepare;
+    const bool defer = order != ScanOrder::Estimate;
+    Work reload = defer ? again : 0;
+    if (cold && (retained || rolling)) {
+        constexpr int reads = W::Shared + W::D;
+        const int bounded = (blocks - MainTiles - 1) / SpareTiles;
+        const int transferred = canSave ? std::min(bounded, future * (tokens / BankRows)) : 0;
+        const int survive = std::max(0, bounded - transferred - evicted + banks) * SpareTiles;
+        reload += Work(survive) * reads;
+    }
+    const int unit = W::Prepare;
+    const Work ready = HelperReady(wave, tail, unit) +
+                       (summary && tail ? summaryWork : 0);
+    const int prefix = Tiles(extent) - tail;
+    const Work work = (prefix - front) * unit + (summary ? prefix * summaryWork : 0);
+    const int remaining = blocks - Tiles(extent);
+    const Work readyTime = W::State + std::max(work, ready) +
+              Work(remaining) * unit +
+              (summary ? (Work(remaining) + tail) * summaryWork : 0) + Work(banks) * SpareTiles * BankWork;
+    return {readyTime + (defer ? 0 : again), reload};
+}
+
+Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
+          int summaryWork = W::Summary, ScanOrder order = ScanOrder::Estimate, bool cold = false)
+{
+    // OutgoingTokens is defined for every scan rank with a successor.
+    // Model the optional allocation as successful. A local failure
+    // changes only that rank's bounded replay, never the planned collective.
     Times end{};
     for (int h = 0; h < heads; h += primary) {
         const Wave wave{primary, heads, h, std::min(primary, heads - h), policy, Groups};
+        // A single piece covers this entire rank. Within one wave
+        // its cost can differ only by the presence of a successor.
+        ScanWork whole[2]{};
         for (size_t j = 0; j < p.chains.size(); ++j) {
             const auto &chain = p.chains[order == ScanOrder::Reverse ? p.chains.size() - 1 - j : j];
             const int first = chain.first;
             const int last = chain.last;
-            Times drain{};
+            // With several pieces on a rank, a private piece has no
+            // helper split, predecessor, outgoing summary, or replay.
+            // It advances this rank alone. In either direction all such
+            // pieces are consecutive between the two possible cuts.
+            if (first == last && p.privateScan[first]) {
+                const auto &parts = p.parts[first];
+                end[first] += p.privateScan[first];
+                j += parts.size() - (parts.front().first < first) - (parts.back().last > first) - 1;
+                continue;
+            }
+            Times drain;
+            // All entries in [first, last] are assigned below for this chain.
+            // Evicted batches are prepared again after the exclusive prefix.
+            // The cold projection also accounts for reading the retained tiles.
+            Times reload;
             auto count = [&](int r) {
                 return p.parts[r][r == first ? chain.index : 0].Length();
             };
             for (int i = first; i <= last; ++i) {
                 const int n = count(i);
                 const bool single = p.parts[i].size() == 1;
-                const int blocks = Tiles(n);
-                const int summary = i < last ? blocks : 0;
-                // Match KdaCpScan: only a single segment can prefetch.
-                // A long segment assists the first full bank, never a replay.
-                const int extent = n >= DirectTiles * Chunk ? DirectTiles * Chunk : n;
-                const bool bank = n <= MainTiles * Chunk;
-                PrepSplit split{};
-                if (single && (bank || extent == DirectTiles * Chunk)) {
-                    split = wave.Split(extent, summary ? PrepUse::Summary : PrepUse::Entry, bank);
+                const bool outgoing = i < last;
+                ScanWork work = whole[outgoing];
+                if (!single || !work.ready) {
+                    work = EstimateStep(wave, tokens, n, single, outgoing, summaryWork, order, cold);
+                    if (single) whole[outgoing] = work;
                 }
-                const int tail = split.tail / Chunk;
-                const int front = wave.first ? split.front / Chunk : 0;
-                // A rank-local allocation failure uses bounded replay. Never
-                // use the allocation result to select a collective route.
-                const bool retained = deep && (whole || order == ScanOrder::Estimate) &&
-                    ScanTail::ExtraTiles(n, Chunk, DirectTiles, MainTiles) != 0;
-                const int evicted = !retained && summary > MainTiles ?
-                    (blocks - MainTiles - 1) / SpareTiles : 0;
-                // The last active owner has the fewest future heads for spill banks.
-                const int future = (heads - h - wave.owners) / primary;
-                // TransferBank saves replay work only for the first two main
-                // windows, with an assisted first window and a later replay.
-                const bool canSave = tail && n > extent && n <= 2 * MainTiles * Chunk;
-                const int banks = canSave ? std::min(evicted, future * (tokens / BankRows)) : 0;
-                const int unit = W::Prepare;
-                const Work ready = HelperReady(wave, tail, unit) +
-                                   (summary && tail ? summaryWork : 0);
-                const int prefix = Tiles(extent) - tail;
-                const Work work = (prefix - front) * unit + (summary ? prefix * summaryWork : 0);
-                const int remaining = blocks - Tiles(extent);
-                end[i] += W::State + std::max(work, ready) +
-                          (Work(remaining) + (evicted - banks) * SpareTiles) * unit +
-                          (summary ? (Work(remaining) + tail) * summaryWork : 0) + Work(banks) * SpareTiles * BankWork;
+                // Exchange reads only entries in this chain's rank interval.
+                drain[i] = 0;
+                end[i] += work.ready;
+                reload[i] = work.replay;
             }
             // Last rank consumes the exclusive entry only.
             for (int step = 1; step < last - first; step *= 2) {
@@ -344,7 +417,7 @@ Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, Pr
             }
             Exchange(end, drain, first, last, 1, W::State / 2, 0);
             for (int i = first; i <= last; ++i) {
-                const Work finish = Work(Tiles(count(i))) * W::Direct;
+                const Work finish = Work(Tiles(count(i))) * W::Direct + reload[i];
                 // RetirePrefix follows Finish, so only late credits extend
                 // the owner's critical path on an established scan team.
                 end[i] = (order == ScanOrder::Estimate ? std::max(end[i], drain[i]) + finish :
@@ -390,53 +463,124 @@ PrepPolicy Rounding(int Groups, const Partition &p, int route, int main)
     return upper ? PrepPolicy::Ceil : PrepPolicy::Floor;
 }
 
-bool SupportsPrimary(int route, int heads, int primary)
+bool SupportsPrimary(int route, int heads)
 {
     if (route == FLASH_KDA_CP_PAIRED) return heads % 2 == 0;
     if (route == FLASH_KDA_CP_COLUMNS) return heads % 2 == 0;
     return true;
 }
 
-// Return zero when the stripe descriptor or the symmetric reservation is unavailable.
-int StripeSpan(const FlashKdaCpTopology &t, const Partition &p)
+// Estimate work on the dependency path, not the sum of concurrent
+// sends. All values use the same tile units as Scan. A tree consumes
+// two operands and produces one result; its separate B worker also
+// reads the additive term. A/B products execute on distinct workers.
+int Depth(int leaves)
 {
-    namespace M = MultiRootLayout;
-    if (!M::EligibleWorld(t.world)) return 0;
-    // Scatter and gather need enough live leaves. Short fragments
-    // and plans with no long chain retain the ordinary scan protocol.
-    int longest = 0;
-    for (const auto &chain : p.chains) {
-        const int ranks = chain.last - chain.first + 1;
-        if (ranks < M::Width / 2) return 0;
-        longest = std::max(longest, ranks);
-    }
-    if (longest <= M::Width) return 0;
-    // Decide collectively. Split sequences are allowed at rank boundaries.
-    for (int j = 0; j < t.world; ++j) {
-        int base = j / M::Width * M::Width;
-        if (p.parts[j].size() != 1 || t.rankToPe[j] != j || t.hostByPe[j] != t.hostByPe[base]) return 0;
-    }
-    return longest;
+    int levels = 0;
+    for (int span = 1; span < leaves; span *= 2) ++levels;
+    return levels;
 }
 
-// Cost in tile-work units. The stripe protocol replaces the longest
-// doubling chain, but the scatter/gather competes with the next wave.
-// A3 calibration: two compose intervals up to four stripes, then credit one
-// saved state transfer per stripe crossed at each further distance. Helpers and partial waves expose more of
-// the handoff. No rank-local timing or allocation enters the decision.
-Work StripeDelta(int Groups, int longest, int heads, int primary, int blocks, bool partial)
+Work PrefixSaving(const FlashKdaCpTopology &t, const Partition &p, const Chain &c)
 {
-    int credit = 2 * W::Compose;
-    for (int span = 4 * MultiRootLayout::Width; span < longest; span *= 2) {
-        credit += (span / MultiRootLayout::Width) * W::State;
+    constexpr int width = MultiRootLayout::Width;
+    const int leaves = c.last - c.first;
+    // A physical stripe needs all head roots. A truncated final group
+    // can still run ordinary doubling. Virtual leaves require no message.
+    if (!leaves || c.last >= t.world / width * width) return 0;
+    auto host = [&](int r) { return t.hostByPe[t.rankToPe[r]]; };
+    const int left = c.first / width, right = c.last / width;
+    int remote = 0;
+    for (int step = 1; step < leaves; step *= 2) {
+        for (int r = c.first; r + step < c.last; ++r) {
+            if (host(r) != host(r + step)) {
+                ++remote;
+                break;
+            }
+        }
     }
-    const int waves = (heads + primary - 1) / primary;
-    // A short train of heads cannot hide the first remote composition.
-    if (longest > 2 * MultiRootLayout::Width && waves < 3) credit -= W::Compose;
-    const bool helpers = primary < Groups;
-    const bool tail = heads % primary != 0 && (partial || waves > 4);
-    const int pressure = 1 + helpers + tail + (helpers && waves > 4);
-    return waves * (Work(pressure) * blocks - credit);
+    const Work db = Depth(leaves) * (W::Compose + 2 * W::State) + remote * 2 * W::State;
+    int local = 0, scatter = 0, bridge = 0, relay = 0;
+    for (int b = left; b <= right; ++b) {
+        const int base = b * width;
+        const int lo = std::max(base, c.first), hi = std::min(base + width, c.last);
+        for (int r = lo; r < hi; ++r) {
+            int levels = 0;
+            for (int step = 1; step < width; step *= 2) {
+                if ((r & step) && (r & -step) > lo) ++levels;
+            }
+            local = std::max(local, levels);
+            int peers = 0;
+            for (int k = 0; k < width; ++k) peers += host(r) != host(base + k);
+            scatter = std::max(scatter, peers);
+        }
+        // A split rank holds a root for every head group. Private
+        // fragments cannot leave this root while its readers are live.
+        // Round each fragment separately; even a one-row job issues
+        // a tile. The terminal and outgoing jobs can overlap one another.
+        for (int r = base; r < base + width; ++r) {
+            const auto &parts = p.parts[r];
+            if (parts.size() > 1) {
+                int serial = std::max(Tiles(parts.front().Length()), Tiles(parts.back().Length()));
+                for (size_t i = 1; i + 1 < parts.size(); ++i) serial += Tiles(parts[i].Length());
+                bridge = std::max(bridge, serial);
+            }
+        }
+    }
+    // The first boundary uses a direct summary handoff. Subsequent
+    // distances double over stripe roots rather than individual ranks.
+    for (int step = 1; step <= right - left; step *= 2) {
+        for (int b = left; b + step <= right; ++b) {
+            bool crosses = false;
+            for (int k = 0; k < width; ++k) {
+                crosses |= host(b * width + k) != host((b + step) * width + k);
+            }
+            if (crosses) {
+                ++relay;
+                break;
+            }
+        }
+    }
+    const int seams = right - left;
+    const int combine = local + Depth(seams) + (seams && c.last % width > 1);
+    const int messages = 2 + 1 + 2 + (seams ? 2 : 0) + 2 * Depth(seams);
+    const Work mr = Work(combine) * 4 * W::State +
+                    Work(messages + 2 * relay + 3 * scatter) * W::State + Work(bridge) * W::Direct;
+    return db - mr;
+}
+
+struct PrefixCosts {
+    int longest = 0;
+    Work saving = 0;
+    Work Delta(int groups, int heads, int main, int blocks) const
+    {
+        const int waves = 1 + (heads - 1) / main;
+        // Charge startup once. Each later wave with helpers must join
+        // the next suffix. Only the last wave has inactive head owners.
+        // The prefix and its scatter/gather are paid on every wave.
+        const int idle = waves * main - heads;
+        const Work joins = main < groups ? waves - 1 : 0;
+        const Work issue = Work(blocks) * (1 + joins) + Work(blocks) * idle / main;
+        // The private bank can carry the next wave only over its own
+        // extent. Later windows cannot use that overlap.
+        const Work drain = Work(std::max(0, blocks - MainTiles)) * (waves - 1);
+        // Both protocols retain the same windows on a full team.
+        return issue + drain - Work(waves) * saving;
+    }
+};
+
+PrefixCosts EstimatePrefixes(const FlashKdaCpTopology &t, const Partition &p)
+{
+    PrefixCosts costs;
+    for (const auto &c : p.chains) {
+        const int length = c.last - c.first + 1;
+        if (length < costs.longest) continue;
+        const Work saving = PrefixSaving(t, p, c);
+        costs.saving = length == costs.longest ? std::min(costs.saving, saving) : saving;
+        costs.longest = length;
+    }
+    if (costs.saving <= 0) costs.longest = 0;
+    return costs;
 }
 
 // A terminal private suffix competes with the incoming state when
@@ -474,13 +618,73 @@ Work ColumnChecks(const Partition &p, int heads, int primary)
     return lanes * ((lanes - 1) * windows + lanes * (windows - 1));
 }
 
+// Count only live dependencies. A cut at a sequence boundary sends
+// nothing, even when adjacent logical ranks reside on different hosts.
+bool PreferChain(const Partition &p, const FlashKdaCpTopology &t, const FlashKdaCpShape &shape,
+                 Work direct, int primary, int route, Work scan, const Plan &team, bool multi, int groups,
+                 Work reread)
+{
+    auto remote = [&](int a, int b) {
+        return t.hostByPe[t.rankToPe[a]] != t.hostByPe[t.rankToPe[b]];
+    };
+    const int heads = shape.heads;
+    const int blocks = Tiles(shape.tokens);
+    int relays = 0, depth = 0, remoteRounds = 0;
+    for (const auto &c : p.chains) {
+        int hops = 0, levels = 0;
+        for (int r = c.first; r < c.last; ++r) hops += remote(r, r + 1);
+        int remoteLevels = 0;
+        for (int step = 1; step < c.last - c.first; step *= 2) {
+            ++levels;
+            // The terminal rank only receives the exclusive shift.
+            for (int r = c.first; !multi && r + step < c.last; ++r) {
+                if (remote(r, r + step)) {
+                    ++remoteLevels;
+                    break;
+                }
+            }
+        }
+        remoteRounds = std::max(remoteRounds, remoteLevels);
+        relays = std::max(relays, hops);
+        depth = std::max(depth, levels);
+    }
+    const int lanes = route == FLASH_KDA_CP_PAIRED ? 2 : 1;
+    const int waves = 1 + (heads - 1) / (lanes * primary);
+    // The state and receipt gate the next chain step. Price one transfer
+    // in each direction per exposed hop, in tile units, not microseconds.
+    direct += Work(waves) * relays * (lanes + 1) * W::State;
+    // The scan may distribute private pieces across idle helpers. In a
+    // recurrence their state restarts remain serial on each active lane.
+    int restarts = 0;
+    for (const auto &parts : p.parts) {
+        restarts = std::max(restarts, static_cast<int>(parts.size()) - 1);
+    }
+    direct += Work(waves) * restarts * lanes * W::State;
+    const int rounds = 1 + (heads - 1) / team.primary;
+    // MR already includes stripe handoff in PrefixSaving. A doubling
+    // round sends two state matrices, the final shift sends just one.
+    const Work links = Work(rounds) * (2 * remoteRounds + (relays != 0)) * W::State;
+    if (direct >= scan + links + reread) return false;
+    if (!multi) {
+        for (auto order : {ScanOrder::Forward, ScanOrder::Reverse}) {
+            scan = std::min(scan, Scan(groups, p, heads, shape.tokens,
+                                       team.primary, team.split, W::Summary, order));
+        }
+    }
+    // Independent segments need not serialize every bridge. Also compare
+    // against a fully overlapped scan wave on the critical rank.
+    const Work wave = Work(blocks) * (W::Prepare + W::Summary + W::Direct) +
+                      depth * W::Compose;
+    return direct < std::min(scan, rounds * wave) + links + reread;
+}
+
 bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
-            bool singleHost, Plan &out)
+            int hosts, Plan &out)
 {
     const int heads = shape.heads;
     const int blocks = Tiles(shape.tokens);
-    const int longest = StripeSpan(t, p);
-    const bool partial = p.chains.size() > 1 || !p.aligned;
+    const auto prefixes = EstimatePrefixes(t, p);
+    const int longest = prefixes.longest;
     // At a terminal rank local-first can overlap a complete private piece
     // with the inbound state. Require a real reordering opportunity.
     const bool reorder = std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
@@ -489,6 +693,9 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
     const Work localDrain = reorder ? LocalDrain(p) : 0;
     const bool fragmented = std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
         return v.size() > 1;
+    });
+    const bool allSplit = std::none_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
+        return v.size() == 1;
     });
     const bool resident = shape.tokens <= MainTiles * Chunk && p.aligned && !fragmented &&
         std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) { return c.last - c.first >= 7; });
@@ -513,10 +720,12 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
         for (int main = Groups - 8; main <= Groups; main += 2) {
             const int aux = Groups - main;
             if (aux && main > 5 * aux) continue;
-            if (!SupportsPrimary(route, heads, main)) continue;
+            if (!SupportsPrimary(route, heads)) continue;
             const int waves = (heads + main - 1) / main;
             for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared, PrepPolicy::Lookahead}) {
-                if (main == Groups && policy != PrepPolicy::Mixed) continue;
+                // Only a single-piece rank can use a split in EstimateStep.
+                // Without one, all scan policies tie and Mixed is first.
+                if ((main == Groups || (scan && allSplit)) && policy != PrepPolicy::Mixed) continue;
                 if (policy == PrepPolicy::Shared && (ragged || main != 2 * aux || route != FLASH_KDA_CP_COLUMNS)) continue;
                 if (policy == PrepPolicy::Lookahead &&
                     (!scan || main != 2 * aux || heads % main || shape.tokens > MainTiles * Chunk)) continue;
@@ -576,27 +785,47 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
                 }
                 consider(cost, false);
                 if (scan && longest && main % MultiRootLayout::Width == 0) {
-                    consider(cost + StripeDelta(Groups, longest, heads, main, blocks, partial), true);
+                    consider(cost + prefixes.Delta(Groups, heads, main, blocks), true);
                 }
             }
         }
     };
-    if (singleHost) {
+    if (hosts <= 2) {
         offer(FLASH_KDA_CP_DIRECT);
         offer(FLASH_KDA_CP_PAIRED);
         offer(FLASH_KDA_CP_COLUMNS);
         recurrence = {best, out.route, out.primary, bool(out.localFirst), out.split};
     }
+    // Compare whole families after selecting the actual scan team.
+    if (hosts == 2) best = std::numeric_limits<Work>::max();
     offer(FLASH_KDA_CP_SCAN);
     // C1 streams successive head waves along the chain. Multi-root C3
     // must retire the stripe's readers before reusing its slots. Estimate
     // this inter-wave dependency separately from the within-wave scan.
-    if (multi && recurrence.route) {
+    if (out.route == FLASH_KDA_CP_SCAN && recurrence.route && (multi || hosts == 2 || blocks > DirectTiles)) {
         int levels = 0;
         for (int step = 1; step < longest - 1; step *= 2) ++levels;
         const int transitions = (heads - 1) / out.primary;
         const Work exposed = std::max<Work>(0, Work(levels) * W::Compose - Work(blocks) * W::Update);
-        if (recurrence.cost < best + transitions * exposed) {
+        // Budget two scatter matrices and one returning state at each
+        // stripe transition. This estimates reuse latency for the same
+        // workers, independent of which rank builds the plan.
+        constexpr Work credits = 3 * W::State;
+        const Work scan = best + (multi ? transitions * std::max(exposed, credits) : 0);
+        // This is a comparison between families with a fixed scan team.
+        // A single long local window cannot use the resident relay. Its
+        // nominal Scan score is already available before the tree delta.
+        Work reread = 0;
+        if (blocks > DirectTiles) {
+            const Work nominal = best - (multi ? prefixes.Delta(Groups, heads, out.primary, blocks) : 0);
+            const Work delayed = Scan(Groups, p, heads, shape.tokens, out.primary, out.split,
+                                      W::Summary, ScanOrder::Estimate, true);
+            reread = std::max<Work>(0, delayed - nominal);
+        }
+        const bool prefer = hosts == 2 ?
+            PreferChain(p, t, shape, recurrence.cost, recurrence.primary,
+                        recurrence.route, scan, out, multi, Groups, reread) : recurrence.cost < scan + reread;
+        if (prefer) {
             multi = false;
             out.route = recurrence.route;
             out.primary = recurrence.primary;
@@ -644,77 +873,494 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
     return multi;
 }
 
-void PlanMultiRoot(const FlashKdaCpTopology &t, const Partition &p, Plan &out)
+// Shared protocol graph. Each rank can be the last consumer of one
+// sequence and the first producer of another. Only adjacent live edges
+// participate in the stripe transpose.
+struct StripeEdges {
+    std::array<bool, MaxRanks> send{};
+    bool Receives(int r) const { return r && send[r - 1]; }
+    bool Uses(int r, const Piece &s) const
+    {
+        return (r > s.first && Receives(r)) || (r < s.last && send[r]);
+    }
+};
+
+// Evaluate one complete head stripe at a time. Whole stripes in a wave
+// have the same dependency graph. All times are TileWork units, never clocks.
+using PrivateRoles = std::array<int8_t, MaxSegments>;
+
+// Roles use descriptor order. In particular, ties between equal private
+// pieces have the same precedence during pricing and descriptor emission.
+PrivateRoles AssignPrivate(const Pieces &parts, int rank, bool reverse, int groups, int primary, int heads)
+{
+    PrivateRoles role{};
+    const int helpers = groups - primary;
+    const int size = static_cast<int>(parts.size());
+    if (size == 1) return role;
+    if (parts.front().first == rank && parts.back().last == rank) {
+        std::fill_n(role.begin(), size, ScanPiece::LocalTeam);
+    } else if (helpers) {
+        // A private piece owns no mailbox. List-schedule whole pieces
+        // while the slowest helper can finish within the owner wave.
+        const int ownerWaves = (heads + primary - 1) / primary;
+        const int helperWaves = (heads + helpers - 1) / helpers;
+        std::array<int, MaxSegments> candidates{};
+        std::array<Work, MaxSegments> costs{};
+        Work busy = 0, assigned = 0;
+        int count = 0;
+        for (int i = 0; i < size; ++i) {
+            const auto &piece = parts[reverse ? size - i - 1 : i];
+            const int tiles = Tiles(piece.Length());
+            costs[i] = Work(tiles) * (W::Prepare + W::Direct) + W::State;
+            busy += costs[i] + (piece.last > rank ? Work(tiles) * W::Summary : 0);
+            if (piece.first == rank && piece.last == rank) candidates[count++] = i;
+        }
+        std::sort(candidates.begin(), candidates.begin() + count,
+            [&](int i, int j) { return costs[i] == costs[j] ? i < j : costs[i] > costs[j]; });
+        for (int j = 0; j < count; ++j) {
+            const int i = candidates[j];
+            if ((assigned + costs[i]) * helperWaves > (busy - costs[i]) * ownerWaves) continue;
+            role[i] = ScanPiece::Auxiliary;
+            assigned += costs[i];
+            busy -= costs[i];
+        }
+    }
+    return role;
+}
+
+struct PrefixPath {
+    static constexpr int Width = MultiRootLayout::Width;
+    static constexpr int DistanceCount = MultiRootLayout::Levels;
+    using Stripe = std::array<Work, Width>;
+    struct Lane {
+        Work before = 0;
+        Work readers = 0;
+        Work entry = 0;
+        Work retire = 0;
+        Work shift = 0;
+        Work handoff = 0;
+        std::array<Work, DistanceCount> relay{};
+        std::array<Work, Levels> doubling{};
+    };
+    const Partition &p;
+    const FlashKdaCpTopology &t;
+    const StripeEdges &edges;
+    int heads;
+    int primary;
+    bool reverse;
+    int workers = 0;
+    int tokens = 0;
+    PrepPolicy split = PrepPolicy::None;
+    std::array<Lane, MaxRanks> lane{};
+    std::array<bool, MaxRanks / Width> roots{};
+    Times done{};
+
+    Work Wire(int a, int b, int matrices) const
+    {
+        const bool remote = t.hostByPe[t.rankToPe[a]] != t.hostByPe[t.rankToPe[b]];
+        return Work(matrices) * W::State * (1 + int(remote));
+    }
+
+    // No rank can be an intermediate sender in two different chains.
+    // Doubling always goes right, independently of the local piece order.
+    Work AdvanceDoubling(int r, const Piece &s, Work ready)
+    {
+        if (r < s.last) {
+            const int span = r - s.first;
+            for (int d = 0; d < Levels; ++d) {
+                const int step = 1 << d;
+                if (r + step < s.last) {
+                    ready += Wire(r, r + step, 1 + int(span >= step));
+                    lane[r].doubling[d] = ready;
+                }
+                if (span < step) continue;
+                auto &src = lane[r - step];
+                ready = std::max(ready, src.doubling[d]);
+                ready += span < 2 * step ? 4 * W::State : W::Compose;
+                src.retire = std::max(src.retire, ready);
+            }
+            ready += Wire(r, r + 1, 1);
+            lane[r].shift = ready;
+        }
+        if (r > s.first) {
+            auto &src = lane[r - 1];
+            ready = std::max(ready, src.shift) + W::State;
+            src.retire = std::max(src.retire, ready);
+        }
+        return ready;
+    }
+
+    // At a root the two products have independent workers. Closed
+    // prefixes consume only B as the left operand of their parent.
+    void Root(int r, int base)
+    {
+        Stripe owner{}, a{}, b{};
+        for (int k = 0; k < Width; ++k) {
+            const int peer = base + k;
+            owner[k] = lane[r].before + (edges.send[r] ? Wire(r, peer, 2) : 0);
+            if (edges.send[peer]) a[k] = b[k] = lane[peer].before + Wire(peer, r, 2);
+        }
+        for (int step = 1; step < Width; step *= 2) {
+            for (int k = step; k < Width; ++k) {
+                if (!(k & step) || !edges.send[base + k]) continue;
+                const int start = p.parts[base + k].back().first - base;
+                const int mid = (k & -step) - 1;
+                if (start > mid) continue;
+                const int buddy = k - step;
+                b[k] = owner[buddy] = std::max({owner[buddy], a[k], b[k], b[mid]}) + 4 * W::State;
+                if (start < (k & (-2 * step))) {
+                    a[k] = owner[k] = std::max({owner[k], a[k], a[mid]}) + 3 * W::State;
+                }
+            }
+        }
+        for (int k = 0; k < Width; ++k) owner[k] = std::max(owner[k], b[k]);
+        constexpr int last = Width - 1;
+        if (edges.send[base + last]) {
+            const bool open = p.parts[base + last].back().first < base;
+            owner[last] += Wire(r, r + Width, 1 + int(open));
+            lane[r].handoff = owner[last];
+        }
+        if (edges.Receives(base)) {
+            const int previous = p.parts[base - 1].back().first;
+            Work &linear = owner[last - 1];
+            Work &state = owner[last];
+            state = std::max(state, lane[r - Width].handoff);
+            if (base - Width > previous) linear = std::max(linear, lane[r - Width].handoff);
+            for (int d = 0; d < DistanceCount; ++d) {
+                const int distance = Width << d;
+                const int target = base + distance;
+                if (target < t.world && edges.Receives(target) && p.parts[target].front().first < base) {
+                    state += Wire(r, r + distance, 1);
+                    if (base - distance > previous) linear += Wire(r, r + distance, 1);
+                    lane[r].relay[d] = base - distance > previous ? std::max(linear, state) : state;
+                }
+                if (base - distance <= previous) continue;
+                const Work peer = lane[r - distance].relay[d];
+                state = std::max({state, linear, peer}) + 4 * W::State;
+                if (base - 2 * distance > previous) linear = std::max(linear, peer) + 3 * W::State;
+            }
+        }
+        for (int k = 0; k < Width; ++k) {
+            const int dest = base + (k + 1) % Width;
+            if (!edges.Receives(dest)) continue;
+            if (k < last && p.parts[base + k].back().first < base) {
+                owner[k] = std::max(owner[k], owner[last]) + 4 * W::State;
+            }
+            owner[k] += Wire(r, dest, 1);
+            lane[dest].entry = std::max(lane[dest].entry, owner[k]);
+        }
+        lane[r].readers = *std::max_element(owner.begin(), owner.end()) + W::State;
+    }
+
+    bool Rotate(int r) const
+    {
+        return edges.send[r] || (edges.Receives(r) && p.parts[r].back().last > r);
+    }
+
+    Work Prepare(int r, const Piece &s, int start) const
+    {
+        const int n = s.Length(), count = Tiles(n);
+        // Credit only full pairs in the estimate. An incomplete pair
+        // also runs correctly, but its overlap depends on tail sharing.
+        const bool look = roots[r / Width] && p.parts[r].size() == 1 &&
+                          n >= 4 * Chunk && n <= MainTiles * Chunk && n % (2 * Chunk) == 0;
+        const int covered = look && start ? 2 : 0;
+        return W::State + Work(count - covered) * W::Prepare +
+               (r < s.last ? Work(count) * W::Summary : 0);
+    }
+
+    Work Complete(int r, const Piece &s) const
+    {
+        const int blocks = Tiles(s.Length());
+        constexpr int capacity = ScanTail::MaxBanks * MainTiles;
+        int replay = 0;
+        if (r < s.last && blocks > capacity) {
+            const int resident = capacity - SpareTiles;
+            replay = (blocks - resident - 1) / SpareTiles * SpareTiles;
+        }
+        return Work(blocks) * W::Direct + Work(replay) * W::Prepare;
+    }
+
+    // Helpers consume a flattened (piece, head) list in parallel with
+    // the owner's scan. They cannot send credits or stall another rank.
+    Work PrivateLoad(int r, const PrivateRoles &role) const
+    {
+        const auto &parts = p.parts[r];
+        std::array<Work, 24> time{};
+        const int team = role[0] == ScanPiece::LocalTeam ? workers : workers - primary;
+        int offset = 0;
+        const int count = static_cast<int>(parts.size());
+        for (int i = 0; i < count; ++i) {
+            if (role[i] == ScanPiece::Owner) continue;
+            const auto &piece = parts[reverse ? count - 1 - i : i];
+            const Work cost = Work(Tiles(piece.Length())) * (W::Prepare + W::Direct) + W::State;
+            for (int j = 0; j < team; ++j) {
+                const int full = heads / team, extra = (j < heads % team);
+                time[(offset + j) % team] += cost * (full + extra);
+            }
+            offset = (offset + heads) % team;
+        }
+        return *std::max_element(time.begin(), time.begin() + team);
+    }
+
+    Work Score()
+    {
+        for (int r = 0; r < t.world; ++r) roots[r / Width] |= edges.send[r] || edges.Receives(r);
+        Work helpers = 0;
+        std::array<PrivateRoles, MaxRanks> roles;
+        if (workers > primary) {
+            for (int r = 0; r < t.world; ++r) {
+                roles[r] = AssignPrivate(p.parts[r], r, reverse, workers, primary, heads);
+                helpers = std::max(helpers, PrivateLoad(r, roles[r]));
+            }
+        }
+        for (int start = 0; start < heads; start += primary) {
+            // A stripe transposes the locally prepared first piece. A
+            // separate DB origin can issue before the transposition.
+            for (int r = 0; r < t.world; ++r) {
+                auto &z = lane[r];
+                z.entry = z.retire = 0;
+                if (!roots[r / Width]) continue;
+                const auto &first = Rotate(r) ? p.parts[r].back() : p.parts[r].front();
+                z.before = done[r] + Prepare(r, first, start);
+                if (!edges.send[r] && first.first == r && first.last > r) {
+                    z.before += Wire(r, r + 1, 1);
+                    for (int step = 1; r + step < first.last; step *= 2) z.before += Wire(r, r + step, 1);
+                }
+            }
+            for (int r = 0; r < t.world; ++r) {
+                if (roots[r / Width]) Root(r, r / Width * Width);
+            }
+            for (int r = 0; r < t.world; ++r) {
+                const auto &pieces = p.parts[r];
+                const int count = static_cast<int>(pieces.size());
+                const bool mr = roots[r / Width];
+                const bool rotate = mr && Rotate(r);
+                Work time = done[r];
+                for (int j = 0; j < count; ++j) {
+                    if (workers > primary && roles[r][j] != ScanPiece::Owner) continue;
+                    const int pos = rotate ? (j ? j - 1 : count - 1) :
+                                    !mr && reverse ? count - 1 - j : j;
+                    const auto &s = pieces[pos];
+                    const bool stripe = edges.Uses(r, s);
+                    const bool early = mr && !j && !stripe && r == s.first && r < s.last;
+                    const bool assisted = workers > primary;
+                    ScanWork work{};
+                    if (assisted) {
+                        const Wave wave{primary, heads, start, std::min(primary, heads - start), split, workers};
+                        work = EstimateStep(wave, tokens, s.Length(), count == 1, r < s.last, W::Summary,
+                                            reverse ? ScanOrder::Reverse : ScanOrder::Forward, false);
+                    }
+                    time += assisted ? work.ready : Prepare(r, s, start);
+                    if (early) time = AdvanceDoubling(r, s, time);
+                    if (mr && !j) {
+                        time = std::max({time, lane[r].readers, lane[r].entry});
+                        if (edges.Receives(r)) time += W::State;
+                    }
+                    if (!early && !stripe) time = AdvanceDoubling(r, s, time);
+                    time += assisted ? Work(Tiles(s.Length())) * W::Direct + work.replay : Complete(r, s);
+                }
+                done[r] = time;
+            }
+            // Sender slots remain live until their last consumer. Join
+            // transposed credits across all eight roots, including holes.
+            for (int base = 0; base < t.world; base += Width) {
+                if (!roots[base / Width]) continue;
+                Work readers = 0, entry = 0;
+                for (int r = base; r < base + Width; ++r) {
+                    readers = std::max(readers, lane[r].readers);
+                    if (edges.Receives(r)) entry = std::max(entry, lane[r].entry + W::State);
+                }
+                for (int r = base; r < base + Width; ++r) {
+                    auto &retire = lane[r].retire;
+                    retire = std::max(retire, edges.send[r] ? std::max(readers, entry) : entry);
+                    for (int step = Width; base + step < t.world; step *= 2) {
+                        const int target = base + step;
+                        if (!edges.Receives(target)) continue;
+                        if (step == Width || p.parts[target].front().first < base) {
+                            retire = std::max(retire, lane[r + step].readers);
+                        }
+                    }
+                }
+            }
+            for (int r = 0; r < t.world; ++r) done[r] = std::max(done[r], lane[r].retire);
+        }
+        return std::max(helpers, *std::max_element(done.begin(), done.begin() + t.world));
+    }
+};
+
+StripeEdges PlanEdges(const FlashKdaCpTopology &t, const Partition &p, int heads, int groups, int owner,
+                      bool selected, bool &reverse, bool allow)
+{
+    StripeEdges local{}, all{};
+    constexpr int width = MultiRootLayout::Width;
+    for (const auto &c : p.chains) {
+        if (c.first == c.last || c.last >= t.world / width * width) continue;
+        const bool prefer = PrefixSaving(t, p, c) > 0;
+        for (int r = c.first; r < c.last; ++r) {
+            local.send[r] = prefer;
+            all.send[r] = true;
+        }
+    }
+    StripeEdges best = selected ? local : StripeEdges{};
+    if (owner != groups || owner % width || t.world < width) return best;
+    auto score = [&](const StripeEdges &e) {
+        return PrefixPath{p, t, e, heads, owner, reverse}.Score();
+    };
+    const StripeEdges none{};
+    Work cost = score(best);
+    auto offer = [&](const StripeEdges &offer) {
+        if (offer.send == best.send) return;
+        const Work next = score(offer);
+        if (next < cost) {
+            cost = next;
+            best = offer;
+        }
+    };
+    offer(selected ? none : local);
+    if (all.send != local.send) offer(all);
+    if (allow) {
+        // Compare only schedules of the selected edges. A tie within
+        // one state movement keeps the original order and every route.
+        const bool previous = reverse;
+        reverse = !previous;
+        if (score(best) + W::State >= cost) reverse = previous;
+    }
+    return best;
+}
+
+void PlanMultiRoot(const FlashKdaCpTopology &t, const Partition &p, const StripeEdges &edges, Plan &out)
 {
     namespace M = MultiRootLayout;
-    static_assert(8 + M::Words <= HeaderWords && MaxRanks <= M::Width * (1 << M::Levels));
-    auto *m = out.meta + 8;
+    auto *m = out.meta + out.words;
     const int base = t.rank / M::Width * M::Width;
     m[M::Rank] = t.rank;
     m[M::Stripes] = t.world / M::Width;
     for (int j = 0; j < M::Width; ++j) {
-        const auto &piece = p.parts[base + j][0];
-        m[M::First + j] = piece.first - base;
-        if (piece.last > base + j) m[M::Active] |= 1 << j;
+        const int r = base + j;
+        m[M::Pe + j] = t.rankToPe[r];
+        m[M::First + j] = p.parts[r].back().first - base;
+        if (edges.send[r]) m[M::Active] |= 1 << j;
     }
-    m[M::Previous] = base ? p.parts[base - 1][0].first : 0;
+    m[M::Previous] = base ? p.parts[base - 1].back().first : 0;
+    m[M::Carry] = edges.Receives(base);
+    m[M::Receive] = edges.Receives(t.rank);
     for (int d = 0; d < M::Levels; ++d) {
         const int target = base + (M::Width << d);
-        m[M::Forward + d] = base && target < t.world && p.parts[target][0].first < base;
+        const int dist = M::Width << d;
+        if (base >= dist) m[M::Before + d] = t.rankToPe[t.rank - dist];
+        if (t.rank + dist < t.world) m[M::After + d] = t.rankToPe[t.rank + dist];
+        m[M::Forward + d] = base && target < t.world && edges.Receives(target) &&
+                            p.parts[target].front().first < base;
     }
+    out.tree = true;
+    out.words += M::Words;
 }
 } // namespace
 
 int Plan::CacheTokens(int groups) const
 {
-    const int length = OutgoingTokens();
-    // Only a plain full team has two free rolling slots. The existing
+    int length = OutgoingTokens();
+    const bool single = meta[2] == 1;
+    const bool root = UsesMultiRoot();
+    if (route == FLASH_KDA_CP_SCAN && meta[2] > 0 && (!root || single || primary == groups)) {
+        // DB keeps the incoming end first or last. A rotated MR origin
+        // precedes its incoming end. It may lend only an unused bank.
+        const auto* entry = meta + 3;
+        if (!root && entry[2] < 0) {
+            entry += 5 * (meta[2] - 1);
+        } else if (root && !single && entry[2] < 0 && entry[3] >= 0 &&
+                   entry[1] - entry[0] <= DirectTiles * Chunk) {
+            entry += 5;
+        }
+        // An intermediate rank still needs the state for its own summary.
+        // Only full pairs of terminal chunks can use extra capacity.
+        if (entry[2] >= 0 && entry[3] < 0) {
+            static_assert(ScanTail::PrefetchTokens == 2 * MainTiles * Chunk);
+            const int limit = std::min(entry[1] - entry[0], ScanTail::PrefetchTokens);
+            const int ready = limit / (2 * Chunk) * (2 * Chunk);
+            if (ready > DirectTiles * Chunk) length = std::max(length, ready);
+        }
+    }
+    // Every unassisted team has two free rolling slots. The existing
     // allocator still owns the limit, fallback and lifetime of both tiers.
-    if (primary == groups && !UsesMultiRoot()) {
+    if (primary == groups) {
         return std::min(length, ScanTail::MaxBanks * MainTiles * Chunk);
     }
     return length;
 }
 
-bool ValidTopology(const FlashKdaCpTopology &t, bool &singleHost)
+bool ValidTopology(const FlashKdaCpTopology &t, int &hosts)
 {
     if (t.world < 2 || t.world > MaxRanks || t.rank < 0 || t.rank >= t.world ||
         !t.rankToPe || !t.hostByPe) return false;
     bool seen[MaxRanks]{};
-    singleHost = true;
+    hosts = 1;
+    int second = -1;
     for (int i = 0; i < t.world; ++i) {
         int pe = t.rankToPe[i];
         if (pe < 0 || pe >= t.world || seen[pe] || t.hostByPe[pe] < 0) return false;
         seen[pe] = true;
-        singleHost &= t.hostByPe[pe] == t.hostByPe[0];
+        const int host = t.hostByPe[pe];
+        if (host != t.hostByPe[0]) {
+            if (hosts == 1) {
+                second = host;
+                hosts = 2;
+            } else if (host != second) {
+                hosts = 3;
+            }
+        }
     }
     return true;
 }
 
 bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &out, int Groups)
 {
-    bool singleHost;
+    int hosts;
     Partition p;
     if (Groups != 24 && Groups != 20) return false;
-    if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
+    if (!ValidTopology(t, hosts) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    const bool multi = Select(Groups, p, shape, t, singleHost, out);
-    // Keep route, stripe eligibility and packet owners unchanged. Reversing
-    // the chain traversal advances the outgoing suffix past an unrelated
-    // incoming prefix. Each individual chain still runs in rank order.
+    const bool selected = Select(Groups, p, shape, t, hosts, out);
+    // All ranks evaluate the same order and compare the complete graph.
+    // Physical root ownership is applied only after protocol selection.
     bool reverse = false;
-    if (out.route == FLASH_KDA_CP_SCAN && !multi &&
+    const bool allow = out.route == FLASH_KDA_CP_SCAN &&
         std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
             return v.size() > 1 && v.front().first < v.front().last;
-        })) {
+        });
+    if (allow) {
         // Use the complete partition on every rank. Retain the original
         // order when the forecasts differ by at most one state transfer.
+        // Compare the complete owner and helper schedules only for a
+        // fixed assisted DB team. Leave every other selection unchanged.
+        const bool assistedDB = out.primary < Groups && !selected;
         const auto cost = [&](ScanOrder order) {
+            if (assistedDB) {
+                const StripeEdges db{};
+                return PrefixPath{p, t, db, shape.heads, out.primary, order == ScanOrder::Reverse,
+                                  Groups, shape.tokens, out.split}.Score();
+            }
+            // A full team without a complete root group can still use
+            // the same dependency graph for a pure doubling schedule.
+            constexpr int width = MultiRootLayout::Width;
+            if (out.primary == Groups && (Groups % width || t.world < width)) {
+                const StripeEdges db{};
+                return PrefixPath{p, t, db, shape.heads, out.primary, order == ScanOrder::Reverse}.Score();
+            }
             return Scan(Groups, p, shape.heads, shape.tokens, out.primary, out.split, W::Summary, order);
         };
         reverse = cost(ScanOrder::Reverse) + W::State < cost(ScanOrder::Forward);
     }
+    const auto edges = out.route == FLASH_KDA_CP_SCAN ?
+        PlanEdges(t, p, shape.heads, Groups, out.primary, selected, reverse, allow) : StripeEdges{};
     const int rank = t.rank;
+    const int base = rank / MultiRootLayout::Width * MultiRootLayout::Width;
+    bool multi = false;
+    for (int r = base; r < std::min(t.world, base + MultiRootLayout::Width); ++r) {
+        multi |= edges.send[r] || edges.Receives(r);
+    }
+    reverse &= !multi;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;
     meta[0] = shape.tokens;
@@ -727,7 +1373,11 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     std::memcpy(meta + BoundWord, &bound, sizeof(float));
     out.words = HeaderWords;
     for (int i = 0; i < meta[2]; ++i) {
-        const int index = reverse ? meta[2] - 1 - i : i;
+        // The only outbound piece starts a new sequence at a bridge.
+        // Its prefix cannot depend on the terminal piece of the preceding one.
+        const bool rotate = multi && (edges.send[rank] ||
+                            (edges.Receives(rank) && parts.back().last > rank));
+        const int index = rotate ? (i ? i - 1 : meta[2] - 1) : reverse ? meta[2] - 1 - i : i;
         const auto &s = Ordered(parts, rank, index, out.route, out.localFirst);
         out.longest = std::max(out.longest, s.Length());
         auto *desc = meta + 3 + 5 * i;
@@ -737,6 +1387,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         desc[3] = rank < s.last ? t.rankToPe[rank + 1] : -1;
         // Contiguous partitions use the front half only.
         if (out.route == FLASH_KDA_CP_SCAN) {
+            if (multi && edges.Uses(rank, s)) desc[4] = ScanPiece::Stripe;
             for (int dir : {-1, 1}) {
                 for (int level = 0; level < Levels; ++level) {
                     const int j = rank + dir * (1 << level);
@@ -748,7 +1399,11 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
             meta[out.words++] = 0; // direct recurrence, no summary prefix
         }
     }
-    if (multi) PlanMultiRoot(t, p, out);
+    if (!multi && out.route == FLASH_KDA_CP_SCAN && meta[2] > 1) {
+        const auto role = AssignPrivate(parts, rank, reverse, Groups, out.primary, shape.heads);
+        for (int i = 0; i < meta[2]; ++i) meta[7 + 5 * i] = role[i];
+    }
+    if (multi) PlanMultiRoot(t, p, edges, out);
     return true;
 }
 } // namespace FlashKdaCp::Host

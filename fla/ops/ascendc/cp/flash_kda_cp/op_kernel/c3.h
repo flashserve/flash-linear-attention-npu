@@ -133,7 +133,7 @@ __aicore__ inline int MainTiles(const __gm__ ScanCache& s)
 __aicore__ inline int CacheIndex(const __gm__ ScanCache& s, int tile, int alternate, int offset = 0)
 {
     if constexpr (OVERLAP_SCAN) {
-#if defined(FLA_CP_SCAN_VARIANT) && !FLASH_KDA_CP_ASSISTED && !FLASH_KDA_CP_MULTI_ROOT
+#if defined(FLA_CP_SCAN_VARIANT) && !FLASH_KDA_CP_ASSISTED
         // A negative alternate locates a complete rotating summary window.
         if (alternate < 0) return tile - alternate;
 #endif
@@ -620,11 +620,13 @@ struct OutputCube {
                 Copy<BT, Width>(32768 + U_POS, out, stride);
             }
         }
+#ifndef FLA_CP_SCAN_VARIANT
         CrossCoreWaitFlag<2, PIPE_MTE2>(Mate ? 1 : 0);
         Copy<K, Width>(32768, Mate ? Bytes(group->w) : Bytes(scratch.shadow));
         Fence<HardEvent::MTE2_MTE1>(pipe);
         LoadLeft<K>(0);
         LoadRight<K, Width>(0);
+#endif
         if constexpr (Width == K) {
             LoadQuery(s, t, out, stride, Ragged ? valid : BT, Ragged && Mate ? Bytes(s.x) : nullptr);
         } else {
@@ -632,6 +634,16 @@ struct OutputCube {
         }
         Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
         Copy<BT, K>(2 * TILE, saved ? saved + 2 * step : Bytes(s.kg + t * TILE), pitch);
+#ifdef FLA_CP_SCAN_VARIANT
+        // On the scan path, the window or suffix join owns all five
+        // prepared inputs. Only the BF16 shadow depends on the vector
+        // update. It is still read strictly after its original signal.
+        CrossCoreWaitFlag<2, PIPE_MTE2>(Mate ? 1 : 0);
+        Copy<K, Width>(32768, Mate ? Bytes(group->w) : Bytes(scratch.shadow));
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadLeft<K>(0);
+        LoadRight<K, Width>(0);
+#endif
         Fence<HardEvent::MTE1_M>(pipe);
         Gemm<BT, K, true, Width>(0, 0, 0);
         LoadLeft<BT>(I_POS);
@@ -1637,7 +1649,7 @@ __aicore__ inline
 void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span,
                                    int offset = 0, GM_ADDR workspace = nullptr, GM_ADDR tail = nullptr, GM_ADDR rows = nullptr
 #ifdef FLA_CP_SCAN_VARIANT
-                                   , __gm__ ScanCache* extra = nullptr
+                                   , __gm__ ScanCache* extra = nullptr, int localPieces = 0, int headStep = 0
 #endif
                                    )
 {
@@ -1676,6 +1688,20 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
         a.tiling.qkHeadNum = a.tiling.valueHeadNum = 2;
         a.tiling.headsPerPartition = 2;
     }
+#ifdef FLA_CP_SCAN_VARIANT
+    if (localPieces) {
+        // Each subcore starts from that head's own Q/K group, values and A_log.
+        // An inactive lane still initializes its table, so it uses the first head.
+        if ASCEND_IS_AIV {
+            if (localPieces == 2 && GetSubBlockIdx()) h += headStep;
+        }
+        // Cube stores each U to a separate padded tile. No W is needed.
+        a.w = nullptr;
+        a.tiling.totalChunks = 1;
+        a.tiling.qkHeadNum = a.tiling.valueHeadNum = localPieces;
+        a.tiling.headsPerPartition = localPieces;
+    }
+#endif
     // pos is always rank-local, independent of the current window size.
     const uint64_t row = static_cast<uint64_t>(h) * src.tokens + pos;
     const uint64_t offsetBytes = row * K * sizeof(bfloat16_t);
@@ -2147,7 +2173,14 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
         // A final partial wave pairs only the remaining heads. Both
         // V halves of an inactive team exit together.
         const int active = heads - wave < Primary ? heads - wave : Primary;
-        if (first >= active) return;
+        // For a complete pair of primary owners, the first two slots
+        // can still have readers on the last full wave. Do not reassign
+        // them. When each remaining Head fits on a helper, use a third
+        // slot. It is only used with an even helper count, once per team.
+        constexpr int finalSlot = HelperSlots > 2 ? 2 : 0;
+        const bool solo = assisted && !cyclic && finalSlot && !(aux % 2) && active <= aux;
+        const int startOwner = assist && solo ? index : first;
+        if (startOwner >= active) return;
         const int stepHeads = active / 2;
         int sign = 1;
         for (int i = 0; i < view.segments; ++i) {
@@ -2156,20 +2189,21 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
             for (int pos = part.start, live = 0; pos < part.stop; pos += live, ++seq) {
                 live = part.stop - pos < window * BT ? part.stop - pos : window * BT;
                 const int producers = ((active + aux - 1) / aux) * aux;
-                const int tail = cyclic ? PlanPrepare(live, heads, producers, aux, PrepUse::Columns, false, Policy).tail :
+                const int tail = cyclic || solo ? PlanPrepare(live, heads, producers, aux, PrepUse::Columns, false, Policy).tail :
                                  assisted ? LocalTail(live, true, heads, Primary, aux, Policy, PrepUse::Columns) : 0;
                 const int front = live - tail;
                 if (assist) {
                     if (!tail) continue;
-                    for (int j = 0; j < fan && first + j * stride < active; ++j) {
-                        const int ownerId = first + j * stride;
+                    for (int j = 0; j < (solo ? 1 : fan) && startOwner + j * stride < active; ++j) {
+                        const int ownerId = startOwner + j * stride;
+                        const int slot = solo ? finalSlot : j;
                         const int team = ownerId / 2;
                         const int side = ownerId % 2;
                         const int head = wave + team + stepHeads * side;
                         const int ticket = sign * ((epoch - 1) * 128 + head + 1);
                         auto& bank = groups[team * 2 + side];
                         if ASCEND_IS_AIV {
-                            LocalWait(helper.ready[j][GetSubBlockIdx()], ticket, bank);
+                            LocalWait(helper.ready[slot][GetSubBlockIdx()], ticket, bank);
                             CrossCoreSetFlag<2, PIPE_MTE3>(0);
                         }
                         if ASCEND_IS_AIC {
@@ -2180,7 +2214,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                                            front/BT, Bytes(helper.prepare),
                                            qg + front * K * 2);
                         if ASCEND_IS_AIV {
-                            LocalSignal(helper.done[j][GetSubBlockIdx()], ticket);
+                            LocalSignal(helper.done[slot][GetSubBlockIdx()], ticket);
                         }
                     }
                 } else {
@@ -2199,7 +2233,11 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                         if (seq) {
                             for (int l = 4; l < 8; ++l) LocalWait(words+l*step,-stamp,owner);
                         }
-                        if (tail) LocalSignal(helper.ready[cyclic ? first / aux : first % fan][GetSubBlockIdx()],sign*(tag+stepHeads*side));
+                        if (tail) {
+                            auto& sender = solo ? pool[first] : helper;
+                            const int slot = solo ? finalSlot : (cyclic ? first / aux : first % fan);
+                            LocalSignal(sender.ready[slot][GetSubBlockIdx()], sign * (tag + stepHeads * side));
+                        }
                         CrossCoreSetFlag<2, PIPE_MTE3>(0);
                     }
                     if ASCEND_IS_AIC {
@@ -2228,8 +2266,10 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     }
                     auto dst = output + RowBytes(pos, heads, wave + team);
                     const bool last = pos + live == part.stop;
-                    ColumnJoin join{cyclic, stepHeads, cyclic ? pool + (2 * team) % aux : &helper,
-                                            cyclic ? first / aux : (team * 2) % fan, sign * tag, front / BT};
+                    ColumnJoin join{cyclic || solo, stepHeads,
+                                    solo ? pool + 2 * team : (cyclic ? pool + (2 * team) % aux : &helper),
+                                    solo ? finalSlot : (cyclic ? first / aux : (team * 2) % fan),
+                                    sign * tag, front / BT};
                     const int tiles = Ragged ? (live + BT - 1) / BT : live / BT;
                     FinishPair<width, Ragged>(bank, owner, dst, heads, tiles, !last || part.to >= 0,
                                       0, tail ? &join : nullptr, eye, side * width, &query, stepHeads,
@@ -2399,6 +2439,110 @@ __aicore__ inline void PreparePrefix(int Primary, __gm__ ScanGroup& group, __gm_
 #include "c3_multiroot.h"
 #endif
 
+
+// A single private tile starts at zero and has no state consumer.
+// X is exactly U. Only the product Aqk * U contributes to the output.
+template<uint32_t Gate>
+__aicore__ __attribute__((noinline)) void LocalTile(__gm__ ScanCache& s, GM_ADDR out, int stride, int rows
+#ifdef FLA_CP_SCAN_VARIANT
+                                                     , int index = 0
+#endif
+                                                     )
+{
+#ifndef FLA_CP_SCAN_VARIANT
+    constexpr int index = 0;
+#endif
+    TPipe pipe;
+    if ASCEND_IS_AIV {
+        if (rows < BT) {
+            // Prepare stores live rows only. Each lane owns the padding of
+            // one matrix. Its valid data stays in place until the GM read.
+            const bool u = GetSubBlockIdx() == 0;
+            const int width = u ? K : BT;
+            const int count = (BT - rows) * width;
+            LocalTensor<bfloat16_t> pad(TPosition::VECCALC, 0, TILE);
+            Duplicate(pad, bfloat16_t(0), count);
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<bfloat16_t>(u ? Bytes(s.u) : Bytes(s.aqk))[(index * BT + rows) * width], pad, count);
+            Fence<HardEvent::MTE3_V>(pipe);
+        }
+        CrossCoreSetFlag<2, PIPE_MTE3>(0);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(3);
+    }
+    if ASCEND_IS_AIC {
+        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+        Multiply<BT, BT>(pipe, Bytes(s.aqk + index * BT * BT), Bytes(s.u + index * TILE));
+        Store<bfloat16_t, BT>(pipe, out, rows, stride);
+        CrossCoreSetFlag<2, PIPE_FIX>(3);
+    }
+}
+
+
+#ifdef FLA_CP_SCAN_VARIANT
+template<uint32_t Gate>
+__aicore__ __attribute__((noinline)) void ShortHeads(__gm__ ScanGroup& group, const Inputs& src,
+                                                     int h, int pos, int rows, int count, int step)
+{
+    PrepareBatch<Gate>(group, src, h, pos, rows, 0, Bytes(group.cache.prepare),
+                       nullptr, nullptr, nullptr, count, step);
+    for (int j = 0; j < count; ++j) {
+        auto out = src.output + RowBytes(pos, src.heads, h + j * step);
+        LocalTile<Gate>(group.cache, out, src.heads * K, rows, j);
+    }
+}
+#endif
+
+// A private sequence has no peers. Every group, including a spare
+// helper, owns a complete session bank. Distribute disjoint (segment,
+// head) pairs without consuming any state or credit channel.
+template<uint32_t Gate>
+__aicore__ __attribute__((noinline)) void PrivatePieces(__gm__ ScanGroup& group, const Inputs& src,
+        const __gm__ View& view, GM_ADDR zero, int worker, int team)
+{
+    int first = worker;
+    for (int i = 0; i < view.segments; ++i) {
+        const auto& p = view.parts[i];
+        if (p.part == ScanPiece::Owner) continue;
+        int h = first;
+#ifdef FLA_CP_SCAN_VARIANT
+        if (p.stop - p.start <= BT) {
+            // Preserve the flattened round-robin, even if a group owns one or no head.
+            for (; h < view.heads;) {
+                const int count = 1 + (h + team < view.heads);
+                ShortHeads<Gate>(group, src, h, p.start, p.stop - p.start, count, team);
+                h += count * team;
+            }
+            first = h - view.heads;
+            continue;
+        }
+#endif
+        for (; h < view.heads; h += team) {
+            for (int pos = p.start, n = 0; pos < p.stop; pos += n) {
+                n = p.stop - pos < DIRECT_TOKENS ? p.stop - pos : DIRECT_TOKENS;
+                for (int done = 0; done < n;) {
+                    const int left = n - done;
+                    const int size = left >= 2 * BT ? left / (2 * BT) * (2 * BT) : left;
+                    PrepareBatch<Gate>(group, src, h, pos + done, size, done / BT, Bytes(group.cache.prepare));
+                    done += size;
+                }
+#ifndef FLA_CP_SCAN_VARIANT
+                if (pos == p.start && n == p.stop - pos && n <= BT) {
+                    LocalTile<Gate>(group.cache, src.output + RowBytes(pos, view.heads, h), view.heads * K, n);
+                    continue;
+                }
+#endif
+                if (pos == p.start && n < p.stop - pos) Shift(group, zero, -1, -1, 0);
+                auto out = src.output + RowBytes(pos, view.heads, h);
+                Finish(group, out, view.heads * K, n, (n + BT - 1) / BT, pos + n < p.stop,
+                       0, nullptr, nullptr, 0, nullptr, 0, 0,
+                       pos == p.start && n == p.stop - pos ? zero : nullptr);
+            }
+        }
+        // Continue the flattened (private piece, head) round-robin.
+        first = h - view.heads;
+    }
+}
+
 template<uint32_t Gate, int TreeGroups, bool Cut, bool Assisted, bool Pair,
          bool UseMultiRoot = false, bool Ragged = false>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
@@ -2428,6 +2572,16 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto* seeds = reinterpret_cast<__gm__ Summary*>(workers + ArenaGroups);
     auto& seed = seeds[0];
     auto* helpers = reinterpret_cast<__gm__ PrepHelper*>(seeds + 1);
+    if constexpr (PipelineScan && !Cut && !UseMultiRoot) {
+        if (view.segments > 1) {
+            const bool local = view.parts[0].part == ScanPiece::LocalTeam;
+            if (local || worker >= groups) {
+                PrivatePieces<Gate>(workers[worker], inputs, view, Bytes(seed.b),
+                                   local ? worker : worker - groups, local ? groups + Helpers : Helpers);
+                return;
+            }
+        }
+    }
     if constexpr (Pair) {
         static_assert(Cut && OVERLAP_SCAN && LOCAL_X);
         // BuildPlan supplies complete contiguous pieces and zero cuts.
@@ -2612,22 +2766,54 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     }
     int look = 0;
     if constexpr (UseMultiRoot && !Assisted) {
-        // Bound by the spare bank and retain a nonempty, even residual batch.
-        if (view.segments == 1 && n >= 4 * BT && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
+        // Prefixes are complete tile pairs. Leave a full pair in the main run.
+        if (view.segments == 1 && n >= 4 * BT && n <= CACHE_TILES * BT) {
             look = 2 * BT;
         }
     }
-    // The last complete stripe has retired all its heads and credits
-    // before it helps. The other stripes keep their original owners.
+    // Only a fully retired worker can take another owner's final suffix.
+    // Each donor has an existing helper bank and a separate ready/done
+    // pair per owner. This schedule never borrows an active head.
+    constexpr bool lend = UseMultiRoot && !Assisted;
     const int residue = heads % groups;
-    constexpr int donors = MultiRootLayout::Width;
-    // Each idle stripe receives at most two whole-head suffix requests.
-    const int fanTail = residue ? residue / donors : 1;
-    // A donor serializes fanTail requests. Its last suffix can overlap
-    // the owner's summary. Allow half a request for this overlap and
-    // round down to keep the two vector lanes balanced.
-    const int helpTail = UseMultiRoot && !Assisted && look && residue && heads > groups ?
-                         ((n - look) * 2 / ((fanTail * 2 + 1) * 2 * BT)) * (2 * BT) : 0;
+    const int donors = groups - residue < TEST_PREP_HELPERS ? groups - residue : TEST_PREP_HELPERS;
+    const int fanTail = residue ? (residue + donors - 1) / donors : 1;
+    constexpr int smallTier = 2 * CACHE_TILES * BT;
+    constexpr int prefetch = ScanTail::PrefetchTokens < smallTier ? ScanTail::PrefetchTokens : smallTier;
+    constexpr int prefetchExtra = prefetch - DIRECT_TOKENS;
+    static_assert(prefetchExtra >= 0 && prefetchExtra % (2 * BT) == 0);
+    // A rotated MR origin is prepared in the permanent bank. Advance
+    // its terminal successor only when both Prepare views are disjoint.
+    int bridgeRows = 0;
+    __gm__ ScanCache* bridgeCache = nullptr;
+#ifdef FLA_CP_SCAN_VARIANT
+    if constexpr (UseMultiRoot && !Assisted && !Cut && !TreeGroups) {
+        if (extension && view.segments > 1) {
+            const auto& b = view.parts[0];
+            const auto& a = view.parts[1];
+            if (b.from < 0 && b.to >= 0 && b.stop - b.start <= DIRECT_TOKENS &&
+                a.from >= 0 && a.to < 0) {
+                const int length = a.stop - a.start;
+                constexpr int limit = prefetchExtra;
+                const int left = length - DIRECT_TOKENS;
+                if (left > 0) {
+                    bridgeRows = (left > limit ? limit : left) / (2 * BT) * (2 * BT);
+                    bridgeCache = reinterpret_cast<__gm__ ScanCache*>(extension) + worker;
+                }
+            }
+        }
+    }
+#endif
+    const bool available = lend && residue && heads > groups && view.segments == 1 &&
+                           n >= 4 * BT && n <= CACHE_TILES * BT;
+    // Round the partial pair up only for sharing. Its owner passes the
+    // original valid row count to the final PrepareBatch.
+    const int pairs = (n - look + 2 * BT - 1) / (2 * BT);
+    // The donor serves fanTail owners in order. A suffix can
+    // overlap the owner's local summary for about half a request.
+    const int give = (pairs * 2) / (2 * fanTail + 1);
+    const int helpTail = available && give > 0 && give < pairs ?
+                         n - look - (pairs - give) * 2 * BT : 0;
     const int helperId = Assisted ? worker * Helpers / groups : 0;
     const int localSlot = Assisted ? worker - (helperId * groups + Helpers - 1) / Helpers : 0;
     auto& group = workers[worker];
@@ -2636,6 +2822,9 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         int sign = 1;
         for (int i = 0; i < view.segments; ++i) {
             const auto& desc = view.parts[i];
+            if constexpr (PipelineScan && !Cut && !UseMultiRoot) {
+                if (desc.part != ScanPiece::Owner) continue;
+            }
             Segment seg{desc.start, desc.stop, desc.from, desc.to, desc.part};
             const int len = seg.stop - seg.start;
             if constexpr (Cut) {
@@ -2676,19 +2865,32 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             }
             // Every participating leaf of the local tree contributes a summary.
             const int priorLook = h >= groups ? look : 0;
-            if constexpr (UseMultiRoot && !Assisted) {
+            if constexpr (lend) {
                 if (helpTail && h >= heads - residue) {
                     suffix = helpTail;
                 }
             }
-            const int tailLane = UseMultiRoot && !Assisted && suffix ? worker / fanTail : helperId;
-            const int tailSlot = UseMultiRoot && !Assisted && suffix ? worker % fanTail : localSlot;
+            const int tailLane = lend && suffix ? worker / fanTail : helperId;
+            const int tailSlot = lend && suffix ? worker % fanTail : localSlot;
+#ifdef FLA_CP_SCAN_VARIANT
+            if constexpr (!Cut && !TreeGroups) {
+                if (len <= BT && seg.from < 0 && seg.to < 0 && (!UseMultiRoot || i > 0)) {
+                    // A whole private sequence has no prefix or trailing state.
+                    // It has no peer, and i == 0 root service remains in the generic loop.
+                    if (((h / groups) & 1) == 0) {
+                        const int count = 1 + (h + groups < heads);
+                        ShortHeads<Gate>(group, inputs, h, seg.start, len, count, groups);
+                    }
+                    continue;
+                }
+            }
+#endif
             const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
             // Long segments cannot overlap heads. With a private tail, keep
             // both windows through Finish. Otherwise stream the summary
             // through the spare bank and replay evicted tiles as before.
 #ifdef FLA_CP_SCAN_VARIANT
-            const bool paged = !Assisted && !UseMultiRoot && summarize && extension &&
+            const bool paged = !Assisted && summarize && extension &&
                                len > ScanTail::MaxBanks * CACHE_TILES * BT;
             const bool retained = summarize && extension && len > DIRECT_TOKENS && !paged;
             auto* bank = reinterpret_cast<__gm__ ScanCache*>(extension);
@@ -2697,7 +2899,19 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             constexpr bool retained = false;
             __gm__ ScanCache* bank = nullptr;
 #endif
-            const int capacity = retained ? DIRECT_TOKENS : CACHE_TILES * BT;
+            // The first segment may wait for H, but Prepare needs only the
+            // public inputs. A terminal part neither summarizes nor replays.
+            const bool terminal = PipelineScan && !Assisted && !TreeGroups && !Cut &&
+                                  !i && !summarize && seg.from >= 0 && len > CACHE_TILES * BT;
+            const int capacity = retained || terminal ? DIRECT_TOKENS : CACHE_TILES * BT;
+            // Earlier pieces on this worker have completed Finish. Only a
+            // terminal entry can use the idle rows. The first assisted split
+            // still joins its suffix before the original entry is consumed.
+            const bool extraEntry = PipelineScan && !TreeGroups && !Cut && !summarize &&
+                                    seg.from >= 0 && len > CACHE_TILES * BT &&
+                                    ((!Assisted && !UseMultiRoot && i > 0) ||
+                                     (Assisted && !UseMultiRoot && view.segments > 1) ||
+                                     (Assisted && view.segments == 1));
 #ifdef FLA_CP_OVERLAP_SCAN
             constexpr int spare = (TileCache<CACHE_TILES>::Capacity - CACHE_TILES) * BT;
 #else
@@ -2724,11 +2938,20 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             constexpr int fixed = DIRECT_TOKENS - reserve;
             constexpr int slab = ScanTail::MaxBanks * CACHE_TILES * BT - DIRECT_TOKENS;
             constexpr int resume = fixed + slab;
+            // The optional bank contains only full pairs. Any odd chunk
+            // or partial tile uses the normal path after the ready prefix.
+            constexpr int preLimit = prefetchExtra;
+            const int remain = len - DIRECT_TOKENS;
+            const int ahead = (terminal || extraEntry) && bank && remain > 0 ?
+                (remain < preLimit ? remain : preLimit) / (2 * BT) * (2 * BT) : 0;
             const int lastWindow = (len - resume - 1) / (spare ? spare : 1);
             const int evictEnd = resume + (lastWindow > 1 ? lastWindow - 1 : 0) * spare;
             for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
                 for (int start = 0, span = 0; start < len; start += span) {
-                    auto* tailBank = (retained && start) || (paged && start == fixed) ? bank + worker : nullptr;
+                    const bool earlyBridge = bridgeRows && i == 1 && start == 0;
+                    const bool warmEntry = (ahead && start == DIRECT_TOKENS) || earlyBridge;
+                    auto* tailBank = (retained && start) || (paged && start == fixed) || warmEntry ?
+                                     bank + worker : nullptr;
                     const bool stream = !retained && spare != 0 && pass == 0 && start != 0;
 #ifdef FLA_CP_OVERLAP_SCAN
                     // Signal the helper once. A segment filling both banks
@@ -2740,7 +2963,10 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     const int assisted = suffix;
                     const int limit = capacity;
 #endif
-                    span = len - start < limit ? len - start : limit;
+                    // Change only the entry batch. Later batches retain
+                    // their original capacity and are never prefetched.
+                    const int ready = extraEntry && !start ? DIRECT_TOKENS : limit;
+                    span = warmEntry ? (earlyBridge ? bridgeRows : ahead) : (len - start < ready ? len - start : ready);
                     if (paged) {
                         if (!start) {
                             span = fixed;
@@ -2787,9 +3013,9 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         fresh = span;
                         offset = start >= resume && (!pass || !middle) ? (fixed + (start - resume) % reserve) / BT : 0;
                     }
-                    if (prepare) {
+                    if (prepare && !warmEntry) {
                         if (assisted) {
-                            if constexpr (UseMultiRoot && !Assisted) {
+                            if constexpr (lend) {
                                 // Fence the prior Finish before the donor can write to this cache.
                                 if ASCEND_IS_AIC { CrossCoreSetFlag<2, PIPE_FIX>(7); }
                                 if ASCEND_IS_AIV {
@@ -2803,15 +3029,42 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                                                     localSlot, ticket, h, extent, suffix, h >= groups ? front : 0);
                             }
                         } else {
-                            PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused + priorLook, fresh - priorLook,
-                                               offset + (reused + priorLook) / BT, spare ? Bytes(group.cache.prepare) : nullptr
+                            if constexpr (PipelineScan && !Cut) {
+                                // Both vector lanes can prepare the full pairs. Process only
+                                // the remaining rows through the partial batch path.
+                                const int total = fresh - priorLook;
+                                int first = total;
+                                if (total >= 2 * BT) first = total / (2 * BT) * (2 * BT);
+                                for (int done = 0; done < total;) {
+                                    const int size = done ? total - done : first;
+                                    PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused + priorLook + done, size,
+                                                       offset + (reused + priorLook + done) / BT, spare ? Bytes(group.cache.prepare) : nullptr
 #ifdef FLA_CP_SCAN_VARIANT
-                                               , nullptr, nullptr, tailBank
+                                                       , nullptr, nullptr, tailBank
 #endif
-                                               );
+                                                       );
+                                    done += size;
+                                }
+                            } else {
+                                PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused + priorLook, fresh - priorLook,
+                                                   offset + (reused + priorLook) / BT, spare ? Bytes(group.cache.prepare) : nullptr
+#ifdef FLA_CP_SCAN_VARIANT
+                                                   , nullptr, nullptr, tailBank
+#endif
+                                                   );
+                            }
                         }
                     }
                     if (pass == 1 && start == 0) {
+#ifdef FLA_CP_SCAN_VARIANT
+                        // The first full window has drained its Prepare stores.
+                        // Reuse its workspace, keeping the matrices in distinct
+                        // banks and the Qg rows in disjoint output ranges.
+                        if (ahead) {
+                            PrepareBatch<Gate>(group, inputs, h, seg.start + DIRECT_TOKENS, ahead, 0,
+                                               Bytes(group.cache.prepare), nullptr, nullptr, bank + worker);
+                        }
+#endif
                         if constexpr (TreeGroups > 0) {
                             auto* extra = reinterpret_cast<__gm__ TreeScratch*>(
                                 Bytes(helpers + Helpers)
@@ -2824,7 +3077,23 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         } else {
 #ifdef FLA_CP_SCAN_VARIANT
                             if constexpr (UseMultiRoot) {
-                                MultiRoot<Gate>(workers, worker, Bytes(seed.b), view, ticket, inputs, h, groups, look);
+                                // A DB origin can release downstream consumers before doing
+                                // its independent stripe work. No doubling input is live here.
+                                const bool origin = !i && seg.part == ScanPiece::Owner &&
+                                                    seg.from < 0 && seg.to >= 0;
+                                if (origin) Prefix(group, Bytes(seed.b), links[i], seg, ticket);
+                                if (!i) {
+                                    MultiRoot<Gate>(workers, worker, Bytes(seed.b), view, ticket, inputs, h, groups, look,
+                                                    bridgeCache, bridgeRows);
+                                }
+                                if (seg.part != ScanPiece::Stripe) {
+                                    if (!origin) Prefix(group, Bytes(seed.b), links[i], seg, ticket);
+                                } else if (i) {
+                                    if ASCEND_IS_AIV {
+                                        const int off = GetSubBlockIdx() * STATE_BYTES / 2;
+                                        CopyHalf(Bytes(group.left.b) + off, Bytes(group.left.a) + off);
+                                    }
+                                }
                             } else
 #endif
                             {
@@ -2856,22 +3125,23 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #endif
                 }
             }
-            if constexpr (PipelineScan && !UseMultiRoot && !Cut && !TreeGroups && PREFETCH_SCAN) {
-                RetirePrefix(group, links[i], seg, ticket);
-            }
 #ifdef FLA_CP_SESSION
             // Drain each send exactly once, before reusing its slot.
             if constexpr (UseMultiRoot) {
+                if (seg.part != ScanPiece::Stripe && seg.to >= 0) {
+                    RetirePrefix(group, links[i], seg, ticket);
+                }
+                if (i) continue;
                 if ASCEND_IS_AIV {
                     namespace M = MultiRootLayout;
-                    const auto* m = reinterpret_cast<const __gm__ int32_t*>(&view.parts[1]);
+                    const auto* m = StripePlan(view);
                     const int k = worker % 8, lane = GetSubBlockIdx(), token = ticket - k;
                     const int dst = (k + 1) % 8, nodes = m[M::Stripes], base = m[M::Rank] / 8 * 8;
                     const int previous = m[M::Previous], first = m[M::First + k];
                     auto* stripe = workers + worker - k;
                     auto& g = stripe[k];
                     auto& last = stripe[7];
-                    const bool active = m[M::Active] & (1 << k), carry = m[M::First] < 0;
+                    const bool active = m[M::Active] & (1 << k), carry = m[M::Carry] != 0;
                     const bool publish = k == 7 ? carry : active;
                     const bool send = m[M::Active] & (1 << (m[M::Rank] % 8));
                     if (publish) {
@@ -2894,12 +3164,21 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             }
 #endif
         }
+        if constexpr (PipelineScan && !UseMultiRoot && !Cut && !TreeGroups && PREFETCH_SCAN) {
+            // Finish all independent work before waiting for the sole sender.
+            // Its slot must be acknowledged before the next head can issue.
+            const int j = view.parts[0].to >= 0 ? 0 : view.segments - 1;
+            const auto& tx = view.parts[j];
+            if (tx.to >= 0) RetirePrefix(group, links[j],
+                Segment{tx.start, tx.stop, tx.from, tx.to, tx.part}, ticket);
+        }
     }
-    if constexpr (UseMultiRoot && !Assisted) {
+    if constexpr (lend) {
         if (helpTail && worker >= residue && worker < residue + donors) {
             const int lane = worker - residue;
             for (int slot = 0; slot < fanTail; ++slot) {
                 const int id = lane * fanTail + slot;
+                if (id >= residue) break;
                 // Wait for the owner's prior Finish before writing its
                 // disjoint suffix. Reuse the session's helper scratch only
                 // after the preceding PrepareBatch has returned.
@@ -2912,8 +3191,17 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     CrossCoreSetFlag<2, PIPE_MTE3>(0);
                 }
                 if ASCEND_IS_AIC { CrossCoreWaitFlag<2, PIPE_MTE2>(0); }
-                PrepareBatch<Gate>(receiver, inputs, h, n - helpTail, helpTail,
-                                   (n - helpTail) / BT, Bytes(helper.prepare));
+                // A partial pair uses the natural one-head mapping.
+                const int complete = helpTail / (2 * BT) * (2 * BT);
+                if (complete) {
+                    PrepareBatch<Gate>(receiver, inputs, h, n - helpTail, complete,
+                                       (n - helpTail) / BT, Bytes(helper.prepare));
+                }
+                if (complete < helpTail) {
+                    const int at = n - helpTail + complete;
+                    PrepareBatch<Gate>(receiver, inputs, h, at, helpTail - complete,
+                                       at / BT, Bytes(helper.prepare));
+                }
                 if ASCEND_IS_AIV {
                     LocalSignal(helper.done[slot][GetSubBlockIdx()], ticket);
                 }

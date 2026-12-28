@@ -134,6 +134,31 @@ def rebind(session):
     session.check_completion()
 
 
+def external_beta(session):
+    # With q=k=e_0 and v=1, zero effective beta keeps every state zero.
+    # External 0.5 has the exact same effect as in-kernel sigmoid(0).
+    for hv, t in ((24, 128), (32, 128), (24, 129), (32, 129), (48, 256), (64, 512)):
+        ctx = build_flash_kda_cp_context(None, session=session, tokens_per_rank=t)
+        q = torch.zeros(1, 8, t, 128, dtype=torch.bfloat16)
+        q[..., 0] = 1
+        v = torch.ones(1, hv, t, 128, dtype=q.dtype)
+        beta = torch.zeros(1, hv, t, dtype=q.dtype)
+        q, k, v, g, zero, half = [x.npu() for x in (q, q.clone(), v, v * -0.25, beta, beta + 0.5)]
+
+        def run(b, **options):
+            y = flash_kda_cp(q, k, v, g, b, layout="BNSD", cp_context=ctx, **options).out.cpu()
+            session.check_completion()
+            assert y.shape == (1, t, hv, 128) and torch.isfinite(y).all()
+            return y
+
+        initial = run(zero)
+        midpoint = run(half)
+        raw = run(zero, use_beta_sigmoid_in_kernel=True)
+        again = run(zero)
+        assert not torch.count_nonzero(initial) and torch.equal(initial, again)
+        assert torch.count_nonzero(midpoint) == midpoint.numel() and torch.equal(midpoint, raw)
+
+
 def partial_waves(session):
     # Non-integral paired or column waves, including a long packed tail.
     for hv, t in ((40, 10241), (56, 5121), (72, 5119), (88, 10239)):
@@ -160,6 +185,7 @@ def main():
     s = create_flash_kda_cp_session(cp_group=group, num_heads=128, strict_agree=True)
     try:
         invalid(s)
+        external_beta(s)
         segment_boundaries(s)
         partial_waves(s)
         for _ in range(3):

@@ -53,8 +53,11 @@ def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_
         return ((size + unit - 1) // unit) * unit
 
     groups, helpers, line, state = 24, 8, 64, 128 * 128 * 4
-    direct = world_size <= local
-    mr = world_size % 8 == 0 and (world_size in (16, 32) or world_size >= 64)
+    # FlashKdaCpOpen reserves C1 channels for one or two hosts.
+    # A complete eight-rank stripe can participate even with a partial
+    # final stripe. Reservation is independent of the per-shape plan.
+    direct = world_size <= 2 * local
+    mr = world_size >= 8
     lane = state // 2 + 2 * line
     lanes = 4 * (world_size - 2).bit_length() + 2 + 4 * direct + 22 * mr
     control = groups * (4096 + 5 * state) + 2 * state + helpers * 4096 + 8192

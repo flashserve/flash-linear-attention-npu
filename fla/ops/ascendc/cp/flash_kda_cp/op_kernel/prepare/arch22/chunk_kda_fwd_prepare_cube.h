@@ -200,7 +200,11 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         for(uint32_t lane=0;lane<2;++lane) {
             if(!w_.active[lane])continue;
             auto source=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane));
+#ifdef FLA_CP_SCAN_VARIANT
+            if (a_.w) CopyNz(L1(lane,L1RhsK),source[RhsK/2],64,128);
+#else
             CopyNz(L1(lane,L1RhsK),source[RhsK/2],64,128);
+#endif
             CopyNz(L1(lane,L1RhsV),source[RhsV/2],64,128);
         }
     }
@@ -238,7 +242,11 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         auto B=lb_.Get<bfloat16_t>()[lane*16384];
         WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
         LoadA(A,L1(lane,X),m,m);
+#ifdef FLA_CP_SCAN_VARIANT
+        if (a_.w) LoadB(B,L1(lane,L1RhsK),128,m,128);
+#else
         LoadB(B,L1(lane,L1RhsK),128,m,128);
+#endif
         LoadB(B[8192],L1(lane,L1RhsV),128,m,128);
         SetFlag<HardEvent::MTE1_MTE2>(laneFree_[lane]);
         LoadsReady();
@@ -251,13 +259,27 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             auto B=lb_.Get<bfloat16_t>()[lane*16384];auto C=lc_.Get<float>();
             WaitFlag<HardEvent::FIX_M>(cFree_);
             MmadParams mm{};mm.m=m;mm.n=128;mm.k=m;mm.cmatrixInitVal=true;
+#ifdef FLA_CP_SCAN_VARIANT
+            if (a_.w) Mmad(C,A,B,mm);
+            Mmad(C[8192],A,B[8192],mm);
+#else
             Mmad(C,A,B,mm);Mmad(C[8192],A,B[8192],mm);
+#endif
             SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
             // Next head uses distinct A/B banks while this head's MAC is active.
             if(lane==0&&w_.active[1])PreloadWu(1);
             MatrixReady();auto p=FixpipeParamsV220(128,w_.rows,m,128,false);p.quantPre=QuantMode_t::F322BF16;
             uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,128);
+#ifdef FLA_CP_SCAN_VARIANT
+            if (a_.w) {
+                Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.w,off),C,p);
+            } else {
+                // Two adjacent private pieces have separate padded U tiles.
+                off = lane * 8192;
+            }
+#else
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.w,off),C,p);
+#endif
 #ifdef FLA_CP_COLUMNS
             // Output rows are private until this column's final write.
             auto u = a_.u;

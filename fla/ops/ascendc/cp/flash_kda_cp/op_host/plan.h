@@ -17,7 +17,7 @@ constexpr int BoundWord = ScaleWord + 1;
 constexpr int HeaderWords = BoundWord + 1;
 constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
 constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
-constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments;
+constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
 
 struct Plan {
     int32_t route;
@@ -29,11 +29,8 @@ struct Plan {
     bool ragged = false;
     PrepPolicy split = PrepPolicy::None;
 
-    // Only a single piece leaves the second descriptor available for the stripe plan.
-    bool UsesMultiRoot() const
-    {
-        return route == FLASH_KDA_CP_SCAN && meta[2] == 1 && meta[8 + MultiRootLayout::Stripes] > 0;
-    }
+    bool tree = false;
+    bool UsesMultiRoot() const { return tree; }
 
     // Upper bound on the private cache request, independent of actual allocation.
     int CacheTokens(int groups) const;
@@ -49,6 +46,7 @@ struct Plan {
     }
 };
 
-bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);
+// Classify the placement as one, two or three-or-more hosts.
+bool ValidTopology(const FlashKdaCpTopology &topology, int &hosts);
 bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan, int groups = 24);
 } // namespace FlashKdaCp::Host

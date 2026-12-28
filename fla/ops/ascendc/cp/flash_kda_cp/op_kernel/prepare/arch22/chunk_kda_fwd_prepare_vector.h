@@ -96,7 +96,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     }
     // Only BNSD full blocks use this path. During the DMA batch, raw Gate
     // occupies v_ instead of work_. The preceding slot drained all its stores.
-    __aicore__ inline void PrepareFull() {
+    __aicore__ inline void PrepareFull(bool applySigmoid) {
         const auto &t = a_.tiling;
         const uint32_t h = w_.head[lane_], qh = w_.qh[lane_];
         auto raw = small_[2048].template ReinterpretCast<bfloat16_t>();
@@ -119,14 +119,20 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Mte2ToV();
         Cast(g_,v_,RoundMode::CAST_NONE,8192);
         Cast(beta_,raw,RoundMode::CAST_NONE,64);VBarrier();
-        Muls(beta_,beta_,-1.0F,64);VBarrier();
-        Exp(beta_,beta_,64);VBarrier();
-        Adds(beta_,beta_,1.0F,64);VBarrier();
-        Div(beta_,small_[1536],beta_,64);VBarrier();
+        if(applySigmoid) {
+            Muls(beta_,beta_,-1.0F,64);VBarrier();
+            Exp(beta_,beta_,64);VBarrier();
+            Adds(beta_,beta_,1.0F,64);VBarrier();
+            Div(beta_,small_[1536],beta_,64);VBarrier();
+        }
         Normalize(k_,kr_,true);
         GatePrefix();
         const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
+#ifdef FLA_CP_SCAN_VARIANT
+        if (a_.w) Write(a_.gk,tile*128,g_[63*128],128,false);
+#else
         Write(a_.gk,tile*128,g_[63*128],128,false);
+#endif
     }
 #endif
     __aicore__ inline void Prepare() {
@@ -136,7 +142,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             const auto &t = a_.tiling;
             if (w_.rows==64 && !t.inputSequenceMajor && !t.hasDtBias &&
                 t.betaMode==1 && !t.outputMode && aLogCached_) {
-                PrepareFull();
+                PrepareFull(true);
                 return;
             }
         }
@@ -240,7 +246,11 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if constexpr (OnePhysicalHead) {
             // The batched CP consumer reads only the decay at the last valid row.
             const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
+#ifdef FLA_CP_SCAN_VARIANT
+            if (a_.w) Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
+#else
             Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
+#endif
         } else {
             Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
         }
@@ -473,6 +483,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         } else {
             Brcb(blocks_,beta_,8,{1,8});VBarrier();
         }
+#ifdef FLA_CP_SCAN_VARIANT
+        if (!a_.w) {
+            // No prior state and no successor. Beta*V and Aqk are the
+            // only consumers after the scores. Keep both slot handoffs.
+            LoadValue(qg,h);
+        } else {
+#endif
         Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
 #ifdef FLA_CP_OVERLAP
         // ScorePayload keeps FP32 K in the upper half of work_. Only the lower
@@ -525,6 +542,9 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Write(a_.kg,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
 #ifndef FLA_CP_OVERLAP
         LoadValue(qg,h);
+#endif
+#ifdef FLA_CP_SCAN_VARIANT
+        }
 #endif
         Mte2ToV();
 #ifdef FLA_CP_OVERLAP
@@ -644,7 +664,14 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                  ptmp.template ReinterpretCast<int32_t>(),int32_t(0),n,16,keep);
             VBarrier();
         }
-        Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
+#ifdef FLA_CP_SCAN_VARIANT
+        if (!a_.w) {
+            Write(a_.aqk,lane_ * 4096,v_,w_.rows*64,false);
+        } else
+#endif
+        {
+            Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
+        }
         LeafInverse16(slot);
     }
     __aicore__ inline void TriangleOnce() {
@@ -720,7 +747,9 @@ public:
         BindTensor(beta_,bytes,UbSmall+512,256);BindTensor(bias_,bytes,UbSmall+1024,512);
         BindTensor(blocks_,bytes,UbSmall+4096,2048);
         if(core_<a_.tiling.usedCoreNum){
-#if defined(FLA_CP_ALIGNED_PREPARE) && defined(FLA_CP_SESSION)
+#if defined(FLA_CP_SESSION)
+            // Every owner and helper has a private immutable table and
+            // two initialized identities, including short and ragged spans.
             // DMA reads only immutable session ranges. Both destinations are
             // disjoint from beta and A_log. No buffer is shared with the next job.
             if constexpr (Norm == 1 && Gate == 2 && OnePhysicalHead) {
@@ -768,12 +797,23 @@ public:
                 if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
                 w_=Describe(a_,workJob);
             }
+#ifdef FLA_CP_SCAN_VARIANT
+            // Input pointers were rebased for this subcore before Init.
+            // Lane index still owns its original generation, signals and output.
+            if constexpr (OnePhysicalHead) {
+                if (!a_.w) {
+                    w_.head[lane_] = 0;
+                    w_.qh[lane_] = 0;
+                }
+            }
+#endif
             uint32_t slot=generation&1;base_=GmLane(core_,slot,lane_);
             CrossCoreWaitFlag<0x2,PIPE_MTE3>(6+slot);
             if(w_.active[lane_]&&w_.rows) {
 #ifdef FLA_CP_OVERLAP
                 if constexpr (Full) {
-                    PrepareFull();
+                    // Aligned Pair and Columns accept external beta, too.
+                    PrepareFull(a_.tiling.betaMode!=0);
                     ScorePayload<false>(slot);
                 } else
 #endif

@@ -111,11 +111,11 @@ uint8_t *DevicePtr(const void *address)
 
 int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stream)
 {
-    bool singleHost;
-    if (session.stream || !t || !stream || !endpoint || !*endpoint || !ValidTopology(*t, singleHost)) {
+    int hosts;
+    if (session.stream || !t || !stream || !endpoint || !*endpoint || !ValidTopology(*t, hosts)) {
         return -1;
     }
-    const int mask = ScanMask | (singleHost ? DirectMask : 0);
+    const int mask = ScanMask | (hosts <= 2 ? DirectMask : 0);
     int32_t device = -1;
     int64_t cube = 0, vector = 0;
     if (aclrtGetDevice(&device) != ACL_SUCCESS ||
@@ -181,6 +181,16 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
         session.plan = plan;
         session.dirty = true;
         session.info = {plan.route, plan.localFirst, session.groups, static_cast<int32_t>(sizes[5]), sizes[0], sizes[1]};
+        // Multi-piece scans use the existing per-group session banks.
+        // No additional Prepare scratch allocation is necessary.
+        if (plan.route == FLASH_KDA_CP_SCAN && !plan.UsesMultiRoot() && plan.meta[2] > 1) {
+            for (int i = 0; i < plan.meta[2]; ++i) {
+                if (plan.meta[7 + 5 * i] != FlashKdaCp::ScanPiece::Owner) {
+                    session.info.helpers = session.groups - plan.primary;
+                    break;
+                }
+            }
+        }
     }
     *info = session.info;
     session.heads = shape->heads;
