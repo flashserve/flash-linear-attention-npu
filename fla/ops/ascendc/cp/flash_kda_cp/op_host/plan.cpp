@@ -1528,14 +1528,16 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
 {
     int hosts;
     const auto *e = s.cuSeqlens;
-    const int n = s.boundaryCount, w = s.tokens / 2;
+    const bool folded = b.front != 0;
+    const int parts = folded ? 2 : 1;
+    const int n = s.boundaryCount, w = s.tokens / parts;
     if (!ValidTopology(t, hosts) || (groups <= 0 || groups > MaxRanks) || !e || !b.local ||
-        s.tokens % 2 || w <= 0 || s.tokens > INT32_MAX - 64 || n < 2 || n > t.world * MaxSegments + 1 ||
+        s.tokens % parts || w <= 0 || s.tokens > INT32_MAX - 64 || n < 2 || n > t.world * MaxSegments + 1 ||
         s.heads < 1 || s.heads > 128 || e[0] || e[n-1] != int64_t(t.world) * s.tokens ||
-        b.length < 3 || b.length > MaxSegments + 1 || b.front < 1 || b.front >= b.length-1 || b.local[0]) return false;
+        b.length <= parts || b.length > MaxSegments + 1 || b.front < 0 || b.front >= b.length-1 || b.local[0]) return false;
     for (int k = 1; k < n; ++k) if (e[k] <= e[k-1]) return false;
-    const int total = 2 * t.world;
-    auto owner = [&](int j) { return std::min(j, total - 1 - j); };
+    const int total = parts * t.world;
+    auto owner = [&](int j) { return folded ? std::min(j, total - 1 - j) : j; };
     auto pe = [&](int j) { return t.rankToPe[owner(j)]; };
     int counts[MaxRanks]{};
     for (int j = 0; j < total; ++j) {
@@ -1545,7 +1547,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     }
     plan = {};
     plan.route = FLASH_KDA_CP_ZIGZAG;
-    const Slice slice = SlicePlan(s, groups, true);
+    const Slice slice = SlicePlan(s, groups, folded);
     groups = std::min(groups, s.heads);
     plan.launch = plan.primary = groups;
     plan.words = HeaderWords;
@@ -1553,7 +1555,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     m[0] = s.tokens;
     m[1] = s.heads;
     int pos = 0;
-    for (int side : {0, 1}) {
+    for (int side = 0; side < parts; ++side) {
         const int j = side ? total-1-t.rank : t.rank;
         const int64_t base = int64_t(j)*w, end = base+w;
         auto first = std::upper_bound(e, e+n, base)-1;
@@ -1588,7 +1590,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
             plan.words = HeaderWords + m[2]*2*Levels;
             plan.longest = std::max(plan.longest, stop - d[0]);
         }
-        if (!side && pos != b.front) return false;
+        if (folded && !side && pos != b.front) return false;
     }
     if (pos + 1 != b.length) return false;
     if (slice.Width() > 1) {
@@ -1606,7 +1608,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         return true;
     }
     const bool singleChain = n == 2;
-    const bool separate = n == 3 && e[1] == int64_t(t.world) * w;
+    const bool separate = folded && n == 3 && e[1] == int64_t(t.world) * w;
     if (s.heads % MultiRootLayout::Width == 0 && groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&
         w <= DirectTiles * Chunk && (singleChain || separate)) {
         // Cross-midpoint dependency is wholly local to the last rank.
@@ -1618,8 +1620,9 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         StripeEdges chain{};
         std::fill_n(chain.send.begin(), t.world - 1, true);
         if (plan.words + 2 * MultiRootLayout::Words + 1 > MaxWords) return false;
-        m[plan.words++] = singleChain;
+        m[plan.words++] = folded ? int(singleChain) : -1;
         PlanMultiRoot(t, partition, chain, plan);
+        if (!folded) return true;
         int32_t mirror[MaxRanks];
         std::reverse_copy(t.rankToPe, t.rankToPe+t.world, mirror);
         FlashKdaCpTopology rev{t.world, t.world-1-t.rank, mirror, t.hostByPe};

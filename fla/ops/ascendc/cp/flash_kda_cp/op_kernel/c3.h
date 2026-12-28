@@ -1725,8 +1725,15 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.q = src.q + qkBytes;
     a.k = src.k + qkBytes;
     a.v = src.v + offsetBytes;
+#ifdef FLA_CP_EXTENDED
+    a.gateFloat = (src.mode & 16) != 0;
+    a.betaFloat = (src.mode & 32) != 0;
+    a.rawGate = src.gate + row * K * (a.gateFloat ? sizeof(float) : sizeof(bfloat16_t));
+    a.beta = src.beta + row * (a.betaFloat ? sizeof(float) : sizeof(bfloat16_t));
+#else
     a.rawGate = src.gate + offsetBytes;
     a.beta = src.beta + row * sizeof(bfloat16_t);
+#endif
     a.aLog = (src.mode & 8) ? src.aLog + h * 4 : nullptr;
 #ifdef FLA_CP_OVERLAP_SCAN
     auto dst = src.output + RowBytes(pos, src.heads, h);

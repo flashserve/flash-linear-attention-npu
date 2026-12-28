@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""A3 Extended checks. Launch one worker per PE with the session environment."""
+from pathlib import Path
+import os, sys, types, json, math, ctypes
+import torch
+import torch_npu
+
+root = Path(__file__).resolve().parents[3]
+pkg = types.ModuleType("fla_npu")
+pkg.__path__ = [str(root / 'torch_custom/fla_npu/fla_npu')]
+sys.modules['fla_npu'] = pkg
+from fla_npu.cp import build_flash_kda_cp_context, flash_kda_cp
+from fla_npu.cp.session import FlashKdaCpSession
+from fla_npu.cp import _native
+
+def indices(p, r, w, layout):
+    if layout == 'contiguous':
+        return torch.arange(r * 2*w, (r+1) * 2*w)
+    return torch.arange(2*p*w).reshape(2*p, w)[[r, -1-r]].flatten()
+
+
+from extended_reference import reference
+
+
+def exact_inputs(idx, p, w, h, hv, edges, dtype_g, dtype_b):
+    # q=k=e7. Only the 7th state row changes, and all values are exact.
+    q = torch.zeros(len(idx), h, 128, dtype=torch.bfloat16)
+    q[:, :, 7] = 1
+    g = torch.zeros(len(idx), hv, 128, dtype=dtype_g)
+    mark = (idx % (w*3+1) == 1)
+    beta = mark[:, None].expand(-1, hv).to(dtype_b).contiguous()
+    def values(t):
+        return ((t[:, None, None]*7 + torch.arange(hv)[None, :, None]*31 +
+                 torch.arange(128)[None, None, :]) % 127 - 63).bfloat16()
+    starts = torch.tensor(edges)[torch.bucketize(idx, torch.tensor(edges[1:]), right=True)]
+    last = idx - (idx-1) % (w*3+1)
+    y = values(last)
+    y[last < starts] = 0
+    return [q, q.clone(), values(idx), g, beta], dict(scale=1.), y, None
+
+
+def numeric(idx, p, w, h, hv, edges, dtype_g, dtype_b, mode, stage, ctx):
+    torch.manual_seed(4242 + w)
+    n = 2*p*w
+    q, k, v = [torch.randn(n, x, 128).bfloat16() for x in (h, h, hv)]
+    alpha = torch.randn(hv)*.35
+    raw, logits = mode != 0, mode != 1
+    g = (torch.randn(n, hv, 128) - 2.75).to(dtype_g)
+    if not raw:
+        g = (-g.float().exp() * .05).to(dtype_g)
+    beta = torch.randn(n, hv)
+    beta = (beta if logits else beta.sigmoid()).to(dtype_b)
+    bound = None if mode == 1 else -5.
+    opt = dict(use_qk_l2norm_in_kernel=True, use_gate_in_kernel=raw,
+               use_beta_sigmoid_in_kernel=logits, lower_bound=bound if raw else None)
+    if raw:
+        opt['A_log'] = alpha.npu()
+    bias = None
+    if raw and stage >= 38:
+        bias = torch.randn(hv, 128)
+        opt['dt_bias'] = (bias if logits else bias.flatten()).npu()
+    batch = [q, k, v, g, beta]
+    gold, _ = reference(*batch, edges, raw=raw, bound=bound, logits=logits, alpha=alpha, bias=bias)
+    return [x[idx] for x in batch], opt, gold[idx], None
+
+
+def suite(p, stage, quick):
+    for w, h, hv, packed in [(31, 1, 3, True), (64, 2, 4, False), (65, 1, 2, True)]:
+        n = 2*p*w
+        edges = [0, 1, w-1, p*w+3, n-1, n] if packed else [0, n]
+        for a in range(4):
+            for mode in range(3):
+                if p > 8 and (mode != a%3 or w != 31):
+                    continue
+                yield w, h, hv, edges, a, mode
+    for w,h,hv in [(1,1,1), (33,3,6), (128,4,8), (257,4,24), (1024,1,1),
+                    (2048,2,3), (5121,1,1), (8193,1,1), (129,1,25), (65,4,128)]:
+        n = 2*p*w
+        if quick and w > 1024:
+            continue
+        for a in (1,2,3):
+            yield w, h, hv, [0,n], a, -1
+    if not quick:
+        for hv in range(1,129):
+            yield 3, 1, hv, [0,1,3*p,6*p], 1+hv%3, -1
+
+
+def check_ext(s,p,r,pe):
+    stage = int(sys.argv[1][:2])
+    success = True
+    for j,(w,h,hv,edges,a,mode) in enumerate(suite(p,stage,'quick' in sys.argv[1])):
+        for layout in ['contiguous','zigzag']:
+            idx = indices(p, r, w, layout)
+            ctx = build_flash_kda_cp_context(edges,session=s,partition_layout=layout)
+            types = [torch.float32 if a&bit else torch.bfloat16 for bit in (1,2)]
+            batch,opt,gold,state = (exact_inputs(idx,p,w,h,hv,edges,*types) if mode < 0 else
+                                    numeric(idx,p,w,h,hv,edges,*types,mode,stage,ctx))
+            order = ['BNSD','NTD','BSND','TND'][j%4]
+            def orient(x):
+                if order in ('BNSD','NTD'):
+                    x = x.transpose(0,1).contiguous()
+                return (x[None] if order.startswith('B') else x).npu()
+            args = [orient(x) for x in batch]
+            if not pe:
+                print('CASE',j,layout,order,w,h,hv,mode,a,flush=True)
+            pair=[flash_kda_cp(*args,layout=order,cp_context=ctx,**opt) for _ in range(2)]
+            y,dup=[x.out.cpu() for x in pair]
+            s.check_completion()
+            stable=torch.equal(y,dup)
+            y=y.reshape_as(gold)
+            rel=float((y.double()-gold.double()).norm()/gold.double().norm().clamp_min(1e-40))
+            finite=bool(y.isfinite().all())
+            ok=finite and stable and math.isfinite(rel) and (mode>=0 or torch.equal(y,gold))
+            if not ok:
+                success=False
+                torch.save(dict(actual=y,expected=gold,edges=edges),f'fail{pe}_{j}_{layout}.pt')
+            print('CHECK',json.dumps([pe,r,j,layout,w,h,hv,mode,a,stable,finite,ok,rel]),flush=True)
+    return success
+
+def run():
+    p=int(os.environ['WORLD_SIZE'])
+    pe=int(os.environ['RANK'])
+    torch.set_num_threads(1)
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']))
+    cap = int(sys.argv[2])
+    rt=ctypes.CDLL("libascendcl.so")
+    stream=ctypes.c_void_p(torch.npu.current_stream().npu_stream)
+    for typ in (102,201):
+        count=ctypes.c_int64()
+        assert rt.aclrtGetDeviceInfo(torch.npu.current_device(),typ,ctypes.byref(count))==0
+        if not pe: print("RES",typ,count.value,flush=True)
+    if cap:
+        quota=cap if not ('mixed' in sys.argv[1] and pe) else 0
+        if quota:
+            for k,val in enumerate([quota,quota*2]):
+                assert rt.aclrtSetStreamResLimit(stream,k,val)==0
+                got=ctypes.c_uint32()
+                assert rt.aclrtGetStreamResLimit(stream,k,ctypes.byref(got))==0 and got.value==val
+    path=Path.cwd()/('shmem'+str(pe))
+    path.mkdir()
+    os.environ.update(SHMEM_LOG_PATH=str(path),SHMEM_LOG_LEVEL='WARN')
+    perm='perm' in sys.argv[1]
+    r=pe^1 if perm else pe
+    width=min(16,p)
+    if perm:
+        # Supply a genuine nonidentity topology to the public native session.
+        original=_native.library
+        def mapped():
+            lib=original()
+            open_session=lib.FlashKdaCpOpen
+            def open_with_pe(ptr,endpoint,stream):
+                a=(_native.I*p)(*(i^1 for i in range(p)))
+                hosts=(_native.I*p)(*(i//width for i in range(p)))
+                topology=_native.Topology(p,r,a,hosts)
+                return open_session(ctypes.byref(topology),endpoint,stream)
+            lib.FlashKdaCpOpen=open_with_pe
+            return lib
+        _native.library=mapped
+    public = sys.argv[1].startswith('public')
+    if public:
+        import torch.distributed as dist
+        from fla_npu.cp import create_flash_kda_cp_session
+        dist.init_process_group("gloo")
+        for bad in (0,129,True):
+            try:
+                create_flash_kda_cp_session(cp_group=dist.group.WORLD, num_heads=bad)
+            except ValueError:
+                continue
+            raise AssertionError("invalid session capacity accepted")
+        s=create_flash_kda_cp_session(cp_group=dist.group.WORLD, num_heads=int(sys.argv[1].split('_')[1]),
+                                      local_world_size=width, strict_agree=True)
+    else:
+        s=FlashKdaCpSession(None,r,p,width,128,None,False,os.environ['BOOTSTRAP'])
+    success=True
+    try:
+        assert 2<=p<=64
+        success=check_ext(s,p,r,pe)
+    finally:
+        s.close()
+        if public:
+            dist.destroy_process_group()
+    if not success:
+        raise AssertionError('Extended output validation failed')
+    print('validated',pe,flush=True)
+if __name__=='__main__':run()

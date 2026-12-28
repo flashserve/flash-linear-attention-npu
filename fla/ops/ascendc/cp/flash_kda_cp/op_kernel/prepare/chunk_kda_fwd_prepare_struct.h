@@ -53,6 +53,10 @@ struct ChunkRange {
 
 // 仅保存真实 GM 参数和运行时 tiling；本结构不承担 buffer、公式或同步记录功能。
 struct PrepareKernelArgs {
+#ifdef FLA_CP_EXTENDED
+    bool gateFloat = false;
+    bool betaFloat = false;
+#endif
 #ifdef FLA_CP_COLUMNS
     uint32_t uHeads = 1;
 #ifdef FLA_CP_RAGGED

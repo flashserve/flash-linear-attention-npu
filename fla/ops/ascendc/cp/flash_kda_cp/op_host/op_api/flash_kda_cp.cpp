@@ -14,7 +14,7 @@ int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, in
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
-                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged);
+                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged, bool extended);
 int kda_close();
 void *kda_error_line();
 }
@@ -42,6 +42,7 @@ constexpr int Poisoned = -10;
 struct Binding {
     uintptr_t globalId = 0, localId = 0;
     int hv, tokens, count, length, pre, post, front, preBack, postBack;
+    bool extended;
 
     bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
     {
@@ -49,7 +50,8 @@ struct Binding {
                localId == reinterpret_cast<uintptr_t>(x.local) &&
                hv == x.hv && tokens == x.tokens && count == x.count &&
                length == x.length && pre == x.pre && post == x.post &&
-            front == x.front && preBack == x.preBack && postBack == x.postBack;
+            front == x.front && preBack == x.preBack && postBack == x.postBack &&
+               extended == bool(x.mode & ExtendedMask);
     }
 };
 struct Session {
@@ -234,7 +236,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
     }
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
-                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged);
+                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged, (mode & ExtendedMask) != 0);
     if (rc) return session.Fail(rc);
     rc = aclrtMemcpyAsync(slot + CopyBytes, StatusBytes, kda_error_line(), StatusBytes,
                           ACL_MEMCPY_DEVICE_TO_HOST, session.stream);
@@ -278,10 +280,11 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     }
     FlashKdaCpInfo info{};
     FlashKdaCpShape shape{x.hv, x.tokens, x.count, edges};
-    int rc = PreparePlan(&shape, &info, x.front ? &zig : nullptr);
+    int rc = PreparePlan(&shape, &info, (x.front || (x.mode & ExtendedMask)) ? &zig : nullptr);
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
-                           x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack};
+                           x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,
+                           bool(x.mode & ExtendedMask)};
     }
     return rc;
 }

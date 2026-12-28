@@ -88,7 +88,11 @@ __aicore__ inline void SlicePrefix(__gm__ ScanGroup* team, int sub, int pt,
     }
 }
 
+#ifdef FLA_CP_EXTENDED
+template<uint32_t Gate, bool Extended>
+#else
 template<uint32_t Gate>
+#endif
 __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch,
     int groups, GM_ADDR wire, int levels)

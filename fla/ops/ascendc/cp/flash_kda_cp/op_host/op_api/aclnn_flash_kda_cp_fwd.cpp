@@ -95,13 +95,16 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const auto t = v->GetViewShape().GetDim(dims - (seq ? 3 : 2));
     if (hv < 1 || hv > 128 || heads < 1 || heads > hv || hv % heads || t < 1 || t > INT32_MAX - 64)
         return ACLNN_ERR_PARAM_INVALID;
-    auto valid = [&](const aclTensor *x, int64_t n) {
+    auto valid = [&](const aclTensor *x, int64_t n, DT type = DT::DT_BF16) {
         const auto i = seq ? t : n, j = seq ? n : t;
-        return packed ? Shape(x, DT::DT_BF16, {i, j, 128}) : Shape(x, DT::DT_BF16, {1, i, j, 128});
+        return packed ? Shape(x, type, {i, j, 128}) : Shape(x, type, {1, i, j, 128});
     };
     const auto i = seq ? t : hv, j = seq ? hv : t;
-    if (!valid(q, heads) || !valid(k, heads) || !valid(v, hv) || !valid(gate, hv) ||
-        !(packed ? Shape(beta, DT::DT_BF16, {i,j}) : Shape(beta, DT::DT_BF16, {1,i,j})) ||
+    const auto gt = gate->GetDataType(), bt = beta->GetDataType();
+    if ((gt != DT::DT_BF16 && gt != DT::DT_FLOAT) || (bt != DT::DT_BF16 && bt != DT::DT_FLOAT))
+        return ACLNN_ERR_PARAM_INVALID;
+    if (!valid(q, heads) || !valid(k, heads) || !valid(v, hv) || !valid(gate, hv, gt) ||
+        !(packed ? Shape(beta, bt, {i,j}) : Shape(beta, bt, {1,i,j})) ||
         !(packed ? Shape(out, DT::DT_BF16, {t,hv,128}) : Shape(out, DT::DT_BF16, {1,t,hv,128})) ||
         !op::IsContiguous(out) || (aLog && (!Shape(aLog, DT::DT_FLOAT, {hv}) || !op::IsContiguous(aLog))) ||
         !Vector(localCuSeqlens, DT::DT_INT32, MaxSegments + 1) ||
@@ -131,7 +134,8 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     beta = normalize(beta);
     if (!q || !k || !v || !gate || !beta) return ACLNN_ERR_INNER;
     const int64_t mode = (useQkL2NormInKernel ? Norm : 0) | (useBetaSigmoidInKernel ? Sigmoid : 0) |
-        (useGateInKernel ? RawGate : 0) | (aLog ? HasAlpha : 0);
+        (useGateInKernel ? RawGate : 0) | (aLog ? HasAlpha : 0) |
+        (gt == DT::DT_FLOAT ? GateFloat : 0) | (bt == DT::DT_FLOAT ? BetaFloat : 0);
     const auto length = localCuSeqlens->GetViewShape().GetDim(0), count = commContext->GetViewShape().GetDim(0);
     const float factor = static_cast<float>(scale);
     auto *args = op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext),

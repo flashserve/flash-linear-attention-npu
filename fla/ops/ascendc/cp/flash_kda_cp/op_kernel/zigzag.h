@@ -52,7 +52,11 @@ __aicore__ inline void ZigzagWire(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADDR
     }
 }
 
+#ifdef FLA_CP_EXTENDED
+template<uint32_t Gate, bool Extended>
+#else
 template<uint32_t Gate>
+#endif
 __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels)
 {
@@ -101,7 +105,11 @@ __aicore__ inline void ZigzagShift(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADD
     }
 }
 
+#ifdef FLA_CP_EXTENDED
+template<uint32_t Gate, bool Roots, bool Extended>
+#else
 template<uint32_t Gate, bool Roots>
+#endif
 __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
     GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels)
 {
@@ -123,14 +131,21 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
         if constexpr (Roots) {
             namespace M = MultiRootLayout;
             const auto* spec = StripePlan(view);
+#ifdef FLA_CP_EXTENDED
+            const int directions = *spec < 0 ? 1 : 2;
+            const bool crossing = *spec > 0;
+            const int width = view.tokens / directions;
+#else
+            constexpr int directions = 2;
             const bool crossing = *spec != 0;
             const int width = view.tokens / 2;
+#endif
             auto* mirror = reinterpret_cast<__gm__ ScanGroup*>(
                 wire + ArenaGroups * (1+levels) * 4 * LANE_BYTES);
             // All eight workers in a stripe use one order. For independent
             // sequences adjacent stripes start on opposite chains.
-            const int first = crossing ? 0 : (worker / M::Width) & 1;
-            for (int stage = 0; stage < 2; ++stage) {
+            const int first = (directions == 1 || crossing) ? 0 : (worker / M::Width) & 1;
+            for (int stage = 0; stage < directions; ++stage) {
                 const int side = first ^ stage;
                 const auto* m = spec + 1 + side * M::Words;
                 auto* team = side ? mirror : workers;

@@ -116,7 +116,7 @@ def _validate_fast_inputs(layout_id, device, max_heads, tokens, q, k, v, g, beta
     fp32 = torch.float32
     gate_dtype, beta_dtype = g.dtype, beta.dtype
     if (q.dtype != bf16 or k.dtype != bf16 or v.dtype != bf16 or
-            gate_dtype != bf16 or beta_dtype != bf16):
+            gate_dtype not in (bf16, fp32) or beta_dtype not in (bf16, fp32)):
         raise ValueError("unsupported q/k/v/g/beta dtype")
     if (q.device != device or k.device != device or v.device != device or
             g.device != device or beta.device != device):
@@ -183,7 +183,8 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         hv, factor = _validate_fast_inputs(_LAYOUT_IDS[layout], session.device, session.num_heads,
                                            cp_context.metadata.num_tokens, *inputs, alpha, None, scale)
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
-                     use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None)
+                     use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None,
+                     g.dtype, beta.dtype)
     except (ValueError, TypeError, NotImplementedError, OverflowError) as exc:
         error = exc
     if session.strict_agree:

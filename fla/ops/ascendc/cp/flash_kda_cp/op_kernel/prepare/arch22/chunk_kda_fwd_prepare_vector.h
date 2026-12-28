@@ -136,7 +136,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     }
 #endif
     __aicore__ inline void Prepare() {
-#ifdef FLA_CP_OVERLAP
+#if defined(FLA_CP_OVERLAP) && !defined(FLA_CP_EXTENDED)
         if constexpr (OnePhysicalHead && Norm==1 && Gate==2 &&
                       sizeof(GateT)==2 && sizeof(BetaT)==2) {
             const auto &t = a_.tiling;
@@ -157,6 +157,20 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         const auto &t=a_.tiling;uint32_t h=w_.head[lane_],qh=w_.qh[lane_];
         Read(q_,a_.q,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
         Read(k_,a_.k,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
+#ifdef FLA_CP_EXTENDED
+        // The ACLNN entry has already normalized to head-major order.
+        // Only the typed DMA and conversion depend on the two storage types.
+        auto gateRaw=work_.template ReinterpretCast<bfloat16_t>();
+        auto raw=small_[2048].template ReinterpretCast<bfloat16_t>();
+        const auto go=GateInputOffset(t,w_,h,128), bo=BetaInputOffset(t,w_,h);
+        if (a_.gateFloat) Read(g_,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
+        else Read(gateRaw,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
+        if (a_.betaFloat) Read(beta_,a_.beta,bo,1,w_.rows,1,false);
+        else Read(raw,a_.beta,bo,1,w_.rows,1,false);
+        Mte2ToV();
+        if (!a_.gateFloat) { Cast(g_,gateRaw,RoundMode::CAST_NONE,w_.rows*128);VBarrier(); }
+        if (!a_.betaFloat) { Cast(beta_,raw,RoundMode::CAST_NONE,w_.rows);VBarrier(); }
+#else
         // Input types are selected by the package's existing dtype objects,
         // independently of the six Norm/Gate tiling keys.
         auto gateRaw=work_.template ReinterpretCast<GateT>();
@@ -223,6 +237,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             }
         }
         VBarrier();
+#endif
         if(t.betaMode!=0) {
             Muls(beta_,beta_,-1.0F,w_.rows);VBarrier();
             Exp(beta_,beta_,w_.rows);VBarrier();
@@ -290,7 +305,11 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                 }
             }
         }
+#ifdef FLA_CP_EXTENDED
+        if (a_.gateFloat && a_.tiling.gateMode == 0) {
+#else
         if constexpr(Gate==0 && sizeof(GateT)==sizeof(float)) {
+#endif
             // Signed precomputed steps need the low rounding residual when
             // prefixes cancel. Keep the same 8-row hierarchy and FP32 output.
             Duplicate(work_,0.0F,8192);VBarrier();

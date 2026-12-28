@@ -111,3 +111,9 @@ ACLNN 将 partitionLayout 设为 1，frontNumSeqs 为前半段的段数，localC
 
 
 Contiguous 的 Python 入口优先保留 ACLNN 的布局转换。仅当序列优先布局在获取工作区阶段返回 ACLNN_ERR_INNER 且尚未生成执行器时，才尝试框架转换。成功后在本 Session 内复用该选择。不会重试已经提交的任务。Zigzag 的 Python 入口在当前 Session 流上将 TND、BSND 通过框架连续化为 NTD、BNSD，然后调用同一 ACLNN。该转换只改变物理轴顺序，不改变 token 归属。若输入本来就具有所需的连续步幅，框架可直接使用视图。否则需要额外的设备复制和临时存储，未计入算子本体的性能数字。优先直接提供 NTD 或 BNSD 可免去此转换。直接调用 ACLNN 的 TND 和 BSND 仍依赖环境中的 Transpose 实现。
+
+## A3 张量扩展（R37）
+
+g 和 beta 分别接受 BF16 或 FP32，四种组合均可。Q/K/V 和 out 保持 BF16。
+类型不决定是否激活。仅在 use_beta_sigmoid_in_kernel 开启时做一次 sigmoid。
+use_gate_in_kernel 关闭时，传入的是对数衰减。原始 C 裸指针接口仍只支持 BF16。

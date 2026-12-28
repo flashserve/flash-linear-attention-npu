@@ -218,19 +218,19 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 template<bool Assisted>
 static int LaunchMix(uint64_t key, const ForwardArgs &args)
 {
-    if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SCAN, unsigned(Assisted), 0, 0)) {
+    if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SCAN, unsigned(Assisted), 0, 0, 0)) {
         LaunchVariant<FLASH_KDA_CP_SCAN, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_DIRECT, unsigned(Assisted), 0, 0)) {
+    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_DIRECT, unsigned(Assisted), 0, 0, 0)) {
         LaunchVariant<FLASH_KDA_CP_DIRECT, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_PAIRED, unsigned(Assisted), 0, 0)) {
+    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_PAIRED, unsigned(Assisted), 0, 0, 0)) {
         LaunchVariant<FLASH_KDA_CP_PAIRED, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_COLUMNS, unsigned(Assisted), 0, 0)) {
+    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_COLUMNS, unsigned(Assisted), 0, 0, 0)) {
         LaunchVariant<FLASH_KDA_CP_COLUMNS, Assisted, 0, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SCAN, unsigned(Assisted), 1, 0)) {
+    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SCAN, unsigned(Assisted), 1, 0, 0)) {
         LaunchVariant<FLASH_KDA_CP_SCAN, Assisted, 1, 0>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_PAIRED, unsigned(Assisted), 0, 1)) {
+    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_PAIRED, unsigned(Assisted), 0, 1, 0)) {
         LaunchVariant<FLASH_KDA_CP_PAIRED, Assisted, 0, 1>(args);
-    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_COLUMNS, unsigned(Assisted), 0, 1)) {
+    } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_COLUMNS, unsigned(Assisted), 0, 1, 0)) {
         LaunchVariant<FLASH_KDA_CP_COLUMNS, Assisted, 0, 1>(args);
     } else {
         return -1;
@@ -244,7 +244,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
                            uint8_t* q, uint8_t* k,
                            uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta
 #ifdef FLA_CP_MIX
-                           , bool multiRoot, bool ragged
+                           , bool multiRoot, bool ragged, bool extended
 #endif
                            )
 {
@@ -265,17 +265,19 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     args.primary = currentPrimary;
     args.aux = currentAux;
     args.policy = static_cast<int>(currentSplit);
-    const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged));
+    const auto key = GET_TPL_TILING_KEY(scan, unsigned(args.aux != 0), unsigned(multiRoot), unsigned(ragged), unsigned(extended));
     if (scan == FLASH_KDA_CP_SLICE || scan == FLASH_KDA_CP_ZIGZAG || scan == FLASH_KDA_CP_ZIGZAG_C1) {
         args.policy = session.levels;
         args.extension = arena + session.channels + ArenaGroups * session.stride;
-        if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0)) {
+        if (extended) {
+            if (!LaunchExtended(key, args)) return -1;
+        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_SLICE, 0, 0, 0, 0)) {
             LaunchVariant<FLASH_KDA_CP_SLICE, false, false, false>(args);
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0)) {
+        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG_C1, 0, 0, 0, 0)) {
             LaunchVariant<FLASH_KDA_CP_ZIGZAG_C1, false, false, false>(args);
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 1, 0)) {
+        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 1, 0, 0)) {
             LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, true, false>(args);
-        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0)) {
+        } else if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_ZIGZAG, 0, 0, 0, 0)) {
             LaunchVariant<FLASH_KDA_CP_ZIGZAG, false, false, false>(args);
         } else {
             return -1;
