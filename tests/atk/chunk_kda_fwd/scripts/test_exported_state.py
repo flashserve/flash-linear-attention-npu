@@ -53,9 +53,29 @@ def check(layout, dtype, length, dim, heads, fused=False, v_first=False, exp2=Tr
 
 
 class TestExportedState(unittest.TestCase):
-    def test_state(self):
+    def setUp(self):
         if "Ascend950" not in torch.npu.get_device_name(0):
-            self.skipTest("KdaStateScan is specific to Ascend950")
+            self.skipTest("FP32 FwdH is specific to Ascend950")
+
+    def test_chunk_history(self):
+        # Zero updates must preserve both the input and each chunk-entry snapshot.
+        d = 128
+        initial = torch.arange(4 * d * d, dtype=torch.float32).view(2, 2, d, d) / 128
+        for dtype, exp2 in [(torch.float16, True), (torch.bfloat16, True), (torch.bfloat16, False)]:
+            with self.subTest(dtype=dtype, exp2=exp2):
+                x = torch.zeros(2, 2, 65, d, dtype=dtype).npu()
+                out = npu_chunk_kda_fwd(
+                    x, x, x, x.float(), torch.ones(2, 2, 65).npu(), d ** -0.5,
+                    layout="BNSD", initial_state=initial.npu(), state_v_first=True,
+                    output_final_state=True, return_intermediate_states=True,
+                    disable_recompute=True, use_exp2=exp2,
+                )
+                self.assertTrue(torch.equal(out[1].cpu(), initial))
+                self.assertTrue(torch.equal(out[9].cpu(), torch.zeros_like(x.cpu())))
+                expected = initial[:, None].expand(2, 2, 2, d, d).to(dtype)
+                self.assertTrue(torch.equal(out[10].cpu(), expected))
+
+    def test_state(self):
         cases = [
             ("BSND", torch.float16, 15, 64, 2),
             ("BNSD", torch.float16, 65, 128, 4, False, True),

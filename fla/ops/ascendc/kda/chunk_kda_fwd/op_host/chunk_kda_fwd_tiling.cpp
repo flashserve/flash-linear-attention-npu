@@ -35,7 +35,13 @@ constexpr size_t ATTR_SAFE_GATE_IDX = 3;
 constexpr size_t ATTR_LOWER_BOUND_IDX = 4;
 constexpr size_t ATTR_USE_GATE_IDX = 5;
 constexpr size_t ATTR_STAGE_IDX = 7;
+constexpr size_t ATTR_PREPARED_STATE_IDX = 8;
+constexpr size_t ATTR_USE_EXP2_IDX = 9;
+constexpr size_t ATTR_NORMALIZE_KEY_IDX = 10;
+constexpr size_t ATTR_EPSILON_IDX = 11;
+constexpr size_t ATTR_SIGMOID_SCALE_IDX = 12;
 constexpr int64_t KDA_STAGE_FULL = -1;
+constexpr int64_t KDA_STAGE_FWD_H = 2;
 constexpr int64_t KDA_STAGE_FINALIZE = 3;
 
 constexpr uint64_t KDA_ALIGN = 512;
@@ -211,12 +217,22 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
         platform.GetCurNpuArch() == NpuArch::DAV_3510;
     const bool useChunk64K128V128Template =
         chunkSize == 64 && shape.kDim == 128 && shape.vDim == 128;
-    const auto arch35Options = arch35::ConfigureChunkKdaFwdArch35(
+    auto arch35Options = arch35::ConfigureChunkKdaFwdArch35(
         isAscend950, qDesc->GetDataType() == ge::DT_BF16,
         gDesc->GetDataType() == ge::DT_FLOAT, hasALog, useGateInKernel,
         safeGate, isVarLen, shape.seqlen, shape.vHeads, chunkSize,
         shape.kDim, shape.vDim, storeQG, storeVNew, storeH);
 
+    const bool preparedState = *attrs->GetAttrPointer<bool>(ATTR_PREPARED_STATE_IDX);
+    if (preparedState && (!isAscend950 || !storeFinalState || stage != KDA_STAGE_FWD_H || !storeH || !storeVNew)) {
+        return ge::GRAPH_FAILED;
+    }
+    if (isAscend950 && storeFinalState) {
+        // The inline state recurrence produces all H and V_new tiles for Finalize.
+        arch35Options.useDenseFwdH = false;
+        arch35Options.fusePostWu = false;
+        arch35Options.fusePostWuIntoFwdH = false;
+    }
     const uint64_t dataBytes =
         qDesc->GetDataType() == ge::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);
     const uint64_t tokenHeads = static_cast<uint64_t>(shape.batch) *
@@ -321,7 +337,7 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     context->SetBlockDim(blockDim);
     context->SetTilingKey(useChunk64K128V128Template ? 2 : 1);
     context->SetScheduleMode(KDA_BATCH_MODE);
-    context->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize() + totalWorkspace;
+    context->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize() + (preparedState ? 0 : totalWorkspace);
 
     ChunkKdaFwdTilingData tiling;
     tiling.set_batch(shape.batch);
@@ -356,6 +372,11 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     tiling.set_storeVNew(storeVNew);
     tiling.set_storeH(storeH);
     tiling.set_stage(stage);
+    tiling.set_preparedState(preparedState);
+    tiling.set_logBase(*attrs->GetAttrPointer<bool>(ATTR_USE_EXP2_IDX) ? 0.6931471805599453f : 1.0f);
+    tiling.set_normalizeKey(*attrs->GetAttrPointer<bool>(ATTR_NORMALIZE_KEY_IDX));
+    tiling.set_epsilon(*attrs->GetAttrPointer<float>(ATTR_EPSILON_IDX));
+    tiling.set_sigmoidScale(*attrs->GetAttrPointer<float>(ATTR_SIGMOID_SCALE_IDX));
     tiling.set_gateDataType(gDesc->GetDataType() == ge::DT_FLOAT ? 2 :
         (gDesc->GetDataType() == ge::DT_BF16 ? 1 : 0));
     tiling.set_gateUsedCoreNum(static_cast<int64_t>(blockDim) * 2);

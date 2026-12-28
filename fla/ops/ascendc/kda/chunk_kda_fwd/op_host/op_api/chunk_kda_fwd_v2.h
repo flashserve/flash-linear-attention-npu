@@ -40,6 +40,8 @@ struct KdaFwdV2Args {
     bool safeGate = false;
     bool useGateInKernel = false;
     bool stateVFirst = false;
+    bool fp32FwdH = false;
+    const aclTensor *stateBeta = nullptr;
     // 由 L2 传入的 gate/L2 norm 开关；默认值与融合实现语义一致。
     bool useQkL2normInKernel = false;
     bool useBetaSigmoidInKernel = false;

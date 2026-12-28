@@ -195,6 +195,13 @@ extern "C" __global__ __aicore__ void chunk_kda_fwd(
     KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     GET_TILING_DATA_WITH_STRUCT(ChunkKdaFwdTilingData, tilingData, tiling);
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    if (tilingData.stage == KdaForward::KDA_STAGE_FWD_H && tilingData.storeFinalState) {
+        KdaForward::Fp32FwdH::Run<DTYPE_Q, DTYPE_BETA>(k, v, tilingData.preparedState ? g : gk,
+            beta, initial_state, cu_seqlens, final_state, h, v_new, tilingData);
+        return;
+    }
+#endif
     if (TILING_KEY_IS(1)) {
         if (tilingData.stage != KdaForward::KDA_STAGE_FULL) {
             KdaForward::DispatchStageSafeGate<DTYPE_Q, DTYPE_BETA,
