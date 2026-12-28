@@ -11,6 +11,8 @@ TILING_DATA_FIELD_DEF(uint64_t, chunkNum);
 TILING_DATA_FIELD_DEF(uint64_t, headNum);
 TILING_DATA_FIELD_DEF(uint64_t, scale);
 TILING_DATA_FIELD_DEF(uint64_t, lowerBound);
+TILING_DATA_FIELD_DEF(uint64_t, taskCount);
+TILING_DATA_FIELD_DEF(uint64_t, blockNum);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaBwdFused, ChunkKdaBwdFusedTilingData)

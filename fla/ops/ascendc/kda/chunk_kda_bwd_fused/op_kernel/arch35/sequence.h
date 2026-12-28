@@ -2,7 +2,7 @@
 #include "kernel_operator.h"
 
 namespace KdaBackward {
-// One block owns one sequence/head. Only its last partial chunk uses scratch.
+// One task owns one sequence/head. Only its last partial chunk uses scratch.
 enum Tile : uint32_t {
     Q = 0,
     K = 8192,

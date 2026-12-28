@@ -1,6 +1,8 @@
 #pragma once
 #include "sequence.h"
 namespace KdaBackward {
+enum class Phase { Fill, Steady, Drain };
+
 enum Event : uint32_t {
     FIXtoMTE3_L1Release = 0,
     FIXtoMTE3_UBReady = 2,

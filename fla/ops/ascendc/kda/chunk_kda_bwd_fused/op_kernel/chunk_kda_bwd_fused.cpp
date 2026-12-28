@@ -8,8 +8,8 @@
 #define CATLASS_ARCH 3510
 #endif
 #include "arch35/sequence.h"
-#include "arch35/cube.h"
-#include "arch35/vector.h"
+#include "arch35/cube_schedule.h"
+#include "arch35/vector_schedule.h"
 #else
 #define KDA_BWD_FUSED_COMPILE 0
 #endif
@@ -17,6 +17,24 @@
 #if KDA_BWD_FUSED_COMPILE
 namespace {
 using namespace KdaBackward;
+
+// Reuse the fixed channels only after both sides have drained the previous task.
+__aicore__ inline void FinishTask()
+{
+    AscendC::PipeBarrier<PIPE_ALL>();
+    if ASCEND_IS_AIC {
+        AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(MTE3toMTE1_UBRelease);
+        AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(MTE3toMTE1_UBRelease + 16);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::CrossCoreSetFlag<4, PIPE_FIX>(FIXtoMTE3_UBReady);
+        AscendC::CrossCoreSetFlag<4, PIPE_FIX>(FIXtoMTE3_UBReady + 16);
+    }
+    if ASCEND_IS_AIV {
+        AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(MTE3toMTE1_UBRelease);
+        AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(FIXtoMTE3_UBReady);
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
 
 // Stage just the final short tile. Both AIVs and Cube consume the padded tile.
 template <bool Wide, class KernelT>
@@ -51,19 +69,26 @@ __aicore__ inline void StageTail(KernelT &k)
     }
 }
 
-template <bool General, bool Wide, typename KernelT>
-__aicore__ inline void RunSide(KernelT &kernel, GM_ADDR ranges, GM_ADDR workspace, uint64_t seqLen, uint64_t chunkNum,
-                               uint64_t headNum, uint64_t scaleBits, uint64_t lowerBoundBits, GM_ADDR aqk, GM_ADDR vNew,
-                               GM_ADDR dO, GM_ADDR h, GM_ADDR qgScaled, GM_ADDR kg, GM_ADDR gk, GM_ADDR q, GM_ADDR k,
-                               GM_ADDR v, GM_ADDR akk, GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog, GM_ADDR dtBias,
-                               GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg,
-                               GM_ADDR dA, GM_ADDR dBias)
+template <bool General, bool Wide>
+__aicore__ inline void RunTask(uint64_t task, const __gm__ ChunkKdaBwdFusedTilingData *td,
+                              GM_ADDR ranges, GM_ADDR workspace, GM_ADDR q, GM_ADDR k, GM_ADDR v,
+                              GM_ADDR beta, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk, GM_ADDR qgScaled,
+                              GM_ADDR kg, GM_ADDR vNew, GM_ADDR h, GM_ADDR dO, GM_ADDR rawG,
+                              GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR qRstd, GM_ADDR kRstd,
+                              GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg, GM_ADDR dA, GM_ADDR dBias)
 {
-    kernel.seqlen = seqLen;
-    kernel.chunkNum = chunkNum;
-    kernel.headNum = headNum;
-    kernel.scale = *reinterpret_cast<float *>(&scaleBits);
-    kernel.lowerBound = *reinterpret_cast<float *>(&lowerBoundBits);
+#ifdef __DAV_C310_VEC__
+    Vector<General, Wide> kernel;
+#else
+    Cube<General, Wide> kernel;
+#endif
+    kernel.seqlen = td->seqLen;
+    kernel.chunkNum = td->chunkNum;
+    kernel.headNum = td->headNum;
+    const uint64_t scaleBits = td->scale;
+    const uint64_t lowerBoundBits = td->lowerBound;
+    kernel.scale = *reinterpret_cast<const float *>(&scaleBits);
+    kernel.lowerBound = *reinterpret_cast<const float *>(&lowerBoundBits);
     kernel.aqk_gm = reinterpret_cast<uint64_t>(aqk);
     kernel.vNew_gm = reinterpret_cast<uint64_t>(vNew);
     kernel.dO_gm = reinterpret_cast<uint64_t>(dO);
@@ -89,14 +114,13 @@ __aicore__ inline void RunSide(KernelT &kernel, GM_ADDR ranges, GM_ADDR workspac
     kernel.dA_gm = reinterpret_cast<uint64_t>(dA);
     kernel.dBias_gm = reinterpret_cast<uint64_t>(dBias);
     if constexpr (General) {
-        uint64_t task = AscendC::GetBlockIdx();
-        if ASCEND_IS_AIV {
-            task /= AscendC::GetSubBlockNum();
-        }
-        kernel.seq.Init(task, headNum, seqLen, ranges, workspace);
+        kernel.seq.Init(task, kernel.headNum, kernel.seqlen, ranges, workspace);
         kernel.chunkNum = (kernel.seq.length + 31) / 32;
+        if (kernel.chunkNum == 0) return;
         if (kernel.seq.tail)
             StageTail<Wide>(kernel);
+    } else {
+        kernel.seq.head = task;
     }
 #ifdef __DAV_C310_VEC__
     // Zero the persistent dH once per head before the reverse scan.
@@ -130,55 +154,30 @@ chunk_kda_bwd_fused(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk, G
     REGISTER_TILING_DEFAULT(ChunkKdaBwdFusedTilingData);
 #if KDA_BWD_FUSED_COMPILE
     const auto *tilingData = reinterpret_cast<const __gm__ ChunkKdaBwdFusedTilingData *>(tiling);
-    const uint64_t scaleBits = tilingData->scale;
-    const uint64_t lowerBoundBits = tilingData->lowerBound;
     GM_ADDR scratch = nullptr;
     if (!TILING_KEY_IS(0) && workspace != nullptr) {
         AscendC::SetSysWorkspace(workspace);
         scratch = AscendC::GetUserWorkspace(workspace);
     }
-    if (TILING_KEY_IS(0)) {
-        if ASCEND_IS_AIC {
-            KdaBackward::Cube<false, false> kernel;
-            RunSide<false, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
-                                  scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
-                                  aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        }
-        if ASCEND_IS_AIV {
-            KdaBackward::Vector<false, false> kernel;
-            RunSide<false, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
-                                  scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
-                                  aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        }
-    } else if (TILING_KEY_IS(1)) {
-        if ASCEND_IS_AIC {
-            KdaBackward::Cube<true, false> kernel;
-            RunSide<true, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
-                                 scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
-                                 aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        }
-        if ASCEND_IS_AIV {
-            KdaBackward::Vector<true, false> kernel;
-            RunSide<true, false>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
-                                 scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta,
-                                 aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        }
-    } else if (TILING_KEY_IS(2)) {
-        if ASCEND_IS_AIC {
-            KdaBackward::Cube<true, true> kernel;
-            RunSide<true, true>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
-                                scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta, aLog,
-                                dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        }
-        if ASCEND_IS_AIV {
-            KdaBackward::Vector<true, true> kernel;
-            RunSide<true, true>(kernel, ranges, scratch, tilingData->seqLen, tilingData->chunkNum, tilingData->headNum,
-                                scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk, rawG, beta, aLog,
-                                dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
+    uint64_t block = AscendC::GetBlockIdx();
+    if ASCEND_IS_AIV {
+        block /= AscendC::GetSubBlockNum();
+    }
+    for (uint64_t task = block; task < tilingData->taskCount; task += tilingData->blockNum) {
+        if (task != block) FinishTask();
+        if (TILING_KEY_IS(0)) {
+            RunTask<false, false>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
+                                   h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
+        } else if (TILING_KEY_IS(1)) {
+            RunTask<true, false>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
+                                  h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
+        } else if (TILING_KEY_IS(2)) {
+            RunTask<true, true>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
+                                 h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
     }
 #else
-    (void)tilingData;
+    (void)tiling;
 #endif
 }
 

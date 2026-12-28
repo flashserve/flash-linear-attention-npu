@@ -9,4 +9,6 @@ struct ChunkKdaBwdFusedTilingData {
     uint64_t headNum;
     uint64_t scale;
     uint64_t lowerBound;
+    uint64_t taskCount;
+    uint64_t blockNum;
 };

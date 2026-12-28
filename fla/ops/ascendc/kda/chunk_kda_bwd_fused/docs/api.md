@@ -20,7 +20,7 @@ The public `w` positional slot is accepted for compatibility but ignored and may
 
 The kernel writes db in head-major order. Torch exposes the same storage as a strided [B,T,H] or [T,H] tensor. Callers requiring contiguous db can use `db.contiguous()`. ACLNN also accepts a contiguous token-major output and converts the layout when needed.
 
-Each MIX block processes one sequence and one head. Cube and two Vector cores overlap Prepare, Dhu and Finalize across pairs of chunks in reverse order. The recurrence keeps dH in FP32 in UB. Cube consumes BF16 snapshots. Saved forward h stays BF16. The W-free path computes `P=Akk.T@dvScan` and `termW=(beta·kE).T@P`.
+Each task processes one sequence and one head. The launch uses at most one MIX block per physical AIC. Blocks take tasks in strides of blockDim and synchronize Cube and both AIVs before reusing local storage. Empty ranges skip computation. Cube and two Vector cores overlap Prepare, Dhu and Finalize across pairs of chunks in reverse order. The recurrence keeps dH in FP32 in UB. Cube consumes BF16 snapshots. Saved forward h stays BF16. The W-free path computes `P=Akk.T@dvScan` and `termW=(beta·kE).T@P`.
 
 The wrapper converts v and output gradients between public and head-major layouts. Normalized q/k, rstd and beta_eff are already head-major. Raw gates and dO use token-major layout. Packed sequences carry (first token, length, first saved chunk). Each sequence starts with its own zero dH and gate suffix.
 

@@ -1,5 +1,6 @@
 #include "chunk_kda_bwd_fused_tiling.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -150,12 +151,14 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     }
 
     const uint32_t tasks = sequences * headNum;
-    context->SetBlockDim(tasks);
+    auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    const uint32_t blocks = std::min<uint32_t>(tasks, platform.GetCoreNumAic());
+    if (blocks == 0) return ge::GRAPH_FAILED;
+    context->SetBlockDim(blocks);
     auto *workspace = context->GetWorkspaceSizes(1);
     if (!workspace) return ge::GRAPH_FAILED;
     workspace[0] = 0;
     if (ranges || seqLen % 32 != 0) {
-        const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
         workspace[0] = platform.GetLibApiWorkSpaceSize() + size_t(tasks) * 94720;
     }
 
@@ -165,6 +168,8 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     tiling.set_headNum(headNum);
     tiling.set_scale(Fp32Bits(scale));
     tiling.set_lowerBound(Fp32Bits(lowerBound));
+    tiling.set_taskCount(tasks);
+    tiling.set_blockNum(blocks);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
