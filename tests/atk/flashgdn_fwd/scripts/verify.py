@@ -10,9 +10,18 @@ from pathlib import Path
 
 import torch
 
-from flashgdn_cases import CASES, PERF_CASES, make_inputs, step2_views
+from flashgdn_cases import CASES, PERF_CASES, Case, make_inputs, step2_views
 from flashgdn_reference import SLOTS, flashgdn_cpu
 
+
+# The packed tail schedules a short and a long solve on the same AIV. These
+# extra developer cases do not change the frozen ATK candidate list.
+REUSE_CASES = {
+    "reuse128": Case(257, "NTD", hv=9, cu=(0, 0, 3, 257), chunk=128, norm=True, gate=True,
+                     sigmoid=True, save=True, v_first=True, output_final_state=False),
+    "reuse64": Case(259, "BSND", batch=2, hk=2, hv=10, chunk=64, save=True, states=True),
+    "reuse32": Case(131, "TND", hv=16, cu=(0, 1, 34, 131), chunk=32, norm=True, save=True),
+}
 
 # (atol, rtol), applied to every element. No mismatch-rate allowance.
 TOLERANCE = {
@@ -102,6 +111,9 @@ def route(dut, inputs, warmup, repeat):
 
 def run_case(dut, case, seed, args):
     values = make_inputs(case, seed)
+    if case == REUSE_CASES["reuse128"]:
+        values["a_log"] = values["a_log"].half()
+        values["dt_bias"] = values["dt_bias"].half()
     inputs = {k: v.to(f"npu:{args.device}") if isinstance(v, torch.Tensor) else v for k, v in values.items()}
     if case.step2:
         inputs = step2_views(inputs)
@@ -117,7 +129,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--mode", choices=("verify", "route"), default="verify")
-    parser.add_argument("--case", action="append", choices=[*CASES, *PERF_CASES])
+    parser.add_argument("--case", action="append", choices=[*CASES, *PERF_CASES, *REUSE_CASES])
     parser.add_argument("--seed", type=int, action="append")
     parser.add_argument("--repeat", type=int, default=2, help="total calls per case, including the first")
     parser.add_argument("--warmup", type=int, default=0, help="extra calls before timing in route mode")
@@ -147,7 +159,7 @@ def main():
                       soc=torch.npu.get_device_name(args.device))
         save()
         for name in names:
-            case = (CASES | PERF_CASES)[name]
+            case = (CASES | PERF_CASES | REUSE_CASES)[name]
             for seed in report["seeds"]:
                 record = dict(name=name, seed=seed, spec=asdict(case), ok=False)
                 report["cases"].append(record)

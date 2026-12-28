@@ -15,7 +15,7 @@ using namespace AscendC;
 // [0,65536) K FP32 -> A BF16；[65536,131072) -L -> A FP32；
 // [131072,163840) K BF16 -> 点积的 64 列 FP32 部分和；
 // [163840,172032) G、beta 补齐列 -> 逐行广播 -> 主元列广播；
-// [172032,173056) G、beta 紧凑列 -> 主元列；[173056,174080) 字节索引、门控差。
+// [172032,173056) G、beta 紧凑列 -> 主元列；[173056,174592) 只读行索引、门控差、主元偏移。
 // 同步：V_MTE2 / MTE2_V 保护输入，V_MTE3 / MTE3_V 保护输出；方向各用 ID0，
 // 每次立即成对收发，无跨任务信用。跨阶段的全核同步由外层统一执行。
 constexpr uint32_t kRows = 128;
@@ -31,15 +31,29 @@ constexpr uint32_t kG = kBetaPad + kRows * kBlock * sizeof(float);
 constexpr uint32_t kBeta = kG + kRows * sizeof(float);
 constexpr uint32_t kIndex = kBeta + kRows * sizeof(float);
 constexpr uint32_t kDecay = kIndex + kRows * sizeof(int32_t);
+constexpr uint32_t kPivot = kDecay + kRows * sizeof(float);
 static_assert(kDim == kHeadDim && kDim == 2 * kLanes && kRows == 2 * kLanes);
 static_assert(kProduct + kRows * kDim * sizeof(bfloat16_t) <= kGPad);
 static_assert(kK + kRows * kRows * sizeof(bfloat16_t) <= kMatrix);
-static_assert(kDecay + kRows * sizeof(float) <= 192 * 1024);
+static_assert(kPivot + kRows * sizeof(int32_t) <= 192 * 1024);
 
 template <typename T>
 __aicore__ inline LocalTensor<T> Ub(uint32_t offset, uint32_t count)
 {
     return LocalTensor<T>(TPosition::VECCALC, offset, count);
+}
+
+// DAV220 的 CreateVecIndex 用标量 SetValue 初始化首个 32B。不能在每个 tile
+// 重写仍可能被上一轮向量指令访问的偏移。一次生成，只读复用，主元另占一槽。
+__aicore__ inline void InitRowIndex()
+{
+    auto index = Ub<int32_t>(kIndex, kRows);
+    SetFlag<HardEvent::V_S>(EVENT_ID0);
+    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    CreateVecIndex(index, int32_t{0}, kRows);
+    PipeBarrier<PIPE_V>();
+    Muls(index, index, int32_t{32}, kRows);
+    PipeBarrier<PIPE_V>();
 }
 
 __aicore__ inline void BuildLowerVf(LocalTensor<float> matrix, uint32_t bt, uint32_t valid)
@@ -56,16 +70,13 @@ __aicore__ inline void BuildLowerVf(LocalTensor<float> matrix, uint32_t bt, uint
     Duplicate(matrix, 0.0f, valid * bt);
     Duplicate(g, 0.0f, kRows);
     Duplicate(beta, 0.0f, kRows);
-    CreateVecIndex(index, int32_t{0}, kRows);
-    PipeBarrier<PIPE_V>();
-    Muls(index, index, int32_t{32}, kRows);
     PipeBarrier<PIPE_V>();
     Gather(g, gPad, index.ReinterpretCast<uint32_t>(), 0, valid);
     Gather(beta, betaPad, index.ReinterpretCast<uint32_t>(), 0, valid);
     PipeBarrier<PIPE_V>();
     Muls(beta, beta, -1.0f, valid);
     // 后续 Gather 按矩阵行距读取主元列，而非补齐后的门控列。
-    Muls(index, index, static_cast<int32_t>(bt / kBlock), kRows);
+    Muls(Ub<int32_t>(kPivot, kRows), index, static_cast<int32_t>(bt / kBlock), kRows);
     PipeBarrier<PIPE_V>();
     Brcb(gPad, g, kRows / kBlock, {1, 8});
     Brcb(betaPad, beta, kRows / kBlock, {1, 8});
@@ -95,7 +106,7 @@ __aicore__ inline void ForwardSolveVf(LocalTensor<float> matrix, uint32_t bt, ui
 {
     auto column = Ub<float>(kG, kRows);
     auto coeff = Ub<float>(kGPad, kRows * kBlock);
-    auto offsets = Ub<int32_t>(kIndex, kRows);
+    auto offsets = Ub<int32_t>(kPivot, kRows);
     const uint8_t stride = static_cast<uint8_t>(bt / kBlock);
     // X 初值为 -L。到达主元 p 时 X[p,:p] 已求解，X[p+1:,p] 仍是 -L 的原值；
     // 每次只更新 p 左侧的列，故无需另存 L，也无需在递推中读写单位对角。
@@ -205,6 +216,7 @@ __aicore__ inline void ExportA(const __gm__ FlashGdnFwdTilingData &t, const Buff
     const uint64_t nt = t.prepareTiling.nt;
     const uint64_t chunks = t.isVarlen ? nt : (nt + group - 1) / group;
     const uint64_t tasks = (t.features & kKeep) ? t.batch * chunks * t.valueHeads : 0;
+    if (AscendC::GetBlockIdx() < tasks) Solve::InitRowIndex();
     for (uint64_t job = AscendC::GetBlockIdx(); job < tasks; job += 2 * t.cubeCores) {
         const uint64_t chunk = job / t.valueHeads;
         Solve::Tile tile{chunk / chunks, (chunk % chunks) * t.chunkSize, job % t.valueHeads, 0};

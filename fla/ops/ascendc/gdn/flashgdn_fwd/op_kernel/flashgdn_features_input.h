@@ -151,8 +151,8 @@ constexpr uint32_t kRawG = kNormEnd, kRawBeta = kRawG + kTileBytes;
 constexpr uint32_t kG = kRawBeta + kTileBytes, kBeta = kG + kTileBytes;
 constexpr uint32_t kIndex = kBeta + kTileBytes;
 constexpr uint32_t kWork0 = kIndex + kTileBytes, kWork1 = kWork0 + kTileBytes;
-constexpr uint32_t kNegA = kWork1 + kTileBytes, kBias = kNegA + 32;
-static_assert(kNormEnd % 32 == 0 && kBias + 32 <= 192 * 1024);
+constexpr uint32_t kNegA = kWork1 + kTileBytes, kBiasOffset = kNegA + 32;
+static_assert(kNormEnd % 32 == 0 && kBiasOffset + 32 <= 192 * 1024);
 
 // BHT 输入才需转置；indices[t,h] = (h * 128 + t) * sizeof(float)，每个 AIV 只构造一次。
 __aicore__ inline void InitIndices()
@@ -198,7 +198,7 @@ struct GateTile {
 __aicore__ inline void ActivateGate(LocalTensor<float> g, uint32_t rows)
 {
     auto negA = Ub<float>(kNegA, kHeads);
-    auto bias = Ub<float>(kBias, kHeads);
+    auto bias = Ub<float>(kBiasOffset, kHeads);
     auto softplus = Ub<float>(kWork0, kCount);
     auto positive = Ub<float>(kWork1, kCount);
     const uint32_t count = rows * kHeads;
@@ -274,8 +274,8 @@ __aicore__ inline void PrepareTile(const __gm__ FlashGdnFwdTilingData &t, const 
     if (sigmoid) tile.Load(t, x.beta, betaBth, kRawBeta, kBeta);
     if (gate) {
         CopyRows<false>(Gm<float>(x.aLog)[tile.head], Ub<float>(kNegA, kHeads), 1, tile.heads, tile.heads, kHeads);
-        auto bias = Ub<float>(kBias, kHeads);
-        if (t.features & FlashGdn::Features::kBias) {
+        auto bias = Ub<float>(kBiasOffset, kHeads);
+        if (t.features & kBias) {
             CopyRows<false>(Gm<float>(x.dtBias)[tile.head], bias, 1, tile.heads, tile.heads, kHeads);
         } else {
             Duplicate(bias, 0.0f, kHeads);

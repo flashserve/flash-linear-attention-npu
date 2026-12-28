@@ -38,6 +38,10 @@ python -B tests/operators/flashgdn_fwd/test_flashgdn_reference.py -v
 # 已安装本轮 wheel、OPP 并加载环境的 NPU 主机；默认 22 例、seed 1462、每例两次
 python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --json /tmp/flashgdn.json
 
+# 开发期跨 tile 复用回归；128 行用例按 FP16 a_log/dt_bias 复现历史首差输入
+python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 178326 --repeat 50 \
+    --case reuse128 --case reuse64 --case reuse32 --json /tmp/flashgdn-reuse.json
+
 # 供 msprof 包裹；仅调用 DUT，不算 CPU 标杆，不做 D2H 对比
 python tests/atk/flashgdn_fwd/scripts/verify.py --mode route --device 0 \
     --case default --case initial --case full32 --case full64 --case full128 \

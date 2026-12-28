@@ -18,6 +18,9 @@ __aicore__ inline void ConvertStates(GM_ADDR src, GM_ADDR dst, uint64_t count, b
     auto y = LocalTensor<float>(TPosition::VECCALC, tile * 4, tile);
     auto indices = LocalTensor<int32_t>(TPosition::VECCALC, tile * 8, rows * dim);
     if (transpose) {
+        // HT 和 h 可能相邻执行。下一次标量初始化前，先等上一轮 Gather 读完索引。
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
         CreateVecIndex(indices, int32_t{0}, dim);
         PipeBarrier<PIPE_V>();
         Muls(indices, indices, int32_t{512}, dim);
