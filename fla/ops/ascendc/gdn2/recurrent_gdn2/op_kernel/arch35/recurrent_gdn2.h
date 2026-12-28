@@ -932,32 +932,24 @@ private:
 
             for (uint64_t blk = 0; blk < numBlks; ++blk) {
                 const uint32_t curSlot = inSlot;
+                const uint32_t nxtSlot = curSlot ^ 1u;
                 const uint64_t blkStart = blk * GDN2_BT;
                 const uint32_t curBt = static_cast<uint32_t>(
                     (tokenCount - blkStart) < GDN2_BT ? (tokenCount - blkStart) : GDN2_BT);
-
-                // Prefetch next block (blk + 1) into nxtSlot in parallel with VEC on curSlot
-                if (blk + 1 < numBlks) {
-                    const uint32_t nxtSlot = curSlot ^ 1u;
-                    const uint64_t nxtStart = (blk + 1) * GDN2_BT;
-                    const uint32_t nxtBt = static_cast<uint32_t>(
-                        (tokenCount - nxtStart) < GDN2_BT ? (tokenCount - nxtStart) : GDN2_BT);
-                    WaitFlag<HardEvent::V_MTE2>(BufEvt(nxtSlot));
-                    LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt, qkHead, hv, false);
-                    SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
-                }
+                const bool hasNextBlk = (blk + 1 < numBlks);
 
                 // Wait for curSlot inputs -> preprocess all curBt tokens via branchless if-constexpr VFs
                 WaitFlag<HardEvent::MTE2_V>(BufEvt(curSlot));
                 RunPrepBlock(curSlot, biasSlot, curBt, aLog, reuseQk);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(BufEvt(curSlot));
-                if (hasDtBias_ && blk + 1 == numBlks) {
+                if (hasDtBias_ && !hasNextBlk) {
                     // Release biasSlot right after the last Prep VF finishes reading biasLocal_[biasSlot]
                     SetFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
                 }
 
-                // Recurrence
+                // Recurrence: issue main FMA VF onto PIPE_V immediately so RVECEX has zero gap after Prep,
+                // then let Scalar issue next-block MTE2 prefetch under the multi-us FMA execution shadow.
                 if (!is2dSidx_) {
                     __ubuf__ float *hAddr = (__ubuf__ float *)stateBanks_[curBank].GetPhyAddr();
                     if (stateVFirst_) {
@@ -970,7 +962,6 @@ private:
                             (__ubuf__ float *)wz_.GetPhyAddr(),
                             (__ubuf__ float *)oF32_.GetPhyAddr(),
                             static_cast<int32_t>(curBt));
-                        PipeBarrier<PIPE_V>();
                     } else if (curBt > 1u) {
                         Gdn2FmaKFirstVselrFusedVf(
                             hAddr,
@@ -981,7 +972,6 @@ private:
                             (__ubuf__ float *)wz_.GetPhyAddr(),
                             (__ubuf__ float *)oF32_.GetPhyAddr(),
                             static_cast<int32_t>(curBt));
-                        PipeBarrier<PIPE_V>();
                     } else {
                         Gdn2FmaKFirstVselrStepVf(
                             hAddr, hAddr,
@@ -991,8 +981,16 @@ private:
                             (__ubuf__ float *)wq_.GetPhyAddr(),
                             (__ubuf__ float *)wz_.GetPhyAddr(),
                             (__ubuf__ float *)oF32_.GetPhyAddr());
-                        PipeBarrier<PIPE_V>();
                     }
+                    if (hasNextBlk) {
+                        const uint64_t nxtStart = (blk + 1) * GDN2_BT;
+                        const uint32_t nxtBt = static_cast<uint32_t>(
+                            (tokenCount - nxtStart) < GDN2_BT ? (tokenCount - nxtStart) : GDN2_BT);
+                        WaitFlag<HardEvent::V_MTE2>(BufEvt(nxtSlot));
+                        LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt, qkHead, hv, false);
+                        SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
+                    }
+                    PipeBarrier<PIPE_V>();
                 } else {
                     // 2D MTP: per-frame 3-Bank ring (curBank -> nxtBank) with async MTE3 writeback
                     for (uint32_t bi = 0; bi < curBt; ++bi) {
@@ -1022,6 +1020,14 @@ private:
                                 (__ubuf__ float *)wz_.GetPhyAddr() + off,
                                 (__ubuf__ float *)oF32_.GetPhyAddr() + off);
                         }
+                        if (bi == 0u && hasNextBlk) {
+                            const uint64_t nxtStart = (blk + 1) * GDN2_BT;
+                            const uint32_t nxtBt = static_cast<uint32_t>(
+                                (tokenCount - nxtStart) < GDN2_BT ? (tokenCount - nxtStart) : GDN2_BT);
+                            WaitFlag<HardEvent::V_MTE2>(BufEvt(nxtSlot));
+                            LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt, qkHead, hv, false);
+                            SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
+                        }
                         PipeBarrier<PIPE_V>();
 
                         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -1042,18 +1048,12 @@ private:
                     }
                 }
 
-                // Cast curBt outputs fp32 -> bf16 into oBf16_[outSlot] and async MTE3 writeback
+                // Cast curBt outputs fp32 -> bf16 into oBf16_[outSlot] and async 2D MTE3 writeback
                 WaitFlag<HardEvent::MTE3_V>(BufEvt(outSlot));
                 Cast(oBf16_[outSlot], oF32_, RoundMode::CAST_RINT, curBt * GDN2_DIM);
                 SetFlag<HardEvent::V_MTE3>(BufEvt(outSlot));
                 WaitFlag<HardEvent::V_MTE3>(BufEvt(outSlot));
-                for (uint32_t bi = 0; bi < curBt; ++bi) {
-                    const uint64_t globalToken =
-                        static_cast<uint64_t>(seqStart_ + static_cast<int64_t>(blkStart + bi));
-                    const uint64_t outOffset = (globalToken * valueHeads_ + hv) * GDN2_DIM;
-                    DataCopyPad(outGm_[outOffset], oBf16_[outSlot][bi * GDN2_DIM],
-                                DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0});
-                }
+                StoreOutBlock(oBf16_[outSlot], blkStart, curBt, hv);
                 SetFlag<HardEvent::MTE3_V>(BufEvt(outSlot));
 
                 inSlot ^= 1u;
@@ -1180,13 +1180,7 @@ private:
                     }
                     Cast(oBf16_[0], oF32_, RoundMode::CAST_RINT, curBt * GDN2_DIM);
                     PipeBarrier<PIPE_ALL>();
-                    for (uint32_t bi = 0; bi < curBt; ++bi) {
-                        const uint64_t globalToken =
-                            static_cast<uint64_t>(seqStart_ + static_cast<int64_t>(blkStart + bi));
-                        const uint64_t outOffset = (globalToken * valueHeads_ + hv) * GDN2_DIM;
-                        DataCopyPad(outGm_[outOffset], oBf16_[0][bi * GDN2_DIM],
-                                    DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0});
-                    }
+                    StoreOutBlock(oBf16_[0], blkStart, curBt, hv);
                     PipeBarrier<PIPE_ALL>();
                 } else {
                     for (uint32_t bi = 0; bi < curBt; ++bi) {
@@ -1387,37 +1381,76 @@ private:
         }
     }
 
+    // dav-3510 DataCopyPad 2D GM stride (gap in bytes) hardware upper bound: [0, 2^40 - 1]
+    static constexpr uint64_t kMax2dStrideBytes = (1ull << 40) - 1ull;
+
+    template <typename ElemT>
+    __aicore__ inline void LoadTensorBlock2D(const LocalTensor<ElemT> &dst,
+                                             const GlobalTensor<ElemT> &src,
+                                             const uint64_t *strides, uint64_t batch,
+                                             int64_t blkStart, uint32_t curBt, uint64_t head)
+    {
+        const DataCopyPadExtParams<ElemT> pad{false, 0, 0, static_cast<ElemT>(0)};
+        constexpr uint32_t blockLen = GDN2_DIM * sizeof(ElemT);
+        const uint64_t tokenStrideElems = strides[1];
+        const bool can2d = (curBt == 1u) ||
+            (tokenStrideElems >= GDN2_DIM &&
+             (tokenStrideElems - GDN2_DIM) <= (kMax2dStrideBytes / sizeof(ElemT)));
+        if (can2d) {
+            const int64_t globalToken0 = seqStart_ + blkStart;
+            const uint64_t off0 = InputOffset(strides, batch, blkStart, globalToken0, head);
+            const int64_t srcGapBytes = (curBt > 1u)
+                ? static_cast<int64_t>((tokenStrideElems - GDN2_DIM) * sizeof(ElemT))
+                : 0;
+            DataCopyPad(dst, src[off0],
+                        DataCopyExtParams{static_cast<uint16_t>(curBt), blockLen, srcGapBytes, 0, 0},
+                        pad);
+            return;
+        }
+        // Fallback: per-token 1D DataCopyPad when token stride < GDN2_DIM or gap exceeds hardware 2D limit
+        for (uint32_t bi = 0; bi < curBt; ++bi) {
+            const int64_t tokenPos = blkStart + static_cast<int64_t>(bi);
+            const int64_t globalToken = seqStart_ + tokenPos;
+            const uint64_t off = InputOffset(strides, batch, tokenPos, globalToken, head);
+            DataCopyPad(dst[bi * GDN2_DIM], src[off],
+                        DataCopyExtParams{1, blockLen, 0, 0, 0}, pad);
+        }
+    }
+
     __aicore__ inline void LoadBlockInputs(uint32_t slot, uint64_t batch, int64_t blkStart,
                                            uint32_t curBt, uint64_t qkHead, uint64_t hv,
                                            bool reuseQk)
     {
-        const DataCopyPadExtParams<bfloat16_t> padQkv{false, 0, 0, 0};
-        const DataCopyPadExtParams<GateType> padGate{false, 0, 0, 0};
-        const DataCopyPadExtParams<BwType> padBw{false, 0, 0, 0};
+        if (!reuseQk) {
+            LoadTensorBlock2D(qLocal_[slot], queryGm_, qStrides_, batch, blkStart, curBt, qkHead);
+            LoadTensorBlock2D(kLocal_[slot], keyGm_, kStrides_, batch, blkStart, curBt, qkHead);
+        }
+        LoadTensorBlock2D(vLocal_[slot], valueGm_, vStrides_, batch, blkStart, curBt, hv);
+        LoadTensorBlock2D(gLocal_[slot], gGm_, gStrides_, batch, blkStart, curBt, hv);
+        LoadTensorBlock2D(bLocal_[slot], bGm_, bStrides_, batch, blkStart, curBt, hv);
+        LoadTensorBlock2D(wLocal_[slot], wGm_, wStrides_, batch, blkStart, curBt, hv);
+    }
+
+    __aicore__ inline void StoreOutBlock(const LocalTensor<bfloat16_t> &src, uint64_t blkStart,
+                                         uint32_t curBt, uint64_t hv)
+    {
+        constexpr uint32_t blockLen = GDN2_DIM * sizeof(bfloat16_t);
+        const uint64_t dstGapBytes = (valueHeads_ - 1u) * static_cast<uint64_t>(blockLen);
+        if (curBt == 1u || dstGapBytes <= kMax2dStrideBytes) {
+            const uint64_t globalToken0 =
+                static_cast<uint64_t>(seqStart_ + static_cast<int64_t>(blkStart));
+            const uint64_t outOffset0 = (globalToken0 * valueHeads_ + hv) * GDN2_DIM;
+            const int64_t strideBytes = (curBt > 1u) ? static_cast<int64_t>(dstGapBytes) : 0;
+            DataCopyPad(outGm_[outOffset0], src,
+                        DataCopyExtParams{static_cast<uint16_t>(curBt), blockLen, 0, strideBytes, 0});
+            return;
+        }
         for (uint32_t bi = 0; bi < curBt; ++bi) {
-            const int64_t tokenPos = blkStart + static_cast<int64_t>(bi);
-            const int64_t globalToken = seqStart_ + tokenPos;
-            const uint32_t dstOff = bi * GDN2_DIM;
-            if (!reuseQk) {
-                const uint64_t qOff = InputOffset(qStrides_, batch, tokenPos, globalToken, qkHead);
-                const uint64_t kOff = InputOffset(kStrides_, batch, tokenPos, globalToken, qkHead);
-                DataCopyPad(qLocal_[slot][dstOff], queryGm_[qOff],
-                            DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0}, padQkv);
-                DataCopyPad(kLocal_[slot][dstOff], keyGm_[kOff],
-                            DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0}, padQkv);
-            }
-            const uint64_t vOff = InputOffset(vStrides_, batch, tokenPos, globalToken, hv);
-            const uint64_t gOff = InputOffset(gStrides_, batch, tokenPos, globalToken, hv);
-            const uint64_t bOff = InputOffset(bStrides_, batch, tokenPos, globalToken, hv);
-            const uint64_t wOff = InputOffset(wStrides_, batch, tokenPos, globalToken, hv);
-            DataCopyPad(vLocal_[slot][dstOff], valueGm_[vOff],
-                        DataCopyExtParams{1, GDN2_DIM * sizeof(bfloat16_t), 0, 0, 0}, padQkv);
-            DataCopyPad(gLocal_[slot][dstOff], gGm_[gOff],
-                        DataCopyExtParams{1, GDN2_DIM * sizeof(GateType), 0, 0, 0}, padGate);
-            DataCopyPad(bLocal_[slot][dstOff], bGm_[bOff],
-                        DataCopyExtParams{1, GDN2_DIM * sizeof(BwType), 0, 0, 0}, padBw);
-            DataCopyPad(wLocal_[slot][dstOff], wGm_[wOff],
-                        DataCopyExtParams{1, GDN2_DIM * sizeof(BwType), 0, 0, 0}, padBw);
+            const uint64_t globalToken =
+                static_cast<uint64_t>(seqStart_ + static_cast<int64_t>(blkStart + bi));
+            const uint64_t outOffset = (globalToken * valueHeads_ + hv) * GDN2_DIM;
+            DataCopyPad(outGm_[outOffset], src[bi * GDN2_DIM],
+                        DataCopyExtParams{1, blockLen, 0, 0, 0});
         }
     }
 
