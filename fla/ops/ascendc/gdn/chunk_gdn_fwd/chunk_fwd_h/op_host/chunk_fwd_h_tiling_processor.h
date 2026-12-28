@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 #include "../op_kernel/chunk_fwd_h_struct.h"
 
@@ -34,10 +33,6 @@ static constexpr int64_t CHUNK_FWD_H_ROUND_HEAD_SLOTS = 4;
 static constexpr int64_t CHUNK_FWD_H_CHUNK_SIZE = 64;
 static constexpr int64_t CHUNK_FWD_H_K_DIM = 128;
 static constexpr int64_t CHUNK_FWD_H_V_DIM = 128;
-// P1 均衡分区的序列数上限：超此值回退均分（大 N 下各核窗口覆盖上百序列，
-// 长度按大数定律自然平均化，均衡收益趋零；同时封顶 attr 序列化与 host tiling 延迟）
-static constexpr int64_t CHUNK_FWD_H_MAX_SEQ_COUNTS = 65536;
-
 // Plain, framework-agnostic inputs needed to compute the tiling.
 struct ChunkFwdHTilingContext {
     // shapes
@@ -55,18 +50,12 @@ struct ChunkFwdHTilingContext {
     bool storeFinalState;
     int64_t layout = GDN::FwdHLayout::BNSD;
     int64_t chunkSize;
-    // P1: per-sequence chunk counts read from cu_seqlens on host (aclnn/l0op layer);
-    // nullptr / zero count means dense path — kernel keeps uniform head partition.
-    const int64_t *seqChunkCounts;
-    int64_t seqCount;
     // platform
     uint32_t aicCoreNum;
     size_t libApiWorkSpaceSize;
     // gated 复用 eligible（与 kernel 侧 FwdHGatedReusable 同条件）；eligible 时
     // blockDim 恒 aicCoreNum（gated 调度要求全核参与，收缩会致 flag 配对残缺）。
     bool gatedEligible = false;
-    // 链摊满 soc 门控：由 tiling.cpp 注入（DAV_2201 白名单，A5 恒 false）。
-    bool spreadChainsAllowed = false;
 };
 
 class ChunkFwdHTilingProcessor {
@@ -158,128 +147,6 @@ public:
     }
 
 private:
-    // P1 varlen balanced partition: cut the seq-major head-task sequence into
-    // blockDim contiguous spans of near-equal total chunk weight (capacity
-    // binary search + greedy fill). blockDim itself is unchanged, so workspace
-    // size and core launch count are untouched — only per-core [begin, end)
-    // move. Falls back to the uniform partition (coreBoundCount=0) when the
-    // sequence weights are unavailable or degenerate (dense / fewer tasks
-    // than cores / greedy produced fewer spans than cores).
-    //
-    // 切分最小单元为 (seq, head-pair)：核内连续 2 任务恒同序列（MIX 双 AIV
-    // 的 round 配对前提）；奇 vNumHead 的末 head 为单任务单元。
-    void FillBalancedCoreBounds(::ChunkFwdHPlainTilingData &tiling,
-                                uint32_t blockDim, uint64_t totalHeadTasks) const
-    {
-        tiling.coreBoundCount = 0;
-        for (int64_t &bound : tiling.coreTaskBounds) {
-            bound = 0;
-        }
-        if (ctx_.seqChunkCounts == nullptr || ctx_.seqCount <= 0 ||
-            ctx_.seqCount > CHUNK_FWD_H_MAX_SEQ_COUNTS ||
-            blockDim == 0 || totalHeadTasks < blockDim ||
-            static_cast<int64_t>(blockDim) > CHUNK_FWD_H_MAX_CORE_BOUNDS) {
-            return;
-        }
-        struct Unit {
-            int64_t weight;
-            uint64_t taskBegin;
-        };
-        std::vector<Unit> units;
-        std::vector<int64_t> unitWeights;
-        units.reserve(totalHeadTasks / 2 + static_cast<uint64_t>(ctx_.seqCount));
-        uint64_t taskCursor = 0;
-        for (int64_t seq = 0; seq < ctx_.seqCount; ++seq) {
-            const int64_t chunks = ctx_.seqChunkCounts[seq];
-            if (chunks <= 0) {
-                return; // malformed host table — fall back to uniform partition
-            }
-            for (int64_t head = 0; head < ctx_.vNumHead; head += 2) {
-                const int64_t pairHeads = (head + 1 < ctx_.vNumHead) ? 2 : 1;
-                units.push_back({pairHeads * chunks, taskCursor});
-                unitWeights.push_back(pairHeads * chunks);
-                taskCursor += static_cast<uint64_t>(pairHeads);
-            }
-        }
-        if (taskCursor != totalHeadTasks || units.empty()) {
-            return;
-        }
-        // 核多于 pair 数时的链摊满分配：s 个单任务核 + r 个双任务核
-        // （s+2r=total）；双核区间须整段在同一序列内，对齐不满足则回退均分。
-        if (static_cast<int64_t>(blockDim) > static_cast<int64_t>(units.size())) {
-            const int64_t totalT = static_cast<int64_t>(totalHeadTasks);
-            const int64_t r = totalT - static_cast<int64_t>(blockDim);
-            const int64_t s = 2 * static_cast<int64_t>(blockDim) - totalT;
-            if (r > 0 && s >= 0 && s % ctx_.vNumHead == 0 && 2 * r <= ctx_.vNumHead) {
-                for (int64_t core = 0; core < static_cast<int64_t>(blockDim); ++core) {
-                    const int64_t end = core < s ? (core + 1) : (s + 2 * (core - s + 1));
-                    tiling.coreTaskBounds[static_cast<size_t>(core)] = end;
-                }
-                tiling.coreBoundCount = static_cast<int64_t>(blockDim);
-            }
-            return; // 对齐不满足（跨界风险）→ 无表 = kernel 均分回退，安全
-        }
-        int64_t maxWeight = 0;
-        int64_t totalWeight = 0;
-        for (const int64_t w : unitWeights) {
-            maxWeight = w > maxWeight ? w : maxWeight;
-            totalWeight += w;
-        }
-        // Binary search the minimal capacity whose greedy span count <= blockDim.
-        int64_t lo = maxWeight;
-        int64_t hi = totalWeight;
-        while (lo < hi) {
-            const int64_t mid = lo + (hi - lo) / 2;
-            if (GreedySpanCount(unitWeights, mid) <= blockDim) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        // Greedy cut at the minimal capacity; force exactly blockDim spans by
-        // opening a new span whenever the remaining units equal the remaining
-        // spans to place (keeps every span non-empty). Span bounds are unit
-        // boundaries — a pair never straddles two cores.
-        const int64_t capacity = lo;
-        std::vector<int64_t> bounds(static_cast<size_t>(blockDim), 0);
-        int64_t spanCount = 1;
-        int64_t sum = 0;
-        for (size_t u = 0; u < units.size(); ++u) {
-            const uint64_t remainingUnits = units.size() - u;
-            const int64_t remainingSpans = static_cast<int64_t>(blockDim) - spanCount;
-            const bool mustSplit = sum + units[u].weight > capacity ||
-                remainingUnits <= static_cast<uint64_t>(remainingSpans);
-            if (mustSplit && spanCount < static_cast<int64_t>(blockDim)) {
-                bounds[static_cast<size_t>(spanCount - 1)] = static_cast<int64_t>(units[u].taskBegin);
-                spanCount += 1;
-                sum = 0;
-            }
-            sum += units[u].weight;
-        }
-        bounds[static_cast<size_t>(spanCount - 1)] = static_cast<int64_t>(totalHeadTasks);
-        if (spanCount != static_cast<int64_t>(blockDim)) {
-            return; // degenerate — uniform partition is equivalent here
-        }
-        for (uint32_t core = 0; core < blockDim; ++core) {
-            tiling.coreTaskBounds[core] = bounds[core];
-        }
-        tiling.coreBoundCount = static_cast<int64_t>(blockDim);
-    }
-
-    static int64_t GreedySpanCount(const std::vector<int64_t> &weights, int64_t capacity)
-    {
-        int64_t spanCount = 1;
-        int64_t sum = 0;
-        for (const int64_t w : weights) {
-            if (sum + w > capacity) {
-                spanCount += 1;
-                sum = 0;
-            }
-            sum += w;
-        }
-        return spanCount;
-    }
-
     // Mirrors the original "(x + GM_ALIGN) / GM_ALIGN * GM_ALIGN" alignment.
     static size_t AlignUp(size_t x)
     {

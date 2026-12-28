@@ -183,12 +183,6 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
 
-    // Keep the legacy uniform partition. The prior variable-length balanced
-    // partition experiment is disabled after generalized A3 regressions.
-    tilingCtx.seqChunkCounts = nullptr;
-    tilingCtx.seqCount = 0;
-    tilingCtx.spreadChainsAllowed = false;
-
     if (tilingCtx.aicCoreNum == 0) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             context->GetNodeName(), "aicNum", "0",
