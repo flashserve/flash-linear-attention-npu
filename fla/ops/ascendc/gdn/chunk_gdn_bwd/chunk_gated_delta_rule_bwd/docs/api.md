@@ -50,10 +50,12 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 
 | 平台 | NPU 架构 | `Hv / Hk` |
 | --- | --- | --- |
-| A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | 1～4 的整数 |
+| A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | C16/C32 FP32 为 1～16 的整数，C64 沿用原有约束 |
 | A5 Ascend 950 | `DAV_3510` | 1～16 的整数 |
 
-各平台的 `K`、`V` 均为 128，`chunk_size` 为 64。非空输入要求 `B`、`Hk`、`Hv` 和 `T` 均为正，变长模式使用物理 `B=1`。前向保存的张量和上游梯度使用同一 NPU。
+C16 和 C32 在 A2/A3 上使用 FP32、K=V=32、定长 BNSD 或 BSND、K-first 状态和自然指数。Q/K 归一化和 beta 激活由调用方完成，关闭核内激活和 raw gate。传入前向保存的累计 g 和 A（形状 [B,Hv,T,chunk_size]），初态与末态梯度分别可选。其余参数表中的 64 列 A 和中间算子限制适用于 C64。
+
+非空输入要求 `B`、`Hk`、`Hv` 和 `T` 均为正，变长模式使用物理 `B=1`。前向保存的张量和上游梯度使用同一 NPU。
 
 ## 输入
 
@@ -86,7 +88,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | --- | --- | --- | --- |
 | `layout` | `layout` | str，`"BNSD"` | 取 `BNSD`、`BSND`、`NTD` 或 `TND`，控制 Q/K/V 及其梯度的公开布局。 |
 | `scale` | `scale` | float，必传 | 有限的 Query 缩放因子，通常用 `K**-0.5`。 |
-| `chunk_size` | `chunkSize` | int，`64` | 当前取 64。 |
+| `chunk_size` | `chunkSize` | int，`64` | 默认 64，A2/A3 支持上述 FP32 组合取 16 或 32。 |
 | `use_exp2` | `useExp2` | bool，`False` | `True` 使用以 2 为底的指数，`False` 使用自然指数。和前向保持一致。 |
 | `use_gate_in_kernel` | `useGateInKernel` | bool，`False` | 在 DAV_2201 的自然指数路径可置 `True`。 |
 | `use_qk_l2norm_in_kernel` | `useQkL2normInKernel` | bool，`False` | 开启 Q/K L2Norm 反向。 |
@@ -109,6 +111,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 例如 `cu_seqlens=[0,64,64,130]` 对应 `chunk_indices=[0,0,2,0,2,1]`。空逻辑序列占用原来的序列编号，不生成 chunk。若提供初始状态，该空序列的 `dh0` 等于对应的 `dht`，缺省 `dht` 时为零。
 
 ### 连续性契约
+
+A2/A3 C16、C32 反向按输入视图的逻辑形状执行。连续切片保留原存储偏移，底层分配的额外空间不计入 batch 或元素数。
+定长 `T=0` 时，连续的 `dht` 会先暂存一份逻辑状态再回填到 `dh0`，允许两者部分重叠。切片外的元素保持不变。
 
 | 输入 | L2 处理方式 |
 | --- | --- |
@@ -141,7 +146,7 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 
 ## 返回码
 
-以下配对、属性、shape 和 dtype 约束在 L2 Host 检查。必传指针有效且 executor 创建成功后，任一必选输入为空张量时，`GetWorkspaceSize` 以 `ACLNN_SUCCESS` 和 `workspaceSize=0` 短路，不下发计算。
+以下配对、属性、shape 和 dtype 约束在 L2 Host 检查。在 A2/A3 的 C16、C32 定长 FP32 反向中，`T=0` 且需要 `dh0` 时仍校验参数并写出梯度。有 `dht` 时复制其值，缺省时填零，调用方按返回的工作空间大小正常执行。其余路径在必传指针有效且 executor 创建成功后，任一必选输入为空张量时，`GetWorkspaceSize` 以 `ACLNN_SUCCESS` 和 `workspaceSize=0` 短路，不下发计算。
 
 | 返回码 | 触发条件 |
 | --- | --- |
@@ -151,7 +156,7 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | 创建 executor 失败。 |
 | `ACLNN_ERR_INNER_NULLPTR` | 连续化、布局转换、中间 Tensor 分配、子算子组合或回填失败。 |
 
-参数错误日志包含关联参数名和约束，例如 `chunkSize` 的实际值及预期值 64。第二段 `aclnnChunkGatedDeltaRuleBwd` 原样返回 executor 的执行错误码。Python 入口对 gate 开关与参数不匹配或未识别的布局直接抛出 `RuntimeError`。
+参数错误日志包含关联参数名和约束，例如 `chunkSize` 的实际值及允许值 16、32、64。第二段 `aclnnChunkGatedDeltaRuleBwd` 原样返回 executor 的执行错误码。Python 入口对 gate 开关与参数不匹配或未识别的布局直接抛出 `RuntimeError`。
 
 
 ## Raw gate 反向
@@ -159,3 +164,13 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 Python 使用 `aclnnChunkGatedDeltaRuleBwdRawGate` 处理 raw gate。Workspace 查询在旧接口输出参数之后追加
 `gRaw` 输入，原 `aclnnChunkGatedDeltaRuleBwd` 参数排列保留。原有 Cube 主干和 Finalize 的反向 chunk 扫描
 接收前向的累计门控。扫描后，向量计算链式导数，参数梯度沿 B/T 归约，`d_g` 返回与原始 logits 相同 dtype。
+
+## C16/C32 反向边界验证
+
+在已安装对应算子包的仓库根目录执行以下命令，覆盖空序列、切片输入和重叠梯度输出。
+
+```bash
+GDN_TEST_DEVICE=npu:0 python -m pytest -q tests/atk/chunk_gated_delta_rule_bwd/test_c32_output_views.py
+```
+
+环境变量 `GDN_TEST_DEVICE` 仅指定测试设备，默认未设置时跳过，非法设备名会使测试失败。取消设置即可恢复默认行为。

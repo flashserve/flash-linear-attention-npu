@@ -1058,9 +1058,10 @@ def flash_chunk_gated_delta_rule_bwd(
     return dq, dk, dv, db, dg, dh0
 
 
-def _use_native_c64_backward(q, v, chunk_size, use_composite_core):
+def _use_native_chunk_backward(q, v, chunk_size, use_composite_core):
     return (
-        use_composite_core and chunk_size == 64
+        use_composite_core and (chunk_size == 64 or (
+            chunk_size in (16, 32) and q.dtype == torch.float32 and q.shape[-1] == 32))
         and q.dtype in (torch.float16, torch.bfloat16, torch.float32) and q.device.type == "npu"
         and q.shape[-1] == v.shape[-1] and q.shape[-1] in (32, 60, 64, 100, 128)
         and torch.npu.get_device_name(q.device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93"))
@@ -1097,7 +1098,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     ):
         ctx.native_backward = use_gate_in_kernel or use_beta_sigmoid_in_kernel or (
             q.dtype in (torch.float16, torch.float32)
-            and _use_native_c64_backward(q, v, chunk_size, use_composite_core)
+            and _use_native_chunk_backward(q, v, chunk_size, use_composite_core)
         )
         ctx.native_qk_norm = ctx.native_backward and use_qk_l2norm_in_kernel
         ctx.g_dtype = g.dtype
@@ -1107,7 +1108,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         q_rstd = k_rstd = None
         beta_raw = beta.float() if use_beta_sigmoid_in_kernel else None
         g_raw = g if use_gate_in_kernel else None
-        if ctx.native_qk_norm or beta_raw is not None or g_raw is not None:
+        if (ctx.native_backward and chunk_size in (16, 32)) or ctx.native_qk_norm or beta_raw is not None or g_raw is not None:
             o, final_state, g, A, beta_eff, _, q, k, q_rstd, k_rstd = ascendc_chunk_gated_delta_rule_fwd(
                 q, k, v, g, beta_raw if beta_raw is not None else beta, initial_state=initial_state,
                 output_final_state=output_final_state, scale=scale, chunk_size=chunk_size,
@@ -1262,17 +1263,22 @@ def flash_gated_delta_rule(
         raise ValueError(f"q/k shapes and q/v batch and token axes must match, got {q.shape}, {k.shape}, {v.shape}.")
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
-    uses_native_backward = q.dtype in (torch.float16, torch.float32) and _use_native_c64_backward(
+    uses_native_backward = q.dtype in (torch.float16, torch.float32) and _use_native_chunk_backward(
         q, v, chunk_size, use_composite_core)
     if q.dtype == torch.float32 and not uses_native_backward:
-        raise ValueError("FP32 requires the native C64 Ascend 910B/910C path.")
+        raise ValueError("FP32 requires native C64 or C16/C32 with K=V=32 on Ascend 910B/910C.")
     if use_gate_in_kernel:
         if A_log is None:
             raise ValueError("A_log is required for raw gate.")
     elif A_log is not None or dt_bias is not None:
         raise ValueError("A_log and dt_bias require use_gate_in_kernel=True.")
+    if chunk_size in (16, 32) and uses_native_backward and (
+        use_beta_sigmoid_in_kernel or use_gate_in_kernel or use_qk_l2norm_in_kernel
+        or state_v_first or cu_seqlens is not None
+    ):
+        raise ValueError("FP32 C16/C32 requires fixed-length K-first inputs and external activations.")
     use_fused_features = use_beta_sigmoid_in_kernel or use_gate_in_kernel
-    if use_fused_features and not _use_native_c64_backward(q, v, chunk_size, use_composite_core):
+    if use_fused_features and not _use_native_chunk_backward(q, v, chunk_size, use_composite_core):
         raise ValueError("Fused gate and beta sigmoid require the native C64 Ascend 910B/910C path.")
 
     if q.shape[1] != v.shape[1] and (

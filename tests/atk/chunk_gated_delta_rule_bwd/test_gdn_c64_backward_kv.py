@@ -99,7 +99,7 @@ def test_backward_c64_bf16_v_first_fp32_state(has_state):
 
 
 def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
-                   dtype, state_dtype, dht_dtype, *, state_v_first=False):
+                   dtype, state_dtype, dht_dtype, *, state_v_first=False, chunk_size=64, gate_shift=0.):
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
 
@@ -110,13 +110,15 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     ref = load_reference()
     batch = 1 if boundaries else 2
     scale = dim ** -0.5
-    case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, 64, scale,
+    case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, chunk_size, scale,
                        "state_initial_final" if has_state else "state_zero_final", boundaries)
     rng = torch.Generator().manual_seed(42)
     q = F.normalize(torch.randn(batch, hk, tokens, dim, generator=rng), dim=-1).to(dtype)
     k = F.normalize(torch.randn(q.shape, generator=rng), dim=-1).to(dtype)
     v = torch.randn(batch, hv, tokens, dim, generator=rng).to(dtype)
     g = F.logsigmoid(torch.rand(batch, tokens, hv, generator=rng))
+    if gate_shift:
+        g = g + gate_shift
     beta = torch.rand(g.shape, generator=rng).sigmoid()
     do = torch.randn(batch, tokens, hv, dim, generator=rng).to(dtype)
     state_shape = (case.sequence_count, hv, dim, dim)
@@ -142,6 +144,11 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     h0_npu = h0.to(device) if h0 is not None else None
     dht_npu = dht.to(device) if dht is not None else None
     cumsum_npu, a_npu = cumsum.float().to(device), a.to(dtype).to(device)
+    if chunk_size in (16, 32):
+        _, _, cumsum_npu, a_npu, *_ = npu_chunk_gated_delta_rule_fwd(
+            *qkv, g.to(device), beta_npu, layout=layout, scale=scale, chunk_size=chunk_size,
+            initial_state=h0_npu, output_final_state=True, disable_recompute=True,
+        )
     if state_v_first:
         if h0_npu is not None:
             h0_npu = h0_npu.transpose(-1, -2).contiguous()
@@ -156,7 +163,7 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
 
     actual = npu_chunk_gated_delta_rule_bwd(
         *qkv, cumsum_npu, beta_npu, a_npu, do.to(device), scale, layout=layout,
-        cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, 64),
+        cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, chunk_size), chunk_size=chunk_size,
         initial_state=h0_npu, dht=dht_npu, state_v_first=state_v_first,
     )
 
@@ -164,7 +171,14 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     for name, result, target in zip(BACKWARD_THRESHOLDS, actual, expected):
         error = (result.cpu().double() - target).square().mean().sqrt()
         scale_ref = target.square().mean().sqrt() + 1e-8
-        assert_backward_rmse(name, error / scale_ref)
+        if chunk_size in (16, 32):
+            limit = 0.01 if name in ("dg", "dbeta") else 0.005
+            if target.count_nonzero() == 0:
+                torch.testing.assert_close(result.cpu().double(), target, atol=1e-7, rtol=0)
+            else:
+                assert error / scale_ref < limit, name
+        else:
+            assert_backward_rmse(name, error / scale_ref)
     assert all(tensor is None for tensor in actual[len(expected):])
 
 
@@ -196,3 +210,106 @@ def test_backward_c64_bf16_dbeta_preserves_state_product():
         1.0, layout="BSND", dht=dht.to(device),
     )
     assert dbeta.item() == 2**-8
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize("layout", ["BSND", "BNSD"])
+@pytest.mark.parametrize("chunk,tokens,hv,has_state,has_dht", [
+    (c, *case) for c in (16, 32) for case in (
+        (1, 2, False, False), (c-1, 4, True, False), (c, 2, False, True), (c+1, 4, True, True),
+        (63, 4, False, False), (64, 2, True, False), (65, 4, False, True), (129, 2, True, True),
+    )
+])
+def test_backward_c32_fp32(layout, tokens, hv, has_state, has_dht, chunk):
+    check_backward(32, layout, tokens, 2, hv, None, has_state, has_dht,
+                   torch.float32, torch.float32, torch.float32, chunk_size=chunk)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize("with_state", [False, True])
+@pytest.mark.parametrize("chunk", [16, 32])
+def test_backward_c32_parallel_scan(with_state, chunk):
+    """An extra zero token forces serial execution and leaves the terminal state unchanged."""
+    import torch_npu
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+    rng = torch.Generator().manual_seed(32)
+    q, k = [F.normalize(torch.randn(1, 4096, 2, 32, generator=rng), dim=-1) for _ in range(2)]
+    v = torch.randn(q.shape, generator=rng)
+    g = -torch.rand(1, 4096, 2, generator=rng) * 0.01
+    beta = torch.rand(g.shape, generator=rng)
+    do = torch.randn(v.shape, generator=rng)
+    h0, dht = [torch.randn(1, 2, 32, 32, generator=rng).to(device) if with_state else None for _ in range(2)]
+
+    def run(extra):
+        inputs = [torch.cat((x, torch.zeros_like(x[:, :extra])), dim=1).to(device)
+                  for x in (q, k, v, g, beta, do)]
+        opts = dict(scale=0.1, chunk_size=chunk, initial_state=h0, layout="BSND")
+        _, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
+            *inputs[:5], output_final_state=True, disable_recompute=True, **opts)
+        return npu_chunk_gated_delta_rule_bwd(
+            *inputs[:3], gc, inputs[4], a, inputs[5], dht=dht, **opts)
+
+    parallel, serial = run(0), run(1)
+    for i, name in enumerate(BACKWARD_THRESHOLDS):
+        if i == 5 and not with_state:
+            assert parallel[i] is serial[i] is None
+            continue
+        target = serial[i].cpu()
+        if i < 5:
+            target = target[:, :-1]
+        error = (parallel[i].cpu() - target).norm() / target.norm().clamp_min(1e-8)
+        assert error < (0.01 if name in ("dg", "dbeta") else 0.005), name
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+def test_backward_c32_strong_decay(chunk):
+    # Non-axis-aligned keys, grouped heads, nonzero initial and terminal gradients.
+    check_backward(32, "BSND", 2*chunk+1, 2, 4, None, True, True,
+                   torch.float32, torch.float32, torch.float32, chunk_size=chunk, gate_shift=-15.)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("tokens,gate,beta_value", [
+    (4096, -1., 0.6), (131071, -1., 0.6), (4097, -100., 0.6),
+    (33, -20., 0.6), (33, -15., 0.6), (33, -1., 0.99999), (33, -1., 1.),
+])
+def test_backward_c32_gate_drift(chunk, tokens, gate, beta_value):
+    import math
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd, npu_chunk_gated_delta_rule_bwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("requires DAV_2201")
+    k = torch.zeros(1, 1, tokens, 32, dtype=torch.float32)
+    k[..., 0] = 1
+    q = k * 0.6
+    q[..., 1] = 0.8
+    v = k * 0.7
+    q, k, v = (x.to(device) for x in (q, k, v))
+    beta = torch.full((1, tokens, 1), beta_value, device=device, dtype=torch.float32)
+    g = torch.full_like(beta, gate)
+    _, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, scale=1., layout="BNSD", chunk_size=chunk, disable_recompute=True)
+    dg = npu_chunk_gated_delta_rule_bwd(
+        q, k, v, gc, beta, a, k.transpose(1, 2).contiguous(), 1., layout="BNSD", chunk_size=chunk)[4]
+    # One active state entry. H_i = r * H_(i-1) + beta * v, loss = sum(q * H_i).
+    b = torch.tensor(beta_value, dtype=torch.float32).item()
+    r = math.exp(gate) * (1 - b)
+    i = torch.arange(tokens, dtype=torch.float64)
+    expected = 0.6 * b * 0.7 * r * (1-r**i) * (1-r**(tokens-i)) / (1-r)**2
+    actual = dg.cpu().double().flatten()
+    if tokens == 33:
+        # A fixed 1e-7 absolute tolerance would accept all-zero strong-decay gradients.
+        if b == 1.:
+            assert torch.count_nonzero(actual) == 0
+        else:
+            assert (actual - expected).norm() < 0.01 * expected.norm()
+    else:
+        torch.testing.assert_close(actual, expected, atol=1e-6 if gate == -1. else 1e-7, rtol=1e-4)

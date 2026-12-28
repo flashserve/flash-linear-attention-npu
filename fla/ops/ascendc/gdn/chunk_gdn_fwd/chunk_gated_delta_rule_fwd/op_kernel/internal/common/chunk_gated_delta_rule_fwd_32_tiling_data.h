@@ -3,6 +3,15 @@
 
 #include <cstdint>
 
+// Eight BF16 panels, FP32 products and a state tile per active core group.
+constexpr uint32_t GDN_C32_ARCH22_SCRATCH_BYTES = 256U * 1024U;
+constexpr uint32_t GDN_C32_FP32_SCRATCH_BYTES = 14U * 32U * 32U * sizeof(float);
+
+// The parallel path reuses a bounded window, independent of sequence length.
+constexpr uint32_t GDN_C32_WINDOW = 256;
+constexpr uint32_t GDN_C32_MAX_CHAINS = 8;
+constexpr uint32_t GDN_C32_MIN_WINDOW_TOKENS = 4096;
+
 struct ChunkGatedDeltaRuleFwd32TilingData {
     uint32_t B;
     uint32_t HV;
@@ -25,6 +34,7 @@ struct ChunkGatedDeltaRuleFwd32TilingData {
     uint32_t allowNegEigval;
     // 1: write q_hat, k_hat and both rstd. 0 is the inference launch.
     uint32_t isOutL2norm;
+    uint32_t chunkSize;
 };
 
 #endif

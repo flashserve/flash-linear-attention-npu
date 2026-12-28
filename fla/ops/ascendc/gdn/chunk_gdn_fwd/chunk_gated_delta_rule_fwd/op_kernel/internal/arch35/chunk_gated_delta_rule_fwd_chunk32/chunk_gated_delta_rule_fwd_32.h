@@ -21,7 +21,7 @@
 #define CHUNK_GATED_DELTA_RULE_FWD_32_H
 
 #include "chunk_gated_delta_rule_fwd_32_matmul.h"
-#include "../../../../op_host/op_tiling/arch35/chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_tiling_data.h"
+#include "../../common/chunk_gated_delta_rule_fwd_32_tiling_data.h"
 #include "chunk_gated_delta_rule_fwd_32_vf.h"
 
 namespace GdnFwd32 {

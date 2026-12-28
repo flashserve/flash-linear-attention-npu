@@ -18,6 +18,12 @@
 #include "stages/solve/solve_tri_pipeline.h"
 #endif
 
+#if defined(ORIG_DTYPE_Q) && ORIG_DTYPE_Q == DT_FLOAT
+#include "chunk32/fp32.h"
+#else
+#include "chunk32/kernel.h"
+#endif
+
 namespace GDN {
 namespace {
 
@@ -904,7 +910,18 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     (void)h;
     (void)beta_eff;
     REGISTER_TILING_DEFAULT(GDN::Arch22ChunkGatedDeltaRuleFwdTrailer);
-    if (TILING_KEY_IS(1)) {
+    if (TILING_KEY_IS(32)) {
+        KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_2);
+        GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwd32TilingData, meta, tiling);
+#if defined(ORIG_DTYPE_Q) && ORIG_DTYPE_Q == DT_FLOAT
+        GdnC32Arch22::Training::Run({q, k, v, raw_g, a_storage, initial_state, cu_seqlens, o, final_state,
+                                    g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff},
+                                   meta, AscendC::GetUserWorkspace(workspace));
+#else
+        GdnC32Arch22::Run({q, k, v, raw_g, a_storage, initial_state, cu_seqlens, o, final_state,
+                           g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff},
+                          meta, AscendC::GetUserWorkspace(workspace));
+    } else if (TILING_KEY_IS(1)) {
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
@@ -972,5 +989,6 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
                        true, 256, 128, 1, 1>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
+#endif
     }
 }

@@ -2,6 +2,7 @@ add_op_to_compiled_list()
 
 # Host 对象按 NpuArch 运行期分派，必须同时保留 A2/A3 与 A5 所需的前序算子。
 set(_gdn_bwd_depends
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_c32"
     "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra"
     "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h"
     "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h"
