@@ -315,7 +315,7 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且非递减。
 A2 只用非空序列计算 CP 链数与最短扫描长度。普通路径仍按原始序列数分核。
 空序列没有 chunk 和 token，递推为恒等映射。
-若请求末态，在 CP、gated 或通用扫描开始前，由每个 AIC 组的第一个 AIV
+A2 和 A5 请求末态时，在扫描开始前由每个 AIC 组的第一个 AIV
 按原序列编号轮转处理，逐 head 原样复制物理初态或补零。临时 UB 至多 64 KiB，
 写回完成后才交给扫描器复用。该步骤与非空序列写回区间互斥，无需跨核同步。
 `chunk_indices` 若存在，必须是 sequence-major canonical `(seq_id, chunk_id)`。连续 head task

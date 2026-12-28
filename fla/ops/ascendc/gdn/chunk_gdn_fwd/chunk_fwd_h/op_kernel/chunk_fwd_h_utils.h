@@ -13,6 +13,66 @@
 
 namespace GDN {
 
+template <AscendC::HardEvent Event>
+__aicore__ inline void FwdHEmptyStateFence(AscendC::TPipe &pipe)
+{
+    const auto id = pipe.FetchEventID(Event);
+    AscendC::SetFlag<Event>(id);
+    AscendC::WaitFlag<Event>(id);
+}
+
+// A2 and A5 skip empty spans during the scan. Only the first AIV of each
+// core writes its assigned empty slots, in the original physical state layout.
+template <typename StateT>
+__aicore__ inline void FwdHStoreEmptyStates(const FwdHKernelArgs &args)
+{
+    const uint32_t core = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+    if (AscendC::GetSubBlockIdx() != 0 || core >= args.tiling.tokenBatch) {
+        return;
+    }
+    AscendC::GlobalTensor<int64_t> cu;
+    cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(args.cuSeqlens));
+    AscendC::GlobalTensor<StateT> out, initial;
+    out.SetGlobalBuffer(reinterpret_cast<__gm__ StateT *>(args.finalState));
+    if (args.tiling.useInitialState) {
+        initial.SetGlobalBuffer(reinterpret_cast<__gm__ StateT *>(args.initialState));
+    }
+    for (uint32_t seq = core; seq < args.tiling.tokenBatch; seq += AscendC::GetBlockNum()) {
+        if (cu.GetValue(seq) != cu.GetValue(seq + 1)) {
+            continue;
+        }
+        constexpr uint32_t elements = FWD_H_K * FWD_H_V;
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        // A5 Fixpipe may write the first P tile before the AIV starts its scan.
+        // Keep scratch beyond both 64 KiB P/D slots until MTE3 finishes.
+        constexpr uint32_t scratchBase = FWD_H_UB_BF16_STATE_BASE;
+#else
+        constexpr uint32_t scratchBase = 0;
+#endif
+        pipe.InitBuffer(buffer, scratchBase + elements * sizeof(StateT));
+        auto state = buffer.Get<StateT>()[scratchBase / sizeof(StateT)];
+        if (!args.tiling.useInitialState) {
+            AscendC::Duplicate(state, static_cast<StateT>(0), elements);
+            FwdHEmptyStateFence<AscendC::HardEvent::V_MTE3>(pipe);
+        }
+        for (uint32_t hv = 0; hv < args.tiling.vNumHead; ++hv) {
+            const uint64_t offset = (static_cast<uint64_t>(seq) * args.tiling.vNumHead + hv) * elements;
+            if (args.tiling.useInitialState) {
+                AscendC::DataCopy(state, initial[offset], elements);
+                FwdHEmptyStateFence<AscendC::HardEvent::MTE2_MTE3>(pipe);
+            }
+            AscendC::DataCopy(out[offset], state, elements);
+            // Protect scratch from the next initial state load or the scan.
+            if (args.tiling.useInitialState || hv + 1 == args.tiling.vNumHead) {
+                FwdHEmptyStateFence<AscendC::HardEvent::MTE3_MTE2>(pipe);
+            }
+        }
+        FwdHEmptyStateFence<AscendC::HardEvent::MTE3_V>(pipe);
+    }
+}
+
 __aicore__ inline uint32_t FwdHCeilDiv(uint32_t value, uint32_t divisor)
 {
     return (value + divisor - 1) / divisor;
