@@ -189,6 +189,25 @@ host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 
 相邻 head 两两配对执行 H2U1，剩余单头执行 H1U2。GVA 中 q/k head 由 value-head 任务号
 除以 `qkGroup=HV/H` 映射；`A_log/dt_bias` 始终按真实 `HV` 寻址，batch 间共享参数。
 
+**每条序列的 head 切法相同，轮流从不同的核开始分配。** 例如每条序列有 6 个 value head，
+启动 4 个核。每个核先分到 1 个 head，多出的 2 个 head 由本轮排在前面的两个核各领 1 个。
+下一条序列从核 2 开始，让上一轮只处理 1 个 head 的核优先处理 2 个。
+
+| 序列 | H0、H1（H2U1） | H2、H3（H2U1） | H4（H1U2） | H5（H1U2） |
+| --- | --- | --- | --- | --- |
+| 0 | 核 0 | 核 1 | 核 2 | 核 3 |
+| 1 | 核 2 | 核 3 | 核 0 | 核 1 |
+
+一般地，`heads = hvNumReal` 是每条序列的 value head 数，`blocks = blockDim` 是启动的核数。
+序列 `seq` 从核 `(seq * heads) % blocks` 开始分配。每核分到 `heads / blocks` 个 head（整除），
+从起始核算起的前 `heads % blocks` 个核各多分 1 个。
+
+Kernel 用轮询编号 `index` 实现上述轮转。以核 0 为例，它的轮询编号依次为 0、4、8。
+前两个编号都属于序列 0，核 0 一次处理相邻的 H0、H1，随后用 `index += count * blocks`
+跳到 8。此时 `seq = 8 / 6 = 1`，`lane = 8 % 6 = 2`，表示核 0 在序列 1 中排第三
+（核 2、核 3、核 0、核 1）。前两个核已分走 4 个 head，所以核 0 处理 H4，对应的全局任务号
+为 `first = 1 * 6 + 4 = 10`。
+
 dense、TND varlen、NTD varlen 分别使用 tiling `varlenMode=0/1/2`。varlen 的
 `cu_seqlens` 由 host 校验并非递减、首项为 0、末项为 `T_total`；kernel 直接从 GM 逐任务解析 `[tok0,tok1)`，所以 varlen 的 group 数不由 host 的
 `nChunks` 指定。空序列不进计算流水；请求 final state 时，有 initial state 的由 host 预填
