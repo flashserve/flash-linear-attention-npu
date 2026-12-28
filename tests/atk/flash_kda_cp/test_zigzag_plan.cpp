@@ -47,7 +47,7 @@ void Check(int p, int w, int groups, int hv, const std::vector<int64_t> &e, bool
         assert(BuildZigzag(t,shape,b,plan,groups));
         if (!r) mr = plan.UsesMultiRoot();
         assert(mr == plan.UsesMultiRoot());
-        assert(plan.words <= MaxWords && plan.route == FLASH_KDA_CP_ZIGZAG);
+        assert(plan.words <= MaxWords && (plan.route == FLASH_KDA_CP_ZIGZAG || plan.route == FLASH_KDA_CP_ZIGZAG_C1));
         int off = 0;
         for (int i = 0; i < plan.meta[2]; ++i) {
             const auto *d = plan.meta + 3 + i*5;

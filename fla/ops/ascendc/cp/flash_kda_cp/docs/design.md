@@ -251,3 +251,9 @@ forward exit locally into the reverse-origin summary. Independent half requests
 start in opposite directions on neighboring groups of eight heads. Separate
 mailboxes and signal lines prevent delayed copies from overwriting a live slot.
 Fragmented chains keep the directional doubling path.
+
+## Routing
+For P ranks, W head waves and local length T, compare longest_chain + (W-1)*T
+with 2*W*T to decide whether to pipeline direct recurrence. Longer chains
+use directional scan. This first-order model does not account for every
+topology or communication cost. No per-shape measured lookup table is used.

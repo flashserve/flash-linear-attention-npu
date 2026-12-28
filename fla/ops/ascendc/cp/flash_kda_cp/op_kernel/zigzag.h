@@ -2,6 +2,90 @@
 #pragma once
 
 namespace FlashKdaCp {
+__aicore__ inline void DrainRoot(__gm__ ScanGroup* workers, int worker, int ticket, const __gm__ int32_t* m)
+{
+    namespace M = MultiRootLayout;
+    const int k = worker % 8, lane = GetSubBlockIdx(), token = ticket - k;
+    const int dst = (k + 1) % 8, nodes = m[M::Stripes], base = m[M::Rank] / 8 * 8;
+    const int previous = m[M::Previous], first = m[M::First + k];
+    auto* stripe = workers + worker - k;
+    auto& g = stripe[k];
+    auto& last = stripe[7];
+    const bool active = m[M::Active] & (1 << k), carry = m[M::Carry] != 0;
+    const bool publish = k == 7 ? carry : active;
+    const bool send = m[M::Active] & (1 << (m[M::Rank] % 8));
+    if (publish) {
+        StateChannel credit(MrShift(stripe[dst], lane), STATE_BYTES / 2);
+        LocalWait(credit.ack, token, g);
+    }
+    if ((k == 7 && !lane) || (k == 6 && lane)) {
+        if (carry) {
+            for (int d = 0; (1 << d) < nodes - 1; ++d) {
+                if (m[M::Forward + d] && (!lane || base - (8 << d) > previous)) LocalWait(MrWire(MrSlot(stripe[d], 3)).ack, token, g);
+            }
+        }
+    }
+    if (k == 7) {
+        // Only the first shift still uses both lanes of k7.
+        if (active && (!lane || first < 0)) LocalWait(MrWire(MrSlot(last, 3)).ack, token, g);
+    }
+    if (send) LocalWait(MrWire(MrSlot(g, 0)).ack, token, g);
+}
+
+// Side zero is increasing logical rank; side one is decreasing logical rank.
+// Each worker and vector lane owns an independent inbox and credit per side.
+// The folded middle segment receives on side zero and transmits on side one.
+__aicore__ inline void ZigzagWire(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADDR zero,
+                                  Segment s, int ticket, bool receive)
+{
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        const int side = receive ? s.part == 1 : s.part != 0;
+        auto state = Bytes(g.left.b) + lane * (STATE_BYTES / 2);
+        if (receive && s.from < 0) {
+            CopyHalf(state, zero + lane * (STATE_BYTES / 2));
+        } else if (receive || s.to >= 0) {
+            auto slot = channels + (2 * side + lane) * LANE_BYTES;
+            Exchange(slot, state, state, receive ? s.from : -1, receive ? -1 : s.to,
+                     side ? -ticket : ticket, g.error[lane], SessionFailure(g));
+        }
+    }
+}
+
+template<uint32_t Gate>
+__global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
+    GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta, int epoch, int groups, GM_ADDR wire, int levels)
+{
+    util_set_ffts_config(ffts);
+    const auto& view = *reinterpret_cast<__gm__ View*>(meta);
+    int worker = GetBlockIdx();
+    if ASCEND_IS_AIV {
+        worker /= GetSubBlockNum();
+    }
+    auto* workers = reinterpret_cast<__gm__ ScanGroup*>(arena);
+    auto& seed = *reinterpret_cast<__gm__ Summary*>(workers + ArenaGroups);
+    auto& g = workers[worker];
+    Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
+                  view.mode, view.scale, view.bound};
+    auto channels = wire + worker * (1 + levels) * 4 * LANE_BYTES;
+    for (int h = worker; h < view.heads; h += groups) {
+        const int ticket = (epoch - 1) * 128 + h + 1;
+        for (int i = 0; i < view.segments; ++i) {
+            const auto& d = view.parts[i];
+            Segment s{d.start, d.stop, d.from, d.to, d.part};
+            for (int pos = s.start, span = 0; pos < s.stop; pos += span) {
+                span = s.stop - pos < DIRECT_TOKENS ? s.stop - pos : DIRECT_TOKENS;
+                PrepareBatch<Gate>(g, inputs, h, pos, span);
+                if (pos == s.start) ZigzagWire(g, channels, Bytes(seed.b), s, ticket, true);
+                const bool carry = pos + span < s.stop || s.to >= 0;
+                Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
+                       (span + BT - 1) / BT, carry);
+            }
+            if (s.to >= 0) ZigzagWire(g, channels, Bytes(seed.b), s, ticket, false);
+        }
+    }
+}
+
 // An origin or an interior rank publishes its inclusive B and receives
 // its predecessor's B. The turn keeps its original entry for Finish.
 __aicore__ inline void ZigzagShift(__gm__ ScanGroup& g, GM_ADDR channels, GM_ADDR zero,

@@ -1477,6 +1477,16 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         if (!side && pos != b.front) return false;
     }
     if (pos + 1 != b.length) return false;
+    // In units of tokens on a single worker, a pipelined recurrence
+    // pays for the longest dependency chain and the remaining head waves.
+    // A scan pays for local summary and output passes in every wave.
+    int64_t longestChain = 0;
+    for (int i = 1; i < n; ++i) longestChain = std::max(longestChain, e[i]-e[i-1]);
+    const int waves = (s.heads + groups - 1) / groups;
+    if (longestChain <= int64_t(waves + 1) * s.tokens) {
+        plan.route = FLASH_KDA_CP_ZIGZAG_C1;
+        return true;
+    }
     const bool singleChain = n == 2;
     const bool separate = n == 3 && e[1] == int64_t(t.world) * w;
     if (groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&
