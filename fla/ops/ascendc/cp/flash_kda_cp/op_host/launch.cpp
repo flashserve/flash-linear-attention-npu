@@ -41,6 +41,7 @@ static_assert(TEST_GROUPS + HELPERS <= ArenaGroups);
 #include "plan.h"
 static_assert(sizeof(View) == Host::HeaderWords * sizeof(int32_t));
 static_assert(sizeof(Links) == 2 * Host::Levels * sizeof(int32_t));
+static_assert(Host::HelperCapacity == HELPERS && Host::SlotsPerHelper == HelperSlots);
 static_assert(MAX_SEGMENTS == Host::MaxSegments && LEVELS == Host::Levels);
 #include "workspace.h"
 #endif

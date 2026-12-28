@@ -7,6 +7,8 @@
 
 namespace FlashKdaCp::Host {
 constexpr int MaxRanks = 128;
+constexpr int HelperCapacity = 8;
+constexpr int SlotsPerHelper = 5;
 constexpr int MaxSegments = 64;
 constexpr int Levels = 7;
 // Segment descriptors (and single-segment MR words) keep their offsets.

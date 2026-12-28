@@ -678,6 +678,46 @@ bool PreferChain(const Partition &p, const FlashKdaCpTopology &t, const FlashKda
     return direct < std::min(scan, rounds * wave) + links + reread;
 }
 
+// Compare independent sequences, recurrence and scan in the same tile units.
+// Communication topology, not the local rank, determines the candidate set.
+void PlanNarrow(const Partition &p, const FlashKdaCpShape &s, int hosts, int budget, Plan &out)
+{
+    const int owners = std::min(s.heads, budget);
+    const bool local = std::all_of(p.chains.begin(), p.chains.end(),
+        [](const Chain &x) { return x.first == x.last; });
+    int pieces = 1;
+    for (const auto &v : p.parts) pieces = std::max(pieces, static_cast<int>(v.size()));
+    Work best = std::numeric_limits<Work>::max();
+    const int spare = std::min(HelperCapacity, budget - owners);
+    for (int aux = 0; aux <= spare; aux += 2) {
+        if (aux && owners > SlotsPerHelper * aux) continue;
+        const int width = owners + aux;
+        if (aux > owners && !local) continue;
+        for (auto policy : {PrepPolicy::None, PrepPolicy::Mixed, PrepPolicy::Pipeline}) {
+            if (bool(aux) != (policy != PrepPolicy::None)) continue;
+            auto save = [&](Work cost, int route) {
+                if (cost == std::numeric_limits<Work>::max()) return;
+                if (aux) cost += W::State + aux;
+                if (cost >= best) return;
+                best = cost;
+                out.primary = owners;
+                out.launch = width;
+                out.split = policy;
+                out.route = route;
+            };
+            Work scan = Scan(width, p, s.heads, s.tokens, owners, policy);
+            if (local && pieces > 1) {
+                // LocalTeam assigns the entire flattened (piece, head) list.
+                scan = scan * ((pieces * owners + width - 1) / width) / pieces;
+            }
+            save(scan, FLASH_KDA_CP_SCAN);
+            if (hosts <= 2 && aux <= owners)
+                save(Direct(width, p, s.heads, FLASH_KDA_CP_DIRECT, false, owners, policy, true),
+                     FLASH_KDA_CP_DIRECT);
+        }
+    }
+}
+
 bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
             int hosts, Plan &out)
 {
@@ -717,9 +757,9 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
         const bool ragged = !p.aligned && (route == FLASH_KDA_CP_PAIRED || route == FLASH_KDA_CP_COLUMNS);
         // Two adjacent V halves must stay together. The arena has eight
         // helper banks, each capable of serving at most five primary slots.
-        for (int main = Groups - 8; main <= Groups; main += 2) {
+        for (int main = Groups - HelperCapacity; main <= Groups; main += 2) {
             const int aux = Groups - main;
-            if (aux && main > 5 * aux) continue;
+            if (aux && main > SlotsPerHelper * aux) continue;
             if (!SupportsPrimary(route, heads)) continue;
             const int waves = (heads + main - 1) / main;
             for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared, PrepPolicy::Lookahead}) {
@@ -1321,13 +1361,12 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     if (Groups <= 0 || Groups > MaxRanks) return false;
     if (!ValidTopology(t, hosts) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    Groups = std::min(Groups, shape.heads);
-    out.launch = Groups;
-    const bool simple = Groups <= MultiRootLayout::Width || (Groups & 1) ||
+    const bool simple = shape.heads < Groups || Groups <= HelperCapacity || (Groups & 1) ||
                         shape.heads % MultiRootLayout::Width;
+    out.launch = Groups;
     if (simple) {
-        out.primary = Groups;
-        out.route = FLASH_KDA_CP_SCAN;
+        PlanNarrow(p, shape, hosts, Groups, out);
+        Groups = out.launch;
     }
     const bool selected = !simple && Select(Groups, p, shape, t, hosts, out);
     // All ranks evaluate the same order and compare the complete graph.
