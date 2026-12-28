@@ -143,16 +143,16 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     for (int i=0; i<view.segments; ++i) {
         const auto& d = view.parts[i];
         Segment s{d.start,d.stop,d.from,d.to,d.part};
-        const int stamp = i ? -ticket : ticket;
+        const int stamp = (i & 1) ? -ticket : ticket;
         const int pairs = (s.stop-s.start)/(2*BT);
         const int begin = s.start + (pairs*sub/pt)*2*BT;
-        const int end = s.start + (pairs*(sub+1)/pt)*2*BT;
-        const int span = end-begin, tiles = span/BT;
+        const int end = sub+1 == pt ? s.stop : s.start + (pairs*(sub+1)/pt)*2*BT;
+        const int span = end-begin, tiles = (span+BT-1)/BT;
         GM_ADDR dst = output + RowBytes(begin,view.heads,h);
         GM_ADDR query = pv > 1 ? Bytes(banks[first+1].cache.u) : nullptr;
         if (lane == 0) {
             if (i) {
-                for (int j=1; j<pv; ++j) AwaitSlice(g,banks[first+j],1,ticket);
+                for (int j=1; j<pv; ++j) AwaitSlice(g,banks[first+j],1,-stamp);
             }
             PrepareBatch<Gate>(g,inputs,h,begin,span,0,nullptr,nullptr,query);
             if (s.to >= 0 || sub+1 < pt) AdvanceSummary(g,seed,0,tiles,span);

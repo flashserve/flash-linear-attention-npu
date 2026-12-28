@@ -19,6 +19,16 @@ def indices(p, r, w, layout):
     return torch.arange(2*p*w).reshape(2*p, w)[[r, -1-r]].flatten()
 
 def cases(p, suite):
+    if suite.startswith('cuts'):
+        for hv in (1,3,4,8,12):
+            for w in (511, 512, 777, 1024, 1025, 2049):
+                end=2*w*p
+                yield 'dense',w,1,hv,[0,end]
+                yield 'boundary',w,1,hv,[0,w*p,end]
+                yield 'shorts',w,1,hv,[i*w for i in range(2*p+1)]
+                if w>1000: yield 'twocuts',w,1,hv,[0,w//2,end-w//2,end]
+            if p<=4: yield 'random',545,1,hv,[0,545*2*p]
+        return
     if suite.startswith('split'):
         for hv in (1,2,3,4,6,8,10,12):
             for w in [64,128,257,512,1024,2048,4096]:

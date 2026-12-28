@@ -693,13 +693,55 @@ struct Slice {
     }
 };
 
+// Each rank can derive the same smallest legal split from the global
+// boundaries. Only a folded turn can join two adjacent logical shards.
 Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
 {
-    const int length = s.tokens / (folded ? 2 : 1);
-    if (s.boundaryCount != 2 || length % (2*Chunk)) return {};
-    const int pt = std::min(groups / s.heads, length / (4*Chunk));
-    if (pt < 2 || 1+(s.tokens-1)/(2*Chunk*pt) > DirectTiles/2) return {};
-    return {pt,1,1};
+    const int budget = groups / s.heads;
+    if (budget < 2) return {};
+    const int width = s.tokens / (folded ? 2 : 1);
+    int shortest = width, longest = 0;
+    bool aligned = true;
+    int64_t a = 0;
+    for (int j = 1; j < s.boundaryCount; ++j) {
+        const int64_t stop = s.cuSeqlens[j];
+        while (a < stop) {
+            const int64_t b = std::min(stop, (a/width + 1)*width);
+            const int length = static_cast<int>(b-a);
+            shortest = std::min(shortest, length);
+            longest = std::max(longest, length);
+            aligned &= length % (2*Chunk) == 0;
+            a = b;
+        }
+    }
+    const int maxRows = folded ? 2*longest : longest;
+    const int tiles = Tiles(longest);
+    constexpr int pair = 2*Chunk;
+    // Each active owner is charged for its slowest slice, two directions
+    // of the prefix, and the shared Prepare. Local weights are in tile units.
+    const Work fixed = W::Prepare + W::Summary;
+    Work best = Work(tiles)*(fixed + W::Direct);
+    Slice selected{};
+    for (int columns : {1,2,4}) {
+        if (columns > budget || (columns > 1 && (!aligned || s.boundaryCount != 2))) continue;
+        const int limit = std::min(budget/columns,shortest/(2*pair));
+        for (int time = 1; time <= limit; ++time) {
+            if (time*columns == 1) continue;
+            // The final owner also holds any partial pair.
+            const int peak = (maxRows/pair + time-1)/time;
+            if (peak*pair + (aligned ? 0 : pair-1) > DirectTiles*Chunk) continue;
+            const int rounds = Depth(time);
+            const int slow = 2*((longest/pair + time-1)/time) + Tiles(longest%pair);
+            const int output = columns == 1 ? W::Direct : W::Shared + (W::Direct-W::Shared)/columns;
+            const int joins = columns == 1 ? 0 : columns * W::State;
+            Work cost = Work(slow)*(fixed + output) + Work(rounds)*2*W::Compose + joins;
+            if (cost < best) {
+                best = cost;
+                selected = {time,columns,time > 2};
+            }
+        }
+    }
+    return selected;
 }
 
 // Compare independent sequences, recurrence and scan in the same tile units.
@@ -1478,7 +1520,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
             meta[out.words++] = 0; // direct recurrence, no summary prefix
         }
     }
-    if (!multi && out.route == FLASH_KDA_CP_SCAN && meta[2] > 1) {
+    if (slice.Width() == 1 && !multi && out.route == FLASH_KDA_CP_SCAN && meta[2] > 1) {
         const auto role = AssignPrivate(parts, rank, reverse, Groups, out.primary, shape.heads);
         for (int i = 0; i < meta[2]; ++i) meta[7 + 5 * i] = role[i];
     }
