@@ -155,10 +155,20 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(native["environment"], "daily-mirror")
         self.assertEqual(native["strategy"]["fail-fast"], "false")
         self.assertNotIn("continue-on-error", native)
-        self.assertEqual([step["run"] for step in native["steps"]
-                          if "OBS_SECRET_KEY" in step.get("env", {})],
-                         ['"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'])
-        publisher = next(step["env"] for step in native["steps"] if "OBS_ACCESS_KEY" in step.get("env", {}))
+        first, remaining = [s for s in native["steps"] if "OBS_SECRET_KEY" in s.get("env", {})]
+        command = '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py '
+        self.assertEqual(first["run"], command + "smoke")
+        self.assertEqual(first["if"], "inputs.channel == 'daily'")
+        artifact = native["steps"][native["steps"].index(first) + 1]
+        self.assertEqual(artifact["uses"], "actions/upload-artifact@v4")
+        self.assertIn("!cancelled() && steps.smoke.outputs.planned == 'true'", artifact["if"])
+        self.assertEqual(artifact["with"]["name"], "smoke-${{ env.REPORTS }}")
+        self.assertIn("*/summary.md", artifact["with"]["path"])
+        self.assertLess(native["steps"].index(artifact), native["steps"].index(remaining))
+        self.assertEqual(remaining["run"], command + "remaining")
+        self.assertIn("!cancelled() && steps.prepare.outcome == 'success'", remaining["if"])
+        publisher = first["env"]
+        self.assertEqual(publisher, remaining["env"])
         for suffix, mirror in (("AK", "OBS_ACCESS_KEY"), ("SK", "OBS_SECRET_KEY")):
             for bucket in ("PACKAGES", "STAGING"):
                 key = bucket + "_" + suffix
@@ -181,6 +191,7 @@ class PipelineTests(unittest.TestCase):
         builds, uploads, tests = [], [], []
         started_upload = threading.Event()
         started_latest = threading.Event()
+        early = plan["channel"] == "daily" and "v26.12.0" in branches
         started_test = threading.Event()
         next_build = threading.Event()
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,7 +199,7 @@ class PipelineTests(unittest.TestCase):
             env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
                        FLA_PKG_RUN_ROOT=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img",
                        OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret", STAGING_AK="stage", STAGING_SK="sk",
-                       PACKAGES_AK="packages-ak", PACKAGES_SK="packages-sk")
+                       PACKAGES_AK="packages-ak", PACKAGES_SK="packages-sk", GITHUB_OUTPUT=str(Path(tmp) / "outputs"))
 
             def build(repo, root, plan, row, run_id, image, results):
                 self.assertNotIn("STAGING_AK", os.environ)
@@ -200,7 +211,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
                 if len(builds) == 1:
                     if fail != "target":
-                        if branches[0] in queued:
+                        if builds[0][0] in queued:
                             self.assertTrue(started_test.wait(5))
                         self.assertTrue(started_upload.wait(5))
                         if plan["channel"] == "daily":
@@ -210,7 +221,9 @@ class PipelineTests(unittest.TestCase):
                 if (fail == "target" and len(builds) == 1) or (fail == "other" and len(builds) == 3):
                     raise RuntimeError("CPU validation failed")
                 results.append(row)
-                return repo / row["soc"], row
+                if early and len(builds) == 1:
+                    ci.atomic_write(root / "out/daily" / row["branch"] / "manifest.json", dict(results=results))
+                return repo / row["soc"], dict(row, image=image)
 
             def publish(wheel, info, key, secret, destination, *, packages=None):
                 self.assertEqual(packages, ("packages-ak", "packages-sk") if destination == "staging" else None)
@@ -218,8 +231,11 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual((key, secret), expected)
                 uploads.append((info["branch"], info["soc"], destination))
                 (started_latest if destination == "latest" else started_upload).set()
-                self.assertTrue(next_build.wait(5))
-                if fail == destination and info["soc"] == target and info["branch"] == branches[0]:
+                if early and (info["branch"], info["soc"]) == builds[0]:
+                    self.assertTrue(started_test.wait(5))
+                else:
+                    self.assertTrue(next_build.wait(5))
+                if fail == destination and (info["branch"], info["soc"]) == builds[0]:
                     raise RuntimeError("OBS failed")
                 return info
 
@@ -233,20 +249,47 @@ class PipelineTests(unittest.TestCase):
                 self.assertNotIn("OBS_SECRET_KEY", env)
                 self.assertNotIn("OBS_ACCESS_KEY", env)
                 branch = env["DAILY_BRANCH"]
+                self.assertEqual(env["RUN_ATK"], "0" if branch == "main" else "1")
                 self.assertEqual(Path(env["REPORTS"]), reports / branch)
                 tests.append((branch, env["DAILY_ARCH"]))
                 started_test.set()
-                self.assertTrue(next_build.wait(5))
+                if early and branch == "v26.12.0":
+                    self.assertTrue(started_upload.wait(5) and started_latest.wait(5))
+                    self.assertEqual(builds, [(branch, target)])
+                    (reports / branch / "summary.md").write_text("ATK")
+                else:
+                    self.assertTrue(next_build.wait(5))
                 if fail == "regression" and len(tests) == 1:
                     raise subprocess.CalledProcessError(1, command)
                 return subprocess.CompletedProcess(command, 0)
 
-            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
+            def checked(root, plan, row, run_id):
+                return None, dict(row, image="img")
+
+            with patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
                     patch.object(pipeline, "build_native", side_effect=build), \
+                    patch.object(pipeline, "checked_wheel", side_effect=checked), \
                     patch.object(pipeline, "upload", side_effect=publish), \
                     patch.object(pipeline.subprocess, "run", side_effect=test):
-                self.assertEqual(pipeline.run(), int(bool(fail)))
-            self.assertEqual(builds[:len(branches)], [(b, target) for b in branches])
+                first = 0
+                if plan["channel"] == "daily":
+                    with patch.dict(os.environ, env):
+                        first = pipeline.run("smoke")
+                    self.assertEqual(builds, [("v26.12.0", target)] if early else [])
+                    output = Path(env["GITHUB_OUTPUT"])
+                    self.assertEqual(output.exists(), early)
+                    if early:
+                        self.assertEqual(output.read_text().strip(), "planned=true")
+                        summary = (reports / "v26.12.0/summary.md").read_text(encoding="utf8")
+                        self.assertEqual("未完成" in summary, fail == "target")
+                        self.assertEqual(first, int(fail in ("target", "regression", "staging", "latest")))
+                with patch.dict(os.environ, env):
+                    rest = pipeline.run("remaining")
+                self.assertEqual(first or rest, int(bool(fail)))
+            if early:
+                self.assertEqual([b for b, _ in builds[:3]], ["v26.12.0"] * 3)
+            else:
+                self.assertEqual(builds[0], (branches[0], target))
             self.assertCountEqual(builds, [(b, soc) for b in branches for soc in wheels.SOC_TO_PACKAGE])
             rejected = {"target": 0, "other": 2}.get(fail)
             valid = [row for i, row in enumerate(builds) if i != rejected]
@@ -273,7 +316,7 @@ class PipelineTests(unittest.TestCase):
                     verified = {"release": verified}
                 for dest, receipts in verified.items():
                     expected_socs = [soc for b, soc, d in uploads if b == branch and d == dest
-                                     and not (dest == fail and soc == target and b == branches[0])]
+                                     and not (dest == fail and (b, soc) == builds[0])]
                     self.assertEqual([r["soc"] for r in receipts], expected_socs)
 
     @patch.object(ci, "resolve_snapshot", new=lambda: {"version": "9.3.0"})
@@ -286,7 +329,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([r["branch"] for r in plan["branches"]], ["main", "v26.12.0"])
         for arch in ("arm", "x86"):
             self.exercise(plan, arch, ["v26.12.0"])
-            self.exercise(dict(plan, run_models=True), arch, ["main", "v26.12.0"])
+            self.exercise(dict(plan, run_models=True), arch, ["v26.12.0", "main"])
             self.exercise(dict(plan, branches=plan["branches"][:1]), arch, [])
             self.exercise(release(), arch, ["v26.11.0"])
 
@@ -313,7 +356,7 @@ class PipelineTests(unittest.TestCase):
         for failure in ("target", "other", "staging", "latest", "regression"):
             with self.subTest(failure=failure):
                 self.exercise(plan, "x86", ["v26.12.0"], failure)
-                self.exercise(dict(plan, run_models=True), "x86", ["main", "v26.12.0"], failure)
+                self.exercise(dict(plan, run_models=True), "x86", ["v26.12.0", "main"], failure)
 
         version_only = dict(plan, branches=plan["branches"][1:])
         for failure in ("staging", "latest", "regression"):
@@ -321,7 +364,7 @@ class PipelineTests(unittest.TestCase):
 
 
 class NativeBuildTests(unittest.TestCase):
-    def build(self, root, plan, arch, gate_error=False, missing=False, head=SHA):
+    def build(self, root, plan, arch, gate_error=False, missing=False, head=SHA, reports=None):
         branch = plan["branches"][0]["branch"]
         machine = wheels.ARCH_TO_WHEEL[arch]
         version = plan.get("release_version") or wheels.version_for(branch, plan["date"], SHA)
@@ -348,6 +391,23 @@ class NativeBuildTests(unittest.TestCase):
                 patch.object(build_wheels, "prepare_version_hook"), \
                 patch.object(build_wheels, "build_local", side_effect=compile_wheel), \
                 patch.object(build_env, "ensure_cpu_install", side_effect=check):
+            if reports is not None:
+                env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
+                           FLA_PKG_RUN_ROOT=str(root), FLA_DAILY_RUN_ID="42-1",
+                           FLA_PKG_DOCKER_IMAGE="sha256:" + "d"*64, GITHUB_OUTPUT=str(root / "output"))
+                with patch.object(pipeline, "checkout"), patch.object(pipeline.subprocess, "run"), \
+                        patch.object(pipeline, "upload", side_effect=lambda wheel, *a, **kw: wheel.name):
+                    with patch.dict(os.environ, env):
+                        self.assertEqual(pipeline.run("smoke"), 0)
+                    self.assertFalse((reports / branch / "upload.json").exists())
+                    row, = (r for r in wheels.expected_rows(plan)
+                            if r["arch"] == arch and r["soc"] == wheels.TARGETS[arch][0])
+                    for run, image in (("42-2", env["FLA_PKG_DOCKER_IMAGE"]), ("42-1", "different")):
+                        with self.assertRaises(ValueError):
+                            pipeline.resume_smoke(root, plan, row, run, image, reports)
+                    with patch.dict(os.environ, env):
+                        self.assertEqual(pipeline.run("remaining"), 0)
+                return
             results = []
             rows = [r for r in wheels.expected_rows(plan) if r["arch"] == arch]
             rows.sort(key=lambda r: r["soc"] != wheels.TARGETS[arch][0])
@@ -390,12 +450,12 @@ class NativeBuildTests(unittest.TestCase):
             for arch, (_, platform) in wheels.TARGETS.items():
                 root = folder / arch
                 root.mkdir()
-                self.build(root, plan, arch)
+                reports = folder / f"daily-42-1-{platform}"
+                self.build(root, plan, arch, reports=reports)
                 built = [info for _, info in wheels.planned_wheels(root, plan, branch, arch, "42-1")]
-                report = folder / f"daily-42-1-{platform}" / branch / "upload.json"
-                report.parent.mkdir(parents=True)
-                report.write_text(json.dumps(dict(branch=branch, arch=arch, build_id="42-1",
-                                                  smoke_passed=True, built=built)))
+                report = json.loads((reports / branch / "upload.json").read_bytes())
+                self.assertCountEqual(report["built"], built)
+                self.assertTrue(report["smoke_passed"])
             approved = finalize_daily.decide(plan, "42-1", folder)
             self.assertEqual(len(approved), 6)
             for arch in wheels.TARGETS:
