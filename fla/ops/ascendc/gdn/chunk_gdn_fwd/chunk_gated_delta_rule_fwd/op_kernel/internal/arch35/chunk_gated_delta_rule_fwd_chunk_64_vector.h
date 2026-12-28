@@ -88,6 +88,28 @@ __aicore__ inline void StoreBf16Nz64(__ubuf__ bfloat16_t *nz, uint32_t row,
         nz + row * 16, values, totalRows, m64);
 }
 
+// Produce the diagonal on Vector so initialization needs no scalar UB stores.
+__aicore__ inline void InitInverseEye(LocalTensor<float> &eye)
+{
+    __ubuf__ float *dst = reinterpret_cast<__ubuf__ float *>(eye.GetPhyAddr());
+    constexpr uint16_t rows = kChunk;
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<int32_t> lane;
+        RegTensor<float> zero, one, values;
+        Arange<int32_t, IndexOrder::INCREASE_ORDER>(lane, 0);
+        Duplicate(zero, 0.0f, all);
+        Duplicate(one, 1.0f, all);
+        for (uint16_t row = 0; row < rows; ++row) {
+            MaskReg diagonal;
+            CompareScalar<int32_t, CMPMODE::EQ>(diagonal, lane, static_cast<int32_t>(row), all);
+            Select(values, one, zero, diagonal);
+            StoreAlign(dst + row * 64, values, all);
+        }
+    }
+}
+
 __aicore__ inline void GenerateScanIndices(LocalTensor<uint32_t> &shift)
 {
     __ubuf__ uint32_t *dst = reinterpret_cast<__ubuf__ uint32_t *>(shift.GetPhyAddr());
@@ -110,6 +132,26 @@ __aicore__ inline void GenerateScanIndices(LocalTensor<uint32_t> &shift)
     }
 }
 
+// A BHT tile fits in one FP32 register. Read all BF16 lanes before expanding in place.
+__aicore__ inline void ExpandGateBf16(LocalTensor<float> &g, LocalTensor<float> &beta)
+{
+    __ubuf__ float *gAddr = reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr());
+    __ubuf__ float *bAddr = reinterpret_cast<__ubuf__ float *>(beta.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<bfloat16_t> gRaw, bRaw;
+        RegTensor<float> x, y;
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(gRaw, reinterpret_cast<__ubuf__ bfloat16_t *>(gAddr));
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(bRaw, reinterpret_cast<__ubuf__ bfloat16_t *>(bAddr));
+        Cast<float, bfloat16_t, kChunk64CastB16F32>(x, gRaw, all);
+        Cast<float, bfloat16_t, kChunk64CastB16F32>(y, bRaw, all);
+        StoreAlign(gAddr, x, all);
+        StoreAlign(bAddr, y, all);
+    }
+}
+
+template <bool ForInverse = false>
 __aicore__ inline void PrepareGateBetaVF(LocalTensor<float> &g,
                                          LocalTensor<float> &beta,
                                          float aLog, float dtBias,
@@ -147,6 +189,14 @@ __aicore__ inline void PrepareGateBetaVF(LocalTensor<float> &g,
             Div(out, one, e, all);
             Muls(out, out, betaScale, all);
             StoreAlign(bAddr, out, all);
+        }
+        // Producer gate slots have 512 floats. Keep beta_eff intact for public export.
+        if constexpr (ForInverse) {
+            if (!betaSigmoid) {
+                LoadAlign(out, bAddr);
+            }
+            Muls(out, out, -1.0f, all);
+            StoreAlign(bAddr + 192, out, all);
         }
     }
 }
@@ -186,7 +236,7 @@ __aicore__ inline void CumsumEnergyVF(LocalTensor<float> &g,
 }
 
 // Both the energies and every possible pairwise ratio must stay in the normal FP32 range.
-__aicore__ inline bool GateRatioSafe(LocalTensor<float> &g, LocalTensor<float> &scratch,
+__aicore__ inline void IssueGateRange(LocalTensor<float> &g, LocalTensor<float> &scratch,
                                      uint32_t rows)
 {
     __ubuf__ float *gAddr = reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr());
@@ -203,11 +253,21 @@ __aicore__ inline bool GateRatioSafe(LocalTensor<float> &g, LocalTensor<float> &
         StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scratchAddr + 1, hi, scalar);
     }
     SetFlag<HardEvent::V_S>(0);
+}
+
+__aicore__ inline bool FinishGateRange(LocalTensor<float> &scratch)
+{
     WaitFlag<HardEvent::V_S>(0);
     const float lo = scratch.GetValue(0);
     const float hi = scratch.GetValue(1);
     return lo >= -kExpSafeLimit && hi <= kExpSafeLimit &&
            hi - lo <= kExpSafeLimit;
+}
+
+__aicore__ inline bool GateRatioSafe(LocalTensor<float> &g, LocalTensor<float> &scratch, uint32_t rows)
+{
+    IssueGateRange(g, scratch, rows);
+    return FinishGateRange(scratch);
 }
 
 __aicore__ inline void StoreNzEvenOdd(__ubuf__ bfloat16_t *nz, uint32_t row,
@@ -249,22 +309,40 @@ __aicore__ inline void NormalizeRowsNzVF(LocalTensor<bfloat16_t> &input,
         RegTensor<float> even, odd, sum0, sum1, one, scale;
         RegTensor<bfloat16_t> raw;
         Duplicate(one, 1.0f, all);
-        for (uint16_t row = 0; row < kChunk; ++row) {
+        RegTensor<float> evenNext, oddNext, sum0Next, sum1Next, scaleNext;
+        RegTensor<bfloat16_t> rawNext;
+        // Interleave independent rows across the reduction, sqrt and reciprocal latencies.
+        for (uint16_t row = 0; row < kChunk; row += 2) {
             LoadAlign(raw, src + static_cast<uint32_t>(row) * 128);
+            LoadAlign(rawNext, src + static_cast<uint32_t>((row + 1)) * 128);
             Cast<float, bfloat16_t, kChunk64CastB16F32>(even, raw, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(evenNext, rawNext, m16);
             Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd, raw, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(oddNext, rawNext, m16);
             Mul(sum0, even, even, all);
+            Mul(sum0Next, evenNext, evenNext, all);
             Mul(sum1, odd, odd, all);
+            Mul(sum1Next, oddNext, oddNext, all);
             Add(sum0, sum0, sum1, all);
+            Add(sum0Next, sum0Next, sum1Next, all);
             Reduce<Reg::ReduceType::SUM>(sum0, sum0, all);
+            Reduce<Reg::ReduceType::SUM>(sum0Next, sum0Next, all);
             Adds(sum0, sum0, kL2NormEps, scalar);
+            Adds(sum0Next, sum0Next, kL2NormEps, scalar);
             Sqrt(sum0, sum0, scalar);
+            Sqrt(sum0Next, sum0Next, scalar);
             Div(sum0, one, sum0, scalar);
+            Div(sum0Next, one, sum0Next, scalar);
             Duplicate(scale, sum0, all);
+            Duplicate(scaleNext, sum0Next, all);
             Mul(even, even, scale, all);
+            Mul(evenNext, evenNext, scaleNext, all);
             Mul(odd, odd, scale, all);
+            Mul(oddNext, oddNext, scaleNext, all);
             StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(norm + row, sum0, scalar);
+            StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(norm + (row + 1), sum0Next, scalar);
             StoreNzEvenOdd(nz, row, even, odd, m16, m128, kChunk);
+            StoreNzEvenOdd(nz, (row + 1), evenNext, oddNext, m16, m128, kChunk);
         }
     }
 }
@@ -352,12 +430,11 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
         Duplicate(expLo, 1.92874985e-22f, all);
         Duplicate(expHi, 5.18470553e21f, all);
         for (uint16_t row = 0; row < kChunk; ++row) {
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(bi, b + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(bi, b + 192 + row);
             LoadAlign(gate, r + static_cast<uint32_t>(row) * 64);
             Max(gate, gate, expLo, all);
             Min(gate, gate, expHi, all);
             Mul(gate, gate, bi, all);
-            Muls(gate, gate, -1.0f, all);
             LoadAlign(score, kk + static_cast<uint32_t>(row) * 64);
             Mul(gate, gate, score, all);
             uint32_t lowerCount = row;
@@ -401,32 +478,33 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
                 SPARSE_SOLVE_PREV(y6, 6)
                 SPARSE_SOLVE_PREV(y7, 7)
             }
+            // Fan out each solved row. Every destination still accumulates columns in order.
             SPARSE_SOLVE_LOCAL(y1, y0, 1, 0)
             SPARSE_SOLVE_LOCAL(y2, y0, 2, 0)
-            SPARSE_SOLVE_LOCAL(y2, y1, 2, 1)
             SPARSE_SOLVE_LOCAL(y3, y0, 3, 0)
-            SPARSE_SOLVE_LOCAL(y3, y1, 3, 1)
-            SPARSE_SOLVE_LOCAL(y3, y2, 3, 2)
             SPARSE_SOLVE_LOCAL(y4, y0, 4, 0)
-            SPARSE_SOLVE_LOCAL(y4, y1, 4, 1)
-            SPARSE_SOLVE_LOCAL(y4, y2, 4, 2)
-            SPARSE_SOLVE_LOCAL(y4, y3, 4, 3)
             SPARSE_SOLVE_LOCAL(y5, y0, 5, 0)
-            SPARSE_SOLVE_LOCAL(y5, y1, 5, 1)
-            SPARSE_SOLVE_LOCAL(y5, y2, 5, 2)
-            SPARSE_SOLVE_LOCAL(y5, y3, 5, 3)
-            SPARSE_SOLVE_LOCAL(y5, y4, 5, 4)
             SPARSE_SOLVE_LOCAL(y6, y0, 6, 0)
-            SPARSE_SOLVE_LOCAL(y6, y1, 6, 1)
-            SPARSE_SOLVE_LOCAL(y6, y2, 6, 2)
-            SPARSE_SOLVE_LOCAL(y6, y3, 6, 3)
-            SPARSE_SOLVE_LOCAL(y6, y4, 6, 4)
-            SPARSE_SOLVE_LOCAL(y6, y5, 6, 5)
             SPARSE_SOLVE_LOCAL(y7, y0, 7, 0)
+            SPARSE_SOLVE_LOCAL(y2, y1, 2, 1)
+            SPARSE_SOLVE_LOCAL(y3, y1, 3, 1)
+            SPARSE_SOLVE_LOCAL(y4, y1, 4, 1)
+            SPARSE_SOLVE_LOCAL(y5, y1, 5, 1)
+            SPARSE_SOLVE_LOCAL(y6, y1, 6, 1)
             SPARSE_SOLVE_LOCAL(y7, y1, 7, 1)
+            SPARSE_SOLVE_LOCAL(y3, y2, 3, 2)
+            SPARSE_SOLVE_LOCAL(y4, y2, 4, 2)
+            SPARSE_SOLVE_LOCAL(y5, y2, 5, 2)
+            SPARSE_SOLVE_LOCAL(y6, y2, 6, 2)
             SPARSE_SOLVE_LOCAL(y7, y2, 7, 2)
+            SPARSE_SOLVE_LOCAL(y4, y3, 4, 3)
+            SPARSE_SOLVE_LOCAL(y5, y3, 5, 3)
+            SPARSE_SOLVE_LOCAL(y6, y3, 6, 3)
             SPARSE_SOLVE_LOCAL(y7, y3, 7, 3)
+            SPARSE_SOLVE_LOCAL(y5, y4, 5, 4)
+            SPARSE_SOLVE_LOCAL(y6, y4, 6, 4)
             SPARSE_SOLVE_LOCAL(y7, y4, 7, 4)
+            SPARSE_SOLVE_LOCAL(y6, y5, 6, 5)
             SPARSE_SOLVE_LOCAL(y7, y5, 7, 5)
             SPARSE_SOLVE_LOCAL(y7, y6, 7, 6)
             StoreAlign(x + (base + 0) * 64, y0, all);

@@ -76,6 +76,8 @@ constexpr uint16_t kAiv1FlagOffset = 16;
 constexpr AscendC::FixpipeConfig kFixUbNz2Nd = {AscendC::CO2Layout::ROW_MAJOR, true};
 
 struct ChainLoc {
+    uint32_t matrixBase;
+    uint32_t normBase;
     int64_t batch;
     int64_t seq;
     int64_t hv;
@@ -225,6 +227,10 @@ constexpr uint16_t kProdAPairDoneFlag = 4;
 // AIV mode-0 normalized K/Q readiness channels, indexed by pair parity.
 constexpr uint16_t kChunk64NormalizedKFlagIds[2] = {10, 11};
 constexpr uint16_t kChunk64NormalizedQFlagIds[2] = {14, 15};
+
+// Wave reuse: Consumer AIC -> its two AIVs (mode 2), then all AIVs (mode 0).
+constexpr uint16_t kConsWaveReadDone = 3;
+constexpr uint16_t kChunk64WaveBarrier = 13;
 
 // Independent L0C accumulator release event IDs.
 constexpr int32_t kL0CReleaseEventCount = 6;

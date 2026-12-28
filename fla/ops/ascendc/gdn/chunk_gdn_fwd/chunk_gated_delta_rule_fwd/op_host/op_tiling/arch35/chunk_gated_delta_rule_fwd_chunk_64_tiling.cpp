@@ -82,9 +82,12 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                 return ge::GRAPH_FAILED);
     const auto &qs = q->GetStorageShape();
     const int64_t batch = qs.GetDim(0);
-    const int64_t hk = qs.GetDim(1);
-    const int64_t tokens = qs.GetDim(2);
-    const int64_t hv = v->GetStorageShape().GetDim(1);
+    const auto *gateLayout = attrs->GetAttrPointer<int64_t>(4);
+    const auto *qkvLayout = attrs->GetAttrPointer<int64_t>(5);
+    const bool bsnd = qkvLayout != nullptr && *qkvLayout == 1;
+    const int64_t hk = qs.GetDim(bsnd ? 2 : 1);
+    const int64_t tokens = qs.GetDim(bsnd ? 1 : 2);
+    const int64_t hv = v->GetStorageShape().GetDim(bsnd ? 2 : 1);
     const int64_t *chunkSize = attrs->GetAttrPointer<int64_t>(1);
     OP_CHECK_IF(batch <= 0 || hk <= 0 || hv <= 0 || tokens <= 0 || hk > hv || hv % hk != 0 ||
                     qs.GetDim(3) != 128 || chunkSize == nullptr || *chunkSize != 64,
@@ -92,13 +95,13 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                     OP_NAME, "B,Hk,Hv,T,K,chunkSize", "invalid dimension/head-ratio/chunk combination",
                     "Sparse key64 requires B/Hk/Hv/T>0, Hk<=Hv, Hv%Hk==0, K=V=128, chunk=64."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(!SparseShape(context->GetOptionalInputShape(1), {batch, hk, tokens, 128}) ||
-                    !SparseShape(v, {batch, hv, tokens, 128}) ||
+    OP_CHECK_IF(!SparseShape(context->GetOptionalInputShape(1), {batch, bsnd ? tokens : hk, bsnd ? hk : tokens, 128}) ||
+                    !SparseShape(v, {batch, bsnd ? tokens : hv, bsnd ? hv : tokens, 128}) ||
                     !SparseShape(context->GetOptionalInputShape(3), {batch, hv, tokens}) ||
                     !SparseShape(context->GetOptionalInputShape(5), {batch, hv, tokens}),
                 OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                     OP_NAME, "k,v,beta,rawG", "storage/origin shape mismatch",
-                    "Sparse key64 input storage must match the BNSD/BHT shapes."),
+                    "Sparse key64 input storage must match the selected QKV and gate layouts."),
                 return ge::GRAPH_FAILED);
     for (size_t index : {size_t(0), size_t(1), size_t(2)}) {
         const auto *desc = context->GetInputDesc(index);
@@ -108,22 +111,21 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                         "Sparse key64 requires BF16 q/k/v."),
                     return ge::GRAPH_FAILED);
     }
-    for (size_t index : {size_t(3), size_t(5)}) {
-        const auto *desc = context->GetOptionalInputDesc(index);
-        OP_CHECK_IF((index < 6 && desc == nullptr) ||
-                        (desc != nullptr && desc->GetDataType() != ge::DT_FLOAT),
-                    OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
-                        OP_NAME, "beta,rawG", "null or non-FP32 gate descriptor",
-                        "Sparse key64 gate/beta must be FP32."),
-                    return ge::GRAPH_FAILED);
-    }
-    const auto *qkvLayout = attrs->GetAttrPointer<int64_t>(5);
+    const auto *beta = context->GetOptionalInputDesc(3);
+    const auto *rawG = context->GetOptionalInputDesc(5);
+    OP_CHECK_IF(beta == nullptr || rawG == nullptr || beta->GetDataType() != rawG->GetDataType() ||
+                    (beta->GetDataType() != ge::DT_FLOAT && beta->GetDataType() != ge::DT_BF16),
+                OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+                    OP_NAME, "beta,rawG", "invalid gate descriptor",
+                    "BHT gates must have matching FP32 or BF16 dtypes."),
+                return ge::GRAPH_FAILED);
     const auto *oLayout = attrs->GetAttrPointer<int64_t>(6);
-    OP_CHECK_IF((qkvLayout != nullptr && *qkvLayout != 0) ||
+    OP_CHECK_IF((gateLayout != nullptr && *gateLayout != 0) ||
+                    (qkvLayout != nullptr && *qkvLayout != 0 && !bsnd) ||
                     (oLayout != nullptr && *oLayout != 1),
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "qkvLayout,oLayout", "unsupported layout attribute",
-                    "Sparse key64 requires BNSD input and BSND output."),
+                    OP_NAME, "rawGLayout,qkvLayout,oLayout", "unsupported layout attribute",
+                    "Expected BNSD/BHT or BSND/BHT inputs and BSND output."),
                 return ge::GRAPH_FAILED);
     const auto *cu = context->GetOptionalInputShape(8);
     const auto *indices = context->GetOptionalInputShape(9);
@@ -198,8 +200,8 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                     return ge::GRAPH_FAILED);
     }
     OP_CHECK_IF(writeQHat &&
-                    (!SparseShapeTolerant(context->GetOutputShape(4), {batch, hk, tokens, 128}) ||
-                     !SparseShapeTolerant(context->GetOutputShape(5), {batch, hk, tokens, 128}) ||
+                    (!SparseShapeTolerant(context->GetOutputShape(4), {batch, bsnd ? tokens : hk, bsnd ? hk : tokens, 128}) ||
+                     !SparseShapeTolerant(context->GetOutputShape(5), {batch, bsnd ? tokens : hk, bsnd ? hk : tokens, 128}) ||
                      !SparseShapeTolerant(context->GetOutputShape(6), {batch, hk, tokens}) ||
                      !SparseShapeTolerant(context->GetOutputShape(7), {batch, hk, tokens})),
                 OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
@@ -267,7 +269,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     td.varlen = varlen;
     td.hasALog = 0;
     td.hasDtBias = 0;
-    td.reserved = 0;
+    td.sequenceMajor = bsnd;
     const double *scale = attrs->GetAttrPointer<double>(2);
     td.scale = scale == nullptr ? 1.0f : static_cast<float>(*scale);
     const auto *initialDesc = context->GetOptionalInputDesc(7);
@@ -295,37 +297,14 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
         }
     }
 
-    // The owner AIV writes the complete inverse T.
-    uint64_t cursor = 0;
-    uint64_t aPrimeTiles = 0;
-    uint64_t aPrimeBytes = 0;
-    OP_CHECK_IF(!CheckedMulU64(chunkCount, static_cast<uint64_t>(hv), &aPrimeTiles) ||
-                    !CheckedMulU64(aPrimeTiles, 64 * 64 * sizeof(uint16_t), &aPrimeBytes),
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    OP_NAME, "workspace", "APrime workspace size overflow."),
-                return ge::GRAPH_FAILED);
-    td.workspaceOffset = cursor;
-    OP_CHECK_IF(!CheckedAddU64(cursor, aPrimeBytes, &cursor),
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    OP_NAME, "workspace", "APrime workspace allocation failed."),
-                return ge::GRAPH_FAILED);
-
-    // Each tensor owns independent storage for every chunk, so Producer slot reuse never depends on a Consumer consumption acknowledgement.
-    uint64_t normalizedQKElements = 0;
-    uint64_t normalizedQKBytes = 0;
-    uint64_t normalizedQKTensorsBytes = 0;
-    OP_CHECK_IF(!CheckedMulU64(chunkCount, static_cast<uint64_t>(hk), &normalizedQKElements) ||
-                    !CheckedMulU64(normalizedQKElements, 64 * 128, &normalizedQKElements) ||
-                    !CheckedMulU64(normalizedQKElements, sizeof(uint16_t), &normalizedQKBytes) ||
-                    !CheckedMulU64(normalizedQKBytes, 2, &normalizedQKTensorsBytes),
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    OP_NAME, "workspace", "Normalized Q/K workspace size overflow."),
-                return ge::GRAPH_FAILED);
-    td.normalizedQKOffset = cursor;
-    OP_CHECK_IF(!CheckedAddU64(cursor, normalizedQKTensorsBytes, &cursor),
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    OP_NAME, "workspace", "Normalized Q/K workspace allocation failed."),
-                return ge::GRAPH_FAILED);
+    // Each active producer/consumer pair owns a fixed row of the ring.
+    constexpr uint64_t ring = ChunkGatedDeltaRuleFwdChunk64::kRingChunks;
+    const uint64_t tiles = (td.launchGroups / 2U) * ring;
+    const uint64_t matrixBytes = tiles * 64U * 64U * sizeof(uint16_t);
+    const uint64_t normBytes = tiles * 64U * 128U * sizeof(uint16_t);
+    td.workspaceOffset = 0;
+    td.normalizedQKOffset = 2 * matrixBytes;
+    const uint64_t cursor = td.normalizedQKOffset + 2 * normBytes;
     td.workspaceBytes = cursor;
 
     auto *raw = context->GetRawTilingData();
