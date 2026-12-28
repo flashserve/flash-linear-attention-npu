@@ -172,10 +172,6 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(release_step["if"], "inputs.channel == 'release'")
         publisher = first["env"]
         self.assertEqual(publisher, release_step["env"])
-        for key, suffix in (("CI_NPU_LOCK_DIR", "tmp/npu-locks"), ("CI_CACHE_ROOT", "cache_root")):
-            self.assertIn("inputs.channel == 'daily' && matrix.arch == 'arm'", publisher[key])
-            self.assertIn("format('{0}/" + suffix + "', env.FLA_PKG_RUN_ROOT)", publisher[key])
-            self.assertIn("|| '/home/huangjunzhe/ci/" + suffix + "'", publisher[key])
         for suffix, mirror in (("AK", "OBS_ACCESS_KEY"), ("SK", "OBS_SECRET_KEY")):
             for bucket in ("PACKAGES", "STAGING"):
                 key = bucket + "_" + suffix
@@ -185,13 +181,10 @@ class TriggerTests(unittest.TestCase):
                 self.assertEqual(step_env[mirror], "${{ secrets." + mirror + " }}")
         self.assertNotIn("PACKAGES", str(final))
         self.assertNotIn("STAGING", str(final))
-        for plan, arm in ((release(), "fla-npu-a2-179-176-3-3"),
-                          (daily(MONDAY), "fla-npu-a2-179-183-5-2")):
+        for plan in (release(), daily(MONDAY)):
             rows = ci.build_matrix(plan)["include"]
-            self.assertEqual([(r["arch"], r["platform"], r["cpu"], r["runner"]) for r in rows], [
-                ("arm", "A2", "ARM64", arm),
-                ("x86", "A5", "X64", "fla-npu-a5-179-228-2-2"),
-            ])
+            self.assertEqual([(r["arch"], r["platform"]) for r in rows], [("arm", "A2"), ("x86", "A5")])
+            self.assertEqual({r["runner"] for r in rows}, set(ci.DEFAULT_RUNNERS.values()))
 
 
 class PipelineTests(unittest.TestCase):

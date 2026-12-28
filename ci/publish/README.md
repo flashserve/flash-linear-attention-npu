@@ -11,8 +11,6 @@
 
 ### Daily
 
-ARM 构建、A2 冒烟和 ARM 历史归档固定在 `fla-npu-a2-179-183-5-2`，Runner 注册名和专属标签必须一致。使用本机 `$HOME/.local/state/fla-daily` 下的 `tmp/npu-locks` 和 `cache_root/atk-reference/main`。x86 仍由 `fla-npu-a5-179-228-2-2` 执行。Release 沿用原机器。
-
 1. 在 Actions 左侧选择 **FLA NPU Daily**，点击 **Run workflow**。
 2. 在 **Branch** 中选择 `main`，再次点击 **Run workflow** 确认。
 
