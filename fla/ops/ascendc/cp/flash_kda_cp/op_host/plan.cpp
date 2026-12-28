@@ -1431,7 +1431,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         };
         reverse = cost(ScanOrder::Reverse) + W::State < cost(ScanOrder::Forward);
     }
-    const auto edges = out.route == FLASH_KDA_CP_SCAN ?
+    const auto edges = slice.Width() == 1 && out.route == FLASH_KDA_CP_SCAN ?
         PlanEdges(t, p, shape.heads, Groups, out.primary, selected, reverse, allow) : StripeEdges{};
     const int rank = t.rank;
     const int base = rank / MultiRootLayout::Width * MultiRootLayout::Width;
