@@ -79,15 +79,14 @@ public:
 
         const uint32_t bt = KdaBwdRecomputeArch35::kBt;
         auto layoutL1A = tla::MakeLayout<QkType, LayoutTagL1A>(bt, bt);
-        auto layoutL1B = tla::MakeLayout<QkType, LayoutTagL1B>(bt, static_cast<uint32_t>(K_));
+        auto layoutL1B = tla::MakeLayout<QkType, LayoutTagL1B>(bt, KdaBwdRecomputeArch35::kPairN);
 
         CopyL1ToL0A copyL1ToL0A;
         CopyL1ToL0B copyL1ToL0B;
         TileMmad tileMmad;
 
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(KdaBwdRecomputeArch35::kEventA);
-        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0A);
-        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0B);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0Inputs);
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(KdaBwdRecomputeArch35::kEventL0C0);
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(KdaBwdRecomputeArch35::kEventL0C1);
         // Catlass CopyL0CToGm writes LOOP3_PARA before every FIX_L0C_TO_DST.
@@ -128,11 +127,7 @@ public:
                 uint64_t hEnd = 0;
                 KdaBwdRecomputeArch35::HeadsOnChunk(
                     taskBegin, taskEnd, hv, loopIdx, firstLoop, lastLoop, hStart, hEnd);
-                for (uint64_t hBase = hStart; hBase < hEnd; hBase += KdaBwdRecomputeArch35::kHeadRotate) {
-                    const uint64_t groupEnd =
-                        (hBase + KdaBwdRecomputeArch35::kHeadRotate < hEnd) ?
-                            (hBase + KdaBwdRecomputeArch35::kHeadRotate) : hEnd;
-                    for (uint64_t h = hBase; h < groupEnd; ++h) {
+                for (uint64_t h = hStart; h < hEnd; ++h) {
                     const uint32_t slot = static_cast<uint32_t>(h & 1U);
 
                     AscendC::GlobalTensor<QkType> gmA;
@@ -170,22 +165,19 @@ public:
                     KdaBwdRecomputeArch35::AicWaitChunkReady<PIPE_MTE1>(slot);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(KdaBwdRecomputeArch35::kEventA);
 
-                    AscendC::LocalTensor<QkType> vbL1 = resource.l1Buf.template GetBufferByByte<QkType>(
+                    auto rhs = resource.l1Buf.template GetBufferByByte<QkType>(
                         KdaBwdRecomputeArch35::VbSlotOffset(slot));
-                    AscendC::LocalTensor<QkType> kbgL1 = resource.l1Buf.template GetBufferByByte<QkType>(
-                        KdaBwdRecomputeArch35::KbgSlotOffset(slot));
-                    auto tensorL1Vb = tla::MakeTensor(vbL1, layoutL1B, Arch::PositionL1{});
-                    auto tensorL1Kbg = tla::MakeTensor(kbgL1, layoutL1B, Arch::PositionL1{});
+                    auto tensorL1B = tla::MakeTensor(rhs, layoutL1B, Arch::PositionL1{});
+                    auto acc = slot == 0 ? l0C0 : l0C1;
+                    const int32_t event = slot == 0 ? KdaBwdRecomputeArch35::kEventL0C0 :
+                                                      KdaBwdRecomputeArch35::kEventL0C1;
+                    auto tensorL0C = tla::MakeTensor(
+                        acc, tla::MakeLayoutL0C(mActual, KdaBwdRecomputeArch35::kPairN), Arch::PositionL0C{});
+                    ComputePair(copyL1ToL0A, copyL1ToL0B, tileMmad, tensorL1A, tensorL1B,
+                                l0A, l0B, tensorL0C, mActual, curChunkSize, slot, event);
 
-                    RunMmadFromL1(
-                        copyL1ToL0A, copyL1ToL0B, tileMmad,
-                        tensorL1A, tensorL1Vb, blockU, l0A, l0B, l0C0,
-                        mActual, static_cast<uint32_t>(V_), curChunkSize, slot,
-                        KdaBwdRecomputeArch35::kEventL0C0,
-                        true, false, true, false, false);
-                    DrainFixpipe(
-                        blockU, l0C0, mActual, static_cast<uint32_t>(V_),
-                        KdaBwdRecomputeArch35::kEventL0C0);
+                    // A is free after its single L0 load. Queue the next head
+                    // before FIX waits for this head's combined accumulator.
                     uint64_t nxtLoop = 0;
                     uint64_t nxtH = 0;
                     if (KdaBwdRecomputeArch35::NextChunkHead(
@@ -213,20 +205,13 @@ public:
                     } else {
                         skipLoadA = false;
                     }
-                    RunMmadFromL1(
-                        copyL1ToL0A, copyL1ToL0B, tileMmad,
-                        tensorL1A, tensorL1Kbg, blockW, l0A, l0B, l0C1,
-                        mActual, static_cast<uint32_t>(K_), curChunkSize, slot,
-                        KdaBwdRecomputeArch35::kEventL0C1,
-                        false, true, false, true, true);
-                    }
+                    StorePair(blockU, blockW, tensorL0C, curChunkSize, event);
                 }
             }
         }
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(KdaBwdRecomputeArch35::kEventA);
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0A);
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0B);
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0Inputs);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(KdaBwdRecomputeArch35::kEventL0C0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(KdaBwdRecomputeArch35::kEventL0C1);
     }
@@ -251,62 +236,43 @@ private:
         AscendC::DataCopy(tensorC.data()[dstOffset], tensorL0C.data()[srcOffset], params);
     }
 
-    template <typename TensorL1A, typename TensorL1B, typename TensorC>
-    __aicore__ inline void RunMmadFromL1(
-        CopyL1ToL0A &copyL1ToL0A, CopyL1ToL0B &copyL1ToL0B, TileMmad &tileMmad,
-        TensorL1A &tensorL1A, TensorL1B &tensorL1B, TensorC &tensorC,
-        AscendC::LocalTensor<QkType> &l0A, AscendC::LocalTensor<QkType> &l0B,
-        AscendC::LocalTensor<ElementAcc> &l0C, uint32_t m, uint32_t n, uint32_t k,
-        uint16_t slot, int32_t l0cEvent, bool copyL0A, bool releaseL0A, bool releaseL1A,
-        bool releaseL1B, bool doFixpipe)
+    template <typename TensorL1A, typename TensorL1B, typename TensorL0C>
+    __aicore__ inline void ComputePair(
+        CopyL1ToL0A &copyA, CopyL1ToL0B &copyB, TileMmad &mmad,
+        TensorL1A &a, TensorL1B &rhs, AscendC::LocalTensor<QkType> &l0A, AscendC::LocalTensor<QkType> &l0B,
+        TensorL0C &acc, uint32_t m, uint32_t k, uint16_t slot, int32_t event)
     {
-        auto layoutL0A = tla::MakeLayout<QkType, LayoutTagL0A>(m, k);
-        auto layoutL0B = tla::MakeLayout<QkType, LayoutTagL0B>(k, n);
-        auto layoutL0C = tla::MakeLayoutL0C(m, n);
-        auto tensorL0A = tla::MakeTensor(l0A, layoutL0A, Arch::PositionL0A{});
-        auto tensorL0B = tla::MakeTensor(l0B, layoutL0B, Arch::PositionL0B{});
-        auto tensorL0C = tla::MakeTensor(l0C, layoutL0C, Arch::PositionL0C{});
-        auto tileL1B = GetTile(tensorL1B, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+        using namespace KdaBwdRecomputeArch35;
+        auto a0 = tla::MakeTensor(l0A, tla::MakeLayout<QkType, LayoutTagL0A>(m, k), Arch::PositionL0A{});
+        auto b0 = tla::MakeTensor(l0B, tla::MakeLayout<QkType, LayoutTagL0B>(k, kPairN), Arch::PositionL0B{});
+        auto tileA = GetTile(a, tla::MakeCoord(0, 0), tla::MakeShape(m, k));
+        auto tileB = GetTile(rhs, tla::MakeCoord(0, 0), tla::MakeShape(k, kPairN));
 
-        if (copyL0A) {
-            auto tileL1A = GetTile(tensorL1A, tla::MakeCoord(0, 0), tla::MakeShape(m, k));
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0A);
-            copyL1ToL0A(tensorL0A, tileL1A);
-            if (releaseL1A) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(KdaBwdRecomputeArch35::kEventA);
-            }
-        }
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0B);
-        copyL1ToL0B(tensorL0B, tileL1B);
-        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(KdaBwdRecomputeArch35::kEventMte1M);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(KdaBwdRecomputeArch35::kEventMte1M);
-        if (releaseL1B) {
-            KdaBwdRecomputeArch35::AicSetChunkFree<PIPE_MTE1>(slot);
-        }
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0cEvent);
-        tileMmad(tensorL0C, tensorL0A, tensorL0B, m, n, k, true, 0b11);
-        if (releaseL0A) {
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0A);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(KdaBwdRecomputeArch35::kEventL0B);
-        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0cEvent);
-        if (doFixpipe) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0cEvent);
-            CopyL0CToGmNd(tensorC, tensorL0C, 0b11);
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0cEvent);
-        }
+        // The MMAD reads A and B together, so one event protects both L0 inputs.
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(kEventL0Inputs);
+        copyA(a0, tileA);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(kEventA);
+        copyB(b0, tileB);
+        AicSetChunkFree<PIPE_MTE1>(slot);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(kEventMte1M);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kEventMte1M);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(event);
+        mmad(acc, a0, b0, m, kPairN, k, true, 0b11);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kEventL0Inputs);
+        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(event);
     }
 
-    template <typename TensorC>
-    __aicore__ inline void DrainFixpipe(
-        TensorC &tensorC,
-        AscendC::LocalTensor<ElementAcc> &l0C, uint32_t m, uint32_t n, int32_t l0cEvent)
+    template <typename TensorU, typename TensorW, typename TensorL0C>
+    __aicore__ inline void StorePair(TensorU &u, TensorW &w, TensorL0C &acc, uint32_t rows, int32_t event)
     {
-        auto layoutL0C = tla::MakeLayoutL0C(m, n);
-        auto tensorL0C = tla::MakeTensor(l0C, layoutL0C, Arch::PositionL0C{});
-        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0cEvent);
-        CopyL0CToGmNd(tensorC, tensorL0C, 0b11);
-        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0cEvent);
+        using namespace KdaBwdRecomputeArch35;
+        // L0C's column pitch depends on the actual M tile. FIX writes only
+        // valid rows, including the M=1 case with a physical 16-row MMAD.
+        auto wTile = GetTile(acc, tla::MakeCoord(0, kV), tla::MakeShape(rows, kK));
+        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(event);
+        CopyL0CToGmNd(u, acc, 0b11);
+        CopyL0CToGmNd(w, wTile, 0b11);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(event);
     }
 
     GM_ADDR a_;
