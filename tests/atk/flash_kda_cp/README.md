@@ -64,3 +64,24 @@ Slice 通过可切分的形状触发自动策略。核验命中要同时查看�
 
 `test_segments.cpp` 和 `test_cache_routes.cpp` 分别校验动态规划与缓存协议一致性。
 用 C++17 将各自与 op_host 中的 plan.cpp 一起编译，加入同一目录的头文件搜索路径，保持断言开启。
+
+## Packed 多段
+
+保持断言开启。每个 PE 独立进程，设置前述环境和 LOCAL_WORLD_SIZE，Rank 与 PE 按相邻对换。
+每批使用独立工作目录。比较两个构建时使用同一批测试脚本，分别指定对应的库与 Python 代码。
+单机显式接力使用 relay，跨节点可指定 db、mr 或使用 auto。分层在条件不足时回到 DB。
+
+| 命令 | 覆盖 |
+|---|---|
+| python test_packed_paths.py exact | 63、64、65，单卡超限、混排、六类输出 |
+| python test_packed_paths.py long | 长链和私有段共存、分片折返与折返处结束、GVA、非连续输入 |
+| python test_packed_paths.py numeric | 自然顺序 FP64 标杆，按字段区分既有容差和诊断 |
+| python test_packed_paths.py compare BASE NEW | 两个独立工作目录的输入、契约、摘要和覆盖核对 |
+| python bench_packed_modes.py focus --quota 20 | 受限配额下的 63、64、65 段对照 |
+| python bench_packed_modes.py broad | 长链、短私有段、仅一卡溢出、桥接、多种 Head |
+| python bench_packed_modes.py broad --reverse | 反转场景与输出模式顺序，另行交换构建运行顺序 |
+
+Host 测试将 test_packed_plan.cpp 与 plan.cpp 一起编译。使用 --require-all 检查两种分区各保存模式的四种协议覆盖。
+--baseline 可核验旧版元数据。Host 枚举与设备命中分开统计。variants.py --check 核对清单，
+test_variants.cpp 枚举 30 个合法组合和 1,158 个非法组合。
+计时按各轮最慢 Rank 再取中位数。进程内分配增量、工作区估计、Host 构造时间和设备计时分别报告。
