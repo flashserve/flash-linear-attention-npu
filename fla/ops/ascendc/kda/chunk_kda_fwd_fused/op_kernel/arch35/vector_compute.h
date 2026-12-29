@@ -971,17 +971,15 @@ public:
         {
             MaskReg preg_all = CreateMask<uint8_t, MaskPattern::ALL>();
             for (uint16_t i = 0; i < 8; i++) {
-                RegTensor<bfloat16_t> vreg_v1, vreg_v2, vreg_kds1, vreg_kds2, vreg_v_kds1, vreg_v_kds2;
-                DataCopy(vreg_kds1, (__ubuf__ bfloat16_t *)kds_ub + i * 256 + 0);
-                DataCopy(vreg_kds2, (__ubuf__ bfloat16_t *)kds_ub + i * 256 + 128);
+                RegTensor<bfloat16_t> vreg_v1, vreg_v2, vreg_v_kds1, vreg_v_kds2;
                 DataCopy(vreg_v1, (__ubuf__ bfloat16_t *)v_ub[vid] + i * 256 + 0);
                 DataCopy(vreg_v2, (__ubuf__ bfloat16_t *)v_ub[vid] + i * 256 + 128);
                 RegTensor<float> value1Even, value1Odd;
                 Cast<float, bfloat16_t, bf2fZero>(value1Even, vreg_v1, preg_all);
                 Cast<float, bfloat16_t, bf2fOne>(value1Odd, vreg_v1, preg_all);
                 RegTensor<float> score1Even, score1Odd;
-                Cast<float, bfloat16_t, bf2fZero>(score1Even, vreg_kds1, preg_all);
-                Cast<float, bfloat16_t, bf2fOne>(score1Odd, vreg_kds1, preg_all);
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(score1Even, score1Odd,
+                                                           (__ubuf__ float *)kds_ub + i * 256);
                 RegTensor<float> beta1;
                 DataCopy<float, LoadDist::DIST_BRC_B32>(beta1, (__ubuf__ float *)beta_ub + iter_id * 32 +
                                                                    subid * 16 + i * 2 + 0);
@@ -997,8 +995,8 @@ public:
                 Cast<float, bfloat16_t, bf2fZero>(value2Even, vreg_v2, preg_all);
                 Cast<float, bfloat16_t, bf2fOne>(value2Odd, vreg_v2, preg_all);
                 RegTensor<float> score2Even, score2Odd;
-                Cast<float, bfloat16_t, bf2fZero>(score2Even, vreg_kds2, preg_all);
-                Cast<float, bfloat16_t, bf2fOne>(score2Odd, vreg_kds2, preg_all);
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(score2Even, score2Odd,
+                                                           (__ubuf__ float *)kds_ub + i * 256 + 128);
                 RegTensor<float> beta2;
                 DataCopy<float, LoadDist::DIST_BRC_B32>(beta2, (__ubuf__ float *)beta_ub + iter_id * 32 +
                                                                    subid * 16 + i * 2 + 1);

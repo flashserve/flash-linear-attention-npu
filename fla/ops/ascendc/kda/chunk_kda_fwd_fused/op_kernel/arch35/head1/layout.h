@@ -18,7 +18,7 @@ struct Slots {
 
     static constexpr uint32_t addrUB[31] = {0,   9,   10,  42,  43,  43,  43,  45,  53,  53,
                                             53,  55,  56,  65,  82,  99,  115, 132, 133, 133,
-                                            134, 150, 166, 230, 247, 263, 280, 296, 305, 337};
+                                            134, 150, 166, 230, 247, 263, 280, 296, 305, 337, 26};
     static constexpr uint32_t fp_s1_h0 = 22;
     static constexpr uint32_t fp_s2_partial_h0 = 22;
     static constexpr uint32_t fp_s2_h0 = 22;
@@ -106,7 +106,9 @@ struct Slots {
     static constexpr uint32_t s2_partial_ub_h1 = 2;
     static constexpr uint32_t s2_ub_h1 = 2;
     static constexpr uint32_t ss2_ub_h1 = 12;
-    static constexpr uint32_t kds2_ub_h1 = 7;
+    // The upper 8 KiB of s2_ub_h1 is free after MTE3 publishes the state for this KDS.
+    // The next state write follows vec_v_kds on PIPE_V. Output writes use the lower half.
+    static constexpr uint32_t kds2_ub_h1 = 30;
     static constexpr uint32_t v_kds2_ub_h1 = 27;
     static constexpr uint32_t out2_ub_h1 = 2;
     static constexpr uint32_t s2_delta_ub1_h1 = 24;
