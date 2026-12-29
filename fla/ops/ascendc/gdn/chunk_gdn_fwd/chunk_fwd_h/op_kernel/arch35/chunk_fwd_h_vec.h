@@ -377,6 +377,17 @@ public:
             cursor += unitHeads;
             if (unit.sequence.chunkCount != 0 && unit.headRound.activeHeadCount != 0) {
                 ProcessWorkUnit(unit, cursor < range.end);
+            } else if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
+                const uint32_t count = FwdHAivHeadCount(unit.headRound.activeHeadCount, aiv_);
+                if (count != 0) {
+                    using StateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
+                    // Cube may already be writing the next P tile to either P/D slot.
+                    auto state = UbAt<StateT>(FWD_H_UB_BF16_STATE_BASE);
+                    const uint64_t first = static_cast<uint64_t>(sequence) * headsPerSequence + hvBegin + aiv_;
+                    FwdHWriteIdentity(args_.tiling.useInitialState ? args_.initialState : nullptr,
+                        args_.finalState, first, count, FWD_H_AIV_COUNT, state,
+                        {IoFreeEvent(0), IoReadyEvent(0), IoDoneEvent(0)});
+                }
             }
         }
         DrainLocalEvents();

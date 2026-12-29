@@ -13,6 +13,51 @@
 
 namespace GDN {
 
+// Borrow one idle IO slot. The scan owns its free event on entry and exit.
+struct FwdHStateIo {
+    AscendC::TEventID free;
+    AscendC::TEventID ready;
+    AscendC::TEventID done;
+};
+
+template <AscendC::HardEvent Event>
+__aicore__ inline void FwdHStateFence(AscendC::TEventID id)
+{
+    AscendC::SetFlag<Event>(id);
+    AscendC::WaitFlag<Event>(id);
+}
+
+// Empty sequences are identity transitions in either physical state layout.
+// Only the scheduler knows which heads belong to this AIV.
+template <typename StateT>
+__aicore__ inline void FwdHWriteIdentity(GM_ADDR initialState, GM_ADDR finalState,
+    uint64_t firstHead, uint32_t count, uint32_t stride, AscendC::LocalTensor<StateT> state, FwdHStateIo io)
+{
+    constexpr uint32_t elements = FWD_H_K * FWD_H_V;
+    AscendC::GlobalTensor<StateT> out, initial;
+    out.SetGlobalBuffer(reinterpret_cast<__gm__ StateT *>(finalState));
+    if (initialState != nullptr) {
+        initial.SetGlobalBuffer(reinterpret_cast<__gm__ StateT *>(initialState));
+    }
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(io.free);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t offset = (firstHead + static_cast<uint64_t>(i) * stride) * elements;
+        if (initialState != nullptr) {
+            AscendC::DataCopy(state, initial[offset], elements);
+        }
+        FwdHStateFence<AscendC::HardEvent::MTE2_V>(io.ready);
+        if (initialState == nullptr) {
+            AscendC::Duplicate(state, static_cast<StateT>(0), elements);
+        }
+        FwdHStateFence<AscendC::HardEvent::V_MTE3>(io.done);
+        AscendC::DataCopy(out[offset], state, elements);
+        FwdHStateFence<AscendC::HardEvent::MTE3_MTE2>(io.free);
+    }
+    // Both the next load and the next vector update can reuse this state bank.
+    FwdHStateFence<AscendC::HardEvent::MTE2_V>(io.ready);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(io.free);
+}
+
 __aicore__ inline uint32_t FwdHCeilDiv(uint32_t value, uint32_t divisor)
 {
     return (value + divisor - 1) / divisor;
