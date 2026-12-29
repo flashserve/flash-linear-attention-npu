@@ -104,7 +104,7 @@ def build_contiguous_metadata(cu_seqlens, *, rank, world_size, partition_layout=
     first = bisect_right(offsets, start) - 1
     last = bisect_left(offsets, stop) - 1
     local = (0, *(offset - start for offset in offsets[first + 1:last + 1]), local_tokens)
-    total_chunks = sum((right - left + 31) // 32 for left, right in zip(local, local[1:]))
+    total_chunks = sum((right - left + 63) // 64 for left, right in zip(local, local[1:]))
     sequence_ends = set(offsets[1:])
     has_remote_dependency = any(boundary * local_tokens not in sequence_ends for boundary in range(1, world_size))
     # The last sequence touching rank 0 must extend into the final rank.
