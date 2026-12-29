@@ -59,7 +59,16 @@ __aicore__ inline void ReplayStep(LocalTensor<float> h, LocalTensor<float> c,
         PipeBarrier<PIPE_V>();
         Add(rest, rest, residue, elements);
         PipeBarrier<PIPE_V>();
-        Add(x, sum, rest, elements);
+        // TwoSum and the split product can form Inf - Inf even when the
+        // uncorrected sum is valid. Finite residuals subtract to zero;
+        // NaN and either infinity subtract to NaN. Reuse dead scratch.
+        auto finite = product.ReinterpretCast<uint8_t>();
+        Sub(delta, rest, rest, elements);
+        Add(residue, sum, rest, elements);
+        PipeBarrier<PIPE_V>();
+        Compare(finite, delta, delta, CMPMODE::EQ, elements);
+        PipeBarrier<PIPE_V>();
+        Select(x, finite, residue, sum, SELMODE::VSEL_TENSOR_TENSOR_MODE, elements);
         PipeBarrier<PIPE_V>();
     }
 }
