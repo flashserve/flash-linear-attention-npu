@@ -621,8 +621,8 @@ public:
         bool stateReadyEvent = true;
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         for (uint64_t task = GetBlockIdx(); task < taskCount; task += GetBlockNum()) {
-            const uint32_t slice = static_cast<uint32_t>(task % valueSlices);
-            const uint64_t headTask = task / valueSlices;
+            const uint32_t slice = (valueSlices > 1U) ? static_cast<uint32_t>(task & 1U) : 0U;
+            const uint64_t headTask = (valueSlices > 1U) ? (task >> 1U) : task;
             const uint64_t request = headTask / tiling_->nv;
             const uint64_t head = headTask % tiling_->nv;
             UpdateSequence(request);
@@ -693,13 +693,17 @@ public:
                     }
                     const bool isLastToken = (position + 1 == sequenceEnd_);
                     const uint64_t slot = curSlot;
-                    const uint64_t nextSlot = (!isLastToken && tiling_->hasSsmStateIndices)
-                        ? StateSlot(request, position + 1)
-                        : slot;
-                    curSlot = nextSlot;
-                    // Fold adjacent same-slot state checkpoints losslessly.
-                    const bool shouldStoreState = (tiling_->inplaceFinalState || tiling_->outputFinalState) &&
-                        (isLastToken || (tiling_->hasSsmStateIndices && nextSlot != slot));
+                    bool shouldStoreState = false;
+                    if (tiling_->inplaceFinalState || tiling_->outputFinalState) {
+                        if (tiling_->hasSsmStateIndices) {
+                            const uint64_t nextSlot = isLastToken ? slot : StateSlot(request, position + 1);
+                            curSlot = nextSlot;
+                            // Fold adjacent same-slot state checkpoints losslessly.
+                            shouldStoreState = isLastToken || (nextSlot != slot);
+                        } else {
+                            shouldStoreState = isLastToken;
+                        }
+                    }
                     if (shouldStoreState) {
                         if (tiling_->hasSsmStateIndices) {
                             OrderStateSnapshotWrites(nextBank, slot, pendingStateSlots);
