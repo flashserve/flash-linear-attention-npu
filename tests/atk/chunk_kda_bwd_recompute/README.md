@@ -28,7 +28,8 @@ KDA_BWD_WARMUP=10 KDA_BWD_ITERS=50 python3 tests/atk/chunk_kda_bwd_recompute/ben
 和 16 条 `FIX_L0C_TO_DST`。历史实测数字对应各自的版本。
 
 CPU 脚本遍历有效行数 1 到 64，检查非正门控时两种指数输入的裁剪结果、
-条带顺序和两份 Fixpipe 切片。建议另测 `HK=4, HV=8, T=256` 观察连续
+V 的奇偶列合并、条带顺序和两份 Fixpipe 切片。另用正负中点乘积验证
+BF16 和 FP32 的 beta 都得到最近偶数舍入结果。建议另测 `HK=4, HV=8, T=256` 观察连续
 复用双缓冲的情况，并用 `HK=HV=1, T=64` 单独检查启动开销。
 
 ---

@@ -249,6 +249,14 @@ __simd_callee__ inline void StoreRhsZnRow(
     StoreAlign<OutputT, DataCopyMode::DATA_BLOCK_COPY>(dst + row * kC0, packed, kUbPitch, rowMask);
 }
 
+// V has only a scalar beta multiplier. Preserve its even/odd lanes until
+// the final cast, with the same rounding as the other cached tensors.
+template <typename T, bool odd>
+constexpr CastTrait kVbCast = {
+    odd ? RegLayout::ONE : RegLayout::ZERO, SatMode::NO_SAT,
+    odd ? MaskMergeMode::ZEROING : MaskMergeMode::MERGING,
+    std::is_same<T, bfloat16_t>::value ? AscendC::RoundMode::CAST_RINT : AscendC::RoundMode::CAST_ROUND};
+
 // Pass 2 after gk is stored. Last row is reloaded from UB; a previous fused VF
 // hoisted that reload ahead of the cumsum store whenever the row count was small.
 template <typename InputT, typename OutputT, typename BetaT, bool nonPositive>
@@ -299,7 +307,8 @@ static __simd_vf__ inline void ExpQgKbgKgFromStoredGkVf(
         LoadGateRegbasePair<float>(gateZeroReg, gateOneReg, gk + rowOffset, inputMask, floatScratchReg);
         LoadGateRegbasePair<InputT>(qZeroReg, qOneReg, q + rowOffset, inputMask, inputReg);
         LoadGateRegbasePair<InputT>(kZeroReg, kOneReg, k + rowOffset, inputMask, inputReg);
-        LoadGateRegbasePair<InputT>(vZeroReg, vOneReg, v + rowOffset, inputMask, inputReg);
+        LoadIn<InputT>(inputReg, v + rowOffset);
+        CastHalf2Float<InputT>(vZeroReg, vOneReg, inputReg, inputMask);
         Muls(expZeroReg, gateZeroReg, kLn2, floatMask);
         Muls(expOneReg, gateOneReg, kLn2, floatMask);
         if constexpr (!nonPositive) {
@@ -337,7 +346,10 @@ static __simd_vf__ inline void ExpQgKbgKgFromStoredGkVf(
 
         Mul(vZeroReg, vZeroReg, betaReg, floatMask);
         Mul(vOneReg, vOneReg, betaReg, floatMask);
-        StoreRhsZnRow(vb, row, vZeroReg, vOneReg, floatMask, inputMask);
+        Cast<OutputT, float, kVbCast<OutputT, true>>(outputReg, vOneReg, floatMask);
+        Cast<OutputT, float, kVbCast<OutputT, false>>(outputReg, vZeroReg, floatMask);
+        StoreAlign<OutputT, DataCopyMode::DATA_BLOCK_COPY>(
+            vb + row * kC0, outputReg, kUbPitch, inputMask);
     }
 }
 

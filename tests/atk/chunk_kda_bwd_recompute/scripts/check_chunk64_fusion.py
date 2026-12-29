@@ -14,6 +14,27 @@ BT, DIM, C0 = 64, 128, 16
 STRIPS = 2 * DIM // C0
 
 
+def pack_vb(v, beta):
+    """Model one full V load, two FP32 products and the merging BF16 casts."""
+    scale = beta.float().unsqueeze(-1)
+    vb = torch.empty_like(v)
+    for lane in (1, 0):
+        vb[..., lane::2] = (v[..., lane::2].float() * scale).bfloat16()
+    return vb
+
+
+def check_vb_ties():
+    # The products are exactly halfway between BF16 values. Check both
+    # rounding directions and both signs in each lane of the destination.
+    v = torch.tensor([129, 131, -129, -131] * (DIM // 4)).float() / 128
+    expected = torch.tensor([194, 196, -194, -196] * (DIM // 4)).float() / 256
+    rows = torch.stack((v, v.roll(1))).bfloat16()
+    want = torch.stack((expected, expected.roll(1))).bfloat16()
+    for dtype in (torch.bfloat16, torch.float32):
+        got = pack_vb(rows, torch.full((2,), 0.75, dtype=dtype))
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 def pack_rhs(vb, kbg):
     """Model the VF block-stride stores and the UB to L1 transfer."""
     rows = vb.size(0)
@@ -47,6 +68,7 @@ def check_decay_clamp(gk):
 
 def check_cpu():
     torch.manual_seed(6401)
+    check_vb_ties()
     for m in range(1, BT + 1):
         q, k, v, g = torch.randn(4, 1, 1, m, DIM).bfloat16()
         beta = torch.rand(1, 1, m).bfloat16()
@@ -55,7 +77,7 @@ def check_cpu():
         check_decay_clamp(gk)
         vb = v.float() * beta.float().unsqueeze(-1)
         kbg = k.float() * beta.float().unsqueeze(-1) * torch.exp2(gk)
-        rhs = pack_rhs(vb[0, 0], kbg[0, 0])
+        rhs = pack_rhs(pack_vb(v[0, 0], beta[0, 0]), kbg[0, 0])
         torch.testing.assert_close(rhs, torch.cat((vb, kbg), -1)[0, 0].bfloat16(), atol=0, rtol=0)
         # Use the same BF16 matmul as _fused_ref. A separate FP32 BLAS
         # implementation can round differently before the final cast.
