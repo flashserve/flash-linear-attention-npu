@@ -33,6 +33,11 @@ int main()
         e[n-1] = e[n-2];
         assert(!PlanSegments(t,s,nullptr,plan,groups,owned));
     }
+    // Reject a non-monotonic, out-of-domain boundary before converting
+    // the global distance to a signed shard count.
+    int64_t invalid[] = {0, int64_t(INT32_MAX)+1, 2};
+    FlashKdaCpShape bad{1,1,3,invalid};
+    assert(!PlanSegments(t,bad,nullptr,plan,20,owned));
     t.rank = 1;
     std::vector<int64_t> edges(80);
     std::iota(edges.begin(), edges.end(), 0);
