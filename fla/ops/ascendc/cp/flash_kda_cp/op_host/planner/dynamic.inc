@@ -70,7 +70,7 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     // Count private pieces globally. A single piece may touch both edges.
     bool overflow = false, packed = false, hasPrivate = false;
     int longestPath = 1, multiHop = 0;
-    bool residentTurn = false;
+    bool residentTurn = false, shortPrivate = false;
     const int64_t middle = int64_t(t.world)*w;
     constexpr int MinPrivate = 8;
     if (n > 2) {
@@ -78,6 +78,10 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
             if (edges[i] <= edges[i-1] || edges[i] > edges[n-1]) return false;
             const int span = 1 + int((edges[i]-1)/w - edges[i-1]/w);
             longestPath = std::max(longestPath, span);
+            // A private piece of at least four chunks can participate in the
+            // original two-way time split. Do not serialize such pieces by
+            // moving lightly fragmented plain scans to a whole-piece task.
+            shortPrivate |= span == 1 && edges[i]-edges[i-1] < 4*Chunk;
             if (span > 2) {
                 ++multiHop;
                 residentTurn |= folded && s.tokens <= DirectTiles*Chunk &&
@@ -99,7 +103,7 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     // Keep the established inline paths for dense and lightly fragmented
     // requests. A short fringe must not veto a time split on a long chain.
     const bool spare = s.heads < groups;
-    const bool fringe = hasPrivate && longestPath >= 2 && w >= 8*Chunk && spare;
+    const bool fringe = hasPrivate && longestPath >= 2 && w >= 8*Chunk && spare && (b || shortPrivate);
     // The inline plain scan already distributes private pieces. It avoids
     // the indexed view for a one-tile shard or fully populated head waves.
     const bool inlineScan = !b && (!spare || (longestPath == 1 && w <= Chunk));

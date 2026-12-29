@@ -230,6 +230,39 @@ void Invalid()
     CHECK(valid());
 }
 
+void CheckPrivateTimeSplit()
+{
+    name = "private time split";
+    zig = 0;
+    protocol = save = 0;
+    width = 2048;
+    for (int world : {4,8}) for (int heads : {1,4,16}) for (int g : {20,24}) {
+        cp = world;
+        hv = heads;
+        budget = g;
+        std::vector<int32_t> pe(cp), hosts(cp, 0);
+        std::iota(pe.rbegin(), pe.rend(), 0);
+        for (int64_t first : {128,256,1024,2048}) {
+            Edges e{0,first,cp*width/2,cp*width};
+            FlashKdaCpShape shape{hv,width,int(e.size()),e.data()};
+            for (rankId=0; rankId<cp; ++rankId) {
+                FlashKdaCpTopology top{cp,rankId,pe.data(),hosts.data()};
+                Plan actual{}, previous{};
+                std::vector<int32_t> owned;
+                CHECK(PlanSegments(top,shape,nullptr,actual,g,owned));
+                ++plans;
+                if (first < 4*64 && !baseline) {
+                    CHECK(actual.dynamic);
+                } else {
+                    CHECK(!actual.dynamic && BuildPlan(top,shape,previous,g));
+                    CHECK(actual.route==previous.route && actual.launch==previous.launch);
+                    CHECK(actual.words==previous.words && std::equal(actual.meta,actual.meta+actual.words,previous.meta));
+                }
+            }
+        }
+    }
+}
+
 void Suite()
 {
     const int sides = 1 + zig;
@@ -281,6 +314,7 @@ int main(int argc, char **argv)
     const bool requireAll = argc == 2 && !std::strcmp(argv[1], "--require-all");
     if (argc > 1 && !baseline && !requireAll) return 2;
     for (zig = 0; zig < 2; ++zig) Suite();
+    CheckPrivateTimeSplit();
     std::puts("layout,saves,protocol,C1,DB,MR,Slice");
     for (zig = 0; zig < 2; ++zig) for (save = 0; save < 5; ++save) {
         int total[4]{};
