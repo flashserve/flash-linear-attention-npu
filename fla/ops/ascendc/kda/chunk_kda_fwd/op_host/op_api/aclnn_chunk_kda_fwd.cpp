@@ -1335,17 +1335,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
     }
     auto executorPtr = uniqueExecutor.get();
     if (params.chunkSize == 32) {
-        // chunk32 不导出反向保存值；与固定 kernel 语义（核内 L2norm/sigmoid、exp2）
-        // 矛盾的开关直接拒绝，不静默误算。
-        const aclTensor *savedOutputs[] = {params.qHatOut, params.kHatOut, params.qRstdOut,
-            params.kRstdOut, params.betaEffOut};
-        const char *savedNames[] = {"qHatOut", "kHatOut", "qRstdOut", "kRstdOut", "betaEffOut"};
-        for (size_t i = 0; i < 5; ++i) {
-            if (savedOutputs[i] != nullptr) {
-                OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", savedNames[i], "provided", "chunkSize=32 does not export backward saved values");
-                return ACLNN_ERR_PARAM_INVALID;
-            }
-        }
+        // 与固定 kernel 语义（核内 L2norm/sigmoid、exp2）矛盾的开关直接拒绝，不静默误算。
         if (!params.useQkL2normInKernel) {
             OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useQkL2normInKernel", "false", "true for chunkSize=32");
             return ACLNN_ERR_PARAM_INVALID;

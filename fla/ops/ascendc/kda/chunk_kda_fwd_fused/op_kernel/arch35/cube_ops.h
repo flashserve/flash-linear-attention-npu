@@ -123,7 +123,18 @@ public:
         set_ctrl(ctrl);
     }
 
+    __aicore__ inline void SetExport(const ExportBuffers &exports, uint64_t offset, uint64_t stride, uint64_t tokens)
+    {
+        vNew = (__gm__ bfloat16_t *)exports.vNew + offset * 128;
+        headStride = stride;
+        length = tokens;
+    }
+
 protected:
+    __gm__ bfloat16_t *vNew = nullptr;
+    uint64_t headStride = 0, length = 0;
+
+
     __aicore__ inline void matmul_y(uint32_t y1_c, uint32_t y1_a, uint32_t y1_b)
     {
         auto m_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[y1_a] * 1024);
@@ -334,11 +345,31 @@ protected:
         LoadL0<32, 128, 0>(qd_addr1, qd_l0a_addr);
     }
 
-    __aicore__ inline void l0c_to_l1_y(uint32_t y1, uint32_t y1_c)
+    template <int Rows, int Cols, int Stride>
+    __aicore__ inline void StoreC(__gm__ bfloat16_t *base, AscendC::LocalTensor<float> src, uint64_t row, int lane)
+    {
+        if (row < length) {
+            AscendC::SetFixpipeNz2ndFlag(1, 1, 1);
+            AscendC::DataCopyCO12DstParams params{};
+            params.nSize = Cols;
+            params.mSize = length - row < Rows ? length - row : Rows;
+            params.dstStride = Stride;
+            params.srcStride = Rows;
+            params.quantPre = QuantMode_t::F322BF16;
+            params.nz2ndEn = true;
+            AscendC::GlobalTensor<bfloat16_t> dst;
+            dst.SetGlobalBuffer(base + (row + (Layout::Unroll == 1 ? lane * headStride : 0)) * Stride);
+            AscendC::DataCopy(dst, src, params);
+        }
+    }
+
+    __aicore__ inline void l0c_to_l1_y(uint32_t y1, uint32_t y1_c, int step, int lane, int half)
     {
         auto y1_l0c_addr = L0c<float>(Layout::addrL0C[y1_c] * 1024);
         auto y1_l1_addr = L1b<bfloat16_t>(Layout::addrL1[y1] * 1024);
         copy_l0c_to_l1_bf16<32, 128>(y1_l1_addr, y1_l0c_addr);
+        const uint64_t row = 64ULL * (Layout::Unroll * step + (Layout::Unroll == 2 ? lane : 0)) + half * 32;
+        StoreC<32, 128, 128>(vNew, y1_l0c_addr, row, lane);
     }
 
     __aicore__ inline void l0c_to_ub_delta(uint32_t s1_delta_ub1, uint32_t s1_delta_c1)

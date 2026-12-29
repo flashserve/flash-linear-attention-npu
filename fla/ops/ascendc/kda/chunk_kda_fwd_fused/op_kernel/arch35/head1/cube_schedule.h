@@ -76,7 +76,7 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_FIX>(y2_h0);
         if constexpr (phase != Fill) {
-            l0c_to_l1_y(y2_h0, y2_c_h0);
+            l0c_to_l1_y(y2_h0, y2_c_h0, iter - 1, 0, 1);
         }
         AscendC::Mutex::Unlock<PIPE_FIX>(y2_h0);
         if constexpr (phase != Fill) {
@@ -205,7 +205,7 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_FIX>(y1_h1);
         if constexpr (phase != Fill) {
-            l0c_to_l1_y(y1_h1, y1_c_h1);
+            l0c_to_l1_y(y1_h1, y1_c_h1, iter - 1, 1, 0);
         }
         AscendC::Mutex::Unlock<PIPE_FIX>(y1_h1);
         if constexpr (phase != Fill) {
@@ -316,7 +316,7 @@ public:
         AscendC::Mutex::Unlock<PIPE_MTE1>(qd_h1);
         if constexpr (phase != Drain) {
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(qdki_a_h0);
-            Wait<PIPE_FIX, VtoFIX_UBRelease>();
+            Wait<PIPE_FIX, MTE3toFIX_UBRelease>();
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(qdki_c_h0);
             l0c_to_ub_dki(qdki_ub_h0, qdki_c_h0);
             syncCV.SetIntraBlock<FIXtoV_UBReady>(qdki_ub_h0);
@@ -439,7 +439,7 @@ public:
         AscendC::Mutex::Lock<PIPE_FIX>(y2_h1);
         if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y2_c_h1);
-            l0c_to_l1_y(y2_h1, y2_c_h1);
+            l0c_to_l1_y(y2_h1, y2_c_h1, iter - 1, 1, 1);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(y2_c_h1);
         }
         AscendC::Mutex::Unlock<PIPE_FIX>(y2_h1);
@@ -586,7 +586,7 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_FIX>(y1_h0);
         if constexpr (phase != Drain) {
-            l0c_to_l1_y(y1_h0, y1_c_h0);
+            l0c_to_l1_y(y1_h0, y1_c_h0, iter, 0, 0);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(y1_c_h0);
         }
         AscendC::Mutex::Unlock<PIPE_FIX>(y1_h0);
@@ -636,7 +636,7 @@ public:
             l0c_to_ub_delta(s1_delta_ub4_h0, s1_delta_c4_h0);
             syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4_h0);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(s1_delta_c4_h0);
-            Wait<PIPE_FIX, VtoFIX_UBRelease>();
+            Wait<PIPE_FIX, MTE3toFIX_UBRelease>();
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(s1_delta_c3_h0);
             l0c_to_ub_delta(s1_delta_ub3_h0, s1_delta_c3_h0);
             syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3_h0);

@@ -60,6 +60,20 @@ public:
     __gm__ void *a_gm;
     float a;
     uint64_t length;
+    ExportBuffers outputs;
+    uint64_t stateIndex, headCount, valueRow, queryRow, prepareRow;
+    bool saveBeta, saveQuery;
+
+    template <typename T>
+    __aicore__ inline void StoreRows(GM_ADDR base, uint64_t offset, __ubuf__ void *src, uint32_t count)
+    {
+        AscendC::GlobalTensor<T> dst;
+        dst.SetGlobalBuffer((__gm__ T *)base + offset);
+        auto local = Ub((uint32_t)(uint64_t)src).ReinterpretCast<T>();
+        AscendC::DataCopyExtParams copy{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
+        AscendC::DataCopyPad(dst, local, copy);
+    }
+
     uint32_t qStride, vStride;
     uint32_t gateFlags;
     __gm__ float *initial, *final;
@@ -106,6 +120,7 @@ public:
 
     // A BF16 Cube slot can be shared. Materialize the first snapshot
     // under its Vector lock, immediately before the corresponding MTE3 read.
+    template <bool Full>
     __aicore__ inline void PackInitial(uint32_t offset)
     {
         if (!initial)
@@ -123,7 +138,12 @@ public:
                 Cast<bfloat16_t, float, f2bfZero>(lo, even, all);
                 Cast<bfloat16_t, float, f2bfOne>(hi, odd, all);
                 Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, all);
-                DataCopy(output + i * 128, packed, all);
+                if constexpr (Full) {
+                    DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                        output + (i % 8) * 1024 + (i / 8) * 16, packed, 8, all);
+                } else {
+                    DataCopy(output + i * 128, packed, all);
+                }
             }
         }
     }
@@ -183,7 +203,7 @@ public:
     __aicore__ inline void Init(const __gm__ KdaFd32TilingData *td, GM_ADDR a_gm_, GM_ADDR g_gm_, GM_ADDR q_gm_,
                                 GM_ADDR k_gm_, GM_ADDR v_gm_, GM_ADDR b_gm_, GM_ADDR dt_gm_, GM_ADDR o_gm_,
                                 GM_ADDR initialState, GM_ADDR finalState, uint32_t firstTask, uint32_t head_slot,
-                                uint64_t start, uint64_t tokens)
+                                uint64_t start, uint64_t tokens, const ExportBuffers &exports, uint64_t chunkBegin)
     {
         const uint32_t task = firstTask + head_slot;
         const uint32_t head = task % td->hvNumReal;
@@ -193,6 +213,13 @@ public:
         const uint32_t batch = td->varlenMode ? 0 : task / hv;
         subid = AscendC::GetSubBlockIdx();
         length = tokens;
+        outputs = exports;
+        valueRow = flat * td->seqLen + start;
+        queryRow = qHead * td->seqLen + start;
+        headCount = hv;
+        stateIndex = chunkBegin * hv + head;
+        saveBeta = td->exportSavedValues;
+        saveQuery = saveBeta && head % td->qkGroup == 0;
         gateFlags = td->gateFlags;
         const uint64_t stateOffset = (uint64_t(task) * 128 + subid * 64) * 128;
         initial = td->hasInitialState ? (__gm__ float *)initialState + stateOffset : nullptr;
@@ -364,11 +391,12 @@ public:
         }
     }
 
-    template <uint32_t id>
+    template <bool Full, uint32_t id>
     __aicore__ inline void vec_prepare_g3(uint32_t step, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub,
                                           __ubuf__ void *qq2_ub, __ubuf__ void *kk2_ub)
     {
-        const auto rows = ValidRows(64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid, 32);
+        prepareRow = 64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid;
+        const auto rows = ValidRows(prepareRow, 32);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(id);
         PrepareInputs<id>(rows);
         __ubuf__ float *q_sq_sum = (__ubuf__ float *)tmp_ub[id];
@@ -569,6 +597,9 @@ public:
                     Div(vreg_bb, vreg_ones, vreg_bb, preg_all);
                     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
                     DataCopy((__ubuf__ float *)beta_ub, vreg_bb, preg_all);
+                    if constexpr (Full) {
+                        DataCopy((__ubuf__ float *)b_ub[id], vreg_bb, preg_all);
+                    }
                     DataCopy(vreg_qsum, (__ubuf__ float *)q_sq_sum2);
                     DataCopy(vreg_ksum, (__ubuf__ float *)k_sq_sum2);
                     Adds(vreg_qsum, vreg_qsum, epsilon, preg_all);
@@ -584,7 +615,7 @@ public:
             }
         }
     }
-    template <uint32_t id>
+    template <bool Full, uint32_t id>
     __aicore__ inline void vec_prepare_qdkd_kikr(__ubuf__ void *qd_ub, __ubuf__ void *qd2_ub, __ubuf__ void *kd_ub,
                                                  __ubuf__ void *kd2_ub, __ubuf__ void *ki_ub, __ubuf__ void *kr_ub,
                                                  __ubuf__ void *gamma_ub, __ubuf__ void *qOdd, __ubuf__ void *kOdd)
@@ -655,6 +686,26 @@ public:
                 DataCopy<float, LoadDist::DIST_BRC_B32>(queryBNorm, (__ubuf__ float *)tmp_ub[id] + 0 + (i + 16));
                 Mul(queryBEven, queryBEven, queryBNorm, preg_all);
                 Mul(queryBOdd, queryBOdd, queryBNorm, preg_all);
+                // Reuse consumed odd channels for normalized ND rows before applying the gates.
+                if constexpr (Full) {
+                    RegTensor<bfloat16_t> lo, hi, norm;
+                    Cast<bfloat16_t, float, f2bfZero>(lo, queryAEven, preg_all);
+                    Cast<bfloat16_t, float, f2bfOne>(hi, queryAOdd, preg_all);
+                    Or((RegTensor<uint16_t> &)norm, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, preg_all);
+                    DataCopy((__ubuf__ bfloat16_t *)qOdd + i * 128, norm, preg_all);
+                    Cast<bfloat16_t, float, f2bfZero>(lo, queryBEven, preg_all);
+                    Cast<bfloat16_t, float, f2bfOne>(hi, queryBOdd, preg_all);
+                    Or((RegTensor<uint16_t> &)norm, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, preg_all);
+                    DataCopy((__ubuf__ bfloat16_t *)qOdd + (i + 16) * 128, norm, preg_all);
+                    Cast<bfloat16_t, float, f2bfZero>(lo, keyAEven, preg_all);
+                    Cast<bfloat16_t, float, f2bfOne>(hi, keyAOdd, preg_all);
+                    Or((RegTensor<uint16_t> &)norm, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, preg_all);
+                    DataCopy((__ubuf__ bfloat16_t *)kOdd + i * 128, norm, preg_all);
+                    Cast<bfloat16_t, float, f2bfZero>(lo, keyBEven, preg_all);
+                    Cast<bfloat16_t, float, f2bfOne>(hi, keyBOdd, preg_all);
+                    Or((RegTensor<uint16_t> &)norm, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, preg_all);
+                    DataCopy((__ubuf__ bfloat16_t *)kOdd + (i + 16) * 128, norm, preg_all);
+                }
                 FusedExpSub(vreg_ngs1_exp, vreg_zero, vreg_gs1, preg_all);
                 FusedExpSub(vreg_ngs2_exp, vreg_zero, vreg_gs2, preg_all);
                 FusedExpSub(vreg_ngss3_exp, vreg_zero, vreg_gss3, preg_all);
@@ -684,6 +735,9 @@ public:
                    preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
                     (__ubuf__ bfloat16_t *)kr_ub + i * 16, packed, 33, preg_all);
+                if constexpr (Full) {
+                    DataCopy((__ubuf__ bfloat16_t *)k_ub[id] + i * 128, packed, preg_all);
+                }
                 RegTensor<float> minusBEven, minusBOdd;
                 RegTensor<float> resBEven, resBOdd;
                 Mul(minusBEven, keyBEven, vreg_ngss3_exp, preg_all);
@@ -702,6 +756,9 @@ public:
                    preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
                     (__ubuf__ bfloat16_t *)kr_ub + i * 16 + 16 * 16, packed, 33, preg_all);
+                if constexpr (Full) {
+                    DataCopy((__ubuf__ bfloat16_t *)k_ub[id] + (i + 16) * 128, packed, preg_all);
+                }
                 Mul(keyAEven, keyAEven, vreg_gs1_exp, preg_all);
                 Mul(keyAOdd, keyAOdd, vreg_gs2_exp, preg_all);
                 Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)keyAEven, keyAEven, preg_all);
@@ -737,6 +794,9 @@ public:
                    (RegTensor<uint16_t> &)queryAOdd, preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
                     (__ubuf__ bfloat16_t *)qd_ub + i * 16, packed, 33, preg_all);
+                if constexpr (Full) {
+                    DataCopy((__ubuf__ bfloat16_t *)q_ub[id] + i * 128, packed, preg_all);
+                }
                 Mul(queryBEven, queryBEven, vreg_scale, preg_all);
                 Mul(queryBOdd, queryBOdd, vreg_scale, preg_all);
                 Mul(queryBEven, queryBEven, vreg_gss3_exp, preg_all);
@@ -750,15 +810,75 @@ public:
                    (RegTensor<uint16_t> &)queryFullOdd, preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
                     (__ubuf__ bfloat16_t *)qd_ub + i * 16 + 16 * 16, packed, 33, preg_all);
+                if constexpr (Full) {
+                    DataCopy((__ubuf__ bfloat16_t *)q_ub[id] + (i + 16) * 128, packed, preg_all);
+                }
                 Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)queryBEven, queryBEven, preg_all);
                 Cast<bfloat16_t, float, f2bfOne>((RegTensor<bfloat16_t> &)queryBOdd, queryBOdd, preg_all);
                 Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)queryBEven,
                    (RegTensor<uint16_t> &)queryBOdd, preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
                     (__ubuf__ bfloat16_t *)qd2_ub + i * 16, packed, 17, preg_all);
+                if constexpr (Full) {
+                    constexpr float log2e = 1.44269504088896340736f;
+                    RegTensor<float> vreg_gk_gs3, vreg_gk_gs4;
+                    DataCopy(vreg_gk_gs3, (__ubuf__ float *)tmp_ub[id] + 128);
+                    DataCopy(vreg_gk_gs4, (__ubuf__ float *)tmp_ub[id] + 128 + 64);
+                    Add(vreg_gg1, vreg_gss3, vreg_gk_gs3, preg_all);
+                    Add(vreg_gg2, vreg_gss4, vreg_gk_gs4, preg_all);
+                    Muls(vreg_gg1, vreg_gg1, log2e, preg_all);
+                    Muls(vreg_gg2, vreg_gg2, log2e, preg_all);
+                    Muls(vreg_gg3, vreg_gs1, log2e, preg_all);
+                    Muls(vreg_gg4, vreg_gs2, log2e, preg_all);
+                    Interleave((RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4,
+                    (RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4);
+                    Interleave((RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2,
+                    (RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2);
+                    DataCopy((__ubuf__ float *)g_ub[id] + i * 128, vreg_gg3, preg_all);
+                    DataCopy((__ubuf__ float *)g_ub[id] + i * 128 + 64, vreg_gg4, preg_all);
+                    DataCopy((__ubuf__ float *)g_ub[id] + (i + 16) * 128, vreg_gg1, preg_all);
+                    DataCopy((__ubuf__ float *)g_ub[id] + (i + 16) * 128 + 64, vreg_gg2, preg_all);
+                }
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(id);
+    }
+
+    template <uint32_t id>
+    __aicore__ inline void ExportPrepared(__ubuf__ void *qOdd, __ubuf__ void *kOdd)
+    {
+        ExportNormalized<id>(qOdd, kOdd);
+        ExportGated<id>();
+    }
+
+    template <uint32_t id>
+    __aicore__ inline void ExportNormalized(__ubuf__ void *qOdd, __ubuf__ void *kOdd)
+    {
+        const uint32_t rows = ValidRows(prepareRow, 32);
+        if (rows && saveQuery) {
+            const uint64_t qRow = queryRow + prepareRow;
+            StoreRows<bfloat16_t>(outputs.qHat, qRow * 128, qOdd, rows * 128);
+            StoreRows<bfloat16_t>(outputs.kHat, qRow * 128, kOdd, rows * 128);
+            StoreRows<float>(outputs.qRstd, qRow, tmp_ub[id], rows);
+            StoreRows<float>(outputs.kRstd, qRow, (__ubuf__ float *)tmp_ub[id] + 64, rows);
+        }
+    }
+
+    template <uint32_t id>
+    __aicore__ inline void ExportGated()
+    {
+        const uint32_t rows = ValidRows(prepareRow, 32);
+        if (rows) {
+            const uint64_t vRow = valueRow + prepareRow;
+            StoreRows<float>(outputs.gk, vRow * 128, g_ub[id], rows * 128);
+            StoreRows<bfloat16_t>(outputs.qg, vRow * 128, q_ub[id], rows * 128);
+            StoreRows<bfloat16_t>(outputs.kg, vRow * 128, k_ub[id], rows * 128);
+            if (saveBeta) {
+                StoreRows<float>(outputs.betaEff, vRow, b_ub[id], rows);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(id);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(id);
+        }
     }
     __aicore__ inline void vec_tril(__ubuf__ void *mqk_ub, __ubuf__ void *l_ub, __ubuf__ void *kdki_ub,
                                     __ubuf__ void *qdki_ub, __ubuf__ void *beta_ub)
@@ -1019,7 +1139,7 @@ public:
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vid + 2);
     }
-    template <uint16_t part_id, uint64_t iter_id, int quarter = 2>
+    template <bool Full, uint16_t part_id, uint64_t iter_id, int quarter = 2>
     __aicore__ inline void vec_iter_half(__ubuf__ void *s_ub, __ubuf__ void *s1_delta_ub,
                                          __ubuf__ void *s2_delta_ub, __ubuf__ void *gamma_ub)
     {
@@ -1077,12 +1197,21 @@ public:
                            (RegTensor<uint16_t> &)vreg_s12, preg_all);
                         Or((RegTensor<uint16_t> &)vreg_s2, (RegTensor<uint16_t> &)vreg_s21,
                            (RegTensor<uint16_t> &)vreg_s22, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16,
-                                 vreg_s1, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16 + 128,
-                                 vreg_s2, preg_all);
+                        if constexpr (Full) {
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 0 + i) * 16 +
+                                    (j * 16 + 0) * 128, vreg_s1, 8, preg_all);
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 0 + i) * 16 +
+                                    (j * 16 + 8) * 128, vreg_s2, 8, preg_all);
+                        } else {
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16,
+                                     vreg_s1, preg_all);
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16 + 128,
+                                     vreg_s2, preg_all);
+                        }
                     }
                 }
                 #pragma unroll 1
@@ -1134,12 +1263,21 @@ public:
                            (RegTensor<uint16_t> &)vreg_s12, preg_all);
                         Or((RegTensor<uint16_t> &)vreg_s2, (RegTensor<uint16_t> &)vreg_s21,
                            (RegTensor<uint16_t> &)vreg_s22, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16,
-                                 vreg_s1, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16 + 128,
-                                 vreg_s2, preg_all);
+                        if constexpr (Full) {
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 2 + i) * 16 +
+                                    (j * 16 + 0) * 128, vreg_s1, 8, preg_all);
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 2 + i) * 16 +
+                                    (j * 16 + 8) * 128, vreg_s2, 8, preg_all);
+                        } else {
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16,
+                                     vreg_s1, preg_all);
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16 + 128,
+                                     vreg_s2, preg_all);
+                        }
                     }
                 }
             }
@@ -1196,12 +1334,21 @@ public:
                            (RegTensor<uint16_t> &)vreg_s12, preg_all);
                         Or((RegTensor<uint16_t> &)vreg_s2, (RegTensor<uint16_t> &)vreg_s21,
                            (RegTensor<uint16_t> &)vreg_s22, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16,
-                                 vreg_s1, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16 + 128,
-                                 vreg_s2, preg_all);
+                        if constexpr (Full) {
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 0 + i) * 16 +
+                                    (j * 16 + 0) * 128, vreg_s1, 8, preg_all);
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 0 + i) * 16 +
+                                    (j * 16 + 8) * 128, vreg_s2, 8, preg_all);
+                        } else {
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16,
+                                     vreg_s1, preg_all);
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 0 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16 + 128,
+                                     vreg_s2, preg_all);
+                        }
                     }
                 }
             }
@@ -1258,12 +1405,21 @@ public:
                            (RegTensor<uint16_t> &)vreg_s12, preg_all);
                         Or((RegTensor<uint16_t> &)vreg_s2, (RegTensor<uint16_t> &)vreg_s21,
                            (RegTensor<uint16_t> &)vreg_s22, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16,
-                                 vreg_s1, preg_all);
-                        DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
-                                     j * 16 * 16 + 128,
-                                 vreg_s2, preg_all);
+                        if constexpr (Full) {
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 2 + i) * 16 +
+                                    (j * 16 + 0) * 128, vreg_s1, 8, preg_all);
+                            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                                (__ubuf__ bfloat16_t *)s_ub + (part_id * 4 + 2 + i) * 16 +
+                                    (j * 16 + 8) * 128, vreg_s2, 8, preg_all);
+                        } else {
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16,
+                                     vreg_s1, preg_all);
+                            DataCopy((__ubuf__ bfloat16_t *)s_ub + part_id * 64 * 64 + 1 * 64 * 32 + i * 64 * 16 +
+                                         j * 16 * 16 + 128,
+                                     vreg_s2, preg_all);
+                        }
                     }
                 }
             }

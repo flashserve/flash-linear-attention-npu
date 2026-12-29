@@ -38,6 +38,7 @@ from atk.tasks.api_execute import register
 from atk.tasks.api_execute.base_api import BaseApi
 
 
+
 _DTYPES = {
     "bf16": torch.bfloat16,
     "fp16": torch.float16,
@@ -55,6 +56,11 @@ _OUTPUT_NAMES = (
     "kg",
     "v_new",
     "h",
+    "q_hat",
+    "k_hat",
+    "q_rstd",
+    "k_rstd",
+    "beta_eff",
     "initial_state_out",
 )
 _REFERENCE_WORKERS = int(os.environ.get("KDA_ATK_REFERENCE_WORKERS", "48"))
@@ -437,6 +443,11 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
     v_new_out = torch.zeros_like(u_out) if export_full else None
     h_shape = (batch, total_chunks, hv_num, k_dim, v_dim)
     h_out = torch.zeros(h_shape, dtype=output_dtype, device=q.device) if export_h else None
+    q_hat_out = torch.zeros((batch, h_num, total_t, k_dim), dtype=output_dtype, device=q.device)
+    k_hat_out = torch.zeros_like(q_hat_out)
+    q_rstd_out = torch.zeros((batch, h_num, total_t), dtype=torch.float32, device=q.device)
+    k_rstd_out = torch.zeros_like(q_rstd_out)
+    beta_eff_out = torch.zeros((batch, hv_num, total_t), dtype=torch.float32, device=q.device)
 
     if inputs.initial_state is None:
         state = torch.zeros((seq_num, hv_num, k_dim, v_dim), dtype=compute_dtype, device=q.device)
@@ -454,14 +465,21 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
         k_block = k[batch_id, start:end].permute(1, 0, 2).to(compute_dtype)
         if _as_bool(spec.get("use_qk_l2norm_in_kernel", False)):
             epsilon = float(spec.get("epsilon", 1e-6))
-            q_block = q_block * torch.rsqrt(q_block.square().sum(dim=-1, keepdim=True) + epsilon)
-            k_block = k_block * torch.rsqrt(k_block.square().sum(dim=-1, keepdim=True) + epsilon)
+            q_rstd_block = torch.rsqrt(q_block.square().sum(dim=-1, keepdim=True) + epsilon)
+            k_rstd_block = torch.rsqrt(k_block.square().sum(dim=-1, keepdim=True) + epsilon)
+            q_block = q_block * q_rstd_block
+            k_block = k_block * k_rstd_block
+            q_hat_out[batch_id, :, start:end] = q_block.permute(1, 0, 2).to(output_dtype)
+            k_hat_out[batch_id, :, start:end] = k_block.permute(1, 0, 2).to(output_dtype)
+            q_rstd_out[batch_id, :, start:end] = q_rstd_block.permute(1, 0, 2).squeeze(-1)
+            k_rstd_out[batch_id, :, start:end] = k_rstd_block.permute(1, 0, 2).squeeze(-1)
         q_block = q_block.repeat_interleave(group, dim=0)
         k_block = k_block.repeat_interleave(group, dim=0)
         v_block = v[batch_id, start:end].permute(1, 0, 2).to(compute_dtype)
         beta_block = beta[batch_id, start:end].transpose(0, 1).to(compute_dtype)
         if _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)):
             beta_block = torch.sigmoid(beta_block)
+        beta_eff_out[batch_id, :, start:end] = beta_block.to(torch.float32)
         g_block = gk[batch_id, start:end].permute(1, 0, 2).to(compute_dtype)
 
         exp_g = torch.exp2(g_block)
@@ -522,6 +540,11 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
         kg_out = None if kg_out is None else kg_out.squeeze(0)
         v_new_out = None if v_new_out is None else v_new_out.squeeze(0)
         h_out = None if h_out is None else h_out.squeeze(0)
+        q_hat_out = q_hat_out.squeeze(0)
+        k_hat_out = k_hat_out.squeeze(0)
+        q_rstd_out = q_rstd_out.squeeze(0)
+        k_rstd_out = k_rstd_out.squeeze(0)
+        beta_eff_out = beta_eff_out.squeeze(0)
     return (
         o,
         final_state,
@@ -534,6 +557,11 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
         kg_out,
         v_new_out,
         h_out,
+        q_hat_out,
+        k_hat_out,
+        q_rstd_out,
+        k_rstd_out,
+        beta_eff_out,
         inputs.initial_state,
     )
 
@@ -583,6 +611,11 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
         dtype=output_dtype,
         device=q.device,
     )
+    q_hat_out = torch.zeros((batch, h_num, total_t, k_dim), dtype=output_dtype, device=q.device)
+    k_hat_out = torch.zeros_like(q_hat_out)
+    q_rstd_out = torch.zeros((batch, h_num, total_t), dtype=torch.float32, device=q.device)
+    k_rstd_out = torch.zeros_like(q_rstd_out)
+    beta_eff_out = torch.zeros((batch, hv_num, total_t), dtype=torch.float32, device=q.device)
     final_states = torch.zeros(
         (seq_num, hv_num, k_dim, v_dim), dtype=compute_dtype, device=q.device
     )
@@ -621,12 +654,19 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
             k_block = k[batch_id, start:end, q_head].to(compute_dtype)
             if _as_bool(spec.get("use_qk_l2norm_in_kernel", False)):
                 epsilon = float(spec.get("epsilon", 1e-6))
-                q_block = q_block * torch.rsqrt(q_block.square().sum(dim=-1, keepdim=True) + epsilon)
-                k_block = k_block * torch.rsqrt(k_block.square().sum(dim=-1, keepdim=True) + epsilon)
+                q_rstd_block = torch.rsqrt(q_block.square().sum(dim=-1, keepdim=True) + epsilon)
+                k_rstd_block = torch.rsqrt(k_block.square().sum(dim=-1, keepdim=True) + epsilon)
+                q_block = q_block * q_rstd_block
+                k_block = k_block * k_rstd_block
+                q_hat_out[batch_id, q_head, start:end] = q_block.to(output_dtype)
+                k_hat_out[batch_id, q_head, start:end] = k_block.to(output_dtype)
+                q_rstd_out[batch_id, q_head, start:end] = q_rstd_block.squeeze(-1)
+                k_rstd_out[batch_id, q_head, start:end] = k_rstd_block.squeeze(-1)
             v_block = v[batch_id, start:end, hv_index].to(compute_dtype)
             beta_block = beta[batch_id, start:end, hv_index].to(compute_dtype)
             if _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)):
                 beta_block = torch.sigmoid(beta_block)
+            beta_eff_out[batch_id, hv_index, start:end] = beta_block.to(torch.float32)
             g_block = gk[batch_id, start:end, hv_index].to(compute_dtype)
             strict = strict_masks[length]
 
@@ -706,6 +746,11 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
         kg_out = kg_out.squeeze(0)
         v_new_out = v_new_out.squeeze(0)
         h_out = h_out.squeeze(0)
+        q_hat_out = q_hat_out.squeeze(0)
+        k_hat_out = k_hat_out.squeeze(0)
+        q_rstd_out = q_rstd_out.squeeze(0)
+        k_rstd_out = k_rstd_out.squeeze(0)
+        beta_eff_out = beta_eff_out.squeeze(0)
     return (
         o,
         final_state,
@@ -718,6 +763,11 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
         kg_out,
         v_new_out,
         h_out,
+        q_hat_out,
+        k_hat_out,
+        q_rstd_out,
+        k_rstd_out,
+        beta_eff_out,
         inputs.initial_state,
     )
 
@@ -730,14 +780,18 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
         selected[2] = None
     if not _as_bool(spec["disable_recompute"]):
         selected[5:10] = [None] * 5
+        selected[11:16] = [None] * 5
     if not (
         _as_bool(spec["disable_recompute"])
         or _as_bool(spec["return_intermediate_states"])
     ):
         selected[10] = None
     if int(spec["chunk_size"]) == 32:
-        # chunk32 不导出 gk、Aqk/Akk 或 recompute 中间量；golden 也必须隐藏这些槽位。
-        selected[2:11] = [None] * 9
+        # chunk32 不导出 w/u；qg 槽公开的是 qg_scaled。
+        selected[5] = None
+        selected[6] = None
+        if selected[7] is not None:
+            selected[7] = selected[7] * float(spec["scale"])
     return tuple(selected)
 
 
@@ -817,7 +871,7 @@ def _torch_fp64_golden(inputs: _PreparedInputs, spec: dict):
 
 
 def _public_kwargs(inputs: _PreparedInputs, spec: dict) -> dict:
-    return {
+    kwargs = {
         "layout": str(spec["layout"]),
         "initial_state": inputs.initial_state,
         "output_final_state": _as_bool(spec["output_final_state"]),
@@ -835,6 +889,21 @@ def _public_kwargs(inputs: _PreparedInputs, spec: dict) -> dict:
         "use_qk_l2norm_in_kernel": _as_bool(spec.get("use_qk_l2norm_in_kernel", False)),
         "use_beta_sigmoid_in_kernel": _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)),
     }
+    if _as_bool(spec["disable_recompute"]):
+        rank3 = str(spec["layout"]) in {"TND", "NTD"}
+        batch, total_t, h_num, hv_num = int(spec["B"]), int(spec["T"]), int(spec["H"]), int(spec["HV"])
+        k_dim = int(spec["K"])
+        qk_matrix = (h_num, total_t, k_dim) if rank3 else (batch, h_num, total_t, k_dim)
+        qk_scalar = (h_num, total_t) if rank3 else (batch, h_num, total_t)
+        value_scalar = (hv_num, total_t) if rank3 else (batch, hv_num, total_t)
+        kwargs.update(
+            q_hat_out=torch.empty(qk_matrix, dtype=inputs.q.dtype, device=inputs.q.device),
+            k_hat_out=torch.empty(qk_matrix, dtype=inputs.k.dtype, device=inputs.k.device),
+            q_rstd_out=torch.empty(qk_scalar, dtype=torch.float32, device=inputs.q.device),
+            k_rstd_out=torch.empty(qk_scalar, dtype=torch.float32, device=inputs.k.device),
+            beta_eff_out=torch.empty(value_scalar, dtype=torch.float32, device=inputs.beta.device),
+        )
+    return kwargs
 
 
 def _run_positive_npu(inputs: _PreparedInputs, spec: dict):
@@ -1066,6 +1135,11 @@ def _raw_output_tensors(inputs: _PreparedInputs, spec: dict) -> list:
         new(k_shape),
         new(v_shape),
         new(h_shape),
+        new((int(spec["H"]), total_t, k_dim) if rank3 else (batch, int(spec["H"]), total_t, k_dim)),
+        new((int(spec["H"]), total_t, k_dim) if rank3 else (batch, int(spec["H"]), total_t, k_dim)),
+        new((int(spec["H"]), total_t) if rank3 else (batch, int(spec["H"]), total_t), torch.float32),
+        new((int(spec["H"]), total_t) if rank3 else (batch, int(spec["H"]), total_t), torch.float32),
+        new((hv_num, total_t) if rank3 else (batch, hv_num, total_t), torch.float32),
     ]
 
 

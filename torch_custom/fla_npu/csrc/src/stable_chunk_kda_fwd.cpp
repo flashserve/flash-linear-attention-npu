@@ -68,12 +68,14 @@ constexpr const char* kSchema_chunk_kda_fwd =
     "Tensor? q_hat_out, Tensor? k_hat_out, Tensor? q_rstd_out, "
     "Tensor? k_rstd_out, Tensor? beta_eff_out, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, "
-    "Tensor?, Tensor?, Tensor?)";
+    "Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)";
 
 std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>,
            std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
            std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
-           std::optional<Tensor>, std::optional<Tensor>>
+           std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
+           std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
+           std::optional<Tensor>>
 run_npu_chunk_kda_fwd(
     Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta,
     std::optional<Tensor> A_log, std::optional<Tensor> dt_bias,
@@ -135,21 +137,20 @@ run_npu_chunk_kda_fwd(
   if (!use_gate_in_kernel || disable_recompute) {
     out_gk = allocate_sizes(head_sizes(k_dim, leading), kFloat, q_meta);
   }
-  std::optional<Tensor> out_aqk;
-  std::optional<Tensor> out_akk;
-  if (chunk_size != 32) {
-    // chunk32 大融合不导出中间量；保留空返回槽且不给 ACLNN 分配/传输出指针。
-    out_aqk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
-    out_akk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
-  }
+  std::optional<Tensor> out_aqk =
+      allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
+  std::optional<Tensor> out_akk =
+      allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
   std::optional<Tensor> out_w;
   std::optional<Tensor> out_u;
   std::optional<Tensor> out_qg;
   std::optional<Tensor> out_kg;
   std::optional<Tensor> out_v_new;
   if (disable_recompute) {
-    out_w = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
-    out_u = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    if (chunk_size != 32) {
+      out_w = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
+      out_u = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    }
     out_qg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
     out_kg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
     out_v_new = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
@@ -195,12 +196,6 @@ run_npu_chunk_kda_fwd(
                       (switches_requested || arch960 ||
                        work_items >= kChunkKdaFwdV2MinWorkItems);
 
-  if (chunk_size == 32 && wants_saved) {
-    throw std::runtime_error(
-        "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
-        "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).");
-  }
-
   if (use_v2) {
     FLA_STABLE_EXEC(
         "aclnnChunkKdaFwdV2", q_meta, stream, tensor(q_meta),
@@ -231,7 +226,8 @@ run_npu_chunk_kda_fwd(
         out_tensor(beta_eff_out.has_value() ? meta_of(*beta_eff_out)
                                            : TensorMeta()));
     return std::make_tuple(out_attn, out_final_state, out_gk, out_aqk, out_akk,
-                           out_w, out_u, out_qg, out_kg, out_v_new, out_h);
+                           out_w, out_u, out_qg, out_kg, out_v_new, out_h,
+                           q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out);
   }
 
   // 保存值只有组合入口（V2）产出；落在融合入口的场景里给了输出槽就拒绝，
@@ -264,7 +260,8 @@ run_npu_chunk_kda_fwd(
       out_tensor(out_v_new.has_value() ? meta_of(*out_v_new) : TensorMeta()),
       out_tensor(out_h.has_value() ? meta_of(*out_h) : TensorMeta()));
   return std::make_tuple(out_attn, out_final_state, out_gk, out_aqk, out_akk,
-                         out_w, out_u, out_qg, out_kg, out_v_new, out_h);
+                         out_w, out_u, out_qg, out_kg, out_v_new, out_h,
+                         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
 }
 
 }  // namespace

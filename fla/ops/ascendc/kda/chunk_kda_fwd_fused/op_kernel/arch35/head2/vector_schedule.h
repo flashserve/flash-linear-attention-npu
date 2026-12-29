@@ -2,7 +2,7 @@
 
 namespace KdaForward::Chunk32::H2U1
 {
-class VectorSchedule : public VectorOps<Slots>, private Slots
+template <bool Full> class VectorSchedule : public VectorOps<Slots>, private Slots
 {
 public:
     int steps;
@@ -82,7 +82,7 @@ public:
                                 beta_ub_h0);
         }
         if constexpr (phase != Drain) {
-            vec_prepare_g<1>(kdaImp1, iter, gamma1_pre_ub_h1, beta1_ub_h1, qn1_ub_h1, kn1_ub_h1);
+            vec_prepare_g<Full, 1>(kdaImp1, iter, gamma1_pre_ub_h1, beta1_ub_h1, qn1_ub_h1, kn1_ub_h1);
         }
         if constexpr (phase == Drain) {
             ub_to_l1_kikr(kdaImp0, ki_h0, kr_h0, gamma_h0, beta_h0, ki_ub_h0, kr_ub_h0, gamma_pre_ub_h0, beta_ub_h0);
@@ -167,8 +167,7 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_MTE3>(mqk_ub_h0);
         if constexpr (phase != Fill) {
-            ub_to_l1_mqk(kdaImp0, mqk_h0, mqk_ub_h0);
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mqk_h0);
+            ub_to_l1_mqk(kdaImp0, mqk_h0, mqk_ub_h0, iter - 1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(mqk_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h0);
@@ -177,6 +176,7 @@ public:
         if constexpr (phase != Fill) {
             kdaImp0.InvertBottom((__ubuf__ uint32_t *)Ptr(m_ub_h0), (__ubuf__ float *)Ptr(m1_ub_h0),
                                  (__ubuf__ float *)Ptr(l_ub_h0), (__ubuf__ float *)kdaImp0.identity);
+            PackScore(Ptr(m_ub_h0));
         }
         AscendC::Mutex::Unlock<PIPE_V>(m_ub_h0);
         if constexpr (phase != Fill) {
@@ -186,11 +186,10 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(m1_ub_h0);
         AscendC::Mutex::Lock<PIPE_MTE3>(m_ub_h0);
         if constexpr (phase != Fill) {
-            ub_to_l1_mm(kdaImp0, mm_h0, m_ub_h0);
+            ub_to_l1_mm(kdaImp0, mm_h0, m_ub_h0, iter - 1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(m_ub_h0);
         if constexpr (phase != Fill) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mm_h0);
             Wait<PIPE_V, FIXtoV_UBReady>();
         }
         AscendC::Mutex::Lock<PIPE_V>(v_kds1_ub_h0);
@@ -215,11 +214,8 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(qd_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(gamma2_pre_ub_h1);
         if constexpr (phase != Drain) {
-            vec_prepare_qdkd_kikr<1>(kdaImp1, qd_ub_h1, kd_ub_h1, kd2_ub_h1, qd2_ub_h1, ki_ub_h1, kr_ub_h1,
+            vec_prepare_qdkd_kikr<Full, 1>(kdaImp1, qd_ub_h1, kd_ub_h1, kd2_ub_h1, qd2_ub_h1, ki_ub_h1, kr_ub_h1,
                                      gamma_pre_ub_h1, qn_ub_h1, kn_ub_h1);
-            if (iter + 1 < steps) {
-                kdaImp1.Prefetch<1>(iter + 1);
-            }
             kdaImp1.load_v<0>(iter * 2);
         }
         AscendC::Mutex::Unlock<PIPE_V>(qd2_ub_h1);
@@ -228,16 +224,25 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(gamma_pre_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(qn_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(kn_ub_h1);
-        AscendC::Mutex::Unlock<PIPE_V>(kd2_ub_h1);
-        if constexpr (phase != Fill) {
-            syncCV.SetIntraBlock<VtoFIX_UBRelease>(s2_delta_ub4_h1);
+        if constexpr (phase != Drain) {
+            // FIX reuses the Q snapshot slot after MTE3 finishes exporting it.
+            AscendC::Mutex::Lock<PIPE_MTE3>(qn_ub_h1);
+            AscendC::Mutex::Lock<PIPE_MTE3>(kn_ub_h1);
+            if constexpr (Full) {
+                kdaImp1.ExportNormalized<1>(Ptr(qn_ub_h1), Ptr(kn_ub_h1));
+            }
+            AscendC::Mutex::Unlock<PIPE_MTE3>(kn_ub_h1);
+            AscendC::Mutex::Unlock<PIPE_MTE3>(qn_ub_h1);
         }
+        AscendC::Mutex::Unlock<PIPE_V>(kd2_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(ki_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(kr_ub_h1);
         AscendC::Mutex::Lock<PIPE_MTE3>(v_kds1_ub_h0);
         if constexpr (phase != Fill) {
             ub_to_l1_v_kds(kdaImp0, v_kds1_h0, v_kds1_ub_h0);
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub2_h1);
+            // Match FIX consumption order on the shared release queue.
+            syncCV.SetIntraBlock<phase == Drain ? VtoFIX_UBRelease : MTE3toFIX_UBRelease>(s2_delta_ub4_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(v_kds1_ub_h0);
         if constexpr (phase != Fill) {
@@ -269,7 +274,7 @@ public:
             ub_to_l1_kikr(kdaImp1, ki_h1, kr_h1, gamma_h1, beta_h1, ki_ub_h1, kr_ub_h1, gamma_pre_ub_h1, beta_ub_h1);
         }
         if constexpr (phase != Fill) {
-            vec_iter<0, 1>(kdaImp1, s1_partial_ub_h1, s2_delta_ub1_h1, s2_delta_ub2_h1, gamma_ub_h1);
+            vec_iter<Full, 0, 1>(kdaImp1, s1_partial_ub_h1, s2_delta_ub1_h1, s2_delta_ub2_h1, gamma_ub_h1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(s1_partial_ub_h1);
         AscendC::Mutex::Unlock<PIPE_MTE3>(ki_ub_h1);
@@ -322,6 +327,12 @@ public:
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd_h1);
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2_h1);
+            if constexpr (Full) {
+                kdaImp1.ExportGated<1>();
+            }
+            if (iter + 1 < steps) {
+                kdaImp1.Prefetch<1>(iter + 1);
+            }
         }
         if constexpr (phase != Fill) {
             Wait<PIPE_V, FIXtoV_UBReady>();
@@ -333,7 +344,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(fp_s1_partial_h1);
         AscendC::Mutex::Lock<PIPE_V>(gamma_ub_h1);
         if constexpr (phase != Fill) {
-            vec_iter<1, 1>(kdaImp1, s1_partial_ub_h1, s2_delta_ub3_h1, s2_delta_ub4_h1, gamma_ub_h1);
+            vec_iter<Full, 1, 1>(kdaImp1, s1_partial_ub_h1, s2_delta_ub3_h1, s2_delta_ub4_h1, gamma_ub_h1);
         }
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<VtoMTE1_UBRelease>(gamma_ub_h1);
@@ -345,7 +356,7 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_V>(fp_s1_h1);
         if constexpr (phase == Fill) {
-            kdaImp1.PackInitial(Slots::addrUB[s1_ub_h1] * 512);
+            kdaImp1.PackInitial<Full>(Slots::addrUB[s1_ub_h1] * 512);
         }
         AscendC::Mutex::Unlock<PIPE_V>(s1_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h1);
@@ -367,15 +378,15 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(gamma_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(s1_delta_ub1_h0);
         if constexpr (phase != Drain) {
-            ub_to_l1_state<1, true>(kdaImp1, iter, s1_h1, s1_ub_h1);
+            ub_to_l1_state<Full, 1, true>(kdaImp1, iter, s1_h1, s1_ub_h1, 0);
         }
         if constexpr (phase == Steady) {
-            vec_iter<0, 0, 0>(kdaImp0, s2_partial_ub_h0, s1_delta_ub1_h0, s1_delta_ub2_h0, gamma_ub_h0);
+            vec_iter<Full, 0, 0, 0>(kdaImp0, s2_partial_ub_h0, s1_delta_ub1_h0, s1_delta_ub2_h0, gamma_ub_h0);
             Wait<PIPE_V, FIXtoV_UBReady>();
-            vec_iter<0, 0, 1>(kdaImp0, s2_partial_ub_h0, s1_delta_ub1_h0, s1_delta_ub2_h0, gamma_ub_h0);
+            vec_iter<Full, 0, 0, 1>(kdaImp0, s2_partial_ub_h0, s1_delta_ub1_h0, s1_delta_ub2_h0, gamma_ub_h0);
         }
         if constexpr (phase == Drain) {
-            vec_iter<0, 0>(kdaImp0, s2_partial_ub_h0, s1_delta_ub1_h0, s1_delta_ub2_h0, gamma_ub_h0);
+            vec_iter<Full, 0, 0>(kdaImp0, s2_partial_ub_h0, s1_delta_ub1_h0, s1_delta_ub2_h0, gamma_ub_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(s1_ub_h1);
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss1_ub_h1);
@@ -388,9 +399,6 @@ public:
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_h1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h0);
-        if constexpr (phase != Drain) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h1);
-        }
         if constexpr (phase != Fill) {
             Wait<PIPE_MTE3, FIXtoMTE3_UBReady>();
         }
@@ -412,12 +420,12 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(gamma_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(s1_delta_ub4_h0);
         if constexpr (phase == Steady) {
-            vec_iter<1, 0, 0>(kdaImp0, s2_ub_h0, s1_delta_ub3_h0, s1_delta_ub4_h0, gamma_ub_h0);
+            vec_iter<Full, 1, 0, 0>(kdaImp0, s2_ub_h0, s1_delta_ub3_h0, s1_delta_ub4_h0, gamma_ub_h0);
             Wait<PIPE_V, FIXtoV_UBReady>();
-            vec_iter<1, 0, 1>(kdaImp0, s2_ub_h0, s1_delta_ub3_h0, s1_delta_ub4_h0, gamma_ub_h0);
+            vec_iter<Full, 1, 0, 1>(kdaImp0, s2_ub_h0, s1_delta_ub3_h0, s1_delta_ub4_h0, gamma_ub_h0);
         }
         if constexpr (phase == Drain) {
-            vec_iter<1, 0>(kdaImp0, s2_ub_h0, s1_delta_ub3_h0, s1_delta_ub4_h0, gamma_ub_h0);
+            vec_iter<Full, 1, 0>(kdaImp0, s2_ub_h0, s1_delta_ub3_h0, s1_delta_ub4_h0, gamma_ub_h0);
         }
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(s2_ub_h0);
@@ -455,8 +463,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE3>(ss2_ub_h0);
         AscendC::Mutex::Lock<PIPE_MTE3>(s2_ub_h0);
         if constexpr (phase != Fill) {
-            ub_to_l1_state<0, false>(kdaImp0, iter - 1, s2_h0, s2_ub_h0);
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_h0);
+            ub_to_l1_state<Full, 0, false>(kdaImp0, iter - 1, s2_h0, s2_ub_h0, 1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss2_ub_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(s2_ub_h0);
@@ -482,6 +489,7 @@ public:
         if constexpr (phase != Drain) {
             kdaImp1.InvertBottom((__ubuf__ uint32_t *)Ptr(m_ub_h1), (__ubuf__ float *)Ptr(m1_ub_h1),
                                  (__ubuf__ float *)Ptr(l_ub_h1), (__ubuf__ float *)kdaImp1.identity);
+            PackScore(Ptr(m_ub_h1));
         }
         if constexpr (phase != Fill) {
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(kds2_ub_h0);
@@ -491,11 +499,10 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(m1_ub_h1);
         AscendC::Mutex::Lock<PIPE_MTE3>(m_ub_h1);
         if constexpr (phase != Drain) {
-            ub_to_l1_mm(kdaImp1, mm_h1, m_ub_h1);
+            ub_to_l1_mm(kdaImp1, mm_h1, m_ub_h1, iter);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(m_ub_h1);
         if constexpr (phase != Drain) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mm_h1);
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub1_h1);
             Wait<PIPE_MTE3, MTE1toMTE3_L1Release>();
             Wait<PIPE_V, FIXtoV_UBReady>();
@@ -506,16 +513,12 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(beta2_ub_h1);
         if constexpr (phase != Drain) {
             vec_v_kds<1, 0>(kdaImp1, v_kds1_ub_h1, kds1_ub_h1, beta2_ub_h1);
-            kdaImp0.load_v<0>(iter * 2);
-            ub_to_l1_mqk(kdaImp1, mqk_h1, mqk_ub_h1);
+            ub_to_l1_mqk(kdaImp1, mqk_h1, mqk_ub_h1, iter);
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub4_h1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(v_kds1_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(kds1_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(beta2_ub_h1);
-        if constexpr (phase != Drain) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mqk_h1);
-        }
         AscendC::Mutex::Unlock<PIPE_MTE3>(mqk_ub_h1);
         if constexpr (phase != Fill) {
             Wait<PIPE_V, FIXtoV_UBReady>();
@@ -528,6 +531,7 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_V>(kds2_ub_h0);
         if constexpr (phase != Drain) {
+            kdaImp0.load_v<0>(iter * 2);
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub3_h1);
             syncCV.SetIntraBlock<VtoMTE1_UBRelease>(beta2_ub_h0);
         }
@@ -553,7 +557,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(kn1_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(qn1_ub_h0);
         if constexpr (phase != Drain) {
-            vec_prepare_g<0>(kdaImp0, iter, gamma1_pre_ub_h0, beta1_ub_h0, qn1_ub_h0, kn1_ub_h0);
+            vec_prepare_g<Full, 0>(kdaImp0, iter, gamma1_pre_ub_h0, beta1_ub_h0, qn1_ub_h0, kn1_ub_h0);
             kdaImp1.load_v<1>(iter * 2 + 1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(qn1_ub_h0);
@@ -571,7 +575,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(s1_delta_ub2_h1);
         AscendC::Mutex::Lock<PIPE_V>(gamma_ub_h1);
         if constexpr (phase != Drain) {
-            vec_iter<0, 0>(kdaImp1, s2_partial_ub_h1, s1_delta_ub1_h1, s1_delta_ub2_h1, gamma_ub_h1);
+            vec_iter<Full, 0, 0>(kdaImp1, s2_partial_ub_h1, s1_delta_ub1_h1, s1_delta_ub2_h1, gamma_ub_h1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(s2_partial_ub_h1);
@@ -589,7 +593,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(gamma_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(s2_partial_ub_h1);
         if constexpr (phase != Drain) {
-            vec_iter<1, 0>(kdaImp1, s2_ub_h1, s1_delta_ub3_h1, s1_delta_ub4_h1, gamma_ub_h1);
+            vec_iter<Full, 1, 0>(kdaImp1, s2_ub_h1, s1_delta_ub3_h1, s1_delta_ub4_h1, gamma_ub_h1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(s2_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(s1_delta_ub3_h1);
@@ -626,15 +630,15 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(ss2_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(s2_delta_ub1_h0);
         if constexpr (phase != Drain) {
-            ub_to_l1_state<1, false>(kdaImp1, iter, s2_h1, s2_ub_h1);
+            ub_to_l1_state<Full, 1, false>(kdaImp1, iter, s2_h1, s2_ub_h1, 1);
         }
         if constexpr (phase == Steady) {
-            vec_iter<0, 1, 0>(kdaImp0, s1_partial_ub_h0, s2_delta_ub1_h0, s2_delta_ub2_h0, gamma_ub_h0);
+            vec_iter<Full, 0, 1, 0>(kdaImp0, s1_partial_ub_h0, s2_delta_ub1_h0, s2_delta_ub2_h0, gamma_ub_h0);
             Wait<PIPE_V, FIXtoV_UBReady>();
-            vec_iter<0, 1, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub1_h0, s2_delta_ub2_h0, gamma_ub_h0);
+            vec_iter<Full, 0, 1, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub1_h0, s2_delta_ub2_h0, gamma_ub_h0);
         }
         if constexpr (phase == Drain) {
-            vec_iter<0, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub1_h0, s2_delta_ub2_h0, gamma_ub_h0);
+            vec_iter<Full, 0, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub1_h0, s2_delta_ub2_h0, gamma_ub_h0);
         }
         AscendC::Mutex::Unlock<PIPE_V>(fp_s1_partial_h0);
         if constexpr (phase != Drain) {
@@ -643,9 +647,6 @@ public:
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss2_ub_h1);
         AscendC::Mutex::Unlock<PIPE_MTE3>(s2_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(ss2_ub_h0);
-        if constexpr (phase != Drain) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_h1);
-        }
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(s1_partial_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(s2_delta_ub1_h0);
@@ -673,15 +674,15 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(s1_partial_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(s2_delta_ub4_h0);
         if constexpr (phase == Steady) {
-            vec_iter<1, 1, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub3_h0, s2_delta_ub4_h0, gamma_ub_h0);
+            vec_iter<Full, 1, 1, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub3_h0, s2_delta_ub4_h0, gamma_ub_h0);
             Wait<PIPE_V, FIXtoV_UBReady>();
-            vec_iter<1, 1, 0>(kdaImp0, s1_partial_ub_h0, s2_delta_ub3_h0, s2_delta_ub4_h0, gamma_ub_h0);
+            vec_iter<Full, 1, 1, 0>(kdaImp0, s1_partial_ub_h0, s2_delta_ub3_h0, s2_delta_ub4_h0, gamma_ub_h0);
         }
         if constexpr (phase == Drain) {
-            vec_iter<1, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub3_h0, s2_delta_ub4_h0, gamma_ub_h0);
+            vec_iter<Full, 1, 1>(kdaImp0, s1_partial_ub_h0, s2_delta_ub3_h0, s2_delta_ub4_h0, gamma_ub_h0);
         }
         if constexpr (phase == Fill) {
-            kdaImp0.PackInitial(Slots::addrUB[s1_ub_h0] * 512);
+            kdaImp0.PackInitial<Full>(Slots::addrUB[s1_ub_h0] * 512);
         }
         AscendC::Mutex::Unlock<PIPE_V>(s1_ub_h0);
         if constexpr (phase != Drain) {
@@ -699,13 +700,10 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE3>(s1_ub_h0);
         AscendC::Mutex::Lock<PIPE_MTE3>(ss1_ub_h0);
         if constexpr (phase != Drain) {
-            ub_to_l1_state<0, true>(kdaImp0, iter, s1_h0, s1_ub_h0);
+            ub_to_l1_state<Full, 0, true>(kdaImp0, iter, s1_h0, s1_ub_h0, 0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss1_ub_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(s1_ub_h0);
-        if constexpr (phase != Drain) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h0);
-        }
         AscendC::Mutex::Lock<PIPE_V>(qn1_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(kn1_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(gamma1_pre_ub_h0);
@@ -724,11 +722,8 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(qn_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(kn_ub_h0);
         if constexpr (phase != Drain) {
-            vec_prepare_qdkd_kikr<0>(kdaImp0, qd_ub_h0, kd_ub_h0, kd2_ub_h0, qd2_ub_h0, ki_ub_h0, kr_ub_h0,
+            vec_prepare_qdkd_kikr<Full, 0>(kdaImp0, qd_ub_h0, kd_ub_h0, kd2_ub_h0, qd2_ub_h0, ki_ub_h0, kr_ub_h0,
                                      gamma_pre_ub_h0, qn_ub_h0, kn_ub_h0);
-            if (iter + 1 < steps) {
-                kdaImp0.Prefetch<0>(iter + 1);
-            }
         }
         AscendC::Mutex::Unlock<PIPE_V>(qd_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(kr_ub_h0);
@@ -739,6 +734,19 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(qn_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(kd2_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(kn_ub_h0);
+        if constexpr (phase != Drain) {
+            // Transfer the two snapshot slots to MTE3. Only input reuse waits for GM completion.
+            AscendC::Mutex::Lock<PIPE_MTE3>(qn_ub_h0);
+            AscendC::Mutex::Lock<PIPE_MTE3>(kn_ub_h0);
+            if constexpr (Full) {
+                kdaImp0.ExportPrepared<0>(Ptr(qn_ub_h0), Ptr(kn_ub_h0));
+            }
+            AscendC::Mutex::Unlock<PIPE_MTE3>(kn_ub_h0);
+            AscendC::Mutex::Unlock<PIPE_MTE3>(qn_ub_h0);
+            if (iter + 1 < steps) {
+                kdaImp0.Prefetch<0>(iter + 1);
+            }
+        }
     }
     __aicore__ inline void RunPairs(int count)
     {

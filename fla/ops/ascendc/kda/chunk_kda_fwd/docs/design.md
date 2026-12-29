@@ -100,8 +100,7 @@ L2 不理解 autograd 重计算策略。`final_state/gk/w/u/qg/kg/v_new/h` 是�
 Python/legacy 包装层对齐 fla-org `chunk_kda_fwd` 提交
 `0f0f0c97af39343855b43bbbaddcedfda5cb9d77`：
 
-- `Aqk/Akk` 在既有路径始终返回；chunk32 融合路径不导出，Python 返回槽为 `None`，
-  aclnn 层对非空 `Aqk/Akk` 返回 `ACLNN_ERR_PARAM_INVALID`。
+- chunk32 和 chunk64 均返回 `Aqk/Akk`，chunk32 不导出 `w/u`。
 - `disable_recompute=false` 时不保留 `w/u/qg/kg/v_new`。
 - `disable_recompute=true` 或 `return_intermediate_states=true` 时保留公开 `hOut`。
 - `use_gate_in_kernel=false` 或 `disable_recompute=true` 时保留 `gk`。
@@ -145,7 +144,7 @@ key2 下使用其对应单 launch 实现。tiling key 和私有 `stage` 均不�
 
 `chunk_size=32` 不复用上述 `ChunkKdaFwd` 外层 L0，也不经过
 `ChunkKdaFwdPrepare -> ChunkFwdH -> ChunkKdaFwdFinalize` 三算子链，而是由独立 L0 算子
-`ChunkKdaFwdFused`（默认 TilingKey，窄接口）承载。公开 Python 入口选择
+`ChunkKdaFwdFused`承载。公开 Python 入口选择
 `aclnnChunkKdaFwdV2`，其 chunk32 分支进入
 `RunChunkKdaFwd32Fused`，再由 `l0op::KdaChunkForwardFused` 单次启动
 `ChunkKdaFwdFused`；V1（`aclnnChunkKdaFwd`）收到 `chunk_size=32` 明确拒绝：
@@ -155,7 +154,7 @@ fla_npu.ops.ascendc.chunk_kda_fwd(chunk_size=32)
   -> aclnnChunkKdaFwdV2
   -> RunChunkKdaFwd32Fused[Dense|Varlen]
   -> l0op::Exp(A_log) + l0op::KdaChunkForwardFused
-  -> ChunkKdaFwdFused（默认 TilingKey，一次 mix kernel launch）
+  -> ChunkKdaFwdFused（一次 mix kernel launch）
 ```
 
 host 负责连续化、公开 layout 转换、g/beta dtype 统一、state 形状适配和可选输出占位。
@@ -169,11 +168,21 @@ TilingKey 必须按实际 L0 区分：
 | --- | --- | --- |
 | 外层 `ChunkKdaFwd` 通用模板 | `1` | `op_host/chunk_kda_fwd_tiling.cpp` 的 `SetTilingKey(... ? 2 : 1)` |
 | 外层 `ChunkKdaFwd` chunk=64、K=V=128 模板 | `2` | 同上 |
-| 独立算子 `ChunkKdaFwdFused`（chunk32） | 默认 | `fla/ops/ascendc/kda/chunk_kda_fwd_fused/op_host/chunk_kda_fwd_fused_tiling.cpp`（不设 key） |
+| 独立算子 `ChunkKdaFwdFused`（chunk32） | `0 / 1` | `chunk_kda_fwd_fused/op_host/chunk_kda_fwd_fused_tiling.cpp` 按导出需求选路 |
 
-chunk32 使用自己的 `ChunkKdaFwdFusedTilingData` 与默认 TilingKey，kernel 入口
-`chunk_kda_fwd_fused.cpp` 直接启动融合实现，不再占用 `ChunkKdaFwd` 的 key 空间；
-入口声明 `KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)`。
+### chunk32 中间量导出
+
+两条路径共用 H1U2 和 H2U1 调度。key 0 写回 `Aqk/Akk`。key 1 额外导出
+`gk/qg_scaled/kg/v_new/h`，可选保存归一化结果和有效 beta。
+只请求 `h` 或反向保存值时，host 为其余必要输出分配临时空间。
+
+| 导出量 | 写回时机 |
+| --- | --- |
+| `Aqk/Akk` | AIV 对 QK 加掩码、完成整块三角求逆后，分别将两个矩阵转成 ND 写回。 |
+| `q_hat/k_hat/q_rstd/k_rstd` | 归一化后复用已消费的奇数通道槽，GVA 每组仅第一个 value head 写共享结果。 |
+| `beta_eff/gk/qg_scaled/kg` | 在输入槽释放前，按 value head 写回 sigmoid 结果、以 2 为底的累计门控和门控后的向量。 |
+| `h` | 每个 chunk 更新前，AIV 将 FP32 state 转成 BF16 ND 快照，连续写回 GM，分列送入 L1。变长序列按此前各序列的 chunk 数之和定位。 |
+| `v_new` | AIC 将 L0C 结果送往 L1 后，通过 Fixpipe 按 ND 格式写回有效行。 |
 
 ### 128-token group 与任务划分
 
