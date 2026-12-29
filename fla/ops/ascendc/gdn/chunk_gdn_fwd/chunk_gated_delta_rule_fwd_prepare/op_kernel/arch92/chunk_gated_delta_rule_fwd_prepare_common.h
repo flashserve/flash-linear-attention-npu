@@ -165,15 +165,15 @@ constexpr int64_t kTasksPerRound = 4;
 // 4+t     S3 AIV/MTE3           S4 AIC/MTE1          -L and leaves ready for this task.
 // 8+t     init or S4 AIC/FIX    next S1 AIV/default  One credit per slot. Take before reuse,
 //                                                    return after S4 dump, drain all at exit.
-// 12+t    S6 AIV/MTE3           S7 AIC/MTE1          Kbg and Vb ready for this task.
-// 12      S7 AIC/MTE1           next S6 AIV/default  Reuses kFlagS6DoneBase in the opposite
-//                                                    direction after S7 consumes S6Done(0..n-1)
-//                                                    and finishes reading l1Kbg/l1Vb.
+// 4+t     S6 AIV/MTE3           S7 AIC/MTE1          Reuses S3 IDs (consumed in S4), matching arch35.
+// 12..14  Unused (avoid intra-block 12..14).
+// 15      S7 AIC/FIX            AIV/default          Once per pack. Take before next S6 or at exit.
 constexpr uint16_t kFlagS3DoneBase = kTasksPerRound;
 constexpr uint16_t kFlagS4DumpBase = kFlagS3DoneBase + kTasksPerRound;
-constexpr uint16_t kFlagS6DoneBase = kFlagS4DumpBase + kTasksPerRound;
-constexpr uint16_t kFlagS7Done = kFlagS6DoneBase; // bidirectional reuse with S6Done(0)
-static_assert(kFlagS6DoneBase + kTasksPerRound <= 16, "S6 flags exceed the A6 flag ID range");
+constexpr uint16_t kFlagS6DoneBase = kFlagS3DoneBase;
+constexpr uint16_t kFlagS7Done = 0xF; // mode 0x4, pack output completion
+static_assert(kFlagS4DumpBase + kTasksPerRound <= 12, "S4 flags exceed 0..11");
+static_assert(kFlagS7Done < 16, "S7 exceeds the A6 flag ID range");
 
 // Intra-AIV HardEvent ids. Same numeric id is reused after Wait.
 constexpr uint16_t kHeUb0 = 0;     // S0 I, S1 q/k, S3 L-ready, S6 v
@@ -245,7 +245,7 @@ __aicore__ inline void WaitAivStage6Done(int64_t taskIdx)
 }
 __aicore__ inline void NotifyAivStage7Done()
 {
-    CrossCoreSetFlag<0x4, PIPE_MTE1>(kFlagS7Done);
+    CrossCoreSetFlag<0x4, PIPE_FIX>(kFlagS7Done);
 }
 __aicore__ inline void WaitAicStage7Done()
 {

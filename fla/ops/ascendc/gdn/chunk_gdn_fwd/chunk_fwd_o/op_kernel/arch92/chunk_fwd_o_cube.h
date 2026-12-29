@@ -53,7 +53,9 @@ public:
     static constexpr uint32_t kV = static_cast<uint32_t>(CHUNK_FWD_O_A6_V);
     static constexpr uint32_t kL0BufferCount = CHUNK_FWD_O_L0_BUFFER_COUNT;
     static constexpr uint32_t kL1ResidentHeadCount = CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT;
-    static constexpr uint32_t kL1EventCount = 2U * kL1ResidentHeadCount;
+    // Keep HardEvent IDs strictly in 0..5 (avoid reserved IDs 6/7 on A6):
+    // 0..3 for Q/K resident slots, 4..5 ping-pong for H (Stage 2) and V (Stage 4).
+    static constexpr uint32_t kL1EventCount = kL1ResidentHeadCount + 2U;
     static constexpr TEventID kL1EventBase = 0;
 
     __aicore__ inline ChunkFwdOA6CubeProcess(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR h, GM_ADDR g,
@@ -138,7 +140,7 @@ public:
                 const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
                 const uint32_t stage4TaskCount = static_cast<uint32_t>(taskCount);
                 for (uint32_t loadHead = 0U; loadHead < stage4TaskCount; ++loadHead) {
-                    const TEventID vEvent = L1Event(kL1ResidentHeadCount + loadHead);
+                    const TEventID vEvent = L1Event(kL1ResidentHeadCount + (loadHead & 1U));
                     const int64_t vOffset = ChunkFwdOVOOffset(tiling_, loc, hvBase + loadHead);
                     auto layoutVGm = tla::MakeLayout<Element, LayoutRM>(kBt, kV);
                     auto tensorVGm = tla::MakeTensor(vGm_[vOffset], layoutVGm, Catlass::Arch::PositionGM{});
@@ -223,7 +225,7 @@ private:
                                              uint32_t headOffset)
     {
         const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
-        const TEventID vEvent = L1Event(kL1ResidentHeadCount + headOffset);
+        const TEventID vEvent = L1Event(kL1ResidentHeadCount + (headOffset & 1U));
 
         // A-prime and V are already resident in L1.
         using LayoutTagL1A = typename TileCopyAV::LayoutTagL1A;
@@ -328,7 +330,7 @@ private:
         const uint32_t m = kBt;
         const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
         const TEventID qkEvent = L1Event(qkL1Slot);
-        const TEventID hEvent = L1Event(kL1ResidentHeadCount + hL1Slot);
+        const TEventID hEvent = L1Event(kL1ResidentHeadCount + (hL1Slot & 1U));
 
         // Load Q and K once for all GVA HEADs that share the same HK in this group.
         if (loadQK) {

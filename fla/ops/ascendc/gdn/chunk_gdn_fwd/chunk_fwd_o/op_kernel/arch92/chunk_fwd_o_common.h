@@ -146,14 +146,14 @@ __aicore__ inline uint32_t ChunkFwdOL0COffset(uint32_t slot)
     return slot * CHUNK_FWD_O_L0_C_BYTES;
 }
 
-// Each ready is scoped to one head slot (0..15). ROUND_DONE safely reuses
-// APRIME_READY + 0 because Stage 5 only runs after OL_READY (which follows AIC's
-// wait on APRIME_READY), and the next group's APRIME_READY follows ROUND_DONE.
+// Keep all mode-0x4 intra-block flag IDs within 0..11 with disjoint per-direction banks:
+//   AIC -> AIV: ARAW_READY (0..3), OSRAW_READY (4..7), OL_READY (8..11)
+//   AIV -> AIC: APRIME_READY (0..3), ROUND_DONE (4)
 constexpr uint16_t CHUNK_FWD_O_ARAW_READY = 0U;
 constexpr uint16_t CHUNK_FWD_O_OSRAW_READY = 4U;
-constexpr uint16_t CHUNK_FWD_O_APRIME_READY = 8U;
-constexpr uint16_t CHUNK_FWD_O_OL_READY = 12U;
-constexpr uint16_t CHUNK_FWD_O_ROUND_DONE = 8U;
+constexpr uint16_t CHUNK_FWD_O_OL_READY = 8U;
+constexpr uint16_t CHUNK_FWD_O_APRIME_READY = 0U;
+constexpr uint16_t CHUNK_FWD_O_ROUND_DONE = 4U;
 
 struct ChunkFwdOChunkLoc {
     uint32_t batchIdx;
