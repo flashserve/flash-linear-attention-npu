@@ -26,9 +26,10 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
 #ifdef FLA_CP_IO
-    if (Extended != 3 || (view.mode & Contract::WithIO)) {
-        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
-    }
+#ifdef FLA_CP_PACKED
+    if (view.mode & Contract::WithIO)
+#endif
+    inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
 #endif
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
@@ -74,7 +75,6 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #else
                 const int begin = side * width;
                 const int ordinal = side;
-                const uint64_t chunk = uint64_t(side)*((width+BT-1)/BT);
 #endif
                 const int tiles = (width + BT - 1) / BT;
                 auto origin = Bytes(seed.b);
@@ -103,9 +103,14 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_IO
                                // MR has one logical piece per side, including a split turn.
                                // The stripe traversal order need not match the tensor order.
+#ifdef FLA_CP_PACKED
                                , inputs.io, chunk*view.heads+h,
                                uint64_t(h)*view.tokens+begin,
                                !ordinal || (inputs.io && inputs.io->segmented) ? int64_t(ordinal)*view.heads+h : -1
+#else
+                               , inputs.io, uint64_t(side)*tiles*view.heads+h,
+                               uint64_t(h)*view.tokens+begin, int64_t(side)*view.heads+h
+#endif
 #endif
                                );
 #else
@@ -183,7 +188,11 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                                    pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK
 #ifdef FLA_CP_IO
                                    , inputs.io, firstChunk * view.heads + h, uint64_t(h) * view.tokens + pos,
+#ifdef FLA_CP_PACKED
                                    pos == s.start && (!i || (inputs.io && inputs.io->segmented)) ? int64_t(i)*view.heads+h : -1
+#else
+                                   pos == s.start && (inputs.io->segmented || !i) ? int64_t(i)*view.heads+h : -1
+#endif
 #endif
                                    );
 #ifdef FLA_CP_IO
