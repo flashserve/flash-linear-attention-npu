@@ -73,14 +73,8 @@ def run():
                 n = w*p*(2 if zig else 1)
                 for flags, edges in enumerate(([0,n], [0,3,n-5,n], [0,n//2,n])):
                     check(s,p,r,w,zig,edges,bool((flags+w)%2))
-        for count in (63,64):
+        for count in (63,64,65):
             check(s,p,r,count,False,list(range(count*p+1)),False)
-        try:
-            build_flash_kda_cp_context(list(range(65*p+1)),session=s)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("65 segments accepted")
     print("validated",r)
 
 

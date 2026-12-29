@@ -4,6 +4,7 @@
 #include "../op_kernel/metadata.h"
 #include "op_api/flash_kda_cp.h"
 #include <cstring>
+#include <vector>
 #include "../op_kernel/scan_layout.h"
 #include "../op_kernel/prepare_policy.h"
 
@@ -56,6 +57,7 @@ struct Plan {
     bool ragged = false;
     PrepPolicy split = PrepPolicy::None;
 
+    bool dynamic = false;
     bool tree = false;
     bool UsesMultiRoot() const { return tree; }
 
@@ -83,6 +85,11 @@ struct ShardBinding {
 };
 using ZigzagBinding = ShardBinding;
 bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ZigzagBinding&, Plan&, int);
+
+// Select globally before entering any bounded inline planner. In the dynamic
+// case, construct local edges for the C API or verify the ACLNN descriptors.
+bool PlanSegments(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ShardBinding*,
+                  Plan&, int, std::vector<int32_t>&);
 
 // Classify the placement as one, two or three-or-more hosts.
 bool ValidTopology(const FlashKdaCpTopology &topology, int &hosts);

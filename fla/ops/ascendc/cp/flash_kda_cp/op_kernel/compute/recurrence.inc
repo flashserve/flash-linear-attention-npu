@@ -41,7 +41,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
 #ifdef FLA_CP_EXTENDED
                                , GM_ADDR final = nullptr, bool vk = false,
                                const __gm__ Contract::ForwardIO *io = nullptr, uint64_t chunk = 0,
-                               uint64_t valueRow = 0, int seedRow = -1
+                               uint64_t valueRow = 0, int64_t seedRow = -1
 #endif
                                )
 {
@@ -225,7 +225,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
 __aicore__ inline void FinishExtended(__gm__ ScanGroup& g, GM_ADDR dst, int stride, int span,
                                       int count, bool carry, GM_ADDR final, bool vk,
                                       const __gm__ Contract::ForwardIO *io = nullptr,
-                                      uint64_t chunk = 0, uint64_t valueRow = 0, int seedRow = -1)
+                                      uint64_t chunk = 0, uint64_t valueRow = 0, int64_t seedRow = -1)
 {
     Finish(g,dst,stride,span,count,carry,0,nullptr,nullptr,0,nullptr,0,0,nullptr,nullptr,
            FLA_CP_BASE_BANKS,nullptr,final,vk,io,chunk,valueRow,seedRow);

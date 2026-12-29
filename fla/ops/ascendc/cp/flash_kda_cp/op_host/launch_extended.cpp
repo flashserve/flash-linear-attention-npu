@@ -27,7 +27,10 @@ static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint
     }
 }
 
-#ifdef FLA_CP_IO
+#ifdef FLA_CP_SEGMENTS
+constexpr unsigned Family = 3;
+bool LaunchSegments(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
+#elif defined(FLA_CP_IO)
 constexpr unsigned Family = 2;
 bool LaunchIO(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
 #else

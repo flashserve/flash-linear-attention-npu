@@ -69,7 +69,7 @@ def global_boundary_offsets(cu_seqlens):
         offsets = tuple(index(value) for value in values)
     except TypeError as exc:
         raise ValueError("cu_seqlens must be one-dimensional and integral") from exc
-    if len(offsets) < 2 or offsets[0] != 0 or offsets[-1] > MAX_I64 or any(
+    if not 2 <= len(offsets) <= MAX_I32 or offsets[0] != 0 or offsets[-1] > MAX_I64 or any(
         left >= right for left, right in zip(offsets, offsets[1:])
     ):
         raise ValueError("cu_seqlens must start at 0 and be strictly increasing")
@@ -126,10 +126,6 @@ def build_zigzag_metadata(cu_seqlens, *, rank, world_size):
     width, rem = divmod(edges[-1], n)
     if rem or not 0 < width <= (MAX_I32 - 64) // 2:
         raise ValueError("Zigzag requires a positive total length divisible by twice CP")
-    counts = [bisect_left(edges, (j + 1) * width) - bisect_right(edges, j * width) + 1
-              for j in range(n)]
-    if any(counts[i] + counts[-1-i] > 64 for i in range(world_size)):
-        raise ValueError("Zigzag supports up to 64 local pieces across both halves")
     front, back = (build_contiguous_metadata(edges, rank=j, world_size=n)
                    for j in (rank, n - 1 - rank))
     local = front.cu_seqlens + tuple(width + x for x in back.cu_seqlens[1:])
@@ -227,14 +223,8 @@ def build_flash_kda_cp_context(cu_seqlens=None, *, session, partition_layout="co
             raise ValueError("inconsistent local length")
         if session.max_tokens_per_rank is not None and m.num_tokens > session.max_tokens_per_rank:
             raise ValueError("session token capacity exceeded")
-        # Zigzag has already checked the two pieces owned by each rank.
-        # Adjacent global slices can have more than 64 segments in total.
-        if not zigzag and (m.num_tokens > MAX_I32 - 64 or any(
-            bisect_left(m.global_cu_seqlens, (r + 1) * m.num_tokens)
-            - bisect_right(m.global_cu_seqlens, r * m.num_tokens) + 1 > 64
-            for r in range(session.world_size)
-        )):
-            raise ValueError("A3 supports up to 64 local segments")
+        if m.num_tokens > MAX_I32 - 64:
+            raise ValueError("local length exceeds the safe INT32 range")
         signature = partition_layout, m.global_cu_seqlens
     except (ValueError, TypeError, NotImplementedError) as exc:
         error = exc

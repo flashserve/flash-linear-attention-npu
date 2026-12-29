@@ -78,6 +78,8 @@ bool ValidTopology(const FlashKdaCpTopology &t, int &hosts)
     return true;
 }
 
+#include "planner/dynamic.inc"
+
 bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &out, int Groups)
 {
     int hosts;

@@ -67,6 +67,9 @@ struct Session {
     int32_t host[MaxRanks];
     aclrtStream stream = nullptr;
     void *meta = nullptr;
+    // The C API has no device edges. Keep an owned copy until stream drain.
+    void *ownedEdges = nullptr;
+    size_t edgeBytes = 0;
     int heads = 0;
     int route = 0;
     Plan plan{};
@@ -106,6 +109,7 @@ struct Session {
         int rc = 0;
         for (auto event : events) if (event) rc |= aclrtDestroyEvent(event);
         if (pinned) rc |= aclrtFreeHost(pinned);
+        if (ownedEdges) rc |= aclrtFree(ownedEdges);
         if (meta) rc |= aclrtFree(meta);
         return rc;
     }
@@ -164,7 +168,8 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
     return 0;
 }
 
-static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const ShardBinding *zig)
+static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const ShardBinding *zig,
+                       const void *deviceLocal = nullptr)
 {
     session.binding = {};
     session.route = 0;
@@ -172,14 +177,31 @@ static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const
     *info = {};
     if (session.error) return session.error;
     Plan plan;
+    std::vector<int32_t> owned;
     try {
-        const bool valid = zig ? BuildZigzag(session.topology, *shape, *zig, plan, session.groups)
-                               : BuildPlan(session.topology, *shape, plan, session.groups);
-        if (!valid) return -1;
+        if (!PlanSegments(session.topology, *shape, zig, plan, session.groups, owned)) return -1;
+        if (plan.dynamic) {
+            if (!deviceLocal) {
+                const size_t bytes = owned.size() * sizeof(int32_t);
+                if (bytes > session.edgeBytes) {
+                    void *next = nullptr;
+                    int rc = aclrtMalloc(&next, bytes, ACL_MEM_MALLOC_NORMAL_ONLY);
+                    if (rc) return rc;
+                    if (session.ownedEdges) aclrtFree(session.ownedEdges);
+                    session.ownedEdges = next;
+                    session.edgeBytes = bytes;
+                }
+                int rc = aclrtMemcpy(session.ownedEdges, session.edgeBytes, owned.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+                if (rc) return rc;
+                deviceLocal = session.ownedEdges;
+            }
+            const uint64_t address = reinterpret_cast<uintptr_t>(deviceLocal);
+            std::memcpy(plan.meta + FlashKdaCp::Contract::LocalEdgesWord, &address, sizeof(address));
+        }
     } catch (...) {
         return -2;
     }
-    const bool same = session.plan.words == plan.words &&
+    const bool same = !plan.dynamic && !session.plan.dynamic && session.plan.words == plan.words &&
         session.plan.ragged == plan.ragged && session.plan.split == plan.split &&
         session.plan.launch == plan.launch && session.plan.primary == plan.primary && session.plan.route == plan.route &&
         session.plan.localFirst == plan.localFirst &&
@@ -211,6 +233,8 @@ static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const
 
 int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
 {
+    // A C rebind can invalidate caller-owned ACLNN edges or recycle our own.
+    if (session.stream && session.plan.dynamic && aclrtSynchronizeStream(session.stream)) return -1;
     return PreparePlan(shape, info, nullptr);
 }
 
@@ -244,7 +268,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
     }
     const bool typed = (mode & ExtendedMask) ||
                        (session.protocol && session.route == FLASH_KDA_CP_ZIGZAG);
-    const unsigned family = io ? 2u : unsigned(typed);
+    const unsigned family = session.plan.dynamic ? 3u : io ? 2u : unsigned(typed);
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
                        DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged,
@@ -271,14 +295,23 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
 {
     if (session.binding.Matches(x)) return 0;
     const int world = session.topology.world, rank = session.topology.rank;
-    if (x.count > world * MaxSegments + 1) return -1;
-    // A3 plans use the whole partition, including segments on other ranks.
-    // Read only the two compact descriptors, never any activation data.
-    int64_t edges[MaxRanks * MaxSegments + 1];
-    int32_t local[MaxSegments + 1];
+    if (x.tokens < 1 || x.tokens > INT32_MAX - 64 || x.count < 2 ||
+        x.count > int64_t(world)*x.tokens + 1 || x.length < 2 || x.length > x.tokens+1) return -1;
+    // Drain the previous immutable context before releasing its device edges.
+    std::vector<int64_t> globalEdges;
+    std::vector<int32_t> localEdges;
+    try {
+        globalEdges.resize(x.count);
+        localEdges.resize(x.length);
+    } catch (...) {
+        return -2;
+    }
+    auto *edges = globalEdges.data();
+    auto *local = localEdges.data();
+    const size_t globalBytes = sizeof(*edges)*x.count, localBytes = sizeof(*local)*x.length;
     if (aclrtSynchronizeStream(stream) ||
-        aclrtMemcpy(edges, sizeof(edges), x.global, x.count * sizeof(int64_t), ACL_MEMCPY_DEVICE_TO_HOST) ||
-        aclrtMemcpy(local, sizeof(local), x.local, x.length * sizeof(int32_t), ACL_MEMCPY_DEVICE_TO_HOST)) return -1;
+        aclrtMemcpy(edges, globalBytes, x.global, globalBytes, ACL_MEMCPY_DEVICE_TO_HOST) ||
+        aclrtMemcpy(local, localBytes, x.local, localBytes, ACL_MEMCPY_DEVICE_TO_HOST)) return -1;
     const int64_t start = int64_t(rank) * x.tokens, stop = start + x.tokens;
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
@@ -300,7 +333,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     }
     FlashKdaCpInfo info{};
     FlashKdaCpShape shape{x.hv, x.tokens, x.count, edges};
-    int rc = PreparePlan(&shape, &info, (x.front || session.protocol || (x.mode & ExtendedMask)) ? &zig : nullptr);
+    int rc = PreparePlan(&shape, &info, (x.front || session.protocol || (x.mode & ExtendedMask)) ? &zig : nullptr, x.local);
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
                            x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,

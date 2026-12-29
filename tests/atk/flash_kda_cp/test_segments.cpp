@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "plan.h"
+#include <cassert>
+#include <numeric>
+using namespace FlashKdaCp::Host;
+
+int main()
+{
+    int pe[] = {1,0}, hosts[] = {0,1};
+    FlashKdaCpTopology t{2,0,pe,hosts};
+    Plan plan{};
+    std::vector<int32_t> owned;
+    for (int groups : {20,24}) for (int n : {63,64,65,127,128,129,255,256,257,512,1024,4096}) {
+        std::vector<int64_t> e(n+1);
+        std::iota(e.begin(),e.end(),0);
+        e.back() = 2*n;
+        FlashKdaCpShape s{1,n,n+1,e.data()};
+        for (int r : {0,1}) {
+            t.rank = r;
+            owned.clear();
+            assert(PlanSegments(t,s,nullptr,plan,groups,owned));
+            assert(plan.dynamic == (n > 64));
+            if (plan.dynamic) {
+                assert(plan.meta[2] == (r ? 1 : n));
+                assert(owned.front() == 0 && owned.back() == n);
+                assert(plan.words == HeaderWords);
+            }
+        }
+        e[n-1] = e[n-2];
+        assert(!PlanSegments(t,s,nullptr,plan,groups,owned));
+    }
+    t.rank = 1;
+    std::vector<int64_t> edges(80);
+    std::iota(edges.begin(), edges.end(), 0);
+    edges.back() = 400;
+    FlashKdaCpShape s{4,200,80,edges.data()};
+    int32_t local[] = {0,100,200};
+    ShardBinding b{local,3,1,{1,2},{2,1}};
+    assert(PlanSegments(t,s,&b,plan,20,owned) && plan.dynamic);
+    assert(plan.meta[6] == -2 && plan.meta[10] == -2);
+    b.front = 2;
+    assert(!PlanSegments(t,s,&b,plan,20,owned));
+    b.front = 1;
+    local[1] = 99;
+    assert(!PlanSegments(t,s,&b,plan,20,owned));
+    local[1] = 100;
+    b.pre[0] = 0;
+    assert(!PlanSegments(t,s,&b,plan,20,owned));
+    s.tokens = INT32_MAX;
+    assert(!PlanSegments(t,s,nullptr,plan,20,owned));
+    s.tokens = 1;
+    assert(!PlanSegments(t,s,nullptr,plan,20,owned));
+}

@@ -30,7 +30,7 @@ CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有�
 
 - `FlashKdaCpTopology` 的 `world` 为 CP，取值 2～128。`rank` 为本进程的逻辑编号。`rankToPe` 是 0 到 CP−1 的排列，`hostByPe` 按 PE 给出非负主机编号。两个数组均有 CP 项。
 - `FlashKdaCpShape` 的 `heads` 为 HV，取 1～128 间任意整数。`tokens` 为正的 int32 值 T。全局长度按 int64 计算，实际可用长度受显存和同步超时约束。
-- `cuSeqlens` 是严格递增的 int64 全局边界数组，`boundaryCount` 是数组元素数。Dense 使用 `[0, CP × T]`，Packed 依次给出所有序列的起止边界。Rank r 持有区间 `[r × T, (r + 1) × T)`，与各序列相交后最多形成 64 个本地段。跨卡的同一序列延续状态，新序列从零状态开始。
+- `cuSeqlens` 是严格递增的 int64 全局边界数组，`boundaryCount` 是数组元素数。Dense 使用 `[0, CP × T]`，Packed 依次给出所有序列的起止边界。Rank r 持有区间 `[r × T, (r + 1) × T)`，每个非空交集形成一个本地段。跨卡的同一序列延续状态，新序列从零状态开始。
 
 ## 会话与错误处理
 
@@ -97,7 +97,7 @@ ctx = build_flash_kda_cp_context(cu_seqlens, session=session, partition_layout="
 out = flash_kda_cp(q, k, v, g, beta, cp_context=ctx, layout="NTD", **options).out
 ```
 
-设 P 为 CP 大小，T 为全局 token 数。要求 T 能被 2P 整除，分片宽度 W = T / (2P) 且 W > 0。按自然顺序给 2P 个分片从零编号，Rank r 的本地顺序是 r、2P−1−r。两个分片内部均按 token 递增排列。输出与本地输入同序。W 可以不对齐 32 或 64。全局序列边界必须从零开始且严格递增。包含半段切点在内，每卡两个分片合计最多 64 段。即使前后段来自同一序列，也要给出切点。
+设 P 为 CP 大小，T 为全局 token 数。要求 T 能被 2P 整除，分片宽度 W = T / (2P) 且 W > 0。按自然顺序给 2P 个分片从零编号，Rank r 的本地顺序是 r、2P−1−r。两个分片内部均按 token 递增排列。输出与本地输入同序。W 可以不对齐 32 或 64。全局序列边界必须从零开始且严格递增。两个分片各自统计非空交集，再合计本地段数。即使前后段来自同一序列，也要给出切点。
 
 以 CP4、T=32 为例，8 个分片各 4 个 token。Rank 0 持有 [0,4) 和 [28,32)，Rank 3 持有 [12,16) 和 [16,20)。若 16 不是请求边界，Rank 3 本地传递状态。若 16 恰好结束一个请求，后一请求使用自己的初态，未指定时为零。其他 Rank 的两半即使属于同一请求也不能在本地直接相接。
 
@@ -142,7 +142,10 @@ output_final_state=True 时返回 FP32 final_state，第一维按 local_seg_seq_
 ## C64 与前向缓存
 
 每个本地逻辑段独立按 64 行向上取整。T 表示本卡 token 数，S 为本地段数，C 为各段块数之和。
-例如 33 与 31 两段共有两块。Zigzag 两半各 65 行时共有四块。两种分区均要求 S ≤ 64，Zigzag 两半合计。
+例如 33 与 31 两段共有两块。Zigzag 两半各 65 行时共有四块。两种分区均要求 S ≤ 本地有效 token 数，Zigzag 两半合计。
+所有 Rank 都在 64 段内时沿用原计划。任一 Rank 超过 64 段时，全组使用动态 C1。
+全局边界个数必须能用正 INT32 表示，本地长度上限为 INT32_MAX − 64。可用规模还受设备内存及通信时限限制。
+估算状态内存时请提供实际 num_segments 和 num_chunks，省略段数时按每个 token 一段估算。
 A5 仍按 C32 计数，两端的块缓存不可直接交换。
 
 返回值固定为 16 字段。普通推理的 14 个缓存字段为 `None`。推理时可以单独传

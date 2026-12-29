@@ -147,7 +147,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     if (globalSeqStart < 0 || globalSeqStart > INT32_MAX ||
         ((!initialState || partitionLayout) && globalSeqStart) ||
         (partitionLayout != 0 && partitionLayout != 1) ||
-        (partitionLayout ? (frontNumSeqs <= 0 || frontNumSeqs >= MaxSegments) : frontNumSeqs != 0) || epoch < 1 || epoch > INT32_MAX ||
+        (partitionLayout ? (frontNumSeqs <= 0 || frontNumSeqs >= INT32_MAX) : frontNumSeqs != 0) || epoch < 1 || epoch > INT32_MAX ||
         (exchangeMode != 0 && exchangeMode != 2 && exchangeMode != 5 && exchangeMode != 6) ||
         !std::isfinite(static_cast<float>(scale))) return ACLNN_ERR_PARAM_INVALID;
     const float bound = useGateInKernel ? static_cast<float>(lowerBound) : 0.f;
@@ -179,8 +179,8 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         !(packed ? Shape(beta, bt, {i,j}) : Shape(beta, bt, {1,i,j})) ||
         !(packed ? Shape(out, DT::DT_BF16, {t,hv,128}) : Shape(out, DT::DT_BF16, {1,t,hv,128})) ||
         !op::IsContiguous(out) || (aLog && (!Shape(aLog, DT::DT_FLOAT, {hv}) || !op::IsContiguous(aLog))) ||
-        !Vector(localCuSeqlens, DT::DT_INT32, MaxSegments + 1) ||
-        !Vector(commContext, DT::DT_INT64, MaxRanks * MaxSegments + 1) ||
+        !Vector(localCuSeqlens, DT::DT_INT32, t + 1) ||
+        !Vector(commContext, DT::DT_INT64, std::min<int64_t>(INT32_MAX, MaxRanks * t + 1)) ||
         preNumRanksByPart->Size() != 1 + partitionLayout || postNumRanksByPart->Size() != 1 + partitionLayout ||
         (partitionLayout && (t % 2 || frontNumSeqs + 1 >= localCuSeqlens->GetViewShape().GetDim(0)))) return ACLNN_ERR_PARAM_INVALID;
     if (finalState && (!Shape(finalState, DT::DT_FLOAT,

@@ -32,7 +32,9 @@ def run():
             packed = list(range(63)) + list(range(130,193)) + [260,390,520]
             dense = build_flash_kda_cp_context(packed, session=session, partition_layout=layout)
             assert dense.metadata.num_segments == 64
-            for bad in (sorted(packed + [63]), [0, 519], [0, 518], [0, 12, 12, 520]):
+            extra = build_flash_kda_cp_context(sorted(packed + [63]), session=session, partition_layout=layout)
+            assert extra.metadata.num_segments == (65 if rank == 0 else 64)
+            for bad in ([0, 519], [0, 518], [0, 12, 12, 520]):
                 try:
                     build_flash_kda_cp_context(bad, session=session, partition_layout=layout)
                 except (ValueError, RuntimeError):

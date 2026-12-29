@@ -24,11 +24,12 @@ int main()
             ++calls;
             assert(r == V::route && a == V::assisted && m == V::roots && g == V::ragged && e == V::extended);
         };
+        assert(VisitVariant<3>(key,check) == (e == 3));
         assert(VisitVariant<2>(key,check) == (e == 2));
         assert(VisitVariant<1>(key,check) == (e == 1));
         assert(VisitVariant<0>(key,check) == !e);
         assert(calls == 1);
     }
-    assert(seen.size() == 26 && rejected == 1162);
-    std::puts("26 unique CANN keys, 1162 rejected, one dispatch per legal key");
+    assert(seen.size() == 27 && rejected == 1161);
+    std::puts("27 unique CANN keys, 1161 rejected, one dispatch per legal key");
 }

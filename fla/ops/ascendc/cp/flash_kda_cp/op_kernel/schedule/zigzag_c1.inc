@@ -26,7 +26,9 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
 #ifdef FLA_CP_IO
-    inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+    if (Extended != 3 || (view.mode & Contract::WithIO)) {
+        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+    }
 #endif
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
@@ -34,8 +36,16 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
         uint64_t chunk = 0;
         const int ticket = (epoch - 1) * 128 + h + 1;
         for (int i = 0; i < view.segments; ++i) {
+#ifdef FLA_CP_SEGMENTS
+            const auto edges = *reinterpret_cast<__gm__ uint64_t*>(meta + Contract::LocalEdgesWord * 4);
+            const auto* local = reinterpret_cast<const __gm__ int32_t*>(edges);
+            const auto& d = view.parts[i >= view.parts[0].stop];
+            Segment s{local[i], local[i+1], i == d.start ? d.from : Contract::Boundary,
+                      i+1 == d.stop ? d.to : Contract::Boundary, d.part};
+#else
             const auto& d = view.parts[i];
             Segment s{d.start, d.stop, d.from, d.to, d.part};
+#endif
             for (int pos = s.start, span = 0; pos < s.stop; pos += span) {
                 span = s.stop - pos < DIRECT_TOKENS ? s.stop - pos : DIRECT_TOKENS;
                 PrepareBatch<Gate>(g, inputs, h, pos, span);
@@ -58,7 +68,7 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
                                pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr, view.mode & Contract::StateVK,
                                inputs.io, chunk * view.heads + h, uint64_t(h) * view.tokens + pos,
                                pos == s.start && (initial || i == 0 || (inputs.io && inputs.io->segmented))
-                                   ? i * view.heads + h : -1);
+                                   ? int64_t(i) * view.heads + h : -1);
                 chunk += (span+BT-1)/BT;
 #else
                 Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,

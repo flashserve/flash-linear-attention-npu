@@ -94,10 +94,10 @@ def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_
     if partition_layout not in ("contiguous", "zigzag") or (partition_layout == "zigzag" and length % 2):
         raise ValueError("invalid partition layout or length")
     h = num_heads if qk_heads is None else qk_heads
-    segments = min(64, length) if num_segments is None else num_segments
+    segments = length if num_segments is None else num_segments
     minimum = 2 if partition_layout == "zigzag" else 1
     if (type(h) is not int or not 1 <= h <= num_heads or num_heads % h or
-            type(segments) is not int or not minimum <= segments <= min(64, length)):
+            type(segments) is not int or not minimum <= segments <= length):
         raise ValueError("invalid Q/K heads or local segment count")
     maximum = segments + (length-segments)//64
     chunks = maximum if num_chunks is None else num_chunks

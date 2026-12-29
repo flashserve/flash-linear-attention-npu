@@ -10,7 +10,10 @@ namespace Contract {
 constexpr int MaxRanks = 128;
 constexpr int HelperCapacity = 8;
 constexpr int SlotsPerHelper = 5;
+// Inline plan capacity only. Dynamic plans store two shard ranges instead.
 constexpr int MaxSegments = 64;
+constexpr int LocalEdgesWord = 14; // after two descriptors, aligned GM address
+static_assert(LocalEdgesWord % 2 == 0 && LocalEdgesWord >= 3 + 2 * 5);
 constexpr int Levels = 7;
 // Segment descriptors (and single-segment MR words) keep their offsets.
 constexpr int QkGroupWord = 3 + 5 * MaxSegments;

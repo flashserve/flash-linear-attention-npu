@@ -57,8 +57,8 @@ class ZigzagMetadata(unittest.TestCase):
         for edges in ([0, 7], [0, 9], [0, 1, 1, 8], [0, 5, 2, 8], [0, 0], [0, 2**40]):
             with self.assertRaises((ValueError, OverflowError)):
                 build_zigzag_metadata(edges, rank=0, world_size=4)
-        with self.assertRaises(ValueError):
-            build_zigzag_metadata(list(range(257)), rank=0, world_size=2)
+        dense = build_zigzag_metadata(list(range(257)), rank=0, world_size=2)
+        self.assertEqual((dense.num_segments, dense.front_count, dense.num_chunks), (128, 64, 128))
         with self.assertRaises(ValueError):
             build_zigzag_metadata([0, 8], rank=4, world_size=4)
         with self.assertRaises(NotImplementedError):

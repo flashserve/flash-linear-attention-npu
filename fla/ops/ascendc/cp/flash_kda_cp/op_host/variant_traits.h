@@ -25,7 +25,9 @@ inline bool LegalVariant(unsigned route, unsigned aux, unsigned mr, unsigned rag
 #define KDA_BASE(R, A, M, G) KDA_ROW(R, A, M, G, 0)
 #define KDA_EXT(R, A, M, G) KDA_ROW(R, A, M, G, 1)
 #define KDA_IO(R, A, M, G) KDA_ROW(R, A, M, G, 2)
+#define KDA_SEG(R, A, M, G) KDA_ROW(R, A, M, G, 3)
 #include "variants.def"
+#undef KDA_SEG
 #undef KDA_IO
 #undef KDA_EXT
 #undef KDA_BASE
@@ -47,7 +49,9 @@ inline bool VisitVariant(uint64_t key, Visitor visit)
 #define KDA_BASE(R, A, M, G) KDA_ROW(R, A, M, G, 0)
 #define KDA_EXT(R, A, M, G) KDA_ROW(R, A, M, G, 1)
 #define KDA_IO(R, A, M, G) KDA_ROW(R, A, M, G, 2)
+#define KDA_SEG(R, A, M, G) KDA_ROW(R, A, M, G, 3)
 #include "variants.def"
+#undef KDA_SEG
 #undef KDA_IO
 #undef KDA_EXT
 #undef KDA_BASE

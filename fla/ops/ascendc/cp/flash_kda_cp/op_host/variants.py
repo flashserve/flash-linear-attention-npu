@@ -16,15 +16,15 @@ def variants():
         line = raw.split("//", 1)[0].strip()
         if not line:
             continue
-        match = re.fullmatch(r"KDA_(BASE|EXT|IO)\((\w+), ([01]), ([01]), ([01])\)", line)
+        match = re.fullmatch(r"KDA_(BASE|EXT|IO|SEG)\((\w+), ([01]), ([01]), ([01])\)", line)
         if not match:
             raise ValueError(line)
         kind, name, aux, mr, ragged = match.groups()
-        row = tuple(map(int, (routes[name], aux, mr, ragged, ("BASE", "EXT", "IO").index(kind))))
+        row = tuple(map(int, (routes[name], aux, mr, ragged, ("BASE", "EXT", "IO", "SEG").index(kind))))
         rows.append((row, name))
     keys = {r for r, _ in rows}
-    if len(keys) != len(rows) or [sum(r[-1] == i for r in keys) for i in range(3)] != [18, 4, 4]:
-        raise ValueError("expected exactly 18 original, 4 extended and 4 strided/cache specializations")
+    if len(keys) != len(rows) or [sum(r[-1] == i for r in keys) for i in range(4)] != [18, 4, 4, 1]:
+        raise ValueError("expected exactly 18 original, 4 extended, 4 strided/cache and 1 dynamic specializations")
 
     # The Ascend C frontend must see literal DECL/SEL calls in its input.
     path = HERE.parent / "op_kernel/flash_kda_cp_tiling_key.h"
@@ -50,7 +50,7 @@ def variants():
 if __name__ == "__main__":
     rows = variants()
     if sys.argv[1:] == ["--check"]:
-        print("26 variants match the CANN declaration")
+        print("27 variants match the CANN declaration")
     else:
         for (_, aux, mr, ragged, ext), name in rows:
             if not ext:

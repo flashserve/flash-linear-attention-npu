@@ -78,6 +78,8 @@ def sample(session, tag, width, folded, policy, norm=True, logits=True, seeded=F
     r, p = session.rank, session.world_size
     n = p * width * (2 if folded else 1)
     edges = [0, n] if not seeded else [0, 1, n-3, n]
+    if tag.startswith(("dynamic_", "inline_")):
+        edges = list(range(69 if tag.startswith("dynamic_") else 63)) + [n]
     if tag.startswith('packed'):
         edges = [0, 33, 64, n]
     ctx = build_flash_kda_cp_context(edges, session=session, partition_layout='zigzag' if folded else 'contiguous')
@@ -143,6 +145,18 @@ def sample(session, tag, width, folded, policy, norm=True, logits=True, seeded=F
         if name == 'out' and got.ndim == 4:
             got = got[0]
         assert got.shape == expected.shape and torch.isfinite(got).all(), (name, got.shape, expected.shape)
+        if tag.startswith(("dynamic_", "inline_")):
+            import hashlib
+            digest = hashlib.sha256(x.cpu().view(torch.uint8).numpy()).hexdigest()
+            print("FIELD", tag, name, str(x.dtype), list(x.shape), digest,
+                  (got-expected).abs().max().item(), (got-expected).norm().item()/max(expected.norm().item(), 1e-30))
+            if name in ("aqk", "akk"):
+                offset = 0
+                for left, right in pieces:
+                    for start in range(left, right, 64):
+                        size = min(64, right-start)
+                        assert not got[:, :, offset:offset+size, size:].count_nonzero()
+                        offset += size
         if name in ('H0', 'final_state', 'out'):
             # As in test_extended, random FP64 state/output errors are diagnostic.
             print('REL', name, (got-expected).norm().item() / max(expected.norm().item(), 1e-30))

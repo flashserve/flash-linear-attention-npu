@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Included inside FlashKdaCp::Host by plan.cpp.
+bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const ShardBinding *b,
+                  Plan &plan, int groups, std::vector<int32_t> &owned)
+{
+    const auto *edges = s.cuSeqlens;
+    const int n = s.boundaryCount;
+    const bool folded = b && b->front;
+    const int parts = folded ? 2 : 1;
+    int hosts;
+    if (!ValidTopology(t, hosts) || groups <= 0 || groups > MaxRanks ||
+        s.heads < 1 || s.heads > 128 || !edges || n < 2 || s.tokens < 1 ||
+        s.tokens > INT32_MAX - 64 || s.tokens % parts ||
+        n > int64_t(t.world)*s.tokens + 1 || edges[0] || edges[n-1] != int64_t(t.world)*s.tokens) return false;
+    const int total = t.world * parts, w = s.tokens / parts;
+    auto owner = [&](int j) { return folded ? std::min(j, total-1-j) : j; };
+    // No rank-local decision, even when just one remote shard overflows.
+    bool dynamic = false;
+    if (n - 1 + parts - 1 > MaxSegments) {
+        for (int i = 1; i < n; ++i) if (edges[i] <= edges[i-1]) return false;
+        int counts[MaxRanks]{};
+        for (int j = 0; j < total; ++j) {
+            auto begin = std::upper_bound(edges, edges+n, int64_t(j)*w)-1;
+            auto end = std::lower_bound(begin, edges+n, int64_t(j+1)*w);
+            if ((counts[owner(j)] += int(end-begin)) > MaxSegments) {
+                dynamic = true;
+                break;
+            }
+        }
+    }
+    if (!dynamic) return b ? BuildZigzag(t, s, *b, plan, groups) : BuildPlan(t, s, plan, groups);
+    if (b && (!b->local || b->length <= parts || b->length > s.tokens+1 ||
+              b->local[0] || b->front < 0 || b->front >= b->length-1)) return false;
+
+    plan = {};
+    plan.dynamic = true;
+    plan.route = FLASH_KDA_CP_ZIGZAG_C1;
+    plan.primary = plan.launch = std::min(s.heads, groups);
+    plan.words = HeaderWords;
+    auto *m = plan.meta;
+    m[0] = s.tokens;
+    m[1] = s.heads;
+    if (!b) owned.push_back(0);
+    auto peer = [&](int j) {
+        return owner(j) == t.rank ? Contract::LocalTurn : t.rankToPe[owner(j)];
+    };
+    int pos = 0, prev = 0;
+    for (int side = 0; side < parts; ++side) {
+        const int j = side ? total-1-t.rank : t.rank;
+        const int64_t base = int64_t(j)*w, stop = base+w;
+        auto first = std::upper_bound(edges, edges+n, base)-1;
+        auto last = std::lower_bound(first, edges+n, stop);
+        if (b && (j-*first/w != b->pre[side] || (*last-1)/w-j != b->post[side])) return false;
+        // Descriptor start/stop index the local segment list, not token rows.
+        auto *d = m + Contract::SegmentBase + side * Contract::SegmentWords;
+        d[0] = pos;
+        d[2] = *first < base ? peer(j-1) : Contract::Boundary;
+        d[3] = *last > stop ? peer(j+1) : Contract::Boundary;
+        d[4] = side;
+        for (auto q = first; q < last; ++q) {
+            const int end = side*w + int(std::min(q[1],stop)-base);
+            ++pos;
+            if (b && (pos >= b->length || b->local[pos] != end)) return false;
+            if (!b) owned.push_back(end);
+            plan.longest = std::max(plan.longest, end-prev);
+            prev = end;
+        }
+        d[1] = pos;
+        if (folded && !side && pos != b->front) return false;
+    }
+    m[2] = pos;
+    return !b || pos == b->length-1;
+}
