@@ -2,6 +2,26 @@
 
 namespace KdaForward::Chunk32
 {
+template <uint64_t M, uint64_t N, uint64_t ElementSize>
+__aicore__ inline void ub_l1_single(const AscendC::LocalTensor<uint8_t> &ub,
+                                     const AscendC::LocalTensor<uint8_t> &l1)
+{
+    using Element = typename AscendC::Std::conditional<ElementSize == 4, float, bfloat16_t>::type;
+    AscendC::DataCopy(l1.ReinterpretCast<Element>(), ub.ReinterpretCast<Element>(), M * N);
+}
+
+template <uint64_t M, uint64_t N, uint16_t SrcGap, uint16_t DstGap>
+__aicore__ inline void CopyNz(const AscendC::LocalTensor<uint8_t> &ub,
+                              const AscendC::LocalTensor<uint8_t> &l1)
+{
+    AscendC::DataCopyParams p;
+    p.blockCount = N * sizeof(bfloat16_t) / 32;
+    p.blockLen = M;
+    p.srcStride = SrcGap;
+    p.dstStride = DstGap;
+    AscendC::DataCopy(l1.ReinterpretCast<bfloat16_t>(), ub.ReinterpretCast<bfloat16_t>(), p);
+}
+
 template <class Layout> class VectorDataMove : public ScheduleKernel
 {
 protected:
@@ -10,7 +30,7 @@ protected:
     {
         auto v_kds1_ub_addr = Ub(Layout::addrUB[v_kds1_ub] * 512);
         auto v_kds1_addr = L1b(Layout::addrL1[v_kds1] * 1024 + 16 * 16 * 2 * head.subid);
-        ub_l1_src_strided_dst_strided_nz<16, 128, 2>(v_kds1_ub_addr, v_kds1_addr);
+        CopyNz<16, 128, 1, 16>(v_kds1_ub_addr, v_kds1_addr);
     }
 
     // EarlyReady signals QD or KI as soon as its transfer completes, before the other operands.
@@ -26,15 +46,15 @@ protected:
         auto qd2_addr = L1b(Layout::addrL1[qd2] * 1024 + 16 * 128 * 2 * head.subid);
         auto kd_addr = L1b(Layout::addrL1[kd] * 1024 + 32 * 128 * 2 * head.subid);
         auto kd2_addr = L1b(Layout::addrL1[kd2] * 1024 + 16 * 128 * 2 * head.subid);
-        ub_l1_src_strided_nz<32, 128, 2>(qd_ub_addr, qd_addr);
-        ub_l1_src_strided_nz<16, 128, 2>(qd2_ub_addr, qd2_addr);
+        CopyNz<32, 128, 1, 0>(qd_ub_addr, qd_addr);
+        CopyNz<16, 128, 1, 0>(qd2_ub_addr, qd2_addr);
         if constexpr (EarlyReady)
         {
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(qd);
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(qd2);
         }
-        ub_l1_src_strided_nz<32, 128, 2>(kd_ub_addr, kd_addr);
-        ub_l1_src_strided_nz<16, 128, 2>(kd2_ub_addr, kd2_addr);
+        CopyNz<32, 128, 1, 0>(kd_ub_addr, kd_addr);
+        CopyNz<16, 128, 1, 0>(kd2_ub_addr, kd2_addr);
     }
 
     template <bool EarlyReady = false>
@@ -49,12 +69,12 @@ protected:
         auto kr_addr = L1b(Layout::addrL1[kr] * 1024 + 32 * 128 * 2 * head.subid);
         auto gamma_addr = L1b(Layout::addrL1[gamma] * 1024 + 512 * head.subid);
         auto beta_addr = L1b(Layout::addrL1[beta] * 1024 + 128 * head.subid);
-        ub_l1_src_strided_nz<32, 128, 2>(ki_ub_addr, ki_addr);
+        CopyNz<32, 128, 1, 0>(ki_ub_addr, ki_addr);
         if constexpr (EarlyReady)
         {
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(ki);
         }
-        ub_l1_src_strided_nz<32, 128, 2>(kr_ub_addr, kr_addr);
+        CopyNz<32, 128, 1, 0>(kr_ub_addr, kr_addr);
         ub_l1_single<1, 128, 4>(gamma_ub_addr, gamma_addr);
         ub_l1_single<1, 32, 4>(beta_ub_addr, beta_addr);
     }
@@ -91,7 +111,7 @@ protected:
             }
         }
         auto target = L1b(Layout::addrL1[dst] * 1024 + 64 * 16 * 2 * head.subid);
-        ub_l1_dst_strided_nz<64, 128, 2>(state, target);
+        CopyNz<64, 128, 0, 64>(state, target);
     }
 };
 } // namespace KdaForward::Chunk32

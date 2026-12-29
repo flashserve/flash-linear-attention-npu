@@ -23,23 +23,10 @@ struct KdaFd32TilingData {
     uint64_t gateFlags;
 };
 
-// C/V 共享形状和地址单位；各侧独有常量仍留在对应实现头。
-constexpr uint32_t key_dim = 128;
-constexpr uint32_t value_dim = 128;
-constexpr uint32_t chunk_size = 32;
-constexpr uint32_t chunk_half_rows = chunk_size / 2;
-constexpr uint32_t tokens_per_group = 4 * chunk_size;
 constexpr int32_t fractal_len = 16;
-constexpr int32_t fractal_elems = fractal_len * fractal_len;
-constexpr uint32_t state_k_half = key_dim / 2;
-constexpr uint32_t value_tile = value_dim / 4;
 constexpr uint32_t l1_window_bytes = 512 * 1024;
-constexpr uint32_t ub_addr_unit = 512;
-constexpr uint32_t l1_addr_unit = 1024;
-constexpr uint64_t default_epsilon_bits = 0x3F50624Du; // FP32 位模式：0.814。
 
 // CrossCore event ID；保留现有名称，避免同步协议两端出现不对称的重命名。
-constexpr uint32_t FIXtoMTE3_L1Release = 0;
 constexpr uint32_t FIXtoMTE3_UBReady = 2;
 constexpr uint32_t FIXtoV_UBReady = 3;
 constexpr uint32_t MTE1toV_UBReady = 5;
@@ -51,7 +38,6 @@ constexpr uint32_t MTE1toMTE3_L1Release = 12;
 constexpr uint32_t MTE3toFIX_UBRelease = 14;
 
 constexpr uint32_t sync_type_count = 16;
-constexpr uint32_t sync_queue_depth = 30;
 constexpr uint32_t sync_init_flag_count = 8;
 constexpr uint32_t cv_sync_mode = 4;             // AIC 与指定 AIV 之间的 mode-4 同步。
 constexpr uint32_t sync_phase_period = 15;       // 同一 flagId 每 15 次切换一次滚动相位。
@@ -69,21 +55,10 @@ constexpr uint32_t peer_vector_flag_offset = 16; // 另一 AIV 使用的 CrossCo
 class SyncCV
 {
 public:
-    uint32_t setState[sync_type_count] = {};
-    uint32_t setQueue[sync_type_count][sync_queue_depth] = {};
-    uint32_t queueHead[sync_type_count] = {};
-    uint32_t queueTail[sync_type_count] = {};
     uint32_t flagCount[sync_type_count] = {};
 
     __aicore__ inline void Init()
     {
-        // 每个任务开始时清零软件伪 Set 队列。
-        for (uint32_t i = 0; i < sync_type_count; ++i) {
-            setState[i] = 0;
-            queueHead[i] = 0;
-            queueTail[i] = 0;
-        }
-        // flagCount 记录硬件 CrossCore flag 的滚动相位，必须跨 task 保留。
         for (uint32_t i = 0; i < sync_init_flag_count; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(i);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(i);
@@ -92,9 +67,9 @@ public:
     }
 
     template <uint32_t eventType>
-    __aicore__ inline void SetIntraBlock(uint32_t bufferId)
+    __aicore__ inline void SetIntraBlock(uint32_t)
     {
-        if constexpr (eventType == FIXtoMTE3_L1Release || eventType == FIXtoV_UBReady) {
+        if constexpr (eventType == FIXtoV_UBReady) {
             const uint32_t phase = (flagCount[eventType] / sync_phase_period) & 1U;
             AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_FIX>(eventType + phase);
             AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_FIX>(eventType + phase + peer_vector_flag_offset);
@@ -110,38 +85,6 @@ public:
         } else if constexpr (eventType == MTE1toV_UBReady) {
             AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_MTE1>(eventType);
             AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_MTE1>(eventType + peer_vector_flag_offset);
-        } else {
-            setState[eventType] |= uint32_t{1} << bufferId;
-            setQueue[eventType][queueHead[eventType]] = bufferId;
-            queueHead[eventType]++;
-            queueHead[eventType] -= sync_queue_depth * (queueHead[eventType] >= sync_queue_depth);
-        }
-    }
-
-    template <uint32_t eventType>
-    __aicore__ inline void WaitIntraBlock(uint32_t bufferId)
-    {
-        while ((setState[eventType] & (uint32_t{1} << bufferId)) != 0U) {
-            const uint32_t queuedBufferId = setQueue[eventType][queueTail[eventType]];
-            queueTail[eventType]++;
-            queueTail[eventType] -= sync_queue_depth * (queueTail[eventType] >= sync_queue_depth);
-            setState[eventType] &= ~(uint32_t{1} << queuedBufferId);
-            if constexpr (eventType == VtoFIX_UBRelease || eventType == MTE3toFIX_UBRelease) {
-                const uint32_t phase = (flagCount[eventType] / sync_phase_period) & 1U;
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_FIX>(eventType + phase);
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_FIX>(eventType + phase + peer_vector_flag_offset);
-                flagCount[eventType]++;
-            }
-            if constexpr (eventType == MTE3toMTE1_L1Ready) {
-                const uint32_t phase = (flagCount[eventType] / sync_phase_period) & 1U;
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(eventType + phase);
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(eventType + phase + peer_vector_flag_offset);
-                flagCount[eventType]++;
-            }
-            if constexpr (eventType == VtoMTE1_UBRelease || eventType == MTE3toMTE1_UBRelease) {
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(eventType);
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(eventType + peer_vector_flag_offset);
-            }
         }
     }
 
@@ -158,28 +101,17 @@ public:
 class SyncCV
 {
 public:
-    uint32_t setState[sync_type_count] = {};
-    uint32_t setQueue[sync_type_count][sync_queue_depth] = {};
-    uint32_t queueHead[sync_type_count] = {};
-    uint32_t queueTail[sync_type_count] = {};
     uint32_t flagCount[sync_type_count] = {};
 
     __aicore__ inline void Init()
     {
-        // 每个任务开始时清零软件伪 Set 队列，使簿记从任务起点重新开始。
-        for (uint32_t i = 0; i < sync_type_count; ++i) {
-            setState[i] = 0;
-            queueHead[i] = 0;
-            queueTail[i] = 0;
-        }
-        // flagCount 记录硬件 CrossCore flag 的滚动相位，必须跨 task 保留。
         for (uint32_t i = 0; i < sync_init_flag_count; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(i);
         }
     }
 
     template <uint32_t eventType>
-    __aicore__ inline void SetIntraBlock(uint32_t bufferId)
+    __aicore__ inline void SetIntraBlock(uint32_t)
     {
         if constexpr (eventType == VtoFIX_UBRelease) {
             const uint32_t phase = (flagCount[eventType] / sync_phase_period) & 1U;
@@ -193,37 +125,6 @@ public:
             flagCount[eventType]++;
         } else if constexpr (eventType == MTE3toMTE1_UBRelease) {
             AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_MTE3>(eventType);
-        } else {
-            setState[eventType] |= uint32_t{1} << bufferId;
-            setQueue[eventType][queueHead[eventType]] = bufferId;
-            queueHead[eventType]++;
-            queueHead[eventType] -= sync_queue_depth * (queueHead[eventType] >= sync_queue_depth);
-        }
-    }
-
-    template <uint32_t eventType>
-    __aicore__ inline void WaitIntraBlock(uint32_t bufferId)
-    {
-        while ((setState[eventType] & (uint32_t{1} << bufferId)) != 0U) {
-            const uint32_t queuedBufferId = setQueue[eventType][queueTail[eventType]];
-            queueTail[eventType]++;
-            queueTail[eventType] -= sync_queue_depth * (queueTail[eventType] >= sync_queue_depth);
-            setState[eventType] &= ~(uint32_t{1} << queuedBufferId);
-            if constexpr (eventType == FIXtoV_UBReady) {
-                const uint32_t phase = (flagCount[eventType] / sync_phase_period) & 1U;
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_V>(eventType + phase);
-            }
-            if constexpr (eventType == MTE1toV_UBReady) {
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_V>(eventType);
-            }
-            if constexpr (eventType == FIXtoMTE3_L1Release || eventType == MTE1toMTE3_L1Release) {
-                const uint32_t phase = (flagCount[eventType] / sync_phase_period) & 1U;
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE3>(eventType + phase);
-            }
-            if constexpr (eventType == FIXtoMTE3_UBReady) {
-                AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE3>(eventType);
-            }
-            flagCount[eventType]++;
         }
     }
 

@@ -20,9 +20,11 @@ __aicore__ inline void FinishTask()
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
-class ScheduleKernel : public ::Kernel<bfloat16_t>
+class ScheduleKernel
 {
 protected:
+    SyncCV syncCV;
+
     template <pipe_t pipe, uint32_t event> __aicore__ inline void Wait()
     {
         uint32_t flag = event;

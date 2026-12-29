@@ -4,6 +4,87 @@
 
 namespace KdaForward::Chunk32
 {
+constexpr uint32_t l0a_window_bytes = 64 * 1024;
+constexpr uint32_t l0b_window_bytes = 64 * 1024;
+constexpr uint32_t l0c_window_bytes = 256 * 1024;
+constexpr uint32_t ub_window_bytes = 248 * 1024;
+
+template <typename U>
+__aicore__ inline AscendC::LocalTensor<U> L0a(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<U>(AscendC::TPosition::A2, byteOff, (l0a_window_bytes - byteOff) / sizeof(U));
+}
+
+template <typename U>
+__aicore__ inline AscendC::LocalTensor<U> L0b(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<U>(AscendC::TPosition::B2, byteOff, (l0b_window_bytes - byteOff) / sizeof(U));
+}
+
+template <typename U>
+__aicore__ inline AscendC::LocalTensor<U> L0c(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<U>(AscendC::TPosition::CO1, byteOff, (l0c_window_bytes - byteOff) / sizeof(U));
+}
+
+template <typename U>
+__aicore__ inline AscendC::LocalTensor<U> L1b(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<U>(AscendC::TPosition::A1, byteOff, (l1_window_bytes - byteOff) / sizeof(U));
+}
+
+template <typename U>
+__aicore__ inline AscendC::LocalTensor<U> Ub(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<U>(AscendC::TPosition::VECCALC, byteOff, (ub_window_bytes - byteOff) / sizeof(U));
+}
+
+template <uint64_t M, uint64_t N, uint64_t Gap, bool Transpose = false>
+__aicore__ inline void LoadL0(const AscendC::LocalTensor<bfloat16_t> &src,
+                              const AscendC::LocalTensor<bfloat16_t> &dst)
+{
+    AscendC::LoadData2DParamsV2 p;
+    p.mStartPosition = 0;
+    p.kStartPosition = 0;
+    p.mStep = M / fractal_len;
+    p.kStep = N / fractal_len;
+    p.srcStride = (M + Gap) / fractal_len;
+    p.dstStride = (Transpose ? N : M) / fractal_len;
+    p.ifTranspose = Transpose;
+    p.sid = 0;
+    AscendC::LoadData(dst, src, p);
+}
+
+template <uint64_t M, uint64_t N>
+__aicore__ inline void copy_l0c_to_l1_bf16(const AscendC::LocalTensor<bfloat16_t> &l1,
+                                           const AscendC::LocalTensor<float> &l0c)
+{
+    AscendC::DataCopyCO12DstParams p;
+    p.nSize = N;
+    p.mSize = M;
+    p.dstStride = M;
+    p.srcStride = M;
+    p.quantPre = QuantMode_t::F322BF16;
+    p.nz2ndEn = false;
+    AscendC::DataCopy(l1, l0c, p);
+}
+
+template <uint64_t M, uint64_t K, uint64_t N, bool Accumulate = false>
+__aicore__ inline void Matmul(const AscendC::LocalTensor<float> &c,
+                              const AscendC::LocalTensor<bfloat16_t> &a,
+                              const AscendC::LocalTensor<bfloat16_t> &b)
+{
+    AscendC::MmadParams p;
+    p.m = M;
+    p.n = N;
+    p.k = K;
+    p.unitFlag = 0;
+    p.cmatrixSource = false;
+    p.cmatrixInitVal = !Accumulate;
+    p.disableGemv = true;
+    AscendC::Mmad(c, a, b, p);
+}
+
 template <int M>
 __aicore__ inline void CopyNzPair(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src)
 {
@@ -16,13 +97,39 @@ __aicore__ inline void CopyNzPair(AscendC::LocalTensor<float> dst, AscendC::Loca
 
 template <class Layout> class CubeOps : public ScheduleKernel
 {
+public:
+    __aicore__ inline void Init()
+    {
+        constexpr uint32_t quant_pre_m1_shift = 13;
+        constexpr uint32_t quant_pre_exponent_shift = 10;
+        constexpr uint64_t quant_pre_ieee754_one_exponent = 127;
+        constexpr uint64_t ctrl_hif8_mask = uint64_t{1} << 45;
+        constexpr uint64_t ctrl_saturation_mask = uint64_t{1} << 48;
+        constexpr uint64_t ctrl_mmad_n_first_mask = uint64_t{1} << 51;
+        // SPR.QUANT_PRE[31:13]：M1 使用 TF32 位模式 1.0，符号位和尾数位均为 0。
+        constexpr uint64_t quantPreM1 =
+            (quant_pre_ieee754_one_exponent << quant_pre_exponent_shift) << quant_pre_m1_shift;
+        set_quant_pre(quantPreM1);
+
+        // loop3_size 为 1 时源/目的 stride 无效，因此只需配置低 16 位。
+        constexpr uint64_t loop3Size = 1;
+        set_loop3_para(loop3Size);
+
+        // SPR.CTRL：关闭 HiF8，开启饱和模式，并选择 N-first mmad 方向。
+        // CTRL[49] 的 FP8 NaN preservation mode 保持原值。
+        uint64_t ctrl = get_ctrl();
+        ctrl &= ~ctrl_hif8_mask;
+        ctrl |= ctrl_saturation_mask | ctrl_mmad_n_first_mask;
+        set_ctrl(ctrl);
+    }
+
 protected:
     __aicore__ inline void matmul_y(uint32_t y1_c, uint32_t y1_a, uint32_t y1_b)
     {
         auto m_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[y1_a] * 1024);
         auto v_kds_l0b_addr = L0b<bfloat16_t>(Layout::addrL0B[y1_b] * 1024);
         auto y_l0c_addr = L0c<float>(Layout::addrL0C[y1_c] * 1024);
-        mmad<32, 32, 128>(y_l0c_addr, m_l0a_addr, v_kds_l0b_addr);
+        Matmul<32, 32, 128>(y_l0c_addr, m_l0a_addr, v_kds_l0b_addr);
     }
 
     __aicore__ inline void matmul_iter_out(uint32_t out1_c, uint32_t s1_delta_c1, uint32_t s1_delta_c2,
@@ -43,18 +150,18 @@ protected:
         auto out_l0c_addr2 = L0c<float>(Layout::addrL0C[out1_c] * 1024 + 32 * 32 * 4);
         auto out_l0c_addr3 = L0c<float>(Layout::addrL0C[out1_c] * 1024 + 32 * 32 * 4 * 2);
         auto out_l0c_addr4 = L0c<float>(Layout::addrL0C[out1_c] * 1024 + 32 * 32 * 4 * 3);
-        mmad<128, 32, 32>(s_delta_l0c_addr1, kr_l0a_addr, y_l0b_addr1);
+        Matmul<128, 32, 32>(s_delta_l0c_addr1, kr_l0a_addr, y_l0b_addr1);
         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(s1_delta_c1);
-        mmad<128, 32, 32>(s_delta_l0c_addr2, kr_l0a_addr, y_l0b_addr2);
+        Matmul<128, 32, 32>(s_delta_l0c_addr2, kr_l0a_addr, y_l0b_addr2);
         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(s1_delta_c2);
-        mmad<128, 32, 32>(s_delta_l0c_addr3, kr_l0a_addr, y_l0b_addr3);
+        Matmul<128, 32, 32>(s_delta_l0c_addr3, kr_l0a_addr, y_l0b_addr3);
         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(s1_delta_c3);
-        mmad<128, 32, 32>(s_delta_l0c_addr4, kr_l0a_addr, y_l0b_addr4);
+        Matmul<128, 32, 32>(s_delta_l0c_addr4, kr_l0a_addr, y_l0b_addr4);
         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(s1_delta_c4);
-        mmad_acc<32, 32, 32>(out_l0c_addr1, mqk_l0a_addr, y_l0b_addr1);
-        mmad_acc<32, 32, 32>(out_l0c_addr2, mqk_l0a_addr, y_l0b_addr2);
-        mmad_acc<32, 32, 32>(out_l0c_addr3, mqk_l0a_addr, y_l0b_addr3);
-        mmad_acc<32, 32, 32>(out_l0c_addr4, mqk_l0a_addr, y_l0b_addr4);
+        Matmul<32, 32, 32, true>(out_l0c_addr1, mqk_l0a_addr, y_l0b_addr1);
+        Matmul<32, 32, 32, true>(out_l0c_addr2, mqk_l0a_addr, y_l0b_addr2);
+        Matmul<32, 32, 32, true>(out_l0c_addr3, mqk_l0a_addr, y_l0b_addr3);
+        Matmul<32, 32, 32, true>(out_l0c_addr4, mqk_l0a_addr, y_l0b_addr4);
     }
 
     __aicore__ inline void matmul_dki(uint32_t kdki_c, uint32_t kdki_a, uint32_t kdki_b)
@@ -71,10 +178,10 @@ protected:
         auto kdki1_l0c_addr2 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 32 * 16 * 4);
         auto kdki2_l0c_addr1 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 64 * 16 * 4 + 16 * 16 * 4 * 1);
         auto kdki2_l0c_addr2 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 64 * 16 * 4 + 16 * 16 * 4 * 3);
-        mmad<32, 128, 16>(kdki1_l0c_addr1, kd_l0a_addr1, ki1_l0b_addr1);
-        mmad<32, 128, 16>(kdki1_l0c_addr2, kd_l0a_addr2, ki1_l0b_addr2);
-        mmad<16, 128, 16>(kdki2_l0c_addr1, kd2_l0a_addr1, ki2_l0b_addr1);
-        mmad<16, 128, 16>(kdki2_l0c_addr2, kd2_l0a_addr2, ki2_l0b_addr2);
+        Matmul<32, 128, 16>(kdki1_l0c_addr1, kd_l0a_addr1, ki1_l0b_addr1);
+        Matmul<32, 128, 16>(kdki1_l0c_addr2, kd_l0a_addr2, ki1_l0b_addr2);
+        Matmul<16, 128, 16>(kdki2_l0c_addr1, kd2_l0a_addr1, ki2_l0b_addr1);
+        Matmul<16, 128, 16>(kdki2_l0c_addr2, kd2_l0a_addr2, ki2_l0b_addr2);
     }
 
     // H1U2 can release KDS to FIX before QDS finishes.
@@ -87,12 +194,12 @@ protected:
         auto s_l0b_addr = L0b<bfloat16_t>(Layout::addrL0B[kds_qds1_b] * 1024);
         auto kds_l0c_addr = L0c<float>(Layout::addrL0C[kds1_c] * 1024);
         auto qds_l0c_addr = L0c<float>(Layout::addrL0C[qds1_c] * 1024);
-        mmad<32, 128, 128>(kds_l0c_addr, kd_l0a_addr, s_l0b_addr);
+        Matmul<32, 128, 128>(kds_l0c_addr, kd_l0a_addr, s_l0b_addr);
         if constexpr (SignalKds)
         {
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(kds1_c);
         }
-        mmad<32, 128, 128>(qds_l0c_addr, qd_l0a_addr, s_l0b_addr);
+        Matmul<32, 128, 128>(qds_l0c_addr, qd_l0a_addr, s_l0b_addr);
     }
 
     __aicore__ inline void l1_to_l0ab_y1(uint32_t y1_a, uint32_t y1_b, uint32_t m, uint32_t v_kds1)
@@ -101,8 +208,8 @@ protected:
         auto v_kds1_addr = L1b<bfloat16_t>(Layout::addrL1[v_kds1] * 1024);
         auto m_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[y1_a] * 1024);
         auto v_kds_l0b_addr = L0b<bfloat16_t>(Layout::addrL0B[y1_b] * 1024);
-        copy_l1_to_l0a<32, 32, 0>(m1_addr, m_l0a_addr);
-        copy_l1_to_l0b_transpose<32, 128, 0>(v_kds1_addr, v_kds_l0b_addr);
+        LoadL0<32, 32, 0>(m1_addr, m_l0a_addr);
+        LoadL0<32, 128, 0, true>(v_kds1_addr, v_kds_l0b_addr);
     }
 
     __aicore__ inline void l1_to_l0ab_iter_out1(uint32_t iter_out1_a, uint32_t iter_out1_b, uint32_t kr,
@@ -120,12 +227,12 @@ protected:
         auto y_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[iter_out1_b] * 1024 + 32 * 32 * 2);
         auto y_l0b_addr3 = L0b<bfloat16_t>(Layout::addrL0B[iter_out1_b] * 1024 + 32 * 32 * 2 * 2);
         auto y_l0b_addr4 = L0b<bfloat16_t>(Layout::addrL0B[iter_out1_b] * 1024 + 32 * 32 * 2 * 3);
-        copy_l1_to_l0a_transpose<32, 128, 0>(kr1_addr, kr_l0a_addr);
-        copy_l1_to_l0a<32, 32, 0>(mqk1_addr, mqk_l0a_addr);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y1_addr1, y_l0b_addr1);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y1_addr2, y_l0b_addr2);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y1_addr3, y_l0b_addr3);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y1_addr4, y_l0b_addr4);
+        LoadL0<32, 128, 0, true>(kr1_addr, kr_l0a_addr);
+        LoadL0<32, 32, 0>(mqk1_addr, mqk_l0a_addr);
+        LoadL0<32, 32, 0, true>(y1_addr1, y_l0b_addr1);
+        LoadL0<32, 32, 0, true>(y1_addr2, y_l0b_addr2);
+        LoadL0<32, 32, 0, true>(y1_addr3, y_l0b_addr3);
+        LoadL0<32, 32, 0, true>(y1_addr4, y_l0b_addr4);
     }
 
     template <bool EarlyQ = false>
@@ -147,19 +254,19 @@ protected:
         auto ki2_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 128 * 2);
         auto ki1_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 32 * 128 * 2);
         auto ki2_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 128 * 2 + 32 * 128 * 2);
-        copy_l1_to_l0a<32, 128, 0>(kd_addr1, kd_l0a_addr1);
-        copy_l1_to_l0a<32, 128, 0>(kd_addr2, kd_l0a_addr2);
-        copy_l1_to_l0a<16, 128, 0>(kd2_addr1, kd2_l0a_addr1);
-        copy_l1_to_l0a<16, 128, 0>(kd2_addr2, kd2_l0a_addr2);
+        LoadL0<32, 128, 0>(kd_addr1, kd_l0a_addr1);
+        LoadL0<32, 128, 0>(kd_addr2, kd_l0a_addr2);
+        LoadL0<16, 128, 0>(kd2_addr1, kd2_l0a_addr1);
+        LoadL0<16, 128, 0>(kd2_addr2, kd2_l0a_addr2);
         if constexpr (EarlyQ) {
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
-        copy_l1_to_l0b<16, 128, 16>(ki1_addr1, ki1_l0b_addr1);
-        copy_l1_to_l0b<16, 128, 16>(ki2_addr1, ki2_l0b_addr1);
-        copy_l1_to_l0b<16, 128, 16>(ki1_addr2, ki1_l0b_addr2);
-        copy_l1_to_l0b<16, 128, 16>(ki2_addr2, ki2_l0b_addr2);
+        LoadL0<16, 128, 16>(ki1_addr1, ki1_l0b_addr1);
+        LoadL0<16, 128, 16>(ki2_addr1, ki2_l0b_addr1);
+        LoadL0<16, 128, 16>(ki1_addr2, ki1_l0b_addr2);
+        LoadL0<16, 128, 16>(ki2_addr2, ki2_l0b_addr2);
     }
 
     __aicore__ inline void prefetch_d2(uint32_t kds_qds2_a, uint32_t kd, uint32_t qd)
@@ -168,8 +275,8 @@ protected:
         auto qd_addr2 = L1b<bfloat16_t>(Layout::addrL1[qd] * 1024 + 32 * 128 * 2);
         auto kd_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[kds_qds2_a] * 1024);
         auto qd_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[kds_qds2_a] * 1024 + 32 * 128 * 2);
-        copy_l1_to_l0a<32, 128, 0>(kd_addr2, kd_l0a_addr);
-        copy_l1_to_l0a<32, 128, 0>(qd_addr2, qd_l0a_addr);
+        LoadL0<32, 128, 0>(kd_addr2, kd_l0a_addr);
+        LoadL0<32, 128, 0>(qd_addr2, qd_l0a_addr);
     }
 
     __aicore__ inline void l1_to_ub_gamma(uint32_t gamma_ub, uint32_t beta2_ub, uint32_t gamma, uint32_t beta)
@@ -178,10 +285,10 @@ protected:
         auto beta_ub_addr = Ub<float>(Layout::addrUB[beta2_ub] * 512);
         auto gamma_addr = L1b<float>(Layout::addrL1[gamma] * 1024);
         auto beta_addr = L1b<float>(Layout::addrL1[beta] * 1024);
-        copy_l1_to_ub<0, 256, 4>(gamma_ub_addr, gamma_addr);
-        copy_l1_to_ub<0, 64, 4>(beta_ub_addr, beta_addr);
-        copy_l1_to_ub<1, 256, 4>(gamma_ub_addr, gamma_addr);
-        copy_l1_to_ub<1, 64, 4>(beta_ub_addr, beta_addr);
+        AscendC::DataCopyL1ToUB<float, 0>(gamma_ub_addr, gamma_addr, 256);
+        AscendC::DataCopyL1ToUB<float, 0>(beta_ub_addr, beta_addr, 64);
+        AscendC::DataCopyL1ToUB<float, 1>(gamma_ub_addr, gamma_addr, 256);
+        AscendC::DataCopyL1ToUB<float, 1>(beta_ub_addr, beta_addr, 64);
     }
 
     __aicore__ inline void l1_to_l0ab_y2(uint32_t y2_a, uint32_t y2_b, uint32_t m, uint32_t v_kds2)
@@ -190,8 +297,8 @@ protected:
         auto v_kds2_addr = L1b<bfloat16_t>(Layout::addrL1[v_kds2] * 1024);
         auto m_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[y2_a] * 1024);
         auto v_kds_l0b_addr = L0b<bfloat16_t>(Layout::addrL0B[y2_b] * 1024);
-        copy_l1_to_l0a<32, 32, 0>(m2_addr, m_l0a_addr);
-        copy_l1_to_l0b_transpose<32, 128, 0>(v_kds2_addr, v_kds_l0b_addr);
+        LoadL0<32, 32, 0>(m2_addr, m_l0a_addr);
+        LoadL0<32, 128, 0, true>(v_kds2_addr, v_kds_l0b_addr);
     }
 
     __aicore__ inline void l1_to_l0ab_iter_out2(uint32_t iter_out2_a, uint32_t iter_out2_b, uint32_t kr,
@@ -209,12 +316,12 @@ protected:
         auto y_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[iter_out2_b] * 1024 + 32 * 32 * 2);
         auto y_l0b_addr3 = L0b<bfloat16_t>(Layout::addrL0B[iter_out2_b] * 1024 + 32 * 32 * 2 * 2);
         auto y_l0b_addr4 = L0b<bfloat16_t>(Layout::addrL0B[iter_out2_b] * 1024 + 32 * 32 * 2 * 3);
-        copy_l1_to_l0a_transpose<32, 128, 0>(kr2_addr, kr_l0a_addr);
-        copy_l1_to_l0a<32, 32, 0>(mqk2_addr, mqk_l0a_addr);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y2_addr1, y_l0b_addr1);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y2_addr2, y_l0b_addr2);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y2_addr3, y_l0b_addr3);
-        copy_l1_to_l0b_transpose<32, 32, 0>(y2_addr4, y_l0b_addr4);
+        LoadL0<32, 128, 0, true>(kr2_addr, kr_l0a_addr);
+        LoadL0<32, 32, 0>(mqk2_addr, mqk_l0a_addr);
+        LoadL0<32, 32, 0, true>(y2_addr1, y_l0b_addr1);
+        LoadL0<32, 32, 0, true>(y2_addr2, y_l0b_addr2);
+        LoadL0<32, 32, 0, true>(y2_addr3, y_l0b_addr3);
+        LoadL0<32, 32, 0, true>(y2_addr4, y_l0b_addr4);
     }
 
     __aicore__ inline void prefetch_d1(uint32_t kds_qds1_a, uint32_t kd, uint32_t qd)
@@ -223,8 +330,8 @@ protected:
         auto qd_addr1 = L1b<bfloat16_t>(Layout::addrL1[qd] * 1024);
         auto kd_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[kds_qds1_a] * 1024);
         auto qd_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[kds_qds1_a] * 1024 + 32 * 128 * 2);
-        copy_l1_to_l0a<32, 128, 0>(kd_addr1, kd_l0a_addr);
-        copy_l1_to_l0a<32, 128, 0>(qd_addr1, qd_l0a_addr);
+        LoadL0<32, 128, 0>(kd_addr1, kd_l0a_addr);
+        LoadL0<32, 128, 0>(qd_addr1, qd_l0a_addr);
     }
 
     __aicore__ inline void l0c_to_l1_y(uint32_t y1, uint32_t y1_c)
@@ -275,7 +382,7 @@ protected:
     {
         auto s = L1b<bfloat16_t>(Layout::addrL1[src] * 1024);
         auto b = L0b<bfloat16_t>(Layout::addrL0B[dst] * 1024);
-        copy_l1_to_l0b_transpose<128, 128, 0>(s, b);
+        LoadL0<128, 128, 0, true>(s, b);
     }
 };
 } // namespace KdaForward::Chunk32

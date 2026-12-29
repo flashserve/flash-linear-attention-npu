@@ -18,9 +18,7 @@ extern "C" __global__ __aicore__ void chunk_kda_fwd_fused(
 #if KDA_COMPILE_CHUNK32_FUSED
     KdaForward::Chunk32::Run(
         q, k, v, g, beta, a_log, dt_bias, initial_state, cu_seqlens,
-        nullptr, attn_out, final_state, nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        workspace, tiling);
+        attn_out, final_state, tiling);
 #endif
 }
 

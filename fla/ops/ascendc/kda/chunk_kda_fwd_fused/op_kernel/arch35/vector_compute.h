@@ -1,7 +1,54 @@
 #pragma once
 
+#include "kernel_tensor.h"
+
 namespace KdaForward::Chunk32
 {
+using namespace AscendC;
+using namespace AscendC::MicroAPI;
+
+static constexpr CastTrait bf2fZero = {
+    RegLayout::ZERO,
+    SatMode::UNKNOWN,
+    MaskMergeMode::ZEROING,
+    AscendC::RoundMode::UNKNOWN,
+};
+
+static constexpr CastTrait bf2fOne = {
+    RegLayout::ONE,
+    SatMode::UNKNOWN,
+    MaskMergeMode::ZEROING,
+    AscendC::RoundMode::UNKNOWN,
+};
+
+static constexpr CastTrait f2bfZero = {
+    RegLayout::ZERO,
+    SatMode::SAT,
+    MaskMergeMode::ZEROING,
+    AscendC::RoundMode::CAST_RINT,
+};
+
+static constexpr CastTrait f2bfOne = {
+    RegLayout::ONE,
+    SatMode::SAT,
+    MaskMergeMode::ZEROING,
+    AscendC::RoundMode::CAST_RINT,
+};
+
+// UB/L1 整片句柄：无 TPipe 的轻量裸地址包装，地址表数值保持不变。
+// 本 kernel 的 UB/L1 窗口字节数是 LocalTensor 长度上限，不是硬件总量。
+constexpr uint32_t ub_window_bytes = 192 * 1024;
+
+__aicore__ inline AscendC::LocalTensor<uint8_t> Ub(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<uint8_t>(AscendC::TPosition::VECCALC, byteOff, ub_window_bytes);
+}
+
+__aicore__ inline AscendC::LocalTensor<uint8_t> L1b(uint32_t byteOff)
+{
+    return AscendC::LocalTensor<uint8_t>(AscendC::TPosition::A1, byteOff, l1_window_bytes);
+}
+
 template <class Layout> class VectorCompute
 {
 public:

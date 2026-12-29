@@ -220,28 +220,30 @@ NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 
 ### AIC/AIV Stage 职责
 
-`chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录
-`op_kernel/arch35/`，分别按 CUBE/VEC pass 编译实现。
-H1U2 和 H2U1 共用计算与搬运函数，各自的 `cube_schedule.h` 和 `vector_schedule.h`
-决定执行顺序。下表按数据依赖列出主要操作，独立的操作可以重叠执行。
+入口 `chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 调用 `arch35/chunk_kda_fwd_32.h` 中的 `Run`。
+H1U2（`head1/`）和 H2U1（`head2/`）共用计算与搬运函数，各自的 `cube_schedule.h` 和
+`vector_schedule.h` 决定执行顺序。下表按数据依赖列出主要操作，独立的操作可以重叠执行。
 
 | 执行侧 | 主要函数 | 职责 |
 | --- | --- | --- |
 | AIV | `vec_prepare_g`、`vec_prepare_qdkd_kikr` | 计算门控前缀和、Q/K 归一化和缩放，生成供 AIC 使用的 BF16 矩阵。 |
 | AIC | `matmul_dki` | 计算块内 KDKI 和 QDKI，将 FP32 结果写入 UB。 |
-| AIV | `vec_tril`、`vec_tril_inv` | 构造三角矩阵和带掩码的 QK，完成对角块求逆。 |
-| AIC | `matmul_mm`、`matmul_kds_qds` | 组合分块求逆结果，用 state 快照计算 KDS 和 QDS。 |
+| AIV | `vec_tril` | 准备求逆所需的严格下三角部分，给 QK 加上因果掩码。 |
+| AIV | `InvertTop`、`InvertBottom`、`ub_to_l1_mm` | 用 FP32 完成整个 32×32 单位下三角矩阵求逆，将逆矩阵转为 BF16 并搬到 L1。 |
+| AIC | `matmul_kds_qds` | 用 state 快照计算 KDS 和 QDS。 |
 | AIV | `vec_v_kds`、`ub_to_l1_v_kds` | 根据 KDS 和 beta 修正 V，将结果送入 L1。 |
-| AIC | `matmul_y`、`matmul_iter_out` | 计算 Y，累加得到 attention 输出，并生成 FP32 state 增量。 |
+| AIC | `matmul_y`、`matmul_iter_out` | 用逆矩阵乘修正后的 V 得到 Y，累加得到 attention 输出，并生成 FP32 state 增量。 |
 | AIV | `vec_iter`、`ub_to_l1_state`、`ub_to_gm_out` | 更新 FP32 常驻 state，向 L1 提交 BF16 快照，按有效行写回输出。 |
 
-AIC 和 AIV 都按 prologue、steady、drain 组织跨 group 流水；Stage 的 `iter` 条件表达相邻
-group 的生产/消费重叠，而不是数学上的额外递推。
+AIC 和 AIV 按 `Fill`、`Steady`、`Drain` 三个阶段组织流水，在稳态重叠执行相邻 group 的计算与搬运。
 
 ### FP32 中间量与 BF16 cast 边界
 
 `vec_prepare_g` 计算归一化系数，`vec_prepare_qdkd_kikr` 在 FP32 寄存器内完成
 Q/K 归一化和门控变换，送往 Cube 时再转 BF16。
+
+`InvertTop` 求左上 16×16 子块的逆并保留 FP32 结果。`InvertBottom` 复用该结果，
+在 AIV 上求出左下和右下两个子块，最终按 NZ 布局写入 UB。
 
 AIC 接收 BF16 L0A/L0B 操作数，mmad 在 FP32 L0C 累积。跨回 AIV 时，kd/ki、qd/ki 乘积和
 state `score_delta` 采用 FP32 NoQuant fixpipe；attention out 与 k@state score 则在 fixpipe
