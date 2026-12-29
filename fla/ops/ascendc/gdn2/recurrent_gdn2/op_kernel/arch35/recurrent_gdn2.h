@@ -277,9 +277,10 @@ __simd_vf__ inline void Gdn2PrepBwEzVf(
 // Single-VF fused preprocessing for the hot production path:
 //   QkL2Norm=true, GateMode=1 (softplus), HasBias=true, HasALog=true, BwMode=1 (sigmoid).
 // Eliminates 2 VF launches, 2 internal PipeBarriers, and 4 UB reloads/token (wk & wa stay
-// live in registers across e = b * k (* d)). FixedBt4=true unrolls the BT=4 main loop.
+// live in registers across e = b * k (* d)). Uses compact hardware RVECLP (no 4x unroll)
+// to stay within A5 16 KB AIV ICache budget (12 KB soft limit).
 // ---------------------------------------------------------------------------
-template <typename GateT, typename BwT, bool StateVFirst, bool ReuseQk, bool FixedBt4>
+template <typename GateT, typename BwT, bool StateVFirst, bool ReuseQk>
 __simd_vf__ inline void Gdn2PrepFusedFastVf(
     __ubuf__ float * __restrict__ wq, __ubuf__ float * __restrict__ wk,
     __ubuf__ float * __restrict__ wa, __ubuf__ float * __restrict__ we,
@@ -301,9 +302,7 @@ __simd_vf__ inline void Gdn2PrepFusedFastVf(
     Exp(negAVec, negAVec, maskFp32);
     Muls(negAVec, negAVec, -1.0f, maskFp32);
 
-    const int32_t nTokens = FixedBt4 ? 4 : cur_bt;
-    #pragma unroll 4
-    for (int32_t bi = 0; bi < nTokens; ++bi) {
+    for (int32_t bi = 0; bi < cur_bt; ++bi) {
         const int32_t off = bi * 128;
 
         // 1) Q / K: bf16 -> fp32, 2-way L2Norm, scale q; keep k0, k1 live in registers
@@ -976,29 +975,21 @@ private:
         if ((flags_ & kFastMask) == kFastVal) {
             if (stateVFirst_) {
                 if (reuseQk) {
-                    Gdn2PrepFusedFastVf<GateType, BwType, true, true, false>(
+                    Gdn2PrepFusedFastVf<GateType, BwType, true, true>(
                         wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
                         scale_, aLog, bt);
-                } else if (curBt == GDN2_BT) {
-                    Gdn2PrepFusedFastVf<GateType, BwType, true, false, true>(
-                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
-                        scale_, aLog, 4);
                 } else {
-                    Gdn2PrepFusedFastVf<GateType, BwType, true, false, false>(
+                    Gdn2PrepFusedFastVf<GateType, BwType, true, false>(
                         wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
                         scale_, aLog, bt);
                 }
             } else {
                 if (reuseQk) {
-                    Gdn2PrepFusedFastVf<GateType, BwType, false, true, false>(
+                    Gdn2PrepFusedFastVf<GateType, BwType, false, true>(
                         wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
                         scale_, aLog, bt);
-                } else if (curBt == GDN2_BT) {
-                    Gdn2PrepFusedFastVf<GateType, BwType, false, false, true>(
-                        wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
-                        scale_, aLog, 4);
                 } else {
-                    Gdn2PrepFusedFastVf<GateType, BwType, false, false, false>(
+                    Gdn2PrepFusedFastVf<GateType, BwType, false, false>(
                         wq, wk, wa, we, wz, qRaw, kRaw, vRaw, gRaw, bRaw, wRaw, biasRaw,
                         scale_, aLog, bt);
                 }

@@ -81,8 +81,9 @@ Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区在 `Gdn2Kernel::InitB
 | `oBf16_[0..1]` | `[4,128]` bf16 | 2 (DB) | 2.0 KB | `[210.0, 212.0)` | `attn_out` 写回双缓冲（`EVENT_ID3..4`，`V_MTE3` / `MTE3_V`） |
 | `biasLocal_[0..1]` + `biasRaw_[0..1]` | `[128]` fp32 + `[128]` bf16（各 512 B 对齐） | 2 (DB) | 2.0 KB | `[212.0, 214.0)` | `dt_bias[hv, :]` 跨任务双缓冲（`EVENT_ID5..6`，`V_MTE2` / `MTE2_V`） |
 | `wq_/wk_/wa_/we_/wz_/oF32_` | `6×[4,128]` fp32 | 1 | 12.0 KB | `[214.0, 226.0)` | 预处理输出（$\tilde{q}_t, \hat{k}_t, \alpha_t, e_t, z_t$）与递推 FP32 输出 $o_t$ |
+| `aLogUb_` | `[512]` fp32 | 1 | 2.0 KB | `[226.0, 228.0)` | `A_log[0..HV-1]` 核入口一次性批量预取（`HV ≤ 512` 走 `EVENT_ID7` `MTE2_S`，`HV > 512` 回退 GM 标量读） |
 
-- **总占用与余量**：最坏情况（FP32 状态 + FP32 `g/b/w`）共占 **226.0 KB**（`231,424 B`，与 Host `ComputeUb()` 精确一致；空闲余量 **30.0 KB**，满足 `≤ UB − 4 KB` 门禁）。索引张量（`cu_seqlens` / `ssm_state_indices` / `num_accepted_tokens`）与 `A_log[hv]` 由 Scalar 直接通过 `GlobalTensor::GetValue` 读取，不占 UB。
+- **总占用与余量**：最坏情况（FP32 状态 + FP32 `g/b/w` + `aLogUb_`）共占 **228.0 KB**（`233,472 B`；空闲余量 **28.0 KB**，满足 `≤ UB − 4 KB` 门禁）。`InitBuffers()` 采用全编译期 `constexpr` 扁平偏移排布，零运行时循环与对齐开销。索引张量（`cu_seqlens` / `ssm_state_indices` / `num_accepted_tokens`）由 Scalar 直接通过 `GlobalTensor::GetValue` 读取，不占 UB。
 
 ## 2 实现补充（与当前 kernel 对齐）
 
@@ -96,4 +97,7 @@ Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区在 `Gdn2Kernel::InitB
   - `V-first`（`state_v_first = true`）：`Gdn2FmaVFirstVselrVf` 采用 2 行交错展开 + `LoadAlign(vz)` + `Gather(VSELR.b32)` + 纯向量 `Add`，彻底消除 `w_z[j]` 的 `SLDI.b32` 停顿。
 - **门/写通道与状态池**：`g`（K 维）支持 softplus（`lower_bound == 0`）或 `lower_bound` sigmoid（`lower_bound ∈ [-5, 0)`）；`b / w` 支持可选 sigmoid（`allow_neg_eigval` 仅对 `b` 乘 2）；1D/无索引任务末写回 1 次终态，2D MTP 逐帧异步写回 `ssm_state_indices[n, s]`。
 - **TilingKey**：`KERNEL_MODE = (stateFp32 << 2) | (gFp32 << 1) | (bwFp32 << 0)`，共 8 档；`op_kernel/recurrent_gdn2_tiling_key.h` 以 `ASCENDC_TPL_ARGS_DECL/SEL` 声明。
-- **UB 预算**：FP32 状态 3-Bank 192 KiB + `BT = 4` 双缓冲输入/输出与工作区约 33 KiB（合计 ≤ 225 KiB）；BF16 状态 96 KiB + 工作区约 33 KiB；host tiling `ComputeUb()` 按实际 dtype 512 B 对齐精确核算并校验 `≤ UB − 4 KiB`。
+- **2D `DataCopyPad` 合并与单 VF 融合预处理**：
+  - 输入侧 `LoadTensorBlock2D` 与输出侧 `StoreOutBlock` 在满足步长硬件上限（`dav-3510` GM 字节间隙 `< 2^40`）时将单块 `curBt × 6` 输入 DMA 合并为 6 条 2D DMA、将 `attn_out` 写出合并为 1 条 2D DMA，超限或重叠步长自动回退逐 token 1D 路径。
+  - 热路径（`QkL2Norm + softplus + dt_bias + A_log + sigmoid`）走单 VF 融合 `Gdn2PrepFusedFastVf`（消除 2 次 VF 启动、2 次内部 `PipeBarrier` 与每 token 4 次 `wk/wa` UB 重载，走紧凑硬件 `RVECLP` 以匹配 16 KB AIV ICache 软上限）；其余非标准开关组合走 `Gdn2PrepQkVf` / `Gdn2PrepGateVf` / `Gdn2PrepBwEzVf` 全 `if constexpr` 无分支路径。
+- **UB 预算**：FP32 状态 3-Bank 192 KiB + `BT = 4` 双缓冲输入/输出、工作区与 `aLogUb_`（2 KiB）合计 ≤ 228 KiB；BF16 状态 96 KiB + 工作区合计 ≤ 132 KiB；host tiling `ComputeUb()` 按实际 dtype 512 B 对齐精确核算并校验 `≤ UB − 4 KiB`。

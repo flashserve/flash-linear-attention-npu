@@ -899,7 +899,8 @@ ge::graphStatus RecurrentGdn2Tiling::ComputeUb()
     const uint64_t workBytes =
         2u * align512(static_cast<uint64_t>(GDN2_DIM) * 4u) +
         2u * align512(static_cast<uint64_t>(GDN2_DIM) * 2u) +
-        6u * align512(btElems * 4u); // biasLocal[2], biasRaw[2], wq..wz, oF32
+        6u * align512(btElems * 4u) +
+        align512(512u * 4u); // biasLocal[2], biasRaw[2], wq..wz, oF32, aLogUb[512]
     const uint64_t total = stateBytes + 2u * oneSlotIo + workBytes;
     constexpr uint64_t ubGuard = 4u * 1024u;
     if (total + ubGuard > compileInfo_.ubSize) {
