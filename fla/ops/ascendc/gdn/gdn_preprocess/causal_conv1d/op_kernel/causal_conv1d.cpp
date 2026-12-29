@@ -16,6 +16,7 @@
 // arch header defines the layout macros consumed by causal_conv1d_tiling_data.h
 // and provides the CausalConv1dArch hooks the shared code calls.
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define K_MAX_SHAPE_DIM 0
 #include "arch92/causal_conv1d_arch92.h"
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/causal_conv1d_regbase.h"
@@ -30,16 +31,16 @@ template <typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t strideKey
 __aicore__ inline void RunCausalConv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates,
                                        GM_ADDR queryStartLoc, GM_ADDR cacheIndices, GM_ADDR hasInitialState,
                                        GM_ADDR numAcceptedTokens, GM_ADDR y, GM_ADDR workspace,
-                                       const CausalConv1dTilingData *tilingData)
+                                       const CausalConv1dTilingData *tilingData, AscendC::TPipe *pipe)
 {
     if constexpr (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_FN) {
         NsCausalConv1d::RunCausalConv1dFn<T, widthKey>(
             x, weight, bias, convStates, queryStartLoc, cacheIndices, hasInitialState, numAcceptedTokens, y, workspace,
-            tilingData);
+            tilingData, pipe);
     } else {
         NsCausalConv1d::RunCausalConv1dUpdate<T, strideKey>(
             x, weight, bias, convStates, queryStartLoc, cacheIndices, hasInitialState, numAcceptedTokens, y, workspace,
-            tilingData);
+            tilingData, pipe);
     }
 }
 
@@ -53,6 +54,7 @@ __global__ __aicore__ void causal_conv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias
                                          GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(CausalConv1dTilingData);
+    AscendC::TPipe pipe;
     GET_TILING_DATA(tilingData, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
     GM_ADDR userWorkspace = workspace;
@@ -71,5 +73,5 @@ __global__ __aicore__ void causal_conv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias
 
     RunCausalConv1d<DTYPE_X, runModeKey, widthKey, strideKey>(
         x, weight, bias, convStates, resolvedQueryStartLoc, resolvedCacheIndices, resolvedHasInitialState,
-        resolvedNumAcceptedTokens, y, userWorkspace, &tilingData);
+        resolvedNumAcceptedTokens, y, userWorkspace, &tilingData, &pipe);
 }

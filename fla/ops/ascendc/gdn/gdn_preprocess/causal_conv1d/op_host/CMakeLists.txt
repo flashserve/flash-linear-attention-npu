@@ -21,6 +21,13 @@ if (BUILD_OPEN_PROJECT)
             OPTIONS --cce-auto-sync=off
                     -Wno-deprecated-declarations
     )
+    if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
+        add_ops_compile_options(
+            OP_NAME CausalConv1d
+            COMPUTE_UNIT Ascend960DT_968B7
+            OPTIONS --cce-no-dcache-flush
+        )
+    endif()
 endif()
 
 add_modules_sources(OPTYPE causal_conv1d ACLNNTYPE aclnn)
