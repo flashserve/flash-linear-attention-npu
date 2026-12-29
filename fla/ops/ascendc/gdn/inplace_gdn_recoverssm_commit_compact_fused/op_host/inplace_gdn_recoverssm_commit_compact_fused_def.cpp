@@ -22,8 +22,9 @@ public:
         }
         this->Attr("null_block_id").AttrType(REQUIRED).Int();
         this->Attr("align_mode").AttrType(REQUIRED).Bool();
-        this->Output("convstates").ParamType(DYNAMIC).DataTypeList(conv).FormatList(nd);
-        this->Output("state").ParamType(DYNAMIC).DataTypeList(state).FormatList(nd);
+        // Each in-place output must use its corresponding input's dtype.
+        this->Output("convstates").ParamType(DYNAMIC).Follow("convstates", FollowType::DTYPE).FormatList(nd);
+        this->Output("state").ParamType(DYNAMIC).Follow("state", FollowType::DTYPE).FormatList(nd);
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicFormatFlag(true).DynamicRankSupportFlag(true)
             .DynamicShapeSupportFlag(true).NeedCheckSupportFlag(false).PrecisionReduceFlag(false)
