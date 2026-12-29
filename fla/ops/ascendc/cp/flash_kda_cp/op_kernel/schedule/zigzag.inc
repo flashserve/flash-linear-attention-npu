@@ -113,6 +113,11 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
             // Prepare depends only on the local tokens. Reuse the first
             // pass directly when it fits in the permanent bank.
             for (int pass = publish ? 0 : 1; pass < 2; ++pass) {
+#ifdef FLA_CP_IO
+                // Summary reuses resident Prepare. Long windows are replayed,
+                // so only the second pass may export their cache tensors.
+                inputs.savePrepare = resident || pass;
+#endif
                 for (int pos = s.start, span = 0; pos < s.stop; pos += span) {
                     span = s.stop - pos < DIRECT_TOKENS ? s.stop - pos : DIRECT_TOKENS;
                     const int tiles = (span + BT - 1) / BT;

@@ -23,6 +23,9 @@ struct Inputs {
     float bound;
 #ifdef FLA_CP_EXTENDED
     GM_ADDR bias = nullptr;
+#ifdef FLA_CP_IO
+    bool savePrepare = true;
+#endif
     const __gm__ Contract::ForwardIO *io = nullptr;
 #endif
 };

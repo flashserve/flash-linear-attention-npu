@@ -76,7 +76,8 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.v = src.v + offsetBytes;
 #ifdef FLA_CP_EXTENDED
 #ifdef FLA_CP_IO
-    a.io = src.io;
+    a.inputView = src.io;
+    a.io = src.savePrepare ? src.io : nullptr;
     a.valueRow = row;
     a.qkRow = qkBytes / (K * sizeof(bfloat16_t));
     a.ownsQk = h % src.qkGroup == 0;
