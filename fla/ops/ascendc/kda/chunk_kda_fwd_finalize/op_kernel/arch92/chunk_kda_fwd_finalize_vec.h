@@ -67,9 +67,9 @@ public:
         const uint32_t total = TotalWorkItems(args_);
         const uint32_t begin = WorkBegin(total, workgroup_, args_.tiling.usedCoreNum);
         const uint32_t end = WorkEnd(total, workgroup_, args_.tiling.usedCoreNum);
-        // 与 AIC 使用相同的主体 chunk / 尾部 4-head 组映射和消费顺序。
+        // 与 AIC 使用相同的主体 chunk / 尾部 4-head 组映射和消费顺序（含 varlen）。
         const uint32_t cores = args_.tiling.usedCoreNum;
-        const bool balanceTail = !args_.tiling.isVarLen &&
+        const bool balanceTail =
             partitions == 1 && total >= cores && total % cores != 0;
         const uint32_t fullChunksPerCore = total / cores;
         const uint32_t headGroups = CeilDiv(args_.tiling.valueHeadNum, Shape::kHeadsPerGroup);
@@ -108,12 +108,10 @@ public:
                 if (active > Shape::kHeadsPerGroup) {
                     active = Shape::kHeadsPerGroup;
                 }
-                // 单 AIV(1:1) 串行搬 4 head，AIC 按 0,1,2,3 顺序消费。
-                for (uint32_t localSlot = 0; localSlot < 4; ++localSlot) {
+                // A6(1:1) 混合搬运：AIC MTE2 直接搬运偶 head (0,2)，唯一 AIV 仅搬运奇 head (1,3)，
+                // 双向并发恢复 A5 双 AIV 吞吐，并将 AIV UB->L1 流量减半。
+                for (uint32_t localSlot = 1; localSlot < active; localSlot += 2) {
                     const uint32_t localHead = localSlot;
-                    if (localHead >= active) {
-                        continue;
-                    }
                     const uint32_t head = group + localHead;
                     LoadQhInputsToUb(chunk, head, ubSlot);
                     PublishQhInputsToL1(chunk, localHead, localSlot, ubSlot,

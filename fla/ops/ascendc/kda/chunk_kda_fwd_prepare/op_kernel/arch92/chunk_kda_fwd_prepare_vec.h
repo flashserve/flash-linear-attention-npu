@@ -157,8 +157,10 @@ __simd_vf__ inline void StageV0Vf(
     RegTensor<float> biasLow;
     RegTensor<float> biasHigh;
     RegTensor<float> a;
+    RegTensor<float> oneVec;
     Duplicate(carryLow, 0.0F, mask);
     Duplicate(carryHigh, 0.0F, mask);
+    Duplicate(oneVec, 1.0F, mask);
 
     // dt_bias 和 A_log 都是 head 常量，在行循环前只判断和读取一次。
     if constexpr (CompilePolicy::gateMode != GateMode::PrecomputedStep) {
@@ -252,8 +254,6 @@ __simd_vf__ inline void StageV0Vf(
             Add(gateHigh, gateHigh, biasHigh, mask);
             if constexpr (CompilePolicy::safeGate ||
                           CompilePolicy::gateMode == GateMode::SafeSigmoid) {
-                RegTensor<float> one;
-                Duplicate(one, 1.0F, mask);
                 Mul(gateLow, gateLow, a, mask);
                 Mul(gateHigh, gateHigh, a, mask);
                 Muls(gateLow, gateLow, -1.0F, mask);
@@ -262,8 +262,8 @@ __simd_vf__ inline void StageV0Vf(
                 Exp(gateHigh, gateHigh, mask);
                 Adds(gateLow, gateLow, 1.0F, mask);
                 Adds(gateHigh, gateHigh, 1.0F, mask);
-                Div(gateLow, one, gateLow, mask);
-                Div(gateHigh, one, gateHigh, mask);
+                Div(gateLow, oneVec, gateLow, mask);
+                Div(gateHigh, oneVec, gateHigh, mask);
                 Muls(gateLow, gateLow, lowerBound, mask);
                 Muls(gateHigh, gateHigh, lowerBound, mask);
             } else {
@@ -376,25 +376,46 @@ __simd_vf__ inline void StageV0Vf(
         StoreAlign(gLast + 64, refHigh, mask);
     }
 
-    for (uint16_t row = 0; row < validRows; ++row) {
-        RegTensor<float> beta;
-        RegTensor<float> one;
-        constexpr uint16_t kBetaRowElements =
-            BETA_SEQUENCE_MAJOR ? 32 / sizeof(BetaT) : 1;
-        LoadScalarAsFp32(beta, betaRaw + row * kBetaRowElements);
-        Duplicate(one, 1.0F, mask);
-        // Raw 模式只把 BF16/FP32 输入统一转成 FP32。
-        if constexpr (CompilePolicy::betaMode != BetaMode::Raw) {
-            Muls(beta, beta, -1.0F, mask);
-            Exp(beta, beta, mask);
-            Adds(beta, beta, 1.0F, mask);
-            Div(beta, one, beta, mask);
-            if constexpr (CompilePolicy::betaMode == BetaMode::TwoSigmoid) {
-                Muls(beta, beta, 2.0F, mask);
+    // Vectorize beta sigmoid over all validRows (<= 64) in 1 vector Exp+Div
+    // instead of 64 scalar-broadcast Exp+Div iterations.
+    if (validRows > 0) {
+        uint32_t validCount = validRows;
+        MaskReg validMask = UpdateMask<float>(validCount);
+        RegTensor<float> betaVec;
+        if constexpr (!BETA_SEQUENCE_MAJOR && std::is_same_v<BetaT, float>) {
+            LoadAlign(betaVec, betaRaw);
+            if constexpr (CompilePolicy::betaMode != BetaMode::Raw) {
+                Muls(betaVec, betaVec, -1.0F, validMask);
+                Exp(betaVec, betaVec, validMask);
+                Adds(betaVec, betaVec, 1.0F, validMask);
+                Div(betaVec, oneVec, betaVec, validMask);
+                if constexpr (CompilePolicy::betaMode == BetaMode::TwoSigmoid) {
+                    Muls(betaVec, betaVec, 2.0F, validMask);
+                }
+            }
+            StoreAlign(betaEff, betaVec, validMask);
+        } else {
+            constexpr uint16_t kBetaRowElements =
+                BETA_SEQUENCE_MAJOR ? 32 / sizeof(BetaT) : 1;
+            for (uint16_t row = 0; row < validRows; ++row) {
+                RegTensor<float> beta;
+                LoadScalarAsFp32(beta, betaRaw + row * kBetaRowElements);
+                StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
+                    betaEff + row, beta, mask);
+            }
+            if constexpr (CompilePolicy::betaMode != BetaMode::Raw) {
+                LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+                LoadAlign(betaVec, betaEff);
+                Muls(betaVec, betaVec, -1.0F, validMask);
+                Exp(betaVec, betaVec, validMask);
+                Adds(betaVec, betaVec, 1.0F, validMask);
+                Div(betaVec, oneVec, betaVec, validMask);
+                if constexpr (CompilePolicy::betaMode == BetaMode::TwoSigmoid) {
+                    Muls(betaVec, betaVec, 2.0F, validMask);
+                }
+                StoreAlign(betaEff, betaVec, validMask);
             }
         }
-        StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
-            betaEff + row, beta, mask);
     }
 }
 
@@ -669,7 +690,33 @@ __simd_vf__ inline void StageV3Vf(
             diagonal, column, static_cast<int32_t>(row), rowMask);
         Select(result0, one, xZero, diagonal);
         Select(result1, one, xZero, diagonal);
-        for (uint16_t source = 0; source < row; ++source) {
+        uint16_t source = 0;
+        for (; source + 1 < row; source += 2) {
+            RegTensor<float> factor0a, factor1a, factor0b, factor1b;
+            RegTensor<float> sourceRow0a, sourceRow1a, sourceRow0b, sourceRow1b;
+            RegTensor<float> product0a, product1a, product0b, product1b;
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(
+                factor0a, lkk + row * 64 + source);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(
+                factor1a, lkk + (row + 32) * 64 + 32 + source);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(
+                factor0b, lkk + row * 64 + source + 1);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(
+                factor1b, lkk + (row + 32) * 64 + 32 + source + 1);
+            LoadAlign(sourceRow0a, x0 + source * 32);
+            LoadAlign(sourceRow1a, x1 + source * 32);
+            LoadAlign(sourceRow0b, x0 + (source + 1) * 32);
+            LoadAlign(sourceRow1b, x1 + (source + 1) * 32);
+            Mul(product0a, sourceRow0a, factor0a, rowMask);
+            Mul(product1a, sourceRow1a, factor1a, rowMask);
+            Mul(product0b, sourceRow0b, factor0b, rowMask);
+            Mul(product1b, sourceRow1b, factor1b, rowMask);
+            Sub(result0, result0, product0a, rowMask);
+            Sub(result1, result1, product1a, rowMask);
+            Sub(result0, result0, product0b, rowMask);
+            Sub(result1, result1, product1b, rowMask);
+        }
+        if (source < row) {
             RegTensor<float> factor0;
             RegTensor<float> factor1;
             RegTensor<float> sourceRow0;
@@ -723,6 +770,11 @@ __simd_vf__ inline void StageV6Vf(
 {
     using Domain = ExpDomainTraits<CompilePolicy::useExp2>;
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    // gLast is row-invariant across the chunk: hoist outside the 64-row loop.
+    RegTensor<float> gLastLow;
+    RegTensor<float> gLastHigh;
+    LoadAlign(gLastLow, gLast);
+    LoadAlign(gLastHigh, gLast + 64);
 
     // 第一阶段只生成三个需要 BF16 舍入的中间结果。所有行完成后统一
     // 建立一次 VEC_STORE->VEC_LOAD 依赖，避免原实现每行两次屏障。
@@ -733,12 +785,10 @@ __simd_vf__ inline void StageV6Vf(
         RegTensor<float> kHigh;
         RegTensor<float> gateLow;
         RegTensor<float> gateHigh;
-        RegTensor<float> lastLow;
-        RegTensor<float> lastHigh;
+        RegTensor<float> diffLow;
+        RegTensor<float> diffHigh;
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
             gateLow, gateHigh, g + row * 128);
-        LoadAlign(lastLow, gLast);
-        LoadAlign(lastHigh, gLast + 64);
         Load128AsFp32(qLow, qHigh, qHat + row * 128);
         Load128AsFp32(kLow, kHigh, kHat + row * 128);
 
@@ -761,11 +811,11 @@ __simd_vf__ inline void StageV6Vf(
         // 第一次舍入先落到最终 kBetaG 物理区，第二阶段再回读 FP32。
         Store128FromFp32(kBetaG + row * 128, kPosLow, kPosHigh);
 
-        Sub(lastLow, lastLow, gateLow, mask);
-        Sub(lastHigh, lastHigh, gateHigh, mask);
-        ExpPair<CompilePolicy::useExp2>(lastLow, lastHigh, lower, upper);
-        Mul(kLow, kLow, lastLow, mask);
-        Mul(kHigh, kHigh, lastHigh, mask);
+        Sub(diffLow, gLastLow, gateLow, mask);
+        Sub(diffHigh, gLastHigh, gateHigh, mask);
+        ExpPair<CompilePolicy::useExp2>(diffLow, diffHigh, lower, upper);
+        Mul(kLow, kLow, diffLow, mask);
+        Mul(kHigh, kHigh, diffHigh, mask);
         Store128FromFp32(kg + row * 128, kLow, kHigh);
     }
 
@@ -997,14 +1047,21 @@ private:
 
             // V0 消耗上一组 C7 释放的 free（首轮为 AIC 预发布），V1 写
             // 72 KiB score payload 后发布 ready。
-            for (uint32_t localHead = 0; localHead < activeHeads; ++localHead) {
-                const uint32_t localSlot = localHead;
-                const uint32_t valueHead = groupBegin + localHead;
-                usedLocalSlot_[localSlot] = true;
-                StageV0(chunk, valueHead, localHead, localSlot);
-                StageV1(chunk, localHead, localSlot);
+            // 跨槽交错 V0(s+1) 与 V1(s)，让 V0(s) 的 64 KiB MTE3 写回与
+            // V0(s+1) 的 MTE2/V 并行，避免同一槽 MTE3->V 硬停等。
+            if (activeHeads > 0) {
+                usedLocalSlot_[0] = true;
+                StageV0(chunk, groupBegin, 0, 0);
+                for (uint32_t localHead = 1; localHead < activeHeads; ++localHead) {
+                    usedLocalSlot_[localHead] = true;
+                    StageV0(chunk, groupBegin + localHead, localHead, localHead);
+                    StageV1(chunk, localHead - 1, localHead - 1);
+                    AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
+                        kAivToAicPayloadReadyFlagId[localHead - 1]);
+                }
+                StageV1(chunk, activeHeads - 1, activeHeads - 1);
                 AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
-                    kAivToAicPayloadReadyFlagId[localSlot]);
+                    kAivToAicPayloadReadyFlagId[activeHeads - 1]);
             }
 
             // 等 C2 写回 raw Aqk/Akk，V3 写回后再次发布 ready。
