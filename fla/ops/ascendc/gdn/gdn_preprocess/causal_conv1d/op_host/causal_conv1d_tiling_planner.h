@@ -340,6 +340,7 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
 
     if (tiling.dim <= maxBaseDim) {
         plan.baseDimChoice = ChooseFnTokenFirstBaseDimChoice(tiling.dim, maxBaseDim);
+        CausalConv1dArch::RefineFnBaseDimChoice(context, tiling, ubSize, coreNum, plan.baseDimChoice);
     } else {
         plan.baseDimChoice = ChooseFnTokenDimCoSplitBaseDimChoice(context, tiling.dim, ubSize, coreNum);
         CausalConv1dArch::RefineFnBaseDimChoice(context, tiling, ubSize, coreNum, plan.baseDimChoice);
