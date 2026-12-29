@@ -153,11 +153,11 @@ public:
             }
             tiling_.isVariable = 1;
         } else {
-            tiling_.isVariable = 0;
-            tiling_.seqNum = tiling_.B;
             tiling_.chunkNumForT = CeilDiv(tiling_.T, tiling_.chunkSize);
-            tiling_.totalChunkNum = tiling_.B * tiling_.chunkNumForT;
-            tiling_.chunkTaskNum = tiling_.totalChunkNum;
+            tiling_.totalChunkNum = tiling_.chunkNumForT;
+            tiling_.chunkTaskNum = tiling_.B * tiling_.chunkNumForT;
+            tiling_.seqNum = tiling_.B;
+            tiling_.isVariable = 0;
         }
         if (!WorkspaceTiling()) {
             return false;
