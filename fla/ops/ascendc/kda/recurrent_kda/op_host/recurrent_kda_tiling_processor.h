@@ -704,7 +704,8 @@ private:
 
     void UpdateDynamicBlockDimByTaskUnits(RecurrentKdaTilingData &tiling) const
     {
-        uint64_t taskUnits = static_cast<uint64_t>(tiling.b) * static_cast<uint64_t>(tiling.nv);
+        const uint64_t valueSlices = (ctx_.isA6 != 0 && tiling.dv > 128U) ? (tiling.dv / 128U) : 1ULL;
+        uint64_t taskUnits = static_cast<uint64_t>(tiling.b) * static_cast<uint64_t>(tiling.nv) * valueSlices;
         if (taskUnits == 0) {
             taskUnits = 1;
         }
