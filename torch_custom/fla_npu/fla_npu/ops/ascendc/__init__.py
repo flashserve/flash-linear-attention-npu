@@ -27,6 +27,11 @@ from typing import Callable, Optional
 
 from ..._backend_policy import validate_backend_environment
 from . import _stable
+from .flash_gdn_grad import (
+    FlashGDNMetadata,
+    flash_gdn_grad,
+    flash_gdn_grad_metadata,
+)
 
 _ASCENDC_OPS = (
     "npu_fast_gelu_custom",
@@ -598,6 +603,9 @@ __all__ = [
     "BACKWARD_OPS",
     "MUTATED_ARGUMENTS",
     "MUTATION_FLAGS",
+    "FlashGDNMetadata",
+    "flash_gdn_grad",
+    "flash_gdn_grad_metadata",
     *sorted(set(_ASCENDC_OPS)),
     *sorted({_strip_npu_prefix(name) for name in _ASCENDC_OPS}),
 ]
