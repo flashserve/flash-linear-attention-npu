@@ -59,7 +59,7 @@ __aicore__ inline void StageTail(KernelT &k)
     }
 }
 
-template <bool General, bool Wide>
+template <bool Wide>
 __aicore__ inline void RunTask(uint64_t task, const __gm__ ChunkKdaBwdFusedTilingData *td,
                               GM_ADDR ranges, GM_ADDR workspace, GM_ADDR q, GM_ADDR k, GM_ADDR v,
                               GM_ADDR beta, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk, GM_ADDR qgScaled,
@@ -68,12 +68,11 @@ __aicore__ inline void RunTask(uint64_t task, const __gm__ ChunkKdaBwdFusedTilin
                               GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg, GM_ADDR dA, GM_ADDR dBias)
 {
 #ifdef __DAV_C310_VEC__
-    Vector<General, Wide> kernel;
+    Vector<Wide> kernel;
 #else
-    Cube<General, Wide> kernel;
+    Cube<Wide> kernel;
 #endif
     kernel.seqlen = td->seqLen;
-    kernel.chunkNum = td->chunkNum;
     kernel.headNum = td->headNum;
     const uint64_t scaleBits = td->scale;
     const uint64_t lowerBoundBits = td->lowerBound;
@@ -103,15 +102,11 @@ __aicore__ inline void RunTask(uint64_t task, const __gm__ ChunkKdaBwdFusedTilin
     kernel.dg_gm = reinterpret_cast<uint64_t>(dg);
     kernel.dA_gm = reinterpret_cast<uint64_t>(dA);
     kernel.dBias_gm = reinterpret_cast<uint64_t>(dBias);
-    if constexpr (General) {
-        kernel.seq.Init(task, kernel.headNum, kernel.seqlen, ranges, workspace);
-        kernel.chunkNum = (kernel.seq.length + 31) / 32;
-        if (kernel.chunkNum == 0) return;
-        if (kernel.seq.tail)
-            StageTail<Wide>(kernel);
-    } else {
-        kernel.seq.head = task;
-    }
+    kernel.seq.Init(task, kernel.headNum, kernel.seqlen, ranges, workspace);
+    kernel.chunkNum = ranges ? (kernel.seq.length + 31) / 32 : td->chunkNum;
+    if (kernel.chunkNum == 0) return;
+    if (kernel.seq.tail)
+        StageTail<Wide>(kernel);
 #ifdef __DAV_C310_VEC__
     // Zero the persistent dH once per head before the reverse scan.
     AscendC::Duplicate(kernel.template KdaUB<float>(30, 32 * 1024), 0.0f, 8192);
@@ -145,7 +140,7 @@ chunk_kda_bwd_fused(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk, G
 #if KDA_BWD_FUSED_COMPILE
     const auto *tilingData = reinterpret_cast<const __gm__ ChunkKdaBwdFusedTilingData *>(tiling);
     GM_ADDR scratch = nullptr;
-    if (!TILING_KEY_IS(0) && workspace != nullptr) {
+    if (workspace != nullptr) {
         AscendC::SetSysWorkspace(workspace);
         scratch = AscendC::GetUserWorkspace(workspace);
     }
@@ -156,14 +151,11 @@ chunk_kda_bwd_fused(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk, G
     for (uint64_t task = block; task < tilingData->taskCount; task += tilingData->blockNum) {
         if (task != block) FinishTask();
         if (TILING_KEY_IS(0)) {
-            RunTask<false, false>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
-                                   h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
+            RunTask<false>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
+                            h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         } else if (TILING_KEY_IS(1)) {
-            RunTask<true, false>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
-                                  h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        } else if (TILING_KEY_IS(2)) {
-            RunTask<true, true>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
-                                 h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
+            RunTask<true>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
+                           h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
     }
 #else

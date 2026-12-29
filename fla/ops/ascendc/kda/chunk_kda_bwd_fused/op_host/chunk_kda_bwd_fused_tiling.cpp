@@ -86,7 +86,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     const auto *rawDesc = context->GetInputDesc(RAW_G);
     if (!rawDesc) return ge::GRAPH_FAILED;
     const bool wide = rawDesc->GetDataType() == ge::DT_FLOAT;
-    context->SetTilingKey(wide ? 2 : (ranges || batch > 1 || seqLen % 64 != 0 ? 1 : 0));
+    context->SetTilingKey(wide ? 1 : 0);
 
     auto checkToken = [&](size_t index, int64_t width) {
         const auto shape = context->GetInputShape(index)->GetStorageShape();

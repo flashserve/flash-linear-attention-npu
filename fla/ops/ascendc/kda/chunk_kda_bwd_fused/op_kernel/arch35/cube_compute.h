@@ -5,7 +5,7 @@
 
 #include "layout.h"
 namespace KdaBackward {
-template <bool General, bool Wide>
+template <bool Wide>
 class Cube : public Layout {
 public:
     Sequence seq;
@@ -14,14 +14,12 @@ public:
     template <class T>
     __aicore__ inline __gm__ T *ReadTile(uint64_t address, int64_t chunk, uint64_t start, KdaBackward::Tile tile) const
     {
-        if constexpr (General)
-            return seq.Read<T>(address, chunk, start, tile);
-        return reinterpret_cast<__gm__ T *>(address) + start;
+        return seq.Read<T>(address, chunk, start, tile);
     }
 
     __aicore__ inline uint32_t GateStride(int64_t chunk) const
     {
-        return General && seq.Partial(chunk) ? 1 : headNum;
+        return seq.Partial(chunk) ? 1 : headNum;
     }
 
     int64_t seqlen = 0;
@@ -58,28 +56,22 @@ public:
     {
         // Consume an odd last lane on a safe input. Its outputs and atomics are suppressed.
         const int64_t index = chunkNum - 1 - (2 * loop_id + lane);
-        return General && index < 0 ? 0 : index;
+        return index < 0 ? 0 : index;
     }
 
     __aicore__ inline int64_t KdaTokenOffset(int64_t chunk, int width) const
     {
-        if constexpr (General)
-            return (seq.token + chunk * 32) * width;
-        return (seq.head * seqlen + chunk * 32) * width;
+        return (seq.token + chunk * 32) * width;
     }
 
     __aicore__ inline int64_t KdaGateOffset(int64_t chunk) const
     {
-        if constexpr (General)
-            return (seq.gate + chunk * 32 * headNum) * 128;
-        return chunk * 32 * headNum * 128 + seq.head * 128;
+        return (seq.gate + chunk * 32 * headNum) * 128;
     }
 
     __aicore__ inline int64_t KdaStateOffset(int64_t chunk) const
     {
-        if constexpr (General)
-            return (seq.state + chunk * headNum) * 16384;
-        return (chunk * headNum + seq.head) * 128 * 128;
+        return (seq.state + chunk * headNum) * 16384;
     }
 
     template <typename T>

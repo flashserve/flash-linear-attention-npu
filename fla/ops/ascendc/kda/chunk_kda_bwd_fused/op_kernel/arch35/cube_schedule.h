@@ -3,9 +3,9 @@
 
 namespace KdaBackward {
 // Keep mutex ownership balanced even on the first and last iteration.
-template <bool General, bool Wide>
+template <bool Wide>
 template <Phase phase>
-__aicore__ inline void Cube<General, Wide>::Step(int iter, int pairs)
+__aicore__ inline void Cube<Wide>::Step(int iter, int pairs)
 {
     AscendC::Mutex::Lock<PIPE_MTE2>(dhu_l1);
     if constexpr (phase != Phase::Drain) {
@@ -1359,8 +1359,8 @@ __aicore__ inline void Cube<General, Wide>::Step(int iter, int pairs)
     }
 }
 
-template <bool General, bool Wide>
-__aicore__ inline void Cube<General, Wide>::Process(int pairs)
+template <bool Wide>
+__aicore__ inline void Cube<Wide>::Process(int pairs)
 {
     syncCV.Init();
     Step<Phase::Fill>(0, pairs);

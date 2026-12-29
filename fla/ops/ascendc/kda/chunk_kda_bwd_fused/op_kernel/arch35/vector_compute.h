@@ -5,7 +5,7 @@
 
 #include "layout.h"
 namespace KdaBackward {
-template <bool General, bool Wide>
+template <bool Wide>
 class Vector : public Layout {
 public:
     Sequence seq;
@@ -14,14 +14,12 @@ public:
     template <class T>
     __aicore__ inline __gm__ T *ReadTile(uint64_t address, int64_t chunk, uint64_t start, KdaBackward::Tile tile) const
     {
-        if constexpr (General)
-            return seq.Read<T>(address, chunk, start, tile);
-        return reinterpret_cast<__gm__ T *>(address) + start;
+        return seq.Read<T>(address, chunk, start, tile);
     }
 
     __aicore__ inline uint32_t GateStride(int64_t chunk) const
     {
-        return General && seq.Partial(chunk) ? 1 : headNum;
+        return seq.Partial(chunk) ? 1 : headNum;
     }
 
     int64_t seqlen = 0;
@@ -66,7 +64,7 @@ public:
     {
         // Consume an odd last lane on a safe input. Its outputs and atomics are suppressed.
         const int64_t index = chunkNum - 1 - (2 * loop_id + lane);
-        return General && index < 0 ? 0 : index;
+        return index < 0 ? 0 : index;
     }
 
     __aicore__ inline int64_t KdaHead() const
@@ -76,16 +74,12 @@ public:
 
     __aicore__ inline int64_t KdaTokenOffset(int64_t chunk, int width) const
     {
-        if constexpr (General)
-            return (seq.token + chunk * 32) * width;
-        return (KdaHead() * seqlen + chunk * 32) * width;
+        return (seq.token + chunk * 32) * width;
     }
 
     __aicore__ inline int64_t KdaGateOffset(int64_t chunk) const
     {
-        if constexpr (General)
-            return (seq.gate + chunk * 32 * headNum) * 128;
-        return chunk * 32 * headNum * 128 + KdaHead() * 128;
+        return (seq.gate + chunk * 32 * headNum) * 128;
     }
 
     __aicore__ inline uint32_t KdaSubBlock() const
@@ -341,8 +335,6 @@ public:
 
     __aicore__ inline uint32_t ValidRows(int loop, int lane) const
     {
-        if constexpr (!General)
-            return 16;
         const int64_t c = chunkNum - 1 - (2 * loop + lane);
         if (c < 0)
             return 0;
@@ -628,9 +620,19 @@ public:
                         16);
     }
 
-    template <int LANE>
+    template <int LANE, typename... Args>
+    __aicore__ inline void fin_base_vec_impl(Args... args)
+    {
+        if (KdaSubBlock() == 0) {
+            fin_base_vec_vf<LANE, 0>(args...);
+        } else {
+            fin_base_vec_vf<LANE, 1>(args...);
+        }
+    }
+
+    template <int LANE, int sub>
     __aicore__ inline void
-    fin_base_vec_impl(int loop_id, uint32_t fin_dv, uint32_t fin_dk_base, uint32_t fin_db_base, uint32_t fin_dg_base,
+    fin_base_vec_vf(int loop_id, uint32_t fin_dv, uint32_t fin_dk_base, uint32_t fin_db_base, uint32_t fin_dg_base,
                       uint32_t fin_gate_state, uint32_t fin_kneg, uint32_t fin_qpos, uint32_t fin_bkpos,
                       uint32_t fin_kneg_b1, uint32_t fin_qpos_b1, uint32_t fin_bkpos_b1, uint32_t fin_dvb,
                       uint32_t fin_dks, uint32_t fin_dkgb, uint32_t fin_vec_in, uint32_t dhu_rh_full)
@@ -651,7 +653,6 @@ public:
         auto *bp1 = KdaUBPtr<bfloat16_t>(fin_bkpos_b1, 8 * 1024);
         auto *rH = KdaUBPtr<float>(dhu_rh_full, 512);
         auto *gateState = KdaUBPtr<float>(fin_gate_state, 512);
-        const uint32_t sub = KdaSubBlock();
         auto q = KdaVecPtr<bfloat16_t>(base, FQ);
         auto k = KdaVecPtr<bfloat16_t>(base, FK);
         auto v = KdaVecPtr<bfloat16_t>(base, FV);
@@ -747,7 +748,7 @@ public:
                 KdaStoreF32(dgBase + offset, dg0, dg1, full);
             }
             // Only the last token receives the state contribution.
-            if (sub == 1) {
+            if constexpr (sub == 1) {
                 LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
                 RegTensor<float> dg0, dg1;
                 KdaLoadF32(dg0, dg1, dgBase + 15 * 128, full);
@@ -765,7 +766,7 @@ public:
         }
 
         // Each AIV owns one band. Resolve triangular masks once per panel.
-        if (sub == 0) {
+        if constexpr (sub == 0) {
             BuildPanels<0>(base, kn, kn1, qp, qp1, bp, bp1);
         } else {
             BuildPanels<1>(base, kn, kn1, qp, qp1, bp, bp1);
@@ -850,8 +851,18 @@ public:
     }
 
     // Intra x/y/z streamed from L1 through one shared UB work buffer.
-    template <int LANE>
-    __aicore__ inline void fin_intra_x_impl(int loop_id, uint32_t fin_dq, uint32_t fin_dg_x, uint32_t fin_x_ub,
+    template <int LANE, typename... Args>
+    __aicore__ inline void fin_intra_x_impl(Args... args)
+    {
+        if (KdaSubBlock() == 0) {
+            fin_intra_x_vf<LANE, 0>(args...);
+        } else {
+            fin_intra_x_vf<LANE, 1>(args...);
+        }
+    }
+
+    template <int LANE, int sub>
+    __aicore__ inline void fin_intra_x_vf(int loop_id, uint32_t fin_dq, uint32_t fin_dg_x, uint32_t fin_x_ub,
                                             uint32_t prep_da_vec, uint32_t prep_dq_ub, uint32_t fin_dg_base,
                                             uint32_t fin_vec_in, uint32_t fin_gate_state_remote)
     {
@@ -863,7 +874,6 @@ public:
         auto *gateRemote = KdaUBPtr<float>(fin_gate_state_remote, 512);
         auto *dq = KdaUBPtr<bfloat16_t>(fin_dq, 4 * 1024);
         auto *dg = KdaUBPtr<float>(fin_dg_x, 8 * 1024);
-        const uint32_t sub = KdaSubBlock();
         auto q = KdaVecPtr<bfloat16_t>(base, FQ);
         auto k = KdaVecPtr<bfloat16_t>(base, FK);
         auto g = KdaVecPtr<float>(base, FG);
@@ -875,7 +885,7 @@ public:
             RegTensor<float> center0, center1;
             KdaIntraCenter(g, center0, center1, full, sub);
             // Apply the remote contribution before the row-wise dG additions.
-            if (sub == 1) {
+            if constexpr (sub == 1) {
                 RegTensor<float> base0, base1, remote0, remote1;
                 KdaLoadF32(base0, base1, dgBase + 15 * 128, full);
                 KdaLoadF32(remote0, remote1, gateRemote, full);
@@ -1142,8 +1152,18 @@ public:
         AscendC::DataCopy(l1[KdaSubBlock() * 128], ub, 128);
     }
 
-    template <int LANE>
-    __aicore__ inline void gate_final_impl(int loop_id, uint32_t gate_out, uint32_t fin_dg, uint32_t gate_suffix_vec,
+    template <int LANE, typename... Args>
+    __aicore__ inline void gate_final_impl(Args... args)
+    {
+        if (KdaSubBlock() == 0) {
+            gate_final_vf<LANE, 0>(args...);
+        } else {
+            gate_final_vf<LANE, 1>(args...);
+        }
+    }
+
+    template <int LANE, int sub>
+    __aicore__ inline void gate_final_vf(int loop_id, uint32_t gate_out, uint32_t fin_dg, uint32_t gate_suffix_vec,
                                            uint32_t gate_suffix_remote, uint32_t fin_vec_in, uint32_t fin_dg_intra)
     {
         auto base = KdaUB<uint8_t>(fin_vec_in, FV_BYTES);
@@ -1155,7 +1175,6 @@ public:
         auto raw = KdaVecPtr<bfloat16_t>(base, FR);
         auto aLog = KdaVecPtr<float>(base, FA);
         auto dt = KdaVecPtr<float>(base, FD);
-        const uint32_t sub = KdaSubBlock();
         auto rawHigh = reinterpret_cast<__ubuf__ float *>(RawHi<LANE>().GetPhyAddr());
         auto *dgWide = KdaUBPtr<float>(fin_dg, 8192);
         __VEC_SCOPE__
@@ -1171,7 +1190,7 @@ public:
             Duplicate(dbias0, 0.0f, full);
             Duplicate(dbias1, 0.0f, full);
             // AIV0 starts its reverse scan with the sum from the upper 16 rows.
-            if (sub == 0) {
+            if constexpr (sub == 0) {
                 KdaLoadF32(suffix0, suffix1, remote, full);
             } else {
                 Duplicate(suffix0, 0.0f, full);
@@ -1320,7 +1339,7 @@ public:
     template <int LANE>
     __aicore__ inline void store_gate_impl(int loop_id, uint32_t gate_out)
     {
-        if (General && 2 * loop_id + LANE >= chunkNum)
+        if (2 * loop_id + LANE >= chunkNum)
             return;
         auto src = KdaUB<float>(gate_out, 1024);
         AscendC::GlobalTensor<float> dA, dbias;
