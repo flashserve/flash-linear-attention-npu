@@ -39,16 +39,23 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                               GM_ADDR entry = nullptr, GM_ADDR tail = nullptr, int primary = FLA_CP_BASE_BANKS,
                               __gm__ ScanCache* extra = nullptr
 #ifdef FLA_CP_EXTENDED
-                               , GM_ADDR final = nullptr, bool vk = false
+                               , GM_ADDR final = nullptr, bool vk = false,
+                               const __gm__ Contract::ForwardIO *io = nullptr, uint64_t chunk = 0,
+                               uint64_t valueRow = 0, int seedRow = -1
 #endif
                                )
 {
+#ifdef FLA_CP_EXTENDED
+    const bool localX = LOCAL_X && !(io && io->corrected);
+#else
+    constexpr bool localX = LOCAL_X;
+#endif
     auto& s = extra ? *extra : group.cache;
     TPipe pipe;
     if ASCEND_IS_AIC {
         OutputCube core;
         if constexpr (LOCAL_X) {
-            if (span >= BT) {
+            if (localX && span >= BT) {
                 core.PrepareI(s);
             }
         }
@@ -58,7 +65,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             }
             int valid = span - tile * BT < BT ? span - tile * BT : BT;
             auto out = output + tile * BT * stride * 2;
-            if (LOCAL_X && valid == BT) {
+            if (localX && valid == BT) {
                 GM_ADDR saved = nullptr;
 #ifdef FLA_CP_OVERLAP_SCAN
                 if (tile < fromRows) {
@@ -90,15 +97,39 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
         auto h = Gm<float>(entry ? entry : Bytes(group.left.b))[row];
         DataCopy(state, h, HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
+#ifdef FLA_CP_EXTENDED
+        if (io && io->h0 && seedRow >= 0)
+            ExportState(pipe,reinterpret_cast<GM_ADDR>(io->h0) + uint64_t(seedRow)*STATE_BYTES,state,work,vk);
+#endif
         for (int tile = 0; tile < count; ++tile) {
             if (incoming && tile + offset == incoming->tile) {
                 incoming->Wait(group);
             }
+#ifdef FLA_CP_EXTENDED
+            if (io && io->h) {
+                // UB residual is dead between tiles. TransposeState borrows
+                // its first words for offsets before this tile computes X.
+                auto dst = Gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(io->h))[
+                    (chunk + uint64_t(tile)*(stride/K))*K*K];
+                if (vk) {
+                    TransposeState<false>(pipe,state,work);
+                    PipeBarrier<PIPE_V>();
+                    Cast(tmp,work,RoundMode::CAST_RINT,HALF_H);
+                    Fence<HardEvent::V_MTE3>(pipe);
+                    DataCopy(dst[lane*K/2],tmp,DataCopyParams{K,K/32,0,K/32});
+                } else {
+                    Cast(tmp,state,RoundMode::CAST_RINT,HALF_H);
+                    Fence<HardEvent::V_MTE3>(pipe);
+                    DataCopy(dst[row],tmp,HALF_H);
+                }
+                Fence<HardEvent::MTE3_V>(pipe);
+            }
+#endif
             Cast(tmp, state, RoundMode::CAST_RINT, HALF_H);
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
-            if (LOCAL_X && span - tile * BT >= BT) {
+            if (localX && span - tile * BT >= BT) {
                 DataCopy(decay, Gm<float>(Bytes(s.gk))[CacheIndex(s, tile, alternate, offset) * K + lane * K / 2], K / 2);
                 Fence<HardEvent::MTE2_V>(pipe);
                 Exp(decay, decay, K / 2);
@@ -111,6 +142,30 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                 Fence<HardEvent::MTE2_V>(pipe);
                 Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
                 CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+#ifdef FLA_CP_EXTENDED
+                if (io && io->w) {
+                    // Flag 1 retires the cube's shadow read. Preserve
+                    // the public positive W despite the private -W cache.
+                    const int valid = span - tile*BT - lane*(BT/2);
+                    if (valid > 0) {
+                        const int n = (valid < BT/2 ? valid : BT/2)*K;
+                        Fence<HardEvent::MTE3_MTE2>(pipe);
+                        DataCopy(tmp,Gm<bfloat16_t>(Bytes(s.w))[tile*TILE+tok],n);
+                        Fence<HardEvent::MTE2_V>(pipe);
+                        Cast(work,tmp,RoundMode::CAST_NONE,n);
+                        PipeBarrier<PIPE_V>();
+                        if constexpr (LOCAL_X) {
+                            Muls(work,work,-1.0f,n);
+                            PipeBarrier<PIPE_V>();
+                        }
+                        Cast(tmp,work,RoundMode::CAST_RINT,n);
+                        Fence<HardEvent::V_MTE3>(pipe);
+                        DataCopy(Gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(io->w))[
+                            valueRow*K + tile*TILE + tok],tmp,n);
+                        Fence<HardEvent::V_MTE2>(pipe);
+                    }
+                }
+#endif
                 DataCopy(work, Gm<float>(Bytes(s.product))[tok], HALF_X);
                 Exp(decay, decay, K / 2);
                 PipeBarrier<PIPE_V>();
@@ -128,6 +183,12 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                     DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[CacheIndex(s, tile, alternate, offset) * TILE + tok + n], u[n], HALF_X - n);
                 }
                 Fence<HardEvent::V_MTE3>(pipe);
+#ifdef FLA_CP_EXTENDED
+                if (io && io->corrected && live > 0) {
+                    DataCopy(Gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(io->corrected))[
+                        valueRow*K + tile*TILE + tok],u,live < HALF_X ? live : HALF_X);
+                }
+#endif
                 DataCopy(Gm<bfloat16_t>(Bytes(s.x))[tok], u, HALF_X);
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
             }
@@ -162,9 +223,11 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
 
 #ifdef FLA_CP_EXTENDED
 __aicore__ inline void FinishExtended(__gm__ ScanGroup& g, GM_ADDR dst, int stride, int span,
-                                      int count, bool carry, GM_ADDR final, bool vk)
+                                      int count, bool carry, GM_ADDR final, bool vk,
+                                      const __gm__ Contract::ForwardIO *io = nullptr,
+                                      uint64_t chunk = 0, uint64_t valueRow = 0, int seedRow = -1)
 {
     Finish(g,dst,stride,span,count,carry,0,nullptr,nullptr,0,nullptr,0,0,nullptr,nullptr,
-           FLA_CP_BASE_BANKS,nullptr,final,vk);
+           FLA_CP_BASE_BANKS,nullptr,final,vk,io,chunk,valueRow,seedRow);
 }
 #endif

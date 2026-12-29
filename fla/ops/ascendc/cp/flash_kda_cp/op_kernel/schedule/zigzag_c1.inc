@@ -25,9 +25,12 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
                   view.mode, view.scale, view.bound};
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
+    if (view.mode & Contract::WithIO)
+        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
     for (int h = worker; h < view.heads; h += groups) {
+        uint64_t chunk = 0;
         const int ticket = (epoch - 1) * 128 + h + 1;
         for (int i = 0; i < view.segments; ++i) {
             const auto& d = view.parts[i];
@@ -51,7 +54,11 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
 #ifdef FLA_CP_EXTENDED
                 FinishExtended(g, output + RowBytes(pos, view.heads, h), view.heads*K, span,
                                (span+BT-1)/BT, carry,
-                               pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr, view.mode & Contract::StateVK);
+                               pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr, view.mode & Contract::StateVK,
+                               inputs.io, chunk * view.heads + h, uint64_t(h) * view.tokens + pos,
+                               pos == s.start && (initial || i == 0 || (inputs.io && inputs.io->segmented))
+                                   ? i * view.heads + h : -1);
+                chunk += (span+BT-1)/BT;
 #else
                 Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
                        (span + BT - 1) / BT, carry);

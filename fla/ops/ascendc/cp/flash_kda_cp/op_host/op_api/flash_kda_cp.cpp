@@ -10,6 +10,7 @@
 extern "C" {
 int kda_open(int rank, int world, const char *endpoint, int routes, int budget, aclrtStream stream);
 int kda_agreed_budget();
+void kda_cache_limit(uint64_t bytes);
 int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, int longest, int single,
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
@@ -24,7 +25,8 @@ using namespace FlashKdaCp::Host;
 constexpr int ScanMask = 1;
 constexpr int DirectMask = 4;
 constexpr int SafeGate = 2;
-constexpr size_t MetaBytes = MaxWords * sizeof(int32_t);
+constexpr size_t MetaBytes = FlashKdaCp::Contract::IoWord * sizeof(int32_t) +
+                             sizeof(FlashKdaCp::Contract::ForwardIO);
 
 // Each queued plan copy owns a pinned slot
 // until an event *after* its launch and status copy has completed.
@@ -42,7 +44,8 @@ constexpr int Poisoned = -10;
 struct Binding {
     uintptr_t globalId = 0, localId = 0;
     int hv, tokens, count, length, pre, post, front, preBack, postBack;
-    bool extended, splitTurn;
+    bool extended, splitTurn, relay;
+    int chunks;
 
     bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
     {
@@ -51,12 +54,14 @@ struct Binding {
                hv == x.hv && tokens == x.tokens && count == x.count &&
                length == x.length && pre == x.pre && post == x.post &&
             front == x.front && preBack == x.preBack && postBack == x.postBack &&
-               extended == bool(x.mode & ExtendedMask) && splitTurn == bool(x.mode & StateMask);
+               extended == bool(x.mode & ExtendedMask) && splitTurn == bool(x.mode & StateMask) &&
+               relay == bool(x.mode & FlashKdaCp::Contract::WithCheckpoints) && chunks == x.chunks;
     }
 };
 struct Session {
     Binding binding{};
     int groups = 0;
+    int protocol = FLASH_KDA_CP_AUTO;
     FlashKdaCpTopology topology{};
     int32_t pe[MaxRanks];
     int32_t host[MaxRanks];
@@ -212,7 +217,8 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
 namespace {
 int Submit(const void *q, const void *k, const void *v, const void *g, const void *beta,
            const void *aLog, void *output, int group, int mode, float scale, float bound, const void *bias = nullptr,
-           const void *initial = nullptr, void *final = nullptr)
+           const void *initial = nullptr, void *final = nullptr,
+           const FlashKdaCp::Contract::ForwardIO *io = nullptr)
 {
     if (!session.route || ((mode & HasAlpha) && !aLog)) return -1;
     auto *meta = session.plan.meta;
@@ -221,16 +227,25 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
     if (rc) return rc;
     const int i = (session.first + session.queued) % Depth;
     auto *slot = session.Slot(i);
-    if (session.dirty) {
-        const size_t bytes = session.plan.words * sizeof(int32_t);
+    if (session.dirty || io) {
+        size_t bytes = session.plan.words * sizeof(int32_t);
         std::memcpy(slot, session.plan.meta, bytes);
+        if (io) {
+            // Pointers belong to this launch only, never to the reusable plan.
+            constexpr size_t start = FlashKdaCp::Contract::IoWord * sizeof(int32_t);
+            if (bytes > start) return -1;
+            std::memset(reinterpret_cast<uint8_t*>(slot)+bytes, 0, start-bytes);
+            std::memcpy(reinterpret_cast<uint8_t*>(slot) + start, io, sizeof(*io));
+            bytes = start + sizeof(*io);
+        }
         rc = aclrtMemcpyAsync(session.meta, CopyBytes, slot, bytes, ACL_MEMCPY_HOST_TO_DEVICE, session.stream);
         if (rc) return session.Fail(rc);
         session.dirty = false;
     }
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
-                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged, (mode & ExtendedMask) != 0, DevicePtr(bias), DevicePtr(initial), DevicePtr(final));
+                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged,
+                       (mode & ExtendedMask) != 0 || (session.protocol && session.route == FLASH_KDA_CP_ZIGZAG), DevicePtr(bias), DevicePtr(initial), DevicePtr(final));
     if (rc) return session.Fail(rc);
     rc = aclrtMemcpyAsync(slot + CopyBytes, StatusBytes, kda_error_line(), StatusBytes,
                           ACL_MEMCPY_DEVICE_TO_HOST, session.stream);
@@ -265,6 +280,14 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
     ShardBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, bool(x.mode & StateMask)};
+    zig.relay = (x.mode & FlashKdaCp::Contract::WithCheckpoints) != 0;
+    zig.protocol = session.protocol;
+    if (x.chunks) {
+        int64_t chunks = 0;
+        for (int i = 1; i < x.length; ++i)
+            chunks += (int64_t(local[i]) - local[i-1] + 63) / 64;
+        if (chunks != x.chunks) return -1;
+    }
     if (!x.front) {
         const auto *first = std::upper_bound(edges, edges + x.count, start) - 1;
         const auto *end = std::lower_bound(edges, edges + x.count, stop);
@@ -274,11 +297,11 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     }
     FlashKdaCpInfo info{};
     FlashKdaCpShape shape{x.hv, x.tokens, x.count, edges};
-    int rc = PreparePlan(&shape, &info, (x.front || (x.mode & ExtendedMask)) ? &zig : nullptr);
+    int rc = PreparePlan(&shape, &info, (x.front || session.protocol || (x.mode & ExtendedMask)) ? &zig : nullptr);
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
                            x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,
-                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask)};
+                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask), zig.relay, x.chunks};
     }
     return rc;
 }
@@ -287,9 +310,30 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
 int FlashKdaCp::Host::RunForward(aclrtStream stream, const ForwardArgs &x)
 {
     if (!stream || stream != session.stream) return -1;
+    if (session.protocol >= FLASH_KDA_CP_DOUBLING && (x.mode & FlashKdaCp::Contract::WithCheckpoints))
+        return -1;
     const int rc = BindContext(stream, x);
     if (rc) return rc;
-    return Submit(x.q, x.k, x.v, x.g, x.beta, x.alpha, x.out, x.hv / x.h, x.mode, x.scale, x.bound, x.bias, x.initial, x.final);
+    return Submit(x.q, x.k, x.v, x.g, x.beta, x.alpha, x.out, x.hv / x.h, x.mode, x.scale, x.bound, x.bias, x.initial, x.final,
+                  (x.mode & FlashKdaCp::Contract::WithIO) ? &x.io : nullptr);
+}
+
+int FlashKdaCpCapabilities()
+{
+    return 0x330140;  // A3 tensor ABI revision 1, C64
+}
+
+int FlashKdaCpConfigure(int protocol, int maxCacheMiB)
+{
+    int hosts = 0;
+    if (!session.stream || session.route || session.queued ||
+        protocol < FLASH_KDA_CP_AUTO || protocol > FLASH_KDA_CP_HIERARCHICAL ||
+        (maxCacheMiB && (maxCacheMiB < 64 || maxCacheMiB > 8192)) ||
+        !ValidTopology(session.topology, hosts) ||
+        (protocol == FLASH_KDA_CP_RELAY && hosts != 1)) return -1;
+    session.protocol = protocol;
+    kda_cache_limit(uint64_t(maxCacheMiB) << 20);
+    return 0;
 }
 
 int FlashKdaCpCheck()
@@ -304,6 +348,7 @@ int FlashKdaCpClose()
     if (!rc) rc = session.Poll(false);
     const int release = session.Release();
     const int close = kda_close();
+    kda_cache_limit(0);
     session = {};
     return rc ? rc : (release ? release : close);
 }

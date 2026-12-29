@@ -178,7 +178,8 @@ def _prepare_initial_state(state, mask, meta, hv, device):
     if state.requires_grad and torch.is_grad_enabled() and not torch.is_inference_mode_enabled():
         raise NotImplementedError("initial_state backward is unavailable")
     if mask is not None and (not isinstance(mask, torch.Tensor) or mask.device != device or
-            mask.dtype != torch.bool or mask.ndim != 1 or mask.numel() not in (total, starts)):
+            mask.dtype != torch.bool or mask.ndim != 1 or mask.numel() not in (total, starts) or
+                                 sys.modules["torch_npu"].get_npu_format(mask) not in _PUBLIC_FORMATS):
         raise ValueError("has_initial_state must be a device bool vector for global requests or local starts")
     stream = torch.npu.current_stream()
     state.record_stream(stream)
@@ -207,6 +208,36 @@ def _prepare_initial_state(state, mask, meta, hv, device):
     return aligned, 0
 
 
+def _save_policy(inputs, full, intermediate):
+    import torch
+    if type(full) is not bool or type(intermediate) is not bool:
+        raise ValueError("cache flags must be bool")
+    training = (torch.is_grad_enabled() and not torch.is_inference_mode_enabled() and
+                any(x is not None and x.requires_grad for x in inputs))
+    if full and not training:
+        raise ValueError("disable_recompute requires training")
+    return training, full, full or intermediate
+
+
+def _cache_specs(t, heads, hv, segments, chunks, training, full, intermediate, norm, sigmoid):
+    """(shape, element bytes) in the fourteen optional ACLNN output slots."""
+    result = [None] * 14
+    if training:
+        result[0] = ((segments, hv, 128, 128), 4)
+        result[1:3] = [((1, hv, t, 64), 2)] * 2
+        if norm:
+            result[9:11] = [((1, heads, t, 128), 2)] * 2
+            result[11:13] = [((1, heads, t), 4)] * 2
+        if sigmoid:
+            result[13] = ((1, hv, t), 4)
+        if full:
+            result[3] = ((1, hv, t, 128), 4)
+            result[4:8] = [((1, hv, t, 128), 2)] * 4
+    if intermediate or full:
+        result[8] = ((chunks, hv, 128, 128), 2)
+    return result
+
+
 def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                  initial_state=None, has_initial_state=None, scale=None, layout="BSND",
                  use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
@@ -220,8 +251,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
     session._check()
     error = signature = None
     try:
-        if (allow_neg_eigval or
-                return_intermediate_states or disable_recompute):
+        if allow_neg_eigval:
             raise NotImplementedError("unsupported A3 inference option")
         if layout not in _LAYOUT_IDS:
             raise ValueError("expected BSND, BNSD, TND or NTD")
@@ -229,6 +259,13 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         inputs = (q, k, v, g, beta)
         hv, factor = _validate_fast_inputs(_LAYOUT_IDS[layout], session.device, session.num_heads,
                                            cp_context.metadata.num_tokens, *inputs, alpha, bias, scale)
+        training, full, save_h = _save_policy((*inputs, alpha, bias), disable_recompute, return_intermediate_states)
+        if session._protocol >= 2 and (training or save_h):
+            raise ValueError("A3 checkpoints require auto or relay")
+        if training:
+            inputs = tuple(x.detach() for x in inputs)
+            alpha = None if alpha is None else alpha.detach()
+            bias = None if bias is None else bias.detach()
         if bias is not None:
             bias = bias.view(hv, 128)
         if type(output_final_state) is not bool or type(state_v_first) is not bool:
@@ -240,7 +277,9 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
                      use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None,
                      g.dtype, beta.dtype, bias is not None, seed is not None,
-                     output_final_state, state_v_first if output_final_state or seed is not None else False)
+                     output_final_state, state_v_first, training, full, save_h,
+                     layout in ("BSND", "TND") or training or save_h or
+                     any(not x.is_contiguous() for x in inputs))
     except (ValueError, TypeError, NotImplementedError, OverflowError, RuntimeError) as exc:
         error = exc
     if session.strict_agree:
@@ -250,25 +289,18 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
     final = (v.new_empty((cp_context.metadata.num_segments, hv, 128, 128),
                          dtype=sys.modules["torch"].float32) if output_final_state else None)
 
-    def submit(tensors, order):
-        return _native.forward(cp_context, tuple(x.contiguous() for x in tensors), alpha, order, factor, bound,
-                               safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias, seed, offset,
-                               final, state_v_first)
-
-    def transposed():
-        axis = int(layout == "BSND")
-        return submit((x.transpose(axis, axis + 1) for x in inputs), "BNSD" if axis else "NTD")
-
-    # Legacy Contiguous sessions keep the native layout conversion when
-    # available. Some standalone OPP builds cannot create Transpose.
-    if layout not in ("TND", "BSND"):
-        out = submit(inputs, layout)
-    elif cp_context.partition_layout or session._framework_transpose:
-        out = transposed()
-    else:
-        try:
-            out = submit(inputs, layout)
-        except _native.LayoutPreparationError:
-            out = transposed()
-            session._framework_transpose = True
-    return FlashKdaCpFwdResult(out, final, *([None] * 14))
+    caches = (None,) * 14
+    if save_h or training:
+        torch = sys.modules["torch"]
+        meta = cp_context.metadata
+        heads = q.shape[-2 if layout in ("TND", "BSND") else -3]
+        # A folded rank can have two unrelated incoming continuations.
+        rows = meta.num_segments if seed is not None or cp_context.partition_layout else 1
+        specs = _cache_specs(meta.num_tokens, heads, hv, rows, meta.num_chunks,
+                             training, full, save_h, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel)
+        caches = tuple(None if spec is None else v.new_empty(
+            spec[0], dtype=torch.bfloat16 if spec[1] == 2 else torch.float32) for spec in specs)
+    out = _native.forward(cp_context, inputs, alpha, layout, factor, bound, safe_gate, use_gate_in_kernel,
+                          use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv, bias, seed, offset,
+                          final, state_v_first, caches, full)
+    return FlashKdaCpFwdResult(out, final, *caches)

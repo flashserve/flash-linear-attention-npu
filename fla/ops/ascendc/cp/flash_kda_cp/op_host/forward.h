@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #pragma once
 #include "acl/acl.h"
+#include "../op_kernel/metadata.h"
 
 namespace FlashKdaCp::Host {
 struct ForwardArgs {
@@ -11,6 +12,8 @@ struct ForwardArgs {
     int front, preBack, postBack;
     const void *bias, *initial;
     void *final;
+    Contract::ForwardIO io{};
+    int chunks = 0;
 };
 int RunForward(aclrtStream stream, const ForwardArgs &x);
 } // namespace FlashKdaCp::Host

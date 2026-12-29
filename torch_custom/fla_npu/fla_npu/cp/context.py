@@ -198,7 +198,7 @@ def _context_cpu_boundaries(cu_seqlens, cu_seqlens_cpu):
     return primary
 
 
-def build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contiguous",
+def build_flash_kda_cp_context(cu_seqlens=None, *, session, partition_layout="contiguous",
                                cu_seqlens_cpu=None, tokens_per_rank=None):
     """Build one dense or packed context on the session stream."""
     import torch
@@ -243,11 +243,18 @@ def build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contigu
     if error:
         raise error
     session._batch_id += 1
+    # Bounded, stream-local reuse. Retain both owners under the same key.
+    cache = session._boundaries
+    if cache is None or cache[:2] != (m.global_cu_seqlens, m.cu_seqlens):
+        cache = (m.global_cu_seqlens, m.cu_seqlens,
+                 torch.tensor(m.global_cu_seqlens, dtype=torch.int64, device=session.device),
+                 torch.tensor(m.cu_seqlens, dtype=torch.int32, device=session.device))
+        session._boundaries = cache
     return FlashKdaCpContext(
-        session, m, torch.tensor(m.cu_seqlens, dtype=torch.int32, device=session.device),
+        session, m, cache[3],
         torch.tensor(m.part_pre or [m.pre_num_ranks], dtype=torch.int64, device="cpu"),
         torch.tensor(m.part_post or [m.post_num_ranks], dtype=torch.int64, device="cpu"),
         partition_layout=int(zigzag), front_num_seqs=m.front_count,
         exchange_mode=6 if m.exchange_mode else 0, batch_id=session._batch_id,
-        _comm=torch.tensor(m.global_cu_seqlens, dtype=torch.int64, device=session.device),
+        _comm=cache[2],
     )

@@ -610,3 +610,14 @@ if __name__ == "fla_npu.ops.ascendc":
     _pair = getattr(sys.modules.get("fla_npu"), "_pair", None)
     if _pair is not None:
         _pair.expose_experimental_ops(globals())
+
+
+# CP owns a standalone SHMEM session. Importing these Python entry points
+# does not open a device library or change the Stable operator registry.
+from importlib.util import find_spec as _find_spec
+if __name__ == "fla_npu.ops.ascendc" and _find_spec("fla_npu.cp") is not None:
+    from ...cp import (FlashKdaCpSessionConfig, build_flash_kda_cp_context,
+                       create_flash_kda_cp_session, estimate_flash_kda_cp_memory_bytes,
+                       flash_kda_cp)
+    __all__ += ["FlashKdaCpSessionConfig", "build_flash_kda_cp_context", "create_flash_kda_cp_session",
+                "estimate_flash_kda_cp_memory_bytes", "flash_kda_cp"]

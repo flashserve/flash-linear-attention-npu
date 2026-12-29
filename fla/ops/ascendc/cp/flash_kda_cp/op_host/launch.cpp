@@ -45,6 +45,11 @@ static_assert(sizeof(Links) == 2 * Host::Levels * sizeof(int32_t));
 static_assert(Host::HelperCapacity == HELPERS && Host::SlotsPerHelper == HelperSlots);
 static_assert(MAX_SEGMENTS == Host::MaxSegments && LEVELS == Host::Levels);
 #include "workspace.h"
+
+extern "C" void kda_cache_limit(uint64_t bytes)
+{
+    cacheBudget = bytes;
+}
 #endif
 
 #ifdef FLA_CP_FAMILY

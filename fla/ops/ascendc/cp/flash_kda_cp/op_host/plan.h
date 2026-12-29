@@ -31,7 +31,7 @@ using Contract::StateVK;
 using Contract::StateMask;
 using Contract::ExtendedMask;
 using Contract::LegacyMode;
-constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
+constexpr int MaxWords = Contract::PlanWords;
 
 inline bool SetOptions(int32_t *meta, int group, int mode, float scale, float bound)
 {
@@ -78,6 +78,8 @@ struct ShardBinding {
     const int32_t *local;
     int length, front, pre[2], post[2];
     bool splitTurn = false;
+    bool relay = false;
+    int protocol = 0;
 };
 using ZigzagBinding = ShardBinding;
 bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ZigzagBinding&, Plan&, int);

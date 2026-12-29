@@ -131,6 +131,7 @@ struct ExtraBanks {
     size_t bytes = 0;
 };
 ExtraBanks extraBanks[2];
+uint64_t cacheBudget = 0;
 ScanCache fixedBanks[ArenaGroups]{};
 uint8_t* currentExtra = nullptr;
 
@@ -165,6 +166,7 @@ int SelectExtra(int length)
         ScanCache desc[ArenaGroups]{};
         const auto bytes = LayoutExtra(nullptr, tiles, desc);
         if (!bytes) return -4;
+        if (cacheBudget && bytes + extraBanks[1-tier].bytes > cacheBudget) return 0;
         void* addr = nullptr;
         const int rc = aclrtMalloc(&addr, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
         if (rc) return 0; // Optional capacity. Keep the bounded replay path.

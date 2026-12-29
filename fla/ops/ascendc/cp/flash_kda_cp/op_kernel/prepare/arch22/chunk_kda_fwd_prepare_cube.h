@@ -206,6 +206,11 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             CopyNz(L1(lane,L1RhsK),source[RhsK/2],64,128);
 #endif
             CopyNz(L1(lane,L1RhsV),source[RhsV/2],64,128);
+#ifdef FLA_CP_EXTENDED
+            constexpr uint32_t identity = L1RhsV + 64*128*2;
+            static_assert(identity + 64*64*2 <= L1LaneBytes);
+            if (a_.io && a_.io->akk) CopyNz(L1(lane,identity),source[Eye/2],64,64);
+#endif
         }
     }
     __aicore__ inline void PreloadCross() {
@@ -242,6 +247,27 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         auto B=lb_.Get<bfloat16_t>()[lane*16384];
         WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
         LoadA(A,L1(lane,X),m,m);
+#ifdef FLA_CP_EXTENDED
+        if (a_.io && a_.io->akk) {
+            // Export the merged inverse, including cross-leaf terms. B is
+            // released before loading RHS. Each L0C result has one consumer.
+            LoadB(B,L1(lane,L1RhsV+64*128*2),64,m,64);
+            LoadsReady();
+            WaitFlag<HardEvent::FIX_M>(cFree_);
+            auto C = lc_.Get<float>();
+            MmadParams mm{};mm.m=m;mm.k=m;mm.n=64;mm.cmatrixInitVal=true;
+            Mmad(C,A,B,mm);
+            SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
+            MatrixReady();
+            auto p=FixpipeParamsV220(64,w_.rows,m,64,false);
+            p.quantPre=QuantMode_t::F322BF16;
+            auto row=a_.valueRow+Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,1);
+            Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(
+                Gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(a_.io->akk),row*64),C,p);
+            SetFlag<HardEvent::FIX_M>(cFree_);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
+        }
+#endif
 #ifdef FLA_CP_SCAN_VARIANT
         if (a_.w) LoadB(B,L1(lane,L1RhsK),128,m,128);
 #else
@@ -267,7 +293,12 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
 #endif
             SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
             // Next head uses distinct A/B banks while this head's MAC is active.
+#ifdef FLA_CP_EXTENDED
+            const bool saveInverse = a_.io && a_.io->akk;
+            if(!saveInverse && lane==0 && w_.active[1]) PreloadWu(1);
+#else
             if(lane==0&&w_.active[1])PreloadWu(1);
+#endif
             MatrixReady();auto p=FixpipeParamsV220(128,w_.rows,m,128,false);p.quantPre=QuantMode_t::F322BF16;
             uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,128);
 #ifdef FLA_CP_SCAN_VARIANT
@@ -299,6 +330,9 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off),C[8192],p);
 #endif
             SetFlag<HardEvent::FIX_M>(cFree_);
+#ifdef FLA_CP_EXTENDED
+            if(saveInverse && lane==0 && w_.active[1]) PreloadWu(1);
+#endif
         }
     }
 public:

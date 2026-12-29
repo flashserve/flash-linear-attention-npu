@@ -17,6 +17,9 @@ def check(rc, name):
 
 def library():
     lib = C.CDLL(os.environ.get("FLASH_KDA_CP_LIB", "libflash_kda_cp.so"))
+    if not hasattr(lib, "FlashKdaCpCapabilities") or lib.FlashKdaCpCapabilities() != 0x330140:
+        raise RuntimeError("flash_kda_cp requires the A3 C64 session library")
+    lib.FlashKdaCpConfigure.argtypes = [I, I]
     lib.FlashKdaCpOpen.argtypes = [C.POINTER(Topology), C.c_char_p, P]
     lib.FlashKdaCpClose.argtypes = lib.FlashKdaCpCheck.argtypes = []
     lib.aclCreateTensor.argtypes = [P, U, I, P, L, I, P, U, P]
@@ -32,15 +35,11 @@ def library():
     return lib
 
 
-class LayoutPreparationError(RuntimeError):
-    """Sequence-major executor creation failed before task submission."""
-
-
 def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid, heads, bias=None, seed=None, offset=0,
-            final=None, state_v_first=False):
+            final=None, state_v_first=False, caches=(), full=False):
     import torch
     session = ctx.session
-    # Fetch the raw stream after materializing all input views. torch_npu
+    # Fetch the raw stream after enqueuing descriptor and seed transfers. torch_npu
     # drains its host launch queue here, so ctypes cannot overtake a copy.
     stream = torch.npu.current_stream().npu_stream
     if stream != session.stream:
@@ -54,7 +53,11 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
             return None
         dims = (L * x.ndim)(*x.shape)
         strides = (L * x.ndim)(*x.stride())
-        obj = lib.aclCreateTensor(dims, x.ndim, types[x.dtype], strides, 0, 2, dims, x.ndim, x.data_ptr())
+        storage = dims
+        if not x.is_contiguous():
+            elements = 1 + sum((n-1)*s for n, s in zip(x.shape, x.stride()))
+            storage = (L * 1)(elements)
+        obj = lib.aclCreateTensor(dims, x.ndim, types[x.dtype], strides, 0, 2, storage, len(storage), x.data_ptr())
         if not obj:
             raise RuntimeError("aclCreateTensor failed")
         owned.append((lib.aclDestroyTensor, obj))
@@ -76,12 +79,8 @@ def forward(ctx, inputs, alpha, layout, scale, bound, safe, gate, norm, sigmoid,
             array(ctx.metadata.part_pre or (ctx.metadata.pre_num_ranks,)),
             array(ctx.metadata.part_post or (ctx.metadata.post_num_ranks,)), tensor(ctx._comm),
             tensor(seed), offset, ctx.partition_layout, ctx.front_num_seqs, ctx.exchange_mode, session._epoch + 1,
-            layout.encode(), scale, bound, state_v_first, safe, gate, norm, sigmoid, False,
-            tensor(out), tensor(final), *([None] * 14), C.byref(size), C.byref(executor))
-        # ACLNN_ERR_INNER during workspace discovery may indicate a missing
-        # Transpose implementation. Never retry an executor after submission.
-        if rc == 561000 and not executor.value and layout in ("TND", "BSND"):
-            raise LayoutPreparationError("sequence-major workspace discovery failed (561000)")
+            layout.encode(), scale, bound, state_v_first, safe, gate, norm, sigmoid, full,
+            tensor(out), tensor(final), *(tensor(x) for x in caches), C.byref(size), C.byref(executor))
         check(rc, "aclnnFlashKdaCpFwdGetWorkspaceSize")
         workspace = torch.empty(size.value, device=session.device, dtype=torch.uint8)
         check(lib.aclnnFlashKdaCpFwd(workspace.data_ptr(), size.value, executor, stream),

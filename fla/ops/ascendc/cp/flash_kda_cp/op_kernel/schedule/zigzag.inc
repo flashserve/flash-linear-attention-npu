@@ -25,6 +25,8 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                   view.mode, view.scale, view.bound};
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
+    if (view.mode & Contract::WithIO)
+        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
     const auto* links = reinterpret_cast<__gm__ Links*>(meta + sizeof(View));

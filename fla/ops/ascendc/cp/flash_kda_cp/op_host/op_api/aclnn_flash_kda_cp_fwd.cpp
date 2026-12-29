@@ -9,6 +9,8 @@
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/transpose.h"
 #include <cmath>
+#include <algorithm>
+#include <utility>
 #include <cstring>
 
 namespace {
@@ -38,6 +40,49 @@ aclnnStatus Prepare(const op::OpArgContext*, op::DirectInvokeWorkspaceRequest*, 
 
 void Destroy(void*) noexcept {}
 
+// Drop null outputs, retaining their ABI order via the presence mask.
+// DirectInvoke cannot register a null output descriptor.
+template<size_t N, class Register, size_t... I>
+op::OpArgContext *RegisterN(Register &reg, aclTensor **items, std::index_sequence<I...>)
+{
+    return reg(items[I]...);
+}
+
+template<size_t N = 15, class Register>
+op::OpArgContext *RegisterOutputs(Register &reg, aclTensor **items, size_t count)
+{
+    if (count == N) return RegisterN<N>(reg, items, std::make_index_sequence<N>{});
+    if constexpr (N > 0) return RegisterOutputs<N-1>(reg, items, count);
+    return nullptr;
+}
+
+bool Strides(const aclTensor *x, bool seq, bool scalar, uint64_t *dst)
+{
+    const auto &s = x->GetViewStrides();
+    const auto &shape = x->GetViewShape();
+    const int base = shape.GetDimNum() - (scalar ? 2 : 3);
+    int axis[] = {base + int(seq), base + int(!seq), base + 2};
+    const int n = scalar ? 2 : 3;
+    for (int i = 0; i < n; ++i) {
+        auto step = s[axis[i]];
+        if (step < 0 || (!step && shape.GetDim(axis[i]) > 1)) return false;
+        dst[i] = step;
+    }
+    // A singleton axis cannot overlap, regardless of its stored stride.
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j)
+            if (s[axis[i]] > s[axis[j]]) std::swap(axis[i], axis[j]);
+    uint64_t span = 1;
+    for (int i = 0; i < n; ++i) {
+        const uint64_t size = shape.GetDim(axis[i]), step = s[axis[i]];
+        if (size > 1) {
+            if (step < span || step > (INT64_MAX/4 - span)/(size-1)) return false;
+            span += step*(size-1);
+        }
+    }
+    return true;
+}
+
 aclnnStatus Launch(void*, const op::OpArgContext* args, aclrtStream stream) noexcept
 {
     const auto *inputs = args->GetOpArg(op::OP_INPUT_ARG)->args;
@@ -56,6 +101,24 @@ aclnnStatus Launch(void*, const op::OpArgContext* args, aclrtStream stream) noex
                   attr(0), attr(1), attr(2), attr(3), attr(4), attr(5), attr(6), attr(7),
                   attrs[8].value.data.fvalue, attrs[9].value.data.fvalue, attr(10), attr(11), attr(12), input(8), initial,
                   final ? final->GetData() : nullptr};
+    if (x.mode & FlashKdaCp::Contract::WithIO) {
+        auto &io = x.io;
+        io.segmented = x.front || x.initial;
+        uint64_t *target[] = {&io.h0,&io.aqk,&io.akk,&io.gk,&io.w,&io.qg,&io.kg,&io.corrected,
+                              &io.h,&io.qHat,&io.kHat,&io.qRstd,&io.kRstd,&io.betaEff};
+        int j = 1 + int(final != nullptr);
+        for (int i = 0; i < 14; ++i) if (attr(14) & (1 << i)) {
+            auto ptr = args->GetOpArg(op::OP_OUTPUT_ARG)->args[j++].value.data.pointer;
+            auto *tensor = static_cast<aclTensor*>(ptr);
+            if (!tensor || !tensor->GetData()) return ACLNN_ERR_PARAM_NULLPTR;
+            *target[i] = reinterpret_cast<uintptr_t>(tensor->GetData());
+            if (i == 8) x.chunks = tensor->GetViewShape().GetDim(0);
+        }
+        for (int i = 0; i < 5; ++i) {
+            auto *tensor = static_cast<const aclTensor*>(inputs[i].value.data.pointer);
+            if (!Strides(tensor, attr(15), i == 4, io.stride[i])) return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     if (!x.q || !x.k || !x.v || !x.g || !x.beta || !x.local || !x.global || !x.out ||
         ((x.mode & HasAlpha) && !x.alpha) || ((x.mode & WithBias) && !x.bias) ||
         ((x.mode & WithSeed) && !x.initial) || ((x.mode & WithFinal) && !x.final)) return ACLNN_ERR_PARAM_NULLPTR;
@@ -81,8 +144,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         !postNumRanksByPart || !layout || !out || !workspaceSize || !executor) return ACLNN_ERR_PARAM_NULLPTR;
     *executor = nullptr;
     *workspaceSize = 0;
-    if (H0 || aqk || akk || gk || w || qg || kg || vNew || h ||
-        qHat || kHat || qRstd || kRstd || betaEff || disableRecompute || globalSeqStart < 0 || globalSeqStart > INT32_MAX ||
+    if (globalSeqStart < 0 || globalSeqStart > INT32_MAX ||
         ((!initialState || partitionLayout) && globalSeqStart) ||
         (partitionLayout != 0 && partitionLayout != 1) ||
         (partitionLayout ? (frontNumSeqs <= 0 || frontNumSeqs >= MaxSegments) : frontNumSeqs != 0) || epoch < 1 || epoch > INT32_MAX ||
@@ -140,32 +202,62 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
 
     auto e = CREATE_EXECUTOR();
     if (!e.get()) return ACLNN_ERR_INNER;
-    const int64_t perm[] = {0, 2, 1, 3}, permPacked[] = {1, 0, 2};
-    auto normalize = [&](const aclTensor *x) -> const aclTensor* {
-        const auto *data = l0op::Contiguous(x, e.get());
-        if (!data || !seq) return data;
-        auto *order = e->AllocIntArray(packed ? permPacked : perm, x->GetViewShape().GetDimNum());
-        return order ? l0op::Transpose(data, order, e.get()) : nullptr;
+    const auto segments = localCuSeqlens->GetViewShape().GetDim(0) - 1;
+    const bool training = H0 != nullptr;
+    const bool full = training && disableRecompute;
+    if (disableRecompute && !training) return ACLNN_ERR_PARAM_INVALID;
+    auto check = [](aclTensor *x, bool required, DT dt, std::initializer_list<int64_t> dims) {
+        return required ? Shape(x,dt,dims) && op::IsContiguous(x) : !x;
     };
-    q = normalize(q);
-    k = normalize(k);
-    v = normalize(v);
-    gate = normalize(gate);
-    beta = normalize(beta);
-    if (!q || !k || !v || !gate || !beta) return ACLNN_ERR_INNER;
+    if (!check(H0,training,DT::DT_FLOAT,{initialState || partitionLayout ? segments : 1,hv,128,128}) ||
+        !check(betaEff,training && useBetaSigmoidInKernel,DT::DT_FLOAT,{1,hv,t}) ||
+        !check(gk,full,DT::DT_FLOAT,{1,hv,t,128}) || (full && !h)) return ACLNN_ERR_PARAM_INVALID;
+    for (auto *x : {aqk,akk})
+        if (!check(x,training,DT::DT_BF16,{1,hv,t,64})) return ACLNN_ERR_PARAM_INVALID;
+    for (auto *x : {w,qg,kg,vNew})
+        if (!check(x,full,DT::DT_BF16,{1,hv,t,128})) return ACLNN_ERR_PARAM_INVALID;
+    for (auto *x : {qHat,kHat})
+        if (!check(x,training && useQkL2NormInKernel,DT::DT_BF16,{1,heads,t,128})) return ACLNN_ERR_PARAM_INVALID;
+    for (auto *x : {qRstd,kRstd})
+        if (!check(x,training && useQkL2NormInKernel,DT::DT_FLOAT,{1,heads,t})) return ACLNN_ERR_PARAM_INVALID;
+    if (h) {
+        if (h->GetViewShape().GetDimNum() != 4) return ACLNN_ERR_PARAM_INVALID;
+        const auto chunks = h->GetViewShape().GetDim(0);
+        if (chunks < (t+63)/64 || chunks > std::min(t,(t+63)/64+segments-1) ||
+            !check(h,true,DT::DT_BF16,{chunks,hv,128,128})) return ACLNN_ERR_PARAM_INVALID;
+    }
+    bool direct = seq || training || h;
+    const aclTensor *views[] = {q,k,v,gate,beta};
+    for (int idx = 0; idx < 5; ++idx) {
+        uint64_t strides[3]{};
+        if (!Strides(views[idx],seq,idx==4,strides)) return ACLNN_ERR_PARAM_INVALID;
+        direct |= !op::IsContiguous(views[idx]);
+    }
+    aclTensor *compact[15]{};
+    int64_t present = 0;
+    size_t nout = 0;
+    if (finalState) compact[nout++] = finalState;
+    aclTensor *caches[] = {H0,aqk,akk,gk,w,qg,kg,vNew,h,qHat,kHat,qRstd,kRstd,betaEff};
+    for (int idx = 0; idx < 14; ++idx) if (caches[idx]) {
+        present |= 1LL << idx;
+        compact[nout++] = caches[idx];
+    }
     const int64_t mode = (useQkL2NormInKernel ? Norm : 0) | (useBetaSigmoidInKernel ? Sigmoid : 0) |
         (useGateInKernel ? RawGate : 0) | (aLog ? HasAlpha : 0) |
         (gt == DT::DT_FLOAT ? GateFloat : 0) | (bt == DT::DT_FLOAT ? BetaFloat : 0) | (bias ? WithBias : 0) |
         (initialState ? WithSeed : 0) | (finalState ? WithFinal : 0) |
-        (stateVFirst && (initialState || finalState) ? StateVK : 0);
+        (stateVFirst && (initialState || finalState || training || h) ? StateVK : 0) |
+        (direct ? FlashKdaCp::Contract::WithIO : 0) |
+        (training || h ? FlashKdaCp::Contract::WithCheckpoints : 0);
     const auto length = localCuSeqlens->GetViewShape().GetDim(0), count = commContext->GetViewShape().GetDim(0);
     const float factor = static_cast<float>(scale);
-    // DirectInvoke rejects a null output descriptor. Preserve the single
-    // output registration for calls that do not request the final state.
-    auto *args = finalState ? op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext,bias,initialState),
-        OP_OUTPUT(out,finalState), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound,frontNumSeqs,preBack,postBack,globalSeqStart)) :
-        op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext,bias,initialState),
-        OP_OUTPUT(out), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound,frontNumSeqs,preBack,postBack,globalSeqStart));
+    const int64_t sequenceMajor = seq;
+    auto reg = [&](auto... outputs) {
+        return op::GetOpArgContext(OP_INPUT(q,k,v,gate,beta,aLog,localCuSeqlens,commContext,bias,initialState),
+            OP_OUTPUT(out,outputs...), OP_ATTR(heads,hv,t,length,count,pre,post,mode,factor,bound,frontNumSeqs,
+                                               preBack,postBack,globalSeqStart,present,sequenceMajor));
+    };
+    auto *args = RegisterOutputs(reg,compact,nout);
     if (!args) return ACLNN_ERR_INNER;
     const auto rc = op::AddDirectInvokeTask("FlashKdaCpFwd", FlashKdaCpFwdOpTypeId(), Prepare, Launch, Destroy,
                                             e.get(), args);

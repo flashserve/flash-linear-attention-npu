@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include "scan_layout.h"
 
 namespace FlashKdaCp {
 // Shared GM wire format. These option words are data, not TilingKeys.
@@ -22,8 +23,18 @@ constexpr int GateFloat = 16, BetaFloat = 32;
 constexpr int WithBias = 64;
 constexpr int WithSeed = 128;
 constexpr int WithFinal = 256, StateVK = 512;
-constexpr int StateMask = WithSeed | WithFinal;
-constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias | StateMask;
+constexpr int WithIO = 1024;
+constexpr int WithCheckpoints = 2048;
+constexpr int StateMask = WithSeed | WithFinal | WithCheckpoints;
+constexpr int PlanWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
+constexpr int IoWord = (PlanWords + 1) & ~1;
+struct ForwardIO {
+    uint64_t h0, aqk, akk, gk, w, qg, kg, corrected, h, qHat, kHat, qRstd, kRstd, betaEff;
+    uint64_t segmented;
+    uint64_t stride[5][3];  // Logical H,T,D strides in elements. Beta has no D.
+};
+static_assert((IoWord * 4) % alignof(ForwardIO) == 0);
+constexpr int ExtendedMask = GateFloat | BetaFloat | WithBias | StateMask | WithIO;
 constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
 
 constexpr int SegmentBase = 3;

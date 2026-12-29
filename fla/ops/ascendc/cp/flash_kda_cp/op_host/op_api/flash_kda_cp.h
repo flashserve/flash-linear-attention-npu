@@ -56,6 +56,14 @@ int FlashKdaCpForward(const void *q, const void *k, const void *v, const void *g
 // Poll completed submissions. After synchronizing the bound stream, check
 // before using any outputs. A nonzero asynchronous error requires Close.
 int FlashKdaCpCheck(void);
+
+// Optional per-session tensor API policy. Configure before the first bind.
+// The cache budget covers optional extra banks only (0 means automatic).
+enum FlashKdaCpProtocol {
+    FLASH_KDA_CP_AUTO, FLASH_KDA_CP_RELAY, FLASH_KDA_CP_DOUBLING, FLASH_KDA_CP_HIERARCHICAL
+};
+int FlashKdaCpConfigure(int protocol, int maxCacheMiB);
+int FlashKdaCpCapabilities(void);
 int FlashKdaCpClose(void);
 
 #ifdef __cplusplus

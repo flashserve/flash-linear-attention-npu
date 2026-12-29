@@ -247,7 +247,13 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         if (folded && !side && pos != b.front) return false;
     }
     if (pos + 1 != b.length) return false;
-    if (slice.Width() > 1) {
+    // A single owner sees every true entry, including the local turn.
+    if (b.relay || b.protocol == FLASH_KDA_CP_RELAY) {
+        plan.route = FLASH_KDA_CP_ZIGZAG_C1;
+        plan.words = HeaderWords;
+        return true;
+    }
+    if (!b.protocol && slice.Width() > 1) {
         slice.Bind(plan);
         return true;
     }
@@ -257,10 +263,11 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     int64_t longestChain = 0;
     for (int i = 1; i < n; ++i) longestChain = std::max(longestChain, e[i]-e[i-1]);
     const int waves = (s.heads + groups - 1) / groups;
-    if (longestChain <= int64_t(waves + 1) * s.tokens) {
+    if (!b.protocol && longestChain <= int64_t(waves + 1) * s.tokens) {
         plan.route = FLASH_KDA_CP_ZIGZAG_C1;
         return true;
     }
+    if (b.protocol == FLASH_KDA_CP_DOUBLING) return true;
     const bool singleChain = n == 2;
     const bool separate = folded && n == 3 && e[1] == int64_t(t.world) * w;
     if (s.heads % MultiRootLayout::Width == 0 && groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&

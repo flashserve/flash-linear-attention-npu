@@ -135,6 +135,39 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
 #endif
     }
 #endif
+#ifdef FLA_CP_EXTENDED
+    // Head and window offsets have already been applied. The two virtual
+    // time lanes occupy adjacent parts of this physical head.
+    template<class T>
+    __aicore__ inline void ReadView(LocalTensor<T> dst, GM_ADDR base, int which, uint64_t offset) {
+        auto strides = a_.io->stride[which];
+        uint64_t pitch = strides[1], inner = strides[2];
+        const int width = which == 4 ? 1 : 128;
+        auto data = Gm<T>(base,offset*pitch);
+        if (width == 1 && pitch == 1) {
+            Read(dst,base,offset,1,w_.rows,1);
+        } else if (inner == 1 && pitch >= width && pitch-width <= UINT32_MAX/sizeof(T)) {
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            DataCopyExtParams p{static_cast<uint16_t>(w_.rows),static_cast<uint32_t>(width*sizeof(T)),
+                static_cast<uint32_t>((pitch-width)*sizeof(T)),0,0};
+            DataCopyPadExtParams<T> pad{false,0,0,0};
+            DataCopyPad(dst,data,p,pad);
+        } else {
+            // Unusual channel views or scalar beta. No expanded GM copy.
+            VToS();
+            using Word = typename std::conditional<sizeof(T)==2,uint16_t,uint32_t>::type;
+            auto bits = dst.template ReinterpretCast<Word>();
+            auto src = reinterpret_cast<__gm__ Word*>(base) + offset*pitch;
+            for (int r = 0; r < w_.rows; ++r)
+                for (int c = 0; c < width; ++c) bits.SetValue(r*width+c,src[r*pitch+c*inner]);
+            SToV();
+        }
+    }
+
+    __aicore__ inline uint64_t Row() {
+        return Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,1);
+    }
+#endif
     __aicore__ inline void Prepare() {
 #if defined(FLA_CP_OVERLAP) && !defined(FLA_CP_EXTENDED)
         if constexpr (OnePhysicalHead && Norm==1 && Gate==2 &&
@@ -155,18 +188,32 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         }
         VBarrier();
         const auto &t=a_.tiling;uint32_t h=w_.head[lane_],qh=w_.qh[lane_];
-        Read(q_,a_.q,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
-        Read(k_,a_.k,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
 #ifdef FLA_CP_EXTENDED
-        // The ACLNN entry has already normalized to head-major order.
+        if (a_.io) {
+            ReadView(q_,a_.q,0,Row());
+            ReadView(k_,a_.k,1,Row());
+        } else
+#endif
+        {
+            Read(q_,a_.q,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
+            Read(k_,a_.k,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
+        }
+#ifdef FLA_CP_EXTENDED
         // Only the typed DMA and conversion depend on the two storage types.
         auto gateRaw=work_.template ReinterpretCast<bfloat16_t>();
         auto raw=small_[2048].template ReinterpretCast<bfloat16_t>();
         const auto go=GateInputOffset(t,w_,h,128), bo=BetaInputOffset(t,w_,h);
-        if (a_.gateFloat) Read(g_,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
-        else Read(gateRaw,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
-        if (a_.betaFloat) Read(beta_,a_.beta,bo,1,w_.rows,1,false);
-        else Read(raw,a_.beta,bo,1,w_.rows,1,false);
+        if (a_.io) {
+            if (a_.gateFloat) ReadView(g_,a_.rawGate,3,Row());
+            else ReadView(gateRaw,a_.rawGate,3,Row());
+            if (a_.betaFloat) ReadView(beta_,a_.beta,4,Row());
+            else ReadView(raw,a_.beta,4,Row());
+        } else {
+            if (a_.gateFloat) Read(g_,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
+            else Read(gateRaw,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
+            if (a_.betaFloat) Read(beta_,a_.beta,bo,1,w_.rows,1,false);
+            else Read(raw,a_.beta,bo,1,w_.rows,1,false);
+        }
         Mte2ToV();
         if (!a_.gateFloat) { Cast(g_,gateRaw,RoundMode::CAST_NONE,w_.rows*128);VBarrier(); }
         if (!a_.betaFloat) { Cast(beta_,raw,RoundMode::CAST_NONE,w_.rows);VBarrier(); }
@@ -247,6 +294,21 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             if(t.betaMode==2){Muls(beta_,beta_,2.0F,w_.rows);VBarrier();}
         }
         Normalize(q_,qr_);Normalize(k_,kr_,true);
+#ifdef FLA_CP_EXTENDED
+        if (a_.io && a_.io->h0) {
+            const auto &io = *a_.io;
+            const auto row = a_.qkRow + Row();
+            VToMte3();
+            if (io.qHat && a_.ownsQk) {
+                Store(reinterpret_cast<GM_ADDR>(io.qHat),row*128,q_,w_.rows*128);
+                Store(reinterpret_cast<GM_ADDR>(io.kHat),row*128,k_,w_.rows*128);
+                Store(reinterpret_cast<GM_ADDR>(io.qRstd),row,qr_,w_.rows);
+                Store(reinterpret_cast<GM_ADDR>(io.kRstd),row,kr_,w_.rows);
+            }
+            if (io.betaEff) Store(reinterpret_cast<GM_ADDR>(io.betaEff),a_.valueRow+Row(),beta_,w_.rows);
+            DrainStores();
+        }
+#endif
         if(t.outputMode==1||t.outputMode==2) {
             VToMte3(); // Checkpoints remain read-only until the score batch is drained.
             if(w_.owner[lane_]) {
@@ -258,6 +320,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
+#ifdef FLA_CP_EXTENDED
+        if (a_.io && a_.io->gk)
+            Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,g_,w_.rows*128);
+#endif
         if constexpr (OnePhysicalHead) {
             // The batched CP consumer reads only the decay at the last valid row.
             const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
@@ -467,6 +533,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     __aicore__ inline void LoadValue(LocalTensor<bfloat16_t> dst,uint32_t h) {
         const auto &t=a_.tiling;
         if(w_.rows<64) {Duplicate(dst,bfloat16_t(0),8192);VBarrier();}
+#ifdef FLA_CP_EXTENDED
+        if (a_.io) {
+            ReadView(dst,a_.v,2,Row());
+            return;
+        }
+#endif
         Read(dst,a_.v,QkvInputOffset(t,w_,h,t.valueHeadNum,128),w_.rows,128,
              t.valueHeadNum,t.inputSequenceMajor,true);
     }
@@ -539,6 +611,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if(t.outputMode==2)Write(a_.qg,Out(t,w_,h,t.valueHeadNum,128),qg,count,false);
         Cast(values,qg,RoundMode::CAST_NONE,count);VBarrier();Muls(values,values,t.scale,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
+#ifdef FLA_CP_EXTENDED
+        if (a_.io && a_.io->qg)
+            Write(reinterpret_cast<GM_ADDR>(a_.io->qg),(a_.valueRow+Row())*128,v_,count,false);
+#endif
 #ifdef FLA_CP_OVERLAP_SCAN
         if constexpr (OnePhysicalHead) {
             if (w_.rows == 64) {
@@ -565,6 +641,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.kg,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
+#ifdef FLA_CP_EXTENDED
+        if (a_.io && a_.io->kg)
+            Write(reinterpret_cast<GM_ADDR>(a_.io->kg),(a_.valueRow+Row())*128,v_,count,false);
+#endif
 #ifndef FLA_CP_OVERLAP
         LoadValue(qg,h);
 #endif
@@ -697,6 +777,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         {
             Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
         }
+#ifdef FLA_CP_EXTENDED
+        if (a_.io && a_.io->aqk)
+            Write(reinterpret_cast<GM_ADDR>(a_.io->aqk),(a_.valueRow+Row())*64,v_,w_.rows*64,false);
+#endif
         LeafInverse16(slot);
     }
     __aicore__ inline void TriangleOnce() {

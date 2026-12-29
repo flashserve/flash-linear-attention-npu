@@ -75,6 +75,10 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.k = src.k + qkBytes;
     a.v = src.v + offsetBytes;
 #ifdef FLA_CP_EXTENDED
+    a.io = src.io;
+    a.valueRow = row;
+    a.qkRow = qkBytes / (K * sizeof(bfloat16_t));
+    a.ownsQk = h % src.qkGroup == 0;
     a.tiling.hasDtBias = src.bias != nullptr;
     if (a.tiling.hasDtBias) a.dtBias = src.bias + uint64_t(h) * K * sizeof(float);
     a.gateFloat = (src.mode & Contract::GateFloat) != 0;
@@ -84,6 +88,16 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
 #else
     a.rawGate = src.gate + offsetBytes;
     a.beta = src.beta + row * sizeof(bfloat16_t);
+#endif
+#ifdef FLA_CP_EXTENDED
+    if (src.io) {
+        auto strides = src.io->stride;
+        a.q = src.q + (strides[0][0]*qkHead + strides[0][1]*pos)*2;
+        a.k = src.k + (strides[1][0]*qkHead + strides[1][1]*pos)*2;
+        a.v = src.v + (strides[2][0]*h + strides[2][1]*pos)*2;
+        a.rawGate = src.gate + (strides[3][0]*h + strides[3][1]*pos)*(a.gateFloat ? 4 : 2);
+        a.beta = src.beta + (strides[4][0]*h + strides[4][1]*pos)*(a.betaFloat ? 4 : 2);
+    }
 #endif
     a.aLog = (src.mode & Contract::HasAlpha) ? src.aLog + h * 4 : nullptr;
 #ifdef FLA_CP_OVERLAP_SCAN

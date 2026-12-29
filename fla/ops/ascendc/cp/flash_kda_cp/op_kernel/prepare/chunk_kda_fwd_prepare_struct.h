@@ -8,6 +8,7 @@
 #define CHUNK_KDA_FWD_PREPARE_STRUCT_H
 
 #include "kernel_operator.h"
+#include "../metadata.h"
 #include "chunk_kda_fwd_prepare_tiling_fields.h"
 
 namespace KdaPrepare {
@@ -54,6 +55,9 @@ struct ChunkRange {
 // 仅保存真实 GM 参数和运行时 tiling；本结构不承担 buffer、公式或同步记录功能。
 struct PrepareKernelArgs {
 #ifdef FLA_CP_EXTENDED
+    const __gm__ FlashKdaCp::Contract::ForwardIO *io = nullptr;
+    uint64_t valueRow = 0, qkRow = 0;
+    bool ownsQk = false;
     bool gateFloat = false;
     bool betaFloat = false;
 #endif
