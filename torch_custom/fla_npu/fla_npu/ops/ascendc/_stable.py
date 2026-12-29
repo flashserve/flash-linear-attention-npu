@@ -1095,52 +1095,90 @@ def npu_causal_conv1d_bwd(x, y, weight, dy, initial_state=None, dht=None, *,
     )
 
 
-def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale=None,
-                    layout=None, chunk_size=32, use_exp2=False,
+def _flashgdn_metadata(values, name):
+    """Keep host metadata integral. Never truncate a floating-point block index."""
+    import operator
+    import torch
+
+    if isinstance(values, torch.Tensor):
+        if values.dtype != torch.int64 or values.dim() != 1:
+            raise ValueError(f"{name} must be a flat int64 array")
+        return values.detach().to(device="cpu").contiguous()
+    try:
+        items = tuple(operator.index(value) if not isinstance(value, bool) else None for value in values)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a flat int64 array") from exc
+    if any(value is None or not -(1 << 63) <= value < (1 << 63) for value in items):
+        raise ValueError(f"{name} must be a flat int64 array")
+    return _host_ints(items)
+
+
+def _flashgdn_check_indices(cu, chunk_indices):
+    # ACLNN builds the same pairs from cu and appends private offsets for h.
+    # Validate supplied pairs without allocating a second, possibly huge list.
+    if cu is None:
+        raise ValueError("chunk_indices requires cu_seqlens")
+    indices = _flashgdn_metadata(chunk_indices, "chunk_indices").tolist()
+    boundaries = cu.tolist()
+    offset = 0
+    for seq, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
+        blocks = (end - start + 31) // 32
+        if end < start or 2 * blocks > len(indices) - offset:
+            raise ValueError("chunk_indices does not match cu_seqlens and chunk_size=32")
+        for local in range(blocks):
+            if indices[offset] != seq or indices[offset + 1] != local:
+                raise ValueError("chunk_indices must contain ordered (sequence, local_chunk) pairs")
+            offset += 2
+    if offset != len(indices):
+        raise ValueError("chunk_indices has extra entries")
+
+
+def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None,
+                    initial_state=None, scale=None, layout="BNSD", chunk_size=32, use_exp2=False,
                     use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
                     use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
-                    disable_recompute=False, return_intermediate_states=False,
-                    state_v_first=False, a_log=None, dt_bias=None, output_final_state=True):
-    """FlashGdnFwd 默认返回 token-major O 和末状态 HT。
+                    disable_recompute=True, return_intermediate_states=False,
+                    state_v_first=False, a_log=None, dt_bias=None, output_final_state=False):
+    """FlashGdnFwd 仅支持 32 行分块，固定返回十元组，未请求的输出为 None。
 
-    ``layout`` 显式描述 Q/K/V：BSND/BNSD 为四维定长输入，TND/NTD 为
-    三维 packed 输入。省略时沿用原 BSND/TND 调用。BNSD/NTD 在 Python
-    中仅交换 view 的 token/head 轴，共用原存储后进入 FlashGdnFwd。
-    g/beta 始终使用 [B,T,Hv] 或 [T,Hv]，O 始终使用 BSND 或 TND。
-
-    HT 沿用初态 dtype，未传初态时为 FP32。传入初态、非默认 chunk_size、
-    指定 ``output_final_state=False`` 或启用扩展特性时返回 (O, HT,
-    g_cumsum, A, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)，未请求的槽
-    为 None。packed 的保存值保留物理 B=1。核内门控要求 a_log，dt_bias 可选。
+    默认按 BNSD 读入 Q/K/V，输出 O 的轴序为 BSND。变长 TND/NTD 可保留
+    首维 1，四维变长也兼容 BSND/BNSD。O 保留输入维数，中间量始终保留
+    batch 轴。chunk_indices 可省略，传入时为展平的 (序列号, 段内块号) 对。
+    返回 (O, HT, g_cumsum, A, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)。
     """
-    extended = (not output_final_state or chunk_size != 32 or use_exp2 or use_qk_l2norm_in_kernel or
-                use_gate_in_kernel or use_beta_sigmoid_in_kernel or allow_neg_eigval or
-                disable_recompute or return_intermediate_states or state_v_first or
-                initial_state is not None or a_log is not None or dt_bias is not None)
-    # Preserve invalid layout/rank combinations for ACLNN's structured errors.
+    cu = None if cu_seqlens is None else _flashgdn_metadata(cu_seqlens, "cu_seqlens")
+    if chunk_indices is not None:
+        _flashgdn_check_indices(cu, chunk_indices)
     layout_code = -1 if layout is None else -2
     if isinstance(layout, str):
         layout_code = _LAYOUT_CODES.get(layout, -2)
-    head_major = layout_code in (1, 3)
     original_q, original_k = q, k
+    # Preserve offsets and arbitrary strides. Leave mismatched ranks intact for
+    # ACLNN to diagnose instead of silently mixing packed and batched inputs.
+    batched_packed = cu is not None and all(x.dim() == 4 and x.size(0) == 1 for x in (q, k, v))
+    if batched_packed and all(x.dim() == 3 and x.size(0) == 1 for x in (g, beta)):
+        q, k, v, g, beta = (x.squeeze(0) for x in (q, k, v, g, beta))
+        if layout_code in (0, 1):
+            layout_code += 2
+    head_major = layout_code in (1, 3)
     if head_major:
         rank = 3 if layout_code == 3 else 4
-        if all(t is not None and t.dim() == rank for t in (q, k, v)):
+        if all(t.dim() == rank for t in (q, k, v)):
             q, k, v = (t.transpose(-3, -2) for t in (q, k, v))
     result = _op("npu_flashgdn_fwd")(
-        q, k, v, g, beta, _host_ints(cu_seqlens), initial_state, a_log, dt_bias,
+        q, k, v, g, beta, cu, initial_state, a_log, dt_bias,
         128 ** -0.5 if scale is None else float(scale), layout_code, chunk_size,
         bool(use_exp2), bool(use_qk_l2norm_in_kernel), bool(use_gate_in_kernel),
         bool(use_beta_sigmoid_in_kernel), bool(allow_neg_eigval),
         bool(disable_recompute), bool(return_intermediate_states), bool(state_v_first),
         bool(output_final_state), _current_stream_ptr(),
     )
-    if not extended:
-        return result[:2]
-    # The kernel exports normalized hats in BSND. Without normalization the
-    # public saved values alias q/k; never pass those inputs as writable outputs.
+    if batched_packed:
+        result = (result[0].unsqueeze(0), *result[1:])
+    # Without normalization the saved values alias the caller's Q/K. Never
+    # pass input views as writable destinations to the backend.
     if disable_recompute and not use_qk_l2norm_in_kernel:
-        if cu_seqlens is not None:
+        if cu is not None and not batched_packed:
             original_q, original_k = original_q.unsqueeze(0), original_k.unsqueeze(0)
         return (*result[:6], original_q, original_k, *result[8:])
     if disable_recompute and head_major:

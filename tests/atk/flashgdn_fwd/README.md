@@ -6,19 +6,19 @@ CPU 标杆和开发诊断不依赖 ATK；开发诊断不能替代 ATK 验收。
 ## 输入与结果
 
 - Q/K/V 为 BF16，K=V=128，Hv 是 Hk 的正整数倍。定长 BSND/BNSD 是 `[B,T,H,128]` /
-  `[B,H,T,128]`；packed TND/NTD 去掉物理 B=1，`cu_seqlens` 从 0 到 T，重复边界表示空序列。
+  `[B,H,T,128]`；三维 packed TND/NTD 去掉物理 B=1，`cu_seqlens` 从 0 到 T，重复边界表示空序列。
 - g/beta 各自取 FP32 或 BF16，均为 `[B,T,Hv]` 或 `[T,Hv]`。核内 gate 要求传入 `a_log`，
   `dt_bias` 可省略（按零偏置计算）；两者均为 FP32 `[Hv]`。不支持 `use_exp2=True`，负特征值选项依赖 beta sigmoid。
 - 初态形状 `[N,Hv,128,128]`，定长 N=B，packed N 为序列数；`state_v_first` 时末两轴为 V,K。
   HT 跟随初态 dtype；无初态时 FP32。空序列保留初态，无初态则为零。
-- `scale=None` 取 `128**-0.5`。默认 chunk32 返回 `(o,ht)`，仅传初态、切换 chunk64/128 或启用扩展
-  均返回十槽。`output_final_state` 默认为 True，设为 False 时也返回十槽，槽 1 为 `None`。
-  O 为 token-major，只有 packed O 去掉 B 轴。可选槽未请求时必须为 `None`。
+- `scale=None` 取 `128**-0.5`，仅支持 `chunk_size=32`。默认 `layout="BNSD"`、`disable_recompute=True`、`output_final_state=False`。
+- 所有模式固定返回十元组，未请求的输出为 `None`。O 以 token 为先，维数随 Q/K/V。三维变长输入使用 `TND/NTD`，四维变长保留首维 1，也可传 `BSND/BNSD`。g/beta 同步保留首维。
+- 可按照 `cu_seqlens` 提供展平的 `(序列号, 段内块号)`，每个非空段单独从块号 0 开始，省略时自动生成。
 
 | 槽位 | 条件与物理形状 | CPU 计算 |
 | --- | --- | --- |
 | 0–1 `o,ht` | O 必返且与 V 同 dtype，HT 按 `output_final_state` 返回 | FP64 逐 token 递推，不使用 A 计算 O/HT |
-| 2–3 `g_cumsum,A` | `disable_recompute`，FP32 `[B,T,Hv]`、BF16 `[B,Hv,T,C]` | 每个序列按公开 C=32/64/128 重置前缀和，独立求单位下三角逆，尾列清零 |
+| 2–3 `g_cumsum,A` | `disable_recompute`，FP32 `[B,T,Hv]`、BF16 `[B,Hv,T,C]` | 每个序列按公开 C=32 重置前缀和，独立求单位下三角逆，尾列清零 |
 | 4 `beta_eff` | 核内 sigmoid，FP32 `[B,T,Hv]` | `sigmoid(beta)`，允许负特征值时乘 2 |
 | 5 `h` | `return_intermediate_states`，BF16 `[B,NT,Hv,128,128]` | 每个真实块首 token 更新前的状态；packed NT 为各序列块数之和 |
 | 6–7 `q_hat,k_hat` | `disable_recompute`，保留 Q/K 布局及物理 B 轴 | 核内归一化后转 BF16，否则与输入共用存储 |
@@ -38,9 +38,9 @@ python -B tests/operators/flashgdn_fwd/test_flashgdn_reference.py -v
 # 已安装本轮 wheel、OPP 并加载环境的 NPU 主机；默认 22 例、seed 1462、每例两次
 python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --json /tmp/flashgdn.json
 
-# 开发期跨 tile 复用回归；128 行用例按 FP16 a_log/dt_bias 复现历史首差输入
+# 开发期跨 tile 复用回归；NTD 长序列按 FP16 a_log/dt_bias 复现历史首差输入
 python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 178326 --repeat 50 \
-    --case reuse128 --case reuse64 --case reuse32 --json /tmp/flashgdn-reuse.json
+    --case reuse_ntd --case reuse_dense --case reuse_tnd --json /tmp/flashgdn-reuse.json
 
 # 超过 40 条状态链，覆盖同一 AIV 多轮复用、同槽/异槽、空段及 HT→h 转置
 python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 178326 --repeat 50 \
@@ -53,7 +53,7 @@ python tests/atk/flashgdn_fwd/scripts/verify.py --device 0 --seed 177542 --repea
 
 # 供 msprof 包裹；仅调用 DUT，不算 CPU 标杆，不做 D2H 对比
 python tests/atk/flashgdn_fwd/scripts/verify.py --mode route --device 0 \
-    --case default --case initial --case full32 --case full64 --case full128 \
+    --case default --case initial --case full32 --case full_ntd --case full_tnd \
     --repeat 1 --json /tmp/flashgdn-route.json
 
 # 六个默认模型，按 H20 对照的预热、采集次数调用
@@ -97,20 +97,20 @@ ATK 原生 `mixed_tolerance_bm` 比较 NPU DUT 与独立 CPU 标杆，过滤 Non
 
 | 精度 ID | 开发用例名 | 分支 |
 | --- | --- | --- |
-| 0–14 | default、dense、heads、packed、packed_heads | 默认二槽、四种布局、头比 1/2、尾块、空序列、自定义 scale |
-| 15–23 | initial、chunk64、states | 仅初态、仅 chunk、独立 h 及 BF16 V-first |
-| 24–29 | alias32、alias128 | 无 norm 的 packed/dense 别名、混合 gate dtype |
+| 0–14 | default、dense、heads、packed、packed_heads | 默认十元组、四种布局、头比 1/2、尾块、空序列、自定义 scale |
+| 15–23 | initial、packed_bnsd、states | 仅初态、四维变长及显式块索引、独立 h 及 BF16 V-first |
+| 24–29 | alias32、alias_dense | 无 norm 的 packed/dense 别名、混合 gate dtype |
 | 30–35 | sigmoid、recompute | 单 token、负特征值、重算时保留 beta_eff |
-| 36–44 | full32、full64、full128 | 十槽全开，非对称 FP32/BF16 初态及无初态，跨块、空序列、GVA |
+| 36–44 | full32、full_ntd、full_tnd | 十槽全开，非对称 FP32/BF16 初态及无初态，跨块、空序列、GVA |
 | 45–50 | norm、gate | 独立 L2、独立 gate，非默认输入布局 |
 | 51–59 | g1、noht、vk_noht | 只传 a_log、仅关闭 HT、带偏置与非对称初态的 V-first 无 HT |
-| 60–65 | step2、g1_step2 | 真实尾维步长 2，dense 默认与 packed 无偏置、无 HT、空序列、别名组合 |
+| 60–65 | step2、g1_step2 | 真实尾维步长 2，dense 与 packed 无偏置、无 HT、空序列、别名组合 |
 
 | TilingKey | 选择条件 | 普通/边界精度 ID | MSS / 确定性 ID | SoC | 实际选择证据 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | `flash_gdn_fwd_tiling.cpp` 固定 key | 0–2、36–38 / 6–14、24–29、39–44、51–65 | 0–9：default、heads、packed、alias32、alias128、initial、states、full32、full64、full128；10–14：g1、noht、vk_noht、step2、g1_step2 | A2/A3 | 待核对运行时记录 |
+| 0 | `flash_gdn_fwd_tiling.cpp` 固定 key | 0–2、36–38 / 6–14、24–29、39–44、51–65 | 0–9：default、heads、packed、alias32、alias_dense、initial、states、full32、full_ntd、full_tnd；10–14：g1、noht、vk_noht、step2、g1_step2 | A2/A3 | 待核对运行时记录 |
 
-性能配置只测 DUT，沿用六个模型规格。均为 chunk32、无初态、FP32 g/beta、默认 scale；packed 长度为 `(769,1279)×8`。
+性能配置只测 DUT，沿用六个模型规格。均显式指定 `disable_recompute=False, output_final_state=True` 并取 O/HT，使用 chunk32、无初态、FP32 g/beta、默认 scale；packed 长度为 `(769,1279)×8`。
 对照 H20 应选择 `bt=32, mode=L0B0G0` 的 `gpu` 列，按例排除 2 次预热，取 10 次调用内全部对应设备任务耗时之和的平均值。
 计算倍数为 H20 `gpu` 除以 A2 同范围设备时间。主核时间单列，不与墙钟或全设备任务时间混用。
 

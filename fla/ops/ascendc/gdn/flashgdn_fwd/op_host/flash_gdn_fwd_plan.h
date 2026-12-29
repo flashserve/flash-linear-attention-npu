@@ -37,17 +37,16 @@ inline bool PlanChunks(FlashGdnFwdTilingData &t, const int64_t *counts, int64_t 
     const uint64_t blocks = CeilDiv(t.tokens, FlashGdn::kChunkSize);
     if (!t.isVarlen) {
         t.streamChunks = blocks;
-        t.publicChunks = CeilDiv(t.tokens, t.chunkSize);
+        t.publicChunks = blocks;
         return count == 0 && pairs == 0;
     }
     if (!counts || count != static_cast<int64_t>(t.sequenceCount) || pairs < blocks || pairs > t.tokens) return false;
-    const uint64_t group = t.chunkSize / FlashGdn::kChunkSize;
     for (int64_t i = 0; i < count; ++i) {
         if (counts[i] < 0 || static_cast<uint64_t>(counts[i]) > pairs - t.streamChunks) return false;
         if (!counts[i]) t.hasEmptySequences = 1;
         t.streamChunks += counts[i];
-        t.publicChunks += CeilDiv(counts[i], group);
     }
+    t.publicChunks = t.streamChunks;
     return t.streamChunks == pairs;
 }
 
@@ -87,7 +86,7 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     const uint32_t launchCores = std::min(cubes, vectors / 2);
     if (!launchCores || b <= 0 || n <= 0 || tokens <= 0 || tokens > UINT32_MAX - 31 ||
         hk <= 0 || hv <= 0 || hv % hk || (packed ? b != 1 : n != b) || !std::isfinite(scale) ||
-        sys > INT64_MAX || tokenMajorMask > 31 || (chunkSize != 32 && chunkSize != 64 && chunkSize != 128) ||
+        sys > INT64_MAX || tokenMajorMask > 31 || chunkSize != FlashGdn::kChunkSize ||
         (features & ~kAll) || ((features & kAllowNeg) && !(features & kSigmoid)) ||
         ((features & kBf16State) && !hasInitial) || ((features & kBias) && !(features & kGate))) return false;
     t = {};

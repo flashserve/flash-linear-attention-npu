@@ -17,14 +17,14 @@ from flashgdn_reference import SLOTS, flashgdn_cpu
 # The packed tail schedules a short and a long solve on the same AIV. These
 # extra developer cases do not change the frozen ATK candidate list.
 REUSE_CASES = {
-    "reuse128": Case(257, "NTD", hv=9, cu=(0, 0, 3, 257), chunk=128, norm=True, gate=True,
+    "reuse_ntd": Case(257, "NTD", hv=9, cu=(0, 0, 3, 257), norm=True, gate=True,
                      sigmoid=True, save=True, v_first=True, output_final_state=False),
-    "reuse64": Case(259, "BSND", batch=2, hk=2, hv=10, chunk=64, save=True, states=True),
-    "reuse32": Case(131, "TND", hv=16, cu=(0, 1, 34, 131), chunk=32, norm=True, save=True),
+    "reuse_dense": Case(259, "BSND", batch=2, hk=2, hv=10, save=True, states=True),
+    "reuse_tnd": Case(131, "TND", hv=16, cu=(0, 1, 34, 131), chunk=32, norm=True, save=True),
     # More than 40 independent chains so a 910B3 AIV must reuse both state slots.
     "state_fp32_vk": Case(65, "BSND", batch=3, hk=4, hv=16, initial="fp32", v_first=True,
                           states=True, norm=True, gate=True, sigmoid=True, save=True),
-    "state_bf16_vk": Case(67, "NTD", hk=4, hv=16, cu=(0, 0, 3, 4, 20, 20, 67), chunk=64,
+    "state_bf16_vk": Case(67, "NTD", hk=4, hv=16, cu=(0, 0, 3, 4, 20, 20, 67), chunk=32,
                           initial="bf16", v_first=True, states=True, save=True, norm=True),
     "state_bf16_kv": Case(69, "TND", hk=4, hv=16, cu=(0, 3, 3, 31, 34, 69),
                           initial="bf16", states=True, save=True, gate=True, sigmoid=True),
@@ -123,7 +123,7 @@ def route(dut, inputs, warmup, repeat):
 
 def run_case(dut, case, seed, args):
     values = make_inputs(case, seed)
-    if case == REUSE_CASES["reuse128"]:
+    if case == REUSE_CASES["reuse_ntd"]:
         values["a_log"] = values["a_log"].half()
         values["dt_bias"] = values["dt_bias"].half()
     inputs = {k: v.to(f"npu:{args.device}") if isinstance(v, torch.Tensor) else v for k, v in values.items()}

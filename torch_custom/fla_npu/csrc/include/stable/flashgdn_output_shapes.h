@@ -31,7 +31,7 @@ inline FlashGdnOutputShapes flashgdn_output_shapes(
   const std::size_t rank = has_cu_seqlens ? 3 : 4;
   if (query_sizes.size() != rank || value_sizes.size() != rank ||
       query_sizes.back() != 128 || value_sizes.back() != 128 ||
-      (chunk_size != 32 && chunk_size != 64 && chunk_size != 128) ||
+      chunk_size != 32 ||
       !std::equal(query_sizes.begin(), query_sizes.end() - 2, value_sizes.begin()) ||
       std::any_of(value_sizes.begin(), value_sizes.end(),
                   [](int64_t size) { return size <= 0; })) {

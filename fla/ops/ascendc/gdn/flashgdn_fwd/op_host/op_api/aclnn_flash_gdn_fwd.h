@@ -18,7 +18,7 @@ __attribute__((visibility("default"))) aclnnStatus aclnnFlashGdnFwd(
 
 // V2 keeps V1's token-major views (packed: rank 3). With chunkSize=32, all switches false and ht present it
 // implements V1, also accepting BF16 g/beta and BF16 initialState. ht may be nullptr to skip the final state;
-// otherwise its dtype follows initialState, defaulting to FP32. chunkSize=32/64/128 partitions exports only.
+// otherwise its dtype follows initialState, defaulting to FP32. chunkSize must be 32.
 // useExp2 must be false. useGate requires aLog and accepts optional dtBias; omit both otherwise.
 // allowNegEigval requires useBetaSigmoid. stateVFirst selects V,K.
 // Pass nullptr for every disabled output: disableRecompute enables gCumsum/a, additionally useQkL2norm enables

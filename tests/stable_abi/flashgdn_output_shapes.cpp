@@ -9,10 +9,11 @@ using fla_npu_stable::stable::flashgdn_output_shapes;
 int main() {
   using Shape = std::vector<int64_t>;
   const Shape cu{0, 0, 65, 65, 66, 195, 195};
-  for (const int64_t chunk : {32, 64, 128}) {
+  {
+    constexpr int64_t chunk = 32;
     const auto dense = flashgdn_output_shapes(
         {2, 129, 2, 128}, {2, 129, 6, 128}, {}, false, chunk);
-    const int64_t dense_nt = chunk == 32 ? 5 : chunk == 64 ? 3 : 2;
+    const int64_t dense_nt = 5;
     assert((dense.o == Shape{2, 129, 6, 128}));
     assert((dense.ht == Shape{2, 6, 128, 128}));
     assert((dense.gate == Shape{2, 129, 6}));
@@ -25,7 +26,7 @@ int main() {
     // The other lengths are 65, 1, 129: round up *each* before summing.
     const auto packed = flashgdn_output_shapes(
         {195, 2, 128}, {195, 6, 128}, cu, true, chunk);
-    const int64_t packed_nt = chunk == 32 ? 9 : chunk == 64 ? 6 : 4;
+    const int64_t packed_nt = 9;
     assert((packed.o == Shape{195, 6, 128}));
     assert((packed.ht == Shape{6, 6, 128, 128}));
     assert((packed.gate == Shape{1, 195, 6}));
@@ -64,7 +65,7 @@ int main() {
   }
   empty(flashgdn_output_shapes({1, 32, 2, 128}, {1, 32, 3, 128}, {}, false, 32));
   empty(flashgdn_output_shapes({0, 1, 128}, {0, 1, 128}, {0, 0}, true, 32));
-  for (const int64_t chunk : {-1, 0, 1, 96}) {
+  for (const int64_t chunk : {-1, 0, 1, 64, 96, 128}) {
     empty(flashgdn_output_shapes(single, single, {}, false, chunk));
   }
   return 0;

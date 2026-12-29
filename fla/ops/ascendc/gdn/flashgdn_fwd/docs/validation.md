@@ -2,7 +2,7 @@
 
 ## 原生特性整改基线
 
-`c7f27428` 的扩展模式实际转发给了对标算子，旧包装层对照、设备冒烟及旧默认路径回放都不计入本次扩展验证。该版本本地桥接测试共 14 项：13 通过，1 项缺 g++ 跳过。整改保留原有 Stream32 状态链，采用仓内 `CHUNK_DEPENDENT` V1 的跨块状态所有权约束，不沿用其分核数。验证分三层：禁转发与输出规划测试、单独只打包 `flashgdn_fwd` 后检查公开调用的全部设备任务、独立 CPU 数学标杆逐槽对照和重复调用检查。主要风险为 packed 重复边界、初态触发、VK 转置、跨 32 行的逻辑分块和被关闭的输出。A3 的编译结果不得当作真机结果。
+`c7f27428` 的扩展模式实际转发给了对标算子，旧包装层对照、设备冒烟及旧默认路径回放都不计入本次扩展验证。该版本本地桥接测试共 14 项：13 通过，1 项缺 g++ 跳过。整改保留原有 Stream32 状态链，采用仓内 `CHUNK_DEPENDENT` V1 的跨块状态所有权约束，不沿用其分核数。验证分三层：禁转发与输出规划测试、单独只打包 `flashgdn_fwd` 后检查公开调用的全部设备任务、独立 CPU 数学标杆逐槽对照和重复调用检查。主要风险为 packed 重复边界、初态触发、VK 转置、跨 32 行的尾块和被关闭的输出。A3 的编译结果不得当作真机结果。
 
 ## 版本与范围
 
@@ -14,7 +14,7 @@
 ## 验收口径
 
 - 功能以公开接口为主，并补充直接 ACLNN 入口的正、负例。公开调用要覆盖尾轴非连续的 Q/K/V、两种初态、无末态、非对称 VK、空段、无偏置和带偏置门控。CPU 独立公式对照与重复逐字节比较仅为开发验证，正式 L1 仍需 Ascend 小算子拼接版本及测试规范。
-- 典型性能对照：A2 910B3，H20 FLA `chunk_gated_delta_rule` 的 `bt=32,mode=L0B0G0,gpu`；默认无初态、输出 O/HT，定长 BSND，变长按 `[769,1279]` 重复八次。Q/K/V/O 为 BF16，g/beta 为 FP32。预热 2 次，正式 10 次，同次调用设备任务求和后取算术平均；逐例 H20/A2 至少 0.8。若只有 `FlashGdnFwd` 主核计时则单列，不能替代完整调用。
+- 典型性能对照：A2 910B3，H20 FLA `chunk_gated_delta_rule` 的 `bt=32,mode=L0B0G0,gpu`；显式 `disable_recompute=False, output_final_state=True`，无初态、取十元组前两项 O/HT，定长 BSND，变长按 `[769,1279]` 重复八次。Q/K/V/O 为 BF16，g/beta 为 FP32。预热 2 次，正式 10 次，同次调用设备任务求和后取算术平均；逐例 H20/A2 至少 0.8。若只有 `FlashGdnFwd` 主核计时则单列，不能替代完整调用。
 
 |用例|B / T / Hk / Hv|布局|H20 μs|A2 对应耗时上限 μs|
 |---|---|---|---:|---:|
@@ -33,7 +33,7 @@
 python -m unittest tests/operators/flashgdn_fwd/test_flashgdn_stable_bridge.py -v
 ```
 
-覆盖默认 scale、四种 layout 的 view 适配、offset/stride、非法 metadata 透传、layout/rank 错误透传和输出 shape helper。没有 g++ 时，C++ shape helper 用例会跳过，不能作为设备验收结论。
+覆盖 BNSD 默认值、固定十元组、显式和自动块索引、拒绝非 32 块长、四种 layout 的 view 适配、offset/stride、非法 metadata 透传、layout/rank 错误透传和输出 shape helper。没有 g++ 时，C++ shape helper 用例会跳过，不能作为设备验收结论。
 
 ## 设备验收矩阵
 

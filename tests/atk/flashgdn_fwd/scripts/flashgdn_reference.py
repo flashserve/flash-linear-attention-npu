@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Independent CPU oracle for the public FlashGdnFwd tuple, not a kernel emulation."""
 
+import math
+import operator
+
 import torch
 import torch.nn.functional as F
 
@@ -23,27 +26,36 @@ def _inverse(key, prefix, beta):
     return torch.linalg.solve_triangular(lower, eye, upper=False, unitriangular=True)
 
 
-def flashgdn_cpu(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale=None,
-                 layout=None, chunk_size=32, use_exp2=False, use_qk_l2norm_in_kernel=False,
+def flashgdn_cpu(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None, initial_state=None, scale=None,
+                 layout="BNSD", chunk_size=32, use_exp2=False, use_qk_l2norm_in_kernel=False,
                  use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
-                 disable_recompute=False, return_intermediate_states=False, state_v_first=False,
-                 a_log=None, dt_bias=None, output_final_state=True):
+                 disable_recompute=True, return_intermediate_states=False, state_v_first=False,
+                 a_log=None, dt_bias=None, output_final_state=False):
     """Compute O/HT by FP64 token recurrence, independently of the chunk-wise A solve."""
-    for x in (q, k, v, g, beta, initial_state, a_log, dt_bias, cu_seqlens):
+    for x in (q, k, v, g, beta, initial_state, a_log, dt_bias, cu_seqlens, chunk_indices):
         if isinstance(x, torch.Tensor) and x.device.type != "cpu":
             raise ValueError("flashgdn_cpu only accepts CPU tensors")
-    if use_exp2 or chunk_size not in (32, 64, 128):
-        raise ValueError("use_exp2 must be false and chunk_size must be 32, 64 or 128")
+    if use_exp2 or chunk_size != 32:
+        raise ValueError("use_exp2 must be false and chunk_size must be 32")
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("allow_neg_eigval requires use_beta_sigmoid_in_kernel")
     if (a_log is not None) != use_gate_in_kernel or (dt_bias is not None and not use_gate_in_kernel):
         raise ValueError("gate requires a_log and accepts optional dt_bias; neither is valid otherwise")
 
+    if scale is not None and (not math.isfinite(scale) or abs(scale) > torch.finfo(torch.float32).max):
+        raise ValueError("scale must be finite and representable as FP32")
     packed = cu_seqlens is not None
-    layout = layout or ("TND" if packed else "BSND")
-    if layout not in (("TND", "NTD") if packed else ("BSND", "BNSD")):
-        raise ValueError("layout disagrees with cu_seqlens")
+    if chunk_indices is not None and not packed:
+        raise ValueError("chunk_indices requires cu_seqlens")
+    if layout is None:
+        layout = "TND" if packed else "BSND"
+    compact = packed and q.ndim == 3
+    allowed = ("BNSD", "BSND")
     if packed:
+        allowed = ("TND", "NTD") if compact else (*allowed, "TND", "NTD")
+    if layout not in allowed or (packed and not compact and (q.ndim != 4 or q.shape[0] != 1)):
+        raise ValueError("layout or batch disagrees with cu_seqlens")
+    if compact:
         q, k, v, g, beta = (x.unsqueeze(0) for x in (q, k, v, g, beta))
     head_first = layout in ("BNSD", "NTD")
     if head_first:
@@ -57,10 +69,25 @@ def flashgdn_cpu(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale
     if use_gate_in_kernel and (a_log.shape != (hv,) or (dt_bias is not None and dt_bias.shape != (hv,))):
         raise ValueError("gate parameters must have shape [Hv]")
     if packed:
-        cu = [int(i) for i in cu_seqlens]
+        def integers(data):
+            if torch.is_tensor(data) and (data.ndim != 1 or data.dtype != torch.int64):
+                raise ValueError("expected a flat int64 array")
+            if any(isinstance(x, bool) for x in data):
+                raise ValueError("booleans are not indices")
+            try:
+                return [operator.index(x) for x in data]
+            except TypeError as exc:
+                raise ValueError("expected integer metadata") from exc
+
+        cu = integers(cu_seqlens)
         if len(cu) < 2 or cu[0] != 0 or cu[-1] != tokens or any(a > b for a, b in zip(cu, cu[1:])):
             raise ValueError("invalid cu_seqlens")
         segments = [(0, start, end) for start, end in zip(cu, cu[1:])]
+        if chunk_indices is not None:
+            expected = [value for seq, (_, start, end) in enumerate(segments)
+                        for block, _ in enumerate(range(start, end, chunk_size)) for value in (seq, block)]
+            if integers(chunk_indices) != expected:
+                raise ValueError("chunk_indices does not match segment boundaries")
     else:
         segments = [(b, 0, tokens) for b in range(batch)]
 
@@ -114,13 +141,8 @@ def flashgdn_cpu(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale
         if ht is not None:
             ht[seq] = state.transpose(-1, -2) if state_v_first else state
 
-    if packed:
+    if compact:
         o = o.squeeze(0)
-    extended = (not output_final_state or chunk_size != 32 or initial_state is not None or use_gate_in_kernel
-                or use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel or state_v_first or disable_recompute
-                or return_intermediate_states)
-    if not extended:
-        return o, ht
     if head_first:
         q, k = q.transpose(1, 2), k.transpose(1, 2)
     saved = (q, k, q_rstd, k_rstd) if disable_recompute else (None,) * 4

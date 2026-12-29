@@ -60,31 +60,37 @@ class FlashGdnWrapperTest(unittest.TestCase):
         self.backend.assert_called_once()
         return self.backend.call_args.args
 
-    def test_default_returns_two_slots_and_preserves_scale(self):
+    def test_defaults_and_explicit_inference_keep_ten_slots(self):
         signature = inspect.signature(self.stable.npu_flashgdn_fwd)
-        self.assertIsNone(signature.parameters["scale"].default)
-        self.assertEqual(signature.parameters["chunk_size"].default, 32)
-        self.assertIs(signature.parameters["output_final_state"].default, True)
-        self.assertIs(signature.parameters["output_final_state"].kind, inspect.Parameter.KEYWORD_ONLY)
-        metadata, host_metadata = object(), object()
-        for kwargs in ({}, {"scale": None}, {"scale": 0.125}, {"scale": 0.0},
-                       {"chunk_size": 32, "output_final_state": True}):
-            with self.subTest(kwargs=kwargs), mock.patch.object(
-                    self.stable, "_host_ints", return_value=host_metadata) as host:
-                actual = self.invoke(*self.inputs, cu_seqlens=metadata, **kwargs)
-                self.assertEqual(actual, self.outputs[:2])
-                host.assert_called_once_with(metadata)
-                scale = 128 ** -0.5 if kwargs.get("scale") is None else kwargs["scale"]
-                self.assertEqual(self.forwarded_args(), (
-                    *self.inputs, host_metadata, None, None, None, scale, -1, 32,
-                    *(False,) * 8, True, 123))
+        defaults = dict(scale=None, chunk_size=32, layout="BNSD", chunk_indices=None,
+                        disable_recompute=True, output_final_state=False)
+        for name, value in defaults.items():
+            self.assertEqual(signature.parameters[name].default, value)
+            self.assertIs(signature.parameters[name].kind, inspect.Parameter.KEYWORD_ONLY)
+        source = mock.Mock()
+        source.dim.return_value = 4
+        self.backend.return_value = (self.outputs[0], None, *self.outputs[2:4]) + (None,) * 6
+        actual = self.invoke(source, source, source, *self.inputs[3:])
+        self.assertEqual(actual, self.backend.return_value[:6] + (source, source, None, None))
+        args = self.forwarded_args()
+        self.assertEqual(args[:3], (source.transpose.return_value,) * 3)
+        self.assertEqual(args[9:], (128 ** -0.5, 1, 32, False, False, False, False, False,
+                                    True, False, False, False, 123))
+        self.backend.return_value = self.outputs[:2] + (None,) * 8
+        for scale in (None, 0.125, 0.0, -0.125):
+            actual = self.invoke(*self.inputs, layout="BSND", scale=scale,
+                                 disable_recompute=False, output_final_state=True)
+            self.assertEqual(actual, self.backend.return_value)
+            self.assertEqual(self.forwarded_args()[9:], (
+                128 ** -0.5 if scale is None else scale, 0, 32, *(False,) * 8, True, 123))
 
-    def test_initial_state_or_suppressed_final_state_selects_ten_slots(self):
+    def test_initial_state_and_optional_ht(self):
         for initial, final in ((object(), True), (None, False), (object(), False)):
             with self.subTest(initial=initial, final=final):
                 o, ht = self.outputs[:2]
                 self.backend.return_value = (o, ht if final else None) + (None,) * 8
-                actual = self.invoke(*self.inputs, initial_state=initial, output_final_state=final)
+                actual = self.invoke(*self.inputs, initial_state=initial, output_final_state=final,
+                                     layout=None, disable_recompute=False)
                 self.assertEqual(actual, self.backend.return_value)
                 self.assertEqual(self.forwarded_args(), (
                     *self.inputs, None, initial, None, None, 128 ** -0.5, -1, 32,
@@ -95,8 +101,9 @@ class FlashGdnWrapperTest(unittest.TestCase):
         gates = ((None, None), (a_log, None), (a_log, dt_bias))
         beta_modes = ((False, False), (True, False), (True, True))
         flags = (False, True)
-        for chunk, (log, bias), (sigmoid, negative), norm, save, snapshots, v_first, final in itertools.product(
-                (32, 64, 128), gates, beta_modes, flags, flags, flags, flags, flags):
+        chunk = 32
+        for (log, bias), (sigmoid, negative), norm, save, snapshots, v_first, final in itertools.product(
+                gates, beta_modes, flags, flags, flags, flags, flags):
             gate = log is not None
             with self.subTest(chunk=chunk, gate=gate, bias=bias is not None, sigmoid=sigmoid,
                               negative=negative, norm=norm, save=save, snapshots=snapshots,
@@ -113,9 +120,7 @@ class FlashGdnWrapperTest(unittest.TestCase):
                 self.assertEqual(self.forwarded_args(), (
                     *self.inputs, None, None, log, bias, 0.25, 0, chunk, False,
                     norm, gate, sigmoid, negative, save, snapshots, v_first, final, 123))
-                if chunk == 32 and final and not any((gate, sigmoid, norm, save, snapshots, v_first)):
-                    self.assertEqual(actual, slots[:2])
-                elif save and not norm:
+                if save and not norm:
                     self.assertEqual(actual, slots[:6] + self.inputs[:2] + slots[8:])
                 else:
                     self.assertEqual(actual, slots)
@@ -150,7 +155,7 @@ class FlashGdnWrapperTest(unittest.TestCase):
                     normalized = (*hats, *rstd) if save and norm else (None,) * 4
                     self.backend.return_value = (o, ht, *saved, None, None, *normalized)
                     actual = self.invoke(*inputs, g, beta, cu_seqlens=cu, layout=layout,
-                                         use_qk_l2norm_in_kernel=norm, disable_recompute=save)
+                                         use_qk_l2norm_in_kernel=norm, disable_recompute=save, output_final_state=True)
                     args = self.forwarded_args()
                     self.assertEqual(args[10:12], (code, 32))
                     self.assertIs(args[3], g)
@@ -170,7 +175,7 @@ class FlashGdnWrapperTest(unittest.TestCase):
                     self.assertIs(actual[0], o)
                     self.assertEqual(actual[0].dim(), 3 if packed else 4)
                     self.assertIs(actual[1], ht)
-                    self.assertEqual(len(actual), 10 if save or norm else 2)
+                    self.assertEqual(len(actual), 10)
                     if not save:
                         self.assertEqual(actual[2:], (None,) * (len(actual) - 2))
                         continue
@@ -197,7 +202,8 @@ class FlashGdnWrapperTest(unittest.TestCase):
             with self.subTest(dtype=dtype):
                 initial = torch.empty(3, 3, 128, 128, dtype=dtype)[1:]
                 self.backend.return_value = (self.outputs[0], torch.empty_like(initial)) + (None,) * 8
-                actual = self.invoke(qkv, qkv, qkv, None, None, layout="BNSD", initial_state=initial)
+                actual = self.invoke(qkv, qkv, qkv, None, None, layout="BNSD", initial_state=initial,
+                                     output_final_state=True, disable_recompute=False)
                 args = self.forwarded_args()
                 self.assertIs(args[6], initial)
                 self.assertEqual(actual[1].dtype, dtype)
@@ -207,16 +213,57 @@ class FlashGdnWrapperTest(unittest.TestCase):
                     self.assertEqual(forwarded.storage_offset(), 1)
                     self.assertEqual(forwarded.untyped_storage().data_ptr(), backing.untyped_storage().data_ptr())
 
+    @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
+    def test_batched_packed_views_indices_and_aliases(self):
+        cu = [0, 0, 65, 66]
+        pairs = [1, 0, 1, 1, 1, 2, 2, 0]
+        g = torch.empty(1, 66, 6)
+        o = torch.empty(66, 6, 128)
+        for layout, code in (("BSND", 2), ("TND", 2), ("BNSD", 3), ("NTD", 3), (None, -1)):
+            head_first = code == 3
+            qkv = [torch.empty(1, 66, h, 256)[..., 1::2] for h in (2, 2, 6)]
+            if head_first:
+                qkv = [x.transpose(1, 2) for x in qkv]
+            for indices in (None, pairs, torch.tensor(pairs)):
+                self.backend.return_value = (o, None, *self.outputs[2:4]) + (None,) * 6
+                result = self.invoke(*qkv, g, g, cu_seqlens=cu, chunk_indices=indices, layout=layout)
+                args = self.forwarded_args()
+                self.assertEqual(args[10], code)
+                self.assertEqual(args[5].tolist(), cu)
+                self.assertEqual(args[3].shape, (66, 6))
+                for x, view in zip(qkv, args[:3]):
+                    self.assertEqual(x.data_ptr(), view.data_ptr())
+                    self.assertEqual(view.shape, (66, x.numel() // (66 * 128), 128))
+                    self.assertEqual(view.stride(-1), 2)
+                self.assertEqual(result[0].shape, (1, 66, 6, 128))
+                self.assertEqual(result[0].data_ptr(), o.data_ptr())
+                self.assertIs(result[6], qkv[0])
+                self.assertIs(result[7], qkv[1])
+                self.assertEqual(len(result), 10)
+
+    @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
+    def test_bad_explicit_indices_do_not_launch(self):
+        cu = [0, 65]
+        for boundaries, indices in ((None, []), (cu, [0, 0, 0, 1]), (cu, [0, 1, 0, 0, 0, 2]),
+                                    (cu, [0, 0, 0, 1, 0, 2, 1]), (cu, [0, 0, 0, 1, 0, 2.2]),
+                                    (cu, torch.tensor([0, 0, 0, 1, 0, 2], dtype=torch.int32)),
+                                    ([0, 2**60], [0, 0])):
+            with self.assertRaisesRegex(ValueError, "chunk_indices"):
+                self.invoke(*self.inputs, cu_seqlens=boundaries, chunk_indices=indices)
+            self.stable._op.assert_not_called()
+
     def test_backend_errors_are_not_intercepted_or_retried(self):
         tensor = mock.Mock()
-        tensor.dim.return_value = 4
+        tensor.dim.return_value = 3
         bias = object()
         cases = (
             ({"layout": "BNDS"}, 10, -2, "invalid layout"),
-            ({"layout": "NTD", "cu_seqlens": [0, 8]}, 10, 3, "layout/rank mismatch"),
-            ({"cu_seqlens": []}, 5, [], "empty cu_seqlens"),
-            ({"cu_seqlens": [1, 9, 3]}, 5, [1, 9, 3], "invalid cu_seqlens"),
+            ({"layout": "NTD"}, 10, 3, "layout/cu mismatch"),
+            ({"cu_seqlens": []}, 5, (), "empty cu_seqlens"),
+            ({"cu_seqlens": [1, 9, 3]}, 5, (1, 9, 3), "invalid cu_seqlens"),
             ({"chunk_size": 0, "disable_recompute": True}, 11, 0, "invalid chunkSize"),
+            ({"chunk_size": 64}, 11, 64, "invalid chunkSize"),
+            ({"chunk_size": 128}, 11, 128, "invalid chunkSize"),
             ({"chunk_size": 96}, 11, 96, "invalid chunkSize"),
             ({"use_exp2": True}, 12, True, "useExp2 must be false on A2/A3"),
             ({"use_gate_in_kernel": True}, 14, True, "useGate requires aLog"),
@@ -233,7 +280,6 @@ class FlashGdnWrapperTest(unittest.TestCase):
                     self.invoke(tensor, tensor, tensor, None, None, **kwargs)
                 self.assertIs(caught.exception, error)
                 self.assertEqual(self.forwarded_args()[index], value)
-                tensor.transpose.assert_not_called()
 
 
 class FlashGdnStableContractTest(unittest.TestCase):

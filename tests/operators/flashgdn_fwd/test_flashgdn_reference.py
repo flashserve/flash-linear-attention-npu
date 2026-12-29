@@ -78,20 +78,19 @@ class FlashGdnReferenceTest(unittest.TestCase):
         torch.testing.assert_close(gc, expected_gate)
 
     def test_chunk_size_controls_prefix_inverse_and_chunk_entry_state(self):
-        for chunk in (32, 64, 128):
-            with self.subTest(chunk=chunk):
-                case = Case(chunk + 1, chunk=chunk, initial="fp32", states=True, save=True)
-                values = make_inputs(case, 10)
-                _, _, gc, a, _, h, *_ = flashgdn_cpu(**values)
-                self.assertEqual(a.shape, (1, 1, chunk + 1, chunk))
-                self.assertEqual(a[..., -1, :].count_nonzero(), 1)
-                self.assertTrue(torch.equal(gc[:, -1], values["g"][:, -1]))
-                self.assertEqual(h.shape, (1, 2, 1, 128, 128))
-                self.assertTrue(torch.equal(h[:, 0], values["initial_state"].bfloat16()))
-                for name in ("q", "k", "v", "g", "beta"):
-                    values[name] = values[name][:, :chunk]
-                ht = flashgdn_cpu(**values)[1]
-                self.assertTrue(torch.equal(h[:, 1], ht.bfloat16()))
+        chunk = 32
+        case = Case(chunk + 1, chunk=chunk, initial="fp32", states=True, save=True)
+        values = make_inputs(case, 10)
+        _, _, gc, a, _, h, *_ = flashgdn_cpu(**values)
+        self.assertEqual(a.shape, (1, 1, chunk + 1, chunk))
+        self.assertEqual(a[..., -1, :].count_nonzero(), 1)
+        self.assertTrue(torch.equal(gc[:, -1], values["g"][:, -1]))
+        self.assertEqual(h.shape, (1, 2, 1, 128, 128))
+        self.assertTrue(torch.equal(h[:, 0], values["initial_state"].bfloat16()))
+        for name in ("q", "k", "v", "g", "beta"):
+            values[name] = values[name][:, :chunk]
+        ht = flashgdn_cpu(**values)[1]
+        self.assertTrue(torch.equal(h[:, 1], ht.bfloat16()))
 
     def test_packed_v_first_layout_and_empty_sequences(self):
         case = Case(35, "TND", cu=(0, 0, 2, 2, 35, 35), hk=2, hv=4,
@@ -115,14 +114,29 @@ class FlashGdnReferenceTest(unittest.TestCase):
                 x = x.transpose(1, 2)
             self.assertTrue(verify.same_bytes(x, y), name)
 
+    def test_batched_packed_matches_compact_and_checks_indices(self):
+        values = make_inputs(CASES["packed_bnsd"], 1462)
+        raw = {name: values[name] for name in ("q", "k", "v", "g", "beta", "cu_seqlens")}
+        expected = flashgdn_cpu(**raw)
+        self.assertEqual(expected[0].shape, (1, 64, 4, 128))
+        self.assertIsNone(expected[1])
+        self.assertEqual(expected[3].shape, (1, 4, 64, 32))
+        compact = {k: v.squeeze(0) if torch.is_tensor(v) else v for k, v in raw.items()}
+        actual = flashgdn_cpu(**compact, layout="NTD", chunk_indices=[1, 0, 2, 0, 2, 1])
+        for i, (x, y) in enumerate(zip(actual, expected)):
+            self.assertTrue(verify.same_bytes(x.unsqueeze(0) if i == 0 else x, y), SLOTS[i])
+        for invalid in ([1, 0, 2, 0], [1, 0, 2, 1, 2, 0], [0, 0, 2, 0, 2, 1]):
+            with self.assertRaisesRegex(ValueError, "chunk_indices"):
+                flashgdn_cpu(**raw, chunk_indices=invalid)
+
     def test_default_and_extension_masks(self):
-        for name, present in (("default", (0, 1)), ("packed", (0, 1)), ("initial", (0, 1)),
-                              ("chunk64", (0, 1)), ("states", (0, 1, 5)), ("recompute", (0, 1, 4)),
+        for name, present in (("default", (0, 2, 3, 6, 7)), ("packed", (0, 1)), ("initial", (0, 1)),
+                              ("packed_bnsd", (0, 2, 3, 6, 7)), ("states", (0, 1, 5)), ("recompute", (0, 1, 4)),
                               ("alias32", (0, 1, 2, 3, 6, 7)), ("full32", tuple(range(10))),
                               ("noht", (0,)), ("vk_noht", (0, 2, 3, 4, 5, 6, 7, 8, 9))):
             with self.subTest(name=name):
                 outputs = flashgdn_cpu(**make_inputs(CASES[name], 5))
-                self.assertEqual(len(outputs), 2 if name in ("default", "packed") else 10)
+                self.assertEqual(len(outputs), 10)
                 self.assertEqual(tuple(i for i, x in enumerate(outputs) if x is not None), present)
 
     def test_bias_free_gate_strides_and_suppressed_ht(self):
@@ -143,6 +157,7 @@ class FlashGdnReferenceTest(unittest.TestCase):
 
     def test_invalid_extensions(self):
         for update in (dict(use_exp2=True), dict(allow_neg_eigval=True), dict(chunk_size=16),
+                       dict(chunk_size=64), dict(chunk_size=128), dict(chunk_indices=[0, 0]),
                        dict(use_gate_in_kernel=True), dict(a_log=torch.zeros(1))):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 flashgdn_cpu(**{**make_inputs(CASES["default"], 1), **update})

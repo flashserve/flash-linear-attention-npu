@@ -122,8 +122,8 @@ bool CheckAttributes(const Params &p)
         OP_LOGE_FOR_INVALID_VALUE(p.Name(), "scale", std::to_string(p.scale), "finite FP32");
         return false;
     }
-    if (p.chunkSize != STREAM_CHUNK && p.chunkSize != 64 && p.chunkSize != 128) {
-        OP_LOGE_FOR_INVALID_VALUE(p.Name(), "chunk_size", std::to_string(p.chunkSize), "32, 64 or 128");
+    if (p.chunkSize != STREAM_CHUNK) {
+        OP_LOGE_FOR_INVALID_VALUE(p.Name(), "chunk_size", std::to_string(p.chunkSize), "32");
         return false;
     }
     if (p.useExp2) {
@@ -469,7 +469,7 @@ const aclIntArray *PrepareMetadata(Params &p, const Dimensions &d, aclOpExecutor
         int64_t prefix = 0;
         for (int64_t count : counts) {
             indices.push_back(prefix);
-            prefix += ChunkCount(count, p.chunkSize / STREAM_CHUNK);
+            prefix += count;
         }
     }
     p.in[CU] = MetadataTensor(p.cu, executor);

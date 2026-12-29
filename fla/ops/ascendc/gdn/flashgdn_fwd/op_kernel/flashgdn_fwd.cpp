@@ -59,9 +59,9 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
     if (t.abiVersion != kAbiVersion || !t.batch || !t.tokens || !t.sequenceCount || !t.keyHeads ||
         !t.valueHeads || t.valueHeads % t.keyHeads || t.tokens > UINT32_MAX - 31 ||
         t.sequenceCount > UINT32_MAX / t.valueHeads || !t.streamChunks || !t.publicChunks ||
-        t.publicChunks > t.streamChunks || t.streamChunks > t.tokens ||
+        t.publicChunks != t.streamChunks || t.streamChunks > t.tokens ||
         t.streamBytes > t.userWorkspaceBytes || t.tokenMajorMask > 31 || (t.features & ~Features::kAll) ||
-        (t.chunkSize != 32 && t.chunkSize != 64 && t.chunkSize != 128)) return false;
+        t.chunkSize != kChunkSize) return false;
     if (t.isVarlen ? t.batch != 1 : t.batch != t.sequenceCount || t.hasEmptySequences ||
         t.streamChunks != (t.tokens + kChunkSize - 1) / kChunkSize) return false;
     if (!t.scoreCores || !t.stateCores || t.cubeCores != AscendC::GetBlockNum()) return false;

@@ -100,12 +100,12 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     const auto *flagsAttr = ctx->GetAttrs()->GetAttrPointer<int64_t>(5);
     const int64_t chunk = chunkAttr ? *chunkAttr : 32;
     const uint64_t flags = flagsAttr ? static_cast<uint64_t>(*flagsAttr) : 0;
-    if ((flags & ~kAll) || (chunk != 32 && chunk != 64 && chunk != 128) ||
+    if ((flags & ~kAll) || chunk != FlashGdn::kChunkSize ||
         ((flags & kAllowNeg) && !(flags & kSigmoid)) || ((flags & kBf16State) && !initial) ||
         ((flags & kGate) ? !HasShape(aLog, {hv}) : aLog != nullptr) ||
         ((flags & kBias) ? !HasShape(dtBias, {hv}) : dtBias != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "chunk_size/features",
-                "invalid chunk size, feature bits, state or gate inputs");
+                "expected chunk_size=32 and valid feature bits, state and gate inputs");
         return ge::GRAPH_FAILED;
     }
     if ((cu != nullptr) != (indices != nullptr) ||

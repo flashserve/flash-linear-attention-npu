@@ -17,7 +17,7 @@ inputs:
     ranges: {valid: {values: [[-0.15, 0.15]]}, invalid: {values: []}}
     shapes:
       dim_numbers: {values: [4]}
-      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}, {values: [128]}]
+      dim_values: [{values: [1]}, {values: [1]}, {values: [32]}, {values: [128]}]
   - name: k
     type: tensor
     required: true
@@ -25,7 +25,7 @@ inputs:
     ranges: {valid: {values: [[-0.15, 0.15]]}, invalid: {values: []}}
     shapes:
       dim_numbers: {values: [4]}
-      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}, {values: [128]}]
+      dim_values: [{values: [1]}, {values: [1]}, {values: [32]}, {values: [128]}]
   - name: v
     type: tensor
     required: true
@@ -33,7 +33,7 @@ inputs:
     ranges: {valid: {values: [[-0.5, 0.5]]}, invalid: {values: []}}
     shapes:
       dim_numbers: {values: [4]}
-      dim_values: [{values: [1]}, {values: [32]}, {values: [1]}, {values: [128]}]
+      dim_values: [{values: [1]}, {values: [1]}, {values: [32]}, {values: [128]}]
   - name: g
     type: tensor
     required: true
@@ -74,4 +74,4 @@ inputs:
     type: attr
     required: true
     dtypes: {values: [non_param]}
-    ranges: {valid: {values: ['{"tokens":32}']}, invalid: {values: []}}
+    ranges: {valid: {values: ['{"tokens":32,"layout":"BNSD","save":true,"output_final_state":false}']}, invalid: {values: []}}

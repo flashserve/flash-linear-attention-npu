@@ -77,19 +77,16 @@ bool InferChunks(gert::InferShapeContext *context, int64_t batch, int64_t tokens
     sequences = static_cast<int64_t>(count);
     const int64_t prefixSize = history ? sequences : 0;
     const int64_t maxChunks = (INT64_MAX - prefixSize) / 2;
-    int64_t streamChunks = 0;
     chunks = 0;
     for (size_t i = 0; i < count; ++i) {
         const auto blocks = counts->GetData()[i];
-        if (blocks < 0 || blocks > maxChunks - streamChunks) {
+        if (blocks < 0 || blocks > maxChunks - chunks) {
             return false;
         }
-        streamChunks += blocks;
-        // ceil(ceil(length/32)/(chunkSize/32)) is exact, including repeated cu boundaries.
-        chunks += ChunkCount(blocks, chunkSize / STREAM_CHUNK);
+        chunks += blocks;
     }
-    return streamChunks > 0 && KnownEqual(indices->GetDim(0), 2 * streamChunks + prefixSize) &&
-           (tokens < 0 || (streamChunks >= ChunkCount(tokens, STREAM_CHUNK) && streamChunks <= tokens));
+    return chunks > 0 && KnownEqual(indices->GetDim(0), 2 * chunks + prefixSize) &&
+           (tokens < 0 || (chunks >= ChunkCount(tokens, STREAM_CHUNK) && chunks <= tokens));
 }
 
 void SetOutput(gert::InferShapeContext *context, size_t slot, bool enabled, std::initializer_list<int64_t> dims)
@@ -134,11 +131,11 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
     const auto *flagsAttr = attrs ? attrs->GetAttrPointer<int64_t>(ATTR_FEATURES) : nullptr;
     const int64_t chunk = chunkAttr ? *chunkAttr : STREAM_CHUNK;
     const uint64_t flags = flagsAttr ? static_cast<uint64_t>(*flagsAttr) : 0;
-    if ((chunk != STREAM_CHUNK && chunk != 64 && chunk != 128) || (flags & ~Flags::kAll) ||
+    if (chunk != STREAM_CHUNK || (flags & ~Flags::kAll) ||
         ((flags & Flags::kAllowNeg) && !(flags & Flags::kSigmoid))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(name, "chunk_size,features",
                                                std::to_string(chunk) + "," + std::to_string(flags),
-                                               "expected 32/64/128 and known features; allow_neg_eigval needs sigmoid");
+                                               "expected chunk_size=32 and known features; allow_neg_eigval needs sigmoid");
         return ge::GRAPH_FAILED;
     }
     int64_t n = 0, nt = 0;

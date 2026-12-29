@@ -32,41 +32,45 @@ class Case:
     step2: bool = False
 
     def kwargs(self):
-        return dict(layout=self.layout, cu_seqlens=list(self.cu) if self.cu else None,
-                    chunk_size=self.chunk, scale=self.scale, use_qk_l2norm_in_kernel=self.norm,
-                    use_gate_in_kernel=self.gate, use_beta_sigmoid_in_kernel=self.sigmoid,
-                    allow_neg_eigval=self.negative, disable_recompute=self.save,
-                    return_intermediate_states=self.states, state_v_first=self.v_first,
-                    output_final_state=self.output_final_state)
+        values = dict(layout=self.layout, cu_seqlens=list(self.cu) if self.cu else None,
+                      chunk_size=self.chunk, scale=self.scale, use_qk_l2norm_in_kernel=self.norm,
+                      use_gate_in_kernel=self.gate, use_beta_sigmoid_in_kernel=self.sigmoid,
+                      allow_neg_eigval=self.negative, disable_recompute=self.save,
+                      return_intermediate_states=self.states, state_v_first=self.v_first,
+                      output_final_state=self.output_final_state)
+        if self.cu and self.layout in ("BNSD", "BSND"):
+            values["chunk_indices"] = [value for seq, (a, b) in enumerate(zip(self.cu, self.cu[1:]))
+                                       for block in range((b - a + 31) // 32) for value in (seq, block)]
+        return values
 
 
 CASES = {
-    "default": Case(32),
+    "default": Case(32, "BNSD", save=True, output_final_state=False),
     "dense": Case(65, "BSND", batch=2, hk=2, hv=4, scale=0.125),
     "heads": Case(31, "BNSD", hk=2, hv=2),
     "packed": Case(35, "TND", hv=2, cu=(0, 1, 1, 35)),
     "packed_heads": Case(66, "NTD", hk=2, hv=4, cu=(0, 32, 65, 66)),
     "initial": Case(33, "BSND", batch=2, initial="fp32"),
-    "chunk64": Case(64, chunk=64),
+    "packed_bnsd": Case(64, "BNSD", hk=2, hv=4, cu=(0, 0, 1, 64), save=True, output_final_state=False),
     "states": Case(97, "BNSD", hv=2, states=True, initial="bf16", v_first=True),
     "alias32": Case(34, "NTD", hk=2, hv=4, cu=(0, 0, 33, 34, 34), save=True, beta_dtype="bf16"),
-    "alias128": Case(129, "BNSD", batch=2, hk=2, hv=2, chunk=128, g_dtype="bf16", save=True),
+    "alias_dense": Case(129, "BNSD", batch=2, hk=2, hv=2, g_dtype="bf16", save=True),
     "sigmoid": Case(1, "BSND", sigmoid=True, negative=True, beta_dtype="bf16"),
     "recompute": Case(37, "TND", hv=2, cu=(0, 3, 37), norm=True, sigmoid=True, gate=True),
     "full32": Case(67, "BSND", batch=2, hk=2, hv=4, norm=True, gate=True, sigmoid=True,
                    negative=True, save=True, states=True, initial="fp32", v_first=True),
-    "full64": Case(132, "NTD", hk=2, hv=4, cu=(0, 65, 65, 68, 132), chunk=64, norm=True,
+    "full_ntd": Case(132, "NTD", hk=2, hv=4, cu=(0, 65, 65, 68, 132), norm=True,
                    gate=True, sigmoid=True, save=True, states=True, initial="bf16", v_first=True,
                    g_dtype="bf16", beta_dtype="bf16"),
-    "full128": Case(162, "TND", hv=2, cu=(0, 0, 129, 162, 162), chunk=128, norm=True,
+    "full_tnd": Case(162, "TND", hv=2, cu=(0, 0, 129, 162, 162), norm=True,
                     gate=True, sigmoid=True, negative=True, save=True, states=True, beta_dtype="bf16"),
-    "norm": Case(66, "BNSD", hk=2, hv=2, chunk=64, norm=True, states=True, save=True),
+    "norm": Case(66, "BNSD", hk=2, hv=2, norm=True, states=True, save=True),
     "gate": Case(35, "TND", hv=2, cu=(0, 33, 35), gate=True, save=True, states=True,
                  g_dtype="bf16", initial="fp32"),
     "g1": Case(65, "BSND", hk=2, hv=4, gate=True, no_bias=True, save=True),
     "noht": Case(33, output_final_state=False),
     "vk_noht": Case(67, "BNSD", hk=2, hv=4, norm=True, gate=True, sigmoid=True, initial="fp32",
-                    chunk=64, v_first=True, output_final_state=False, states=True, save=True),
+                    v_first=True, output_final_state=False, states=True, save=True),
     "step2": Case(35, "BSND", batch=2, hk=2, hv=4, step2=True),
     "g1_step2": Case(68, "NTD", hk=2, hv=4, cu=(0, 33, 33, 68), gate=True, no_bias=True,
                     initial="bf16", output_final_state=False, states=True, save=True, step2=True),
@@ -87,7 +91,7 @@ DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 def tensor_specs(case):
     """Yield public name, physical shape, dtype and uniform range."""
-    batch = () if case.cu else (case.batch,)
+    batch = () if case.cu and case.layout in (None, "TND", "NTD") else (case.batch,)
     shape = (*batch, case.tokens, case.hv)
     for name, heads in (("q", case.hk), ("k", case.hk), ("v", case.hv)):
         axes = (heads, case.tokens) if case.layout in ("BNSD", "NTD") else (case.tokens, heads)

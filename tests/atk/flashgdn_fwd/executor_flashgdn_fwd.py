@@ -52,11 +52,8 @@ class FunctionApi(BaseApi):
         norm = values["use_qk_l2norm_in_kernel"]
         sigmoid = values["use_beta_sigmoid_in_kernel"]
         states = values["return_intermediate_states"]
-        mask = (True, values["output_final_state"])
-        if (not values["output_final_state"] or save or norm or sigmoid or states
-                or values["state_v_first"] or values["use_gate_in_kernel"]
-                or "initial_state" in values or values["chunk_size"] != 32):
-            mask += (save, save, sigmoid, states, save, save, save and norm, save and norm)
+        mask = (True, values["output_final_state"], save, save, sigmoid, states,
+                save, save, save and norm, save and norm)
         if not isinstance(outputs, tuple) or tuple(x is not None for x in outputs) != mask:
             raise RuntimeError(f"incorrect FlashGdnFwd return slots, expected {mask}")
         # No synchronize, D2H or extra NPU kernels in performance_device.
