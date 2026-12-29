@@ -39,6 +39,7 @@ _ASCENDC_OPS = (
     "npu_prepare_wy_repr_bwd",
     "npu_chunk_gated_delta_rule_bwd_dhu",
     "npu_chunk_gated_delta_rule_bwd",
+    "npu_flash_gdn_grad",
     "npu_chunk_gated_delta_rule_fwd_prepare",
     "npu_chunk_gated_delta_rule_bwd_finalize",
     "npu_chunk_bwd_dv_local",

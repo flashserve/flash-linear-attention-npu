@@ -43,6 +43,7 @@
 #include "stable_chunk_scaled_dot_kkt.cpp"
 #include "stable_fast_gelu_custom.cpp"
 #include "stable_fast_gelu_custom_backward.cpp"
+#include "stable_flash_gdn_grad.cpp"
 #include "stable_kda_gate_cumsum.cpp"
 #include "stable_merge_fwd_bwd_kernel.cpp"
 #include "stable_pre_process_fwd_kernel_merged.cpp"
@@ -139,6 +140,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_chunk_gated_delta_rule_bwd_finalize);
   m.def(kSchema_chunk_kda_bwd);
   m.def(kSchema_chunk_gated_delta_rule_bwd);
+  m.def(kSchema_flash_gdn_grad);
   m.def(kSchema_merge_fwd_bwd_kernel);
   m.def(kSchema_pre_process_fwd_kernel_merged);
   m.def(kSchema_pre_process_bwd_kernel_merged);
@@ -237,6 +239,8 @@ static void register_implementations(StableLibrary& m) {
       "npu_chunk_gated_delta_rule_bwd",
       &fla_npu_stable::stable::boxed_adapter<
           run_npu_chunk_gated_delta_rule_bwd>);
+  m.impl("npu_flash_gdn_grad",
+         &fla_npu_stable::stable::boxed_adapter<run_npu_flash_gdn_grad>);
   m.impl("npu_merge_fwd_bwd_kernel",
          &fla_npu_stable::stable::boxed_adapter<run_npu_merge_fwd_bwd_kernel>);
   m.impl("npu_pre_process_fwd_kernel_merged",
