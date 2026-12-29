@@ -18,7 +18,7 @@ ChunkKdaBwdRecompute → ChunkFwdH → ChunkKdaBwdPrepare → Dhu → Finalize
 
 ## 数学与精度
 
-对每个 value head、每个长度 `M ≤ 64` 的 chunk：
+对每个 value head、每个长度 `M ≤ chunk_size`（`chunk_size` 为 64，或在 Ascend950 上的 32）的 chunk：
 
 ```text
 x      = g + dt_bias
@@ -33,8 +33,10 @@ w      = bf16(A[:M,:M] @ kbg[:M])
 u      = bf16(A[:M,:M] @ vb[:M])
 ```
 
-`q/k` 按 `hvPerHk = HV/HK` 做 GQA 展开到 `HV`。A5 快路径在 RegBase VF 内
-把 safe-gate、cumsum、`qg/kg/kbg/vb` 融合；`w/u` 由 Cube 以 BF16 输入、
+`q/k` 按 `hvPerHk = HV/HK` 做 GQA 展开到 `HV`。A5 快路径在 RegBase VF 上计算：
+满块 `curChunkSize == 64` 走 `kFixed64=true` 单 pass 融合 VF；`chunk32` 及非 64 行尾块走
+`SafeGateCumsumChunk128Vf` + `PipeBarrier<PIPE_V>` + `ExpQgKbgKgFromStoredGkVf` 两段 VF
+（避免编译器把末行/逐行 `gk` 读取提升到累加循环之前）；`w/u` 由 Cube 以 BF16 输入、
 FP32 累加后 Fixpipe 为 BF16。尾 chunk 只读有效 `M` 行/列；`M=1` 时 Cube
 侧将物理 MMAD 的 M 补到 16，Fixpipe 仍只写有效行。
 
@@ -105,8 +107,8 @@ Vector 走 `ProcessFastPingPong`：UB 双缓冲搬入 `g/q/k/v/beta`，RegBase
 | C2 | Cube | `w = A @ kbg` | Fixpipe `w`；释放 L1 slot |
 
 同一 chunk 上多个 head 可复用已装入的 `A`（`skipLoadA`），减少 GM→L1。
-流式 GM（`q/k/v/g/beta/qg/kg/gk/w/u`）关闭 L2；`A` 保留 NORMAL，避免
-AIC MTE2 成为瓶颈。
+默认 `chunk_size=64` 下流式 GM（`q/k/v/g/beta/qg/kg/gk/w/u`）关闭 L2（`BypassL2`），`A` 保留 NORMAL，避免
+AIC MTE2 成为瓶颈。`chunk_size=32` 的 L2 缓存策略按下方专节优化。
 
 非 `useGate && useExp2` 时 A5 走 `ProcessFallback`：仍在片上完成 Vector
 准备，但不同时启用 RegBase 融合快路径。
@@ -129,9 +131,9 @@ AIC 消费当前页时填写下一页。尾 chunk 按有效行数读写，公开
 
 | 区域 | 偏移 | 容量 | 内容 |
 | --- | --- | --- | --- |
-| `A` | `0` | 8 KiB | BF16 `[64,64]`，可跨 head 复用 |
-| `kbg` slot0/1 | `8 / 40` KiB | 各 32 KiB | BF16 `[64,128]` ping-pong |
-| `vb` slot0/1 | `72 / 104` KiB | 各 32 KiB | BF16 `[64,128]` ping-pong |
+| `A` | `0` | 8 KiB | BF16，物理行步长 `kBt=64`（chunk32 有效行 `curChunkSize ≤ 32`），可跨 head 复用 |
+| `kbg` slot0/1 | `8 / 40` KiB | 各 32 KiB | BF16，`layoutL1B=(kBt=64, K=128)` zN（chunk32 有效行 ≤32），ping-pong |
+| `vb` slot0/1 | `72 / 104` KiB | 各 32 KiB | BF16，`layoutL1B=(kBt=64, V=128)` zN（chunk32 有效行 ≤32），ping-pong |
 
 合计约 136 KiB，低于 512 KiB L1。L0A/L0B 承载当前 MMAD 的 A/B tile；
 两块 L0C 各约 `kL0CTileBytes`，供 `u`/`w` 与相邻 head 流水。
@@ -168,13 +170,82 @@ A6 使用单 AIV，slot s 的 ready/free 分别为 `6+2*s`、`7+2*s`。
 MTE3 发布两份 RHS 后发 ready，AIC 完成两份 L1 读取后发 free。
 AIV 在重用 slot 前等待 free，退出时回收最后一次发布对应的 free。
 
+## Chunk32 支持与 L2 缓存策略（A5 / arch35）
+
+### 接口与支持边界差异
+
+- **变更**：独立 `ChunkKdaBwdRecompute`（Python / Stable ABI / aclnn / L0/L2）在 Ascend950 上新增 `chunk_size=32`。
+  Host `CheckSpec` 改为放行 `chunkSize == 64` 或 `(isAscend950 && chunkSize == 32)`；`TilingContext` 新增 `isAscend950`
+  布尔字段并由 tiling 传入。`A` 的 host 校验由只检查第 1 维改为完整检查四维 `[B, Hv, T, chunkSize]`（对 `64` 的既有合法输入等价）。
+- **不变**：公开参数/返回顺序/默认值/ABI 不变；TilingKey 模板参数（`D_T_G × D_T_BETA × K_DIM`）不变；
+  `chunk_size=64` 的 kernel 实现路径、VF/MMA/FIX 与 L2 策略完全不变；整体 `chunk_kda_bwd` 接口仍限制 `chunk_size=64`。
+- **分核与流水映射**：分核仍按 `totalTasks = chunkNum * HV`（`chunkNum` 为 chunk 数）经 `CoreTaskRange` 连续切分；
+  每个 Mix 核按 `kHeadRotate=4` 组内旋转、AIV 按 `subIdx = h & 1` 写各自 `kbg/vb` L1 slot 并做 mode `0x4` CrossCore ready/free 握手；
+  `A` 在 L1 跨 `u/w` 复用（`skipLoadA`）。`chunk32` 满块 MMAD 参数 `mActual=32, k=curChunkSize=32, n=128`，尾块 `mActual = curChunkSize`（`M=1` 补 16），
+  L1 槽位 `paddedRows` 固定 `kBt=64`，因此 chunk32 只是缩短有效行数，不改变同步闭环与 L1/UB 地址分配。
+- **TilingKey**：仍为 4 个 dtype key（与 `chunk_size` 无关）：`2570` `(g=BF16, beta=BF16)`、`2590` `(g=FP32, beta=BF16)`、
+  `7690` `(g=BF16, beta=FP32)`、`7710` `(g=FP32, beta=FP32)`（值由 `GET_TPL_TILING_KEY` 打包，后缀与 `msprof` 实测 kernel 名一致）。
+
+### L2 缓存策略设计依据与候选比较
+
+统一性能口径为 `msprof` `op_summary` 中目标 kernel（`ChunkKdaBwdRecompute`）的 `Task Duration(us)` 中位数，
+机器 Ascend950PR_9589（A5，32 AIC / 64 AIV，HBM 标称 1.6 TB/s、L2 128 MiB），CANN 9.2.1，Ascend950PR 目标测试卡。
+除常规重复同组 buffer 的“暖 L2”测量外，必须同时做**冷 L2 轮转缓冲测量**（每次 launch 轮转不同输入输出张量集，
+使总工作集远超 L2，排除跨 launch 缓存驻留造成的假象）。
+
+基线命令（暖 L2：每个 shape 5 次 warmup + 30 次计时 launch，取 30 次中位数）：
+
+```bash
+# 先按 ATK README 配好 PYTHONPATH / ASCEND_CUSTOM_OPP_PATH / FLA_NPU_DISABLE_PTH 后：
+ATK_PYTHON=<带torch_npu的python路径> \
+  bash tests/atk/chunk_kda_bwd_recompute/scripts/run_msprof_bench.sh warm '<shapes json>' <out_dir> 5
+# 脚本内部等价调用：msprof --output=<dir> --ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization \
+#   <python> tests/atk/chunk_kda_bwd_recompute/scripts/prof_msprof_multi.py '<shapes json>' 30
+```
+
+冷 L2 轮转测量命令（每 shape 4 次预热 launch + 24 次跨 `R` 组独立输入输出缓冲轮转 launch，取 24 次中位数；
+`R = max(2, min(8, floor(3.5 GiB / 单组 footprint)))`）：
+
+```bash
+ATK_PYTHON=<带torch_npu的python路径> \
+  bash tests/atk/chunk_kda_bwd_recompute/scripts/run_msprof_bench.sh cold '<shapes json>' <out_dir> 5
+# 脚本内部等价调用 prof_msprof_rotate.py '<shapes json>' 8 24
+```
+
+`msprof` 流水占比和候选实验显示：chunk32 上 Cube MAC 占比仅 ~0.10、Vector 占比 ~0.34，主要占用在 Fixpipe 与 MTE2 搬运；
+把 chunk32 的 VF 改成单 pass 融合（`vf32` 候选）虽降低 Vector 忙时占比（0.343→0.332），总耗时不变，证明瓶颈在内存/缓存路径而非向量计算。
+
+同时按 CANNBot `ascendc-solver-ops-generator`（`ascend_schedule` CP-SAT modulo 调度器）建立了 chunk32 重计算的独立排程原型，
+对多种图分解（含 `PIPE_MTE2_V`/`PIPE_MTE2_C` 纯流水节点、L0A+L0B 配对 `PIPE_MTE1`、融合 `vec_fused`）和参数
+（`unroll ∈ {2,4}`、`ratio-ii ∈ [1.0, 1.2]`）求解，多组得到 `SOLVED / OPTIMAL` 调度并在 Ascend950PR 通过 CPU golden 精度与两次运行确定性验证。
+但该原型在中等形状上即使 II 从 312 降到 80，`Task Duration` 基本不变（约 262–270 µs，`H=32, T=4096`），各 pipe 占用率均低于 60%：
+逐图节点跨流水 `IntraBlock`/`get_buf` 握手链限制了访存并行度，不及生产 kernel 已高度流水化的 CV 双缓冲通道。因此最终**不把原型替换进生产算子**，
+而是将上述“瓶颈在内存/L2 与 `q/k` 复用而非向量或 II”的实测结论用于生产 `arch35` kernel 的缓存策略设计。
+
+候选实验（均在 Ascend950PR 实测，冷 L2 为主判定指标，暖 L2 附注）：
+
+| 候选 | 改动（均仅作用于 chunk32） | 冷 L2 `msprof` 关键观测（µs） | 结论 |
+| --- | --- | --- | --- |
+| 基线 | host 放开 chunk32，kernel 与原版一致 | `H16,T4096` 118.1；`H32,T4096` 230.0；`H96,T2048` 349.2；GQA `HK16,HV96,T8192` 1370.3 | 参考基线 |
+| `vf32` | 满 32 行走单 pass 融合 VF | `H16,T4096` 116.9（暖 116.9 vs 基线 116.9） | 无效，向量非瓶颈，淘汰 |
+| E1 | `w/u` 一律 L2 NORMAL | 中等形状 95.1 / 194.8 / 305.7（-19.5%/-15.3%/-12.5%），但 `T=8192` 1406.9 / 1414.4（+4.5% 回归） | 单独小中形状有效，大形状超 L2 容量反噬 |
+| `l2_gkqk` | `gk/qg/kg` 一律 L2 NORMAL | `H16,T4096` 80.3，但 `T=8192` 1442–1449（+6~7% 回归） | 小形状有效，大形状回归 |
+| `l2_in` | `q/k/v/g` 一律 L2 NORMAL | MHA 冷 L2 反升（`H16` 123.1，L2 污染挤掉 `A`），GQA `HK16,HV96,T8192` 1195.7（-12.9%） | 证明 `q/k` 收益来自 GQA 跨 head 复用，而非全量输入缓存 |
+| `out_all_norm` | 全部输出 L2 NORMAL | `H32` 237.1、`H96,T2048` 382.2（互相挤占 L2） | 淘汰 |
+| **`combo_l2`（采用）** | `hvPerHk>1` 时 `q/k` `CACHE_MODE_PERSISTENT`；`w+u` 总字节 ≤128 MiB（`kL2SizeBytes`）时 `w/u` L2 NORMAL，其余保持基线 | 全部目标形状冷 L2 正收益且大 `H96,T8192` 持平（见下表） | **采用并落入生产 kernel** |
+
+采用方案的物理依据：`q/k` 在 `hvPerHk > 1` 时同一输入被多次读取（跨 value head 复用），`PERSISTENT` 防止流式 `v/g` 和输出驱逐它们；
+而 `w+u` 写出在 `w+u` 总字节不超过 L2 容量时能被 L2 写回吸收（Fixpipe 忙时占比下降），一旦超过 L2 容量则保持 `BypassL2` 避免脏行驱逐干扰 `A` 与输入读取。
+所有模型 case 的最终逐 case 对比与正式 ATK 验收记录见
+[`tests/atk/chunk_kda_bwd_recompute/README.md`](../../../../../../tests/atk/chunk_kda_bwd_recompute/README.md)。
+
 ## Host / 属性透传
 
 OpDef 输出登记顺序为 `w/u/qg/kg/gk(optional)`。属性：
 
 | 属性 | 类型 | 说明 |
 | --- | --- | --- |
-| `chunk_size` | int | 必须为 64 |
+| `chunk_size` | int | 必须为 64，或在 Ascend950（`isAscend950`）上为 32 |
 | `use_gate_in_kernel` | bool | L0 显式传入；独立 L2 由 `gkOut` 是否非空推导 |
 | `use_exp2` | bool | 与快路径选择相关 |
 | `lower_bound` | float | 以 bit 模式写入 tiling，避免 host/device 浮点填充差 |
@@ -184,7 +255,7 @@ OpDef 输出登记顺序为 `w/u/qg/kg/gk(optional)`。属性：
 
 变长：`isVariable` 由是否提供 `cu_seqlens` 决定；有变长时必须同时提供
 `chunk_indices`，`B` 置 1，`chunkNum = len(chunk_indices)/2`。定长时
-`chunkNum = B * ceil(T/64)`。
+`chunkNum = B * ceil(T/chunk_size)`。
 
 ## 实现位置
 

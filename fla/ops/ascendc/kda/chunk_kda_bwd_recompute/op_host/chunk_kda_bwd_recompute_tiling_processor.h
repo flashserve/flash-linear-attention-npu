@@ -63,6 +63,7 @@ struct ChunkKdaBwdRecomputeTilingContext {
     size_t sysWorkspaceSize;
     bool enableCompactWorkspace;
     bool isAscend960 = false;
+    bool isAscend950 = false;
 };
 
 class ChunkKdaBwdRecomputeTilingProcessor {
@@ -101,11 +102,11 @@ public:
 private:
     ge::graphStatus CheckSpec()
     {
-        if (ctx_.chunkSize != 64) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "chunkSize",
-            std::to_string(ctx_.chunkSize), "chunkSize must be 64");
-        return ge::GRAPH_FAILED;
-    }
+        if (ctx_.chunkSize != 64 && !(ctx_.isAscend950 && ctx_.chunkSize == 32)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "chunkSize",
+                std::to_string(ctx_.chunkSize), "chunkSize must be 64 (or 32 on Ascend950)");
+            return ge::GRAPH_FAILED;
+        }
         if (ctx_.qShape->GetStorageShape().GetDimNum() != 4) {
         OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "q", std::to_string(ctx_.qShape->GetStorageShape().GetDimNum()), "q must be rank-4 BNSD");
         return ge::GRAPH_FAILED;
@@ -186,12 +187,15 @@ private:
         OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "beta", std::to_string(beta.GetDimNum()), "beta must be rank-3 BHT");
         return ge::GRAPH_FAILED;
     }
-        if (a.GetDim(1) != tiling_.Hv) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "A",
-            std::to_string(a.GetDim(1)),
-            "A head dim must equal Hv=" + std::to_string(tiling_.Hv));
-        return ge::GRAPH_FAILED;
-    }
+        if (a.GetDimNum() != 4 || a.GetDim(0) != q.GetDim(0) || a.GetDim(1) != tiling_.Hv ||
+            a.GetDim(2) != tiling_.T || a.GetDim(3) != ctx_.chunkSize) {
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "A",
+                "shape must be [B,Hv,T,chunkSize]=" + std::to_string(q.GetDim(0)) + "," +
+                    std::to_string(tiling_.Hv) + "," + std::to_string(tiling_.T) + "," +
+                    std::to_string(ctx_.chunkSize),
+                "A shape mismatch");
+            return ge::GRAPH_FAILED;
+        }
         return ge::GRAPH_SUCCESS;
     }
 

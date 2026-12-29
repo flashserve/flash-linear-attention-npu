@@ -6,9 +6,9 @@
 ## Python
 
 ```python
-from fla_npu.ops.ascendc import chunk_kda_bwd_recompute
+from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute
 
-gk, w, u, qg, kg = chunk_kda_bwd_recompute(
+gk, w, u, qg, kg = npu_chunk_kda_bwd_recompute(
     q,
     k,
     v,
@@ -39,8 +39,8 @@ gk, w, u, qg, kg = chunk_kda_bwd_recompute(
 | `v` | 必选 | `[B, HV, T, 128]`；BF16 | value |
 | `g` | 必选 | `[B, HV, T, 128]`；BF16/FP32 | raw gate；`use_gate_in_kernel=true` 时与 `A_log`/`dt_bias` 一起算 safe-gate |
 | `beta` | 必选 | `[B, HV, T]`；BF16/FP32 | delta 系数（已生效，kernel 内不再 sigmoid） |
-| `A` | 必选 | `[B, HV, T, 64]`；BF16 | 前向保存的三角系统解（`Akk` 或等价量） |
-| `chunk_size` | `64` | int | 仅支持 `64` |
+| `A` | 必选 | `[B, HV, T, chunk_size]`；BF16 | 前向保存的三角系统解（`Akk` 或等价量）；`chunk_size=64` 时最后一维为 64，Ascend950 `chunk_size=32` 时为 32 |
+| `chunk_size` | `64` | int | 支持 `64`；在 Ascend950（A5，`arch35`）的独立算子上额外支持 `32` |
 | `A_log` | `None` | `[HV]`；FP32 | `use_gate_in_kernel=true` 时必选 |
 | `dt_bias` | `None` | `[HV, 128]` 或等价扁平；FP32 | 可选 gate bias |
 | `cu_seqlens` | `None` | host int array `[N+1]` | 变长边界；须与 `chunk_indices` 同时提供 |
@@ -161,11 +161,13 @@ u   = A @ vb
 | --- | --- |
 | SoC | 注册 A2 / A3 / A5 / A6；A6 走 arch92 和 1:1 MIX，正式验收待补齐 |
 | `K` / `V` | 固定 `128` |
-| `chunk_size` | 固定 `64` |
+| `chunk_size` | `64`（全部注册 SoC）；`32`（仅 Ascend950 独立入口与 L0/L2，见下） |
 | head | `0 < HK <= HV` 且 `HV % HK == 0` |
 | dtype | `q/k/v/A` 为 BF16；`g/beta` 为 BF16 或 FP32；`A_log`/`dt_bias`/`gk` 为 FP32 |
 | layout | `input_layout ∈ {BNSD, NTD}`；独立入口张量为 dense BNSD rank-4 |
 | 变长 | 可选 `cu_seqlens` + `chunk_indices`；当前 ATK 主路径为定长 |
+
+`chunk_size=32` 仅在 Ascend950（`isAscend950=true`）开启，要求 `A` 满足 `[B, HV, T, 32]`；`chunk_size=64` 同样要求 `A` 为 `[B, HV, T, 64]`。非 `64` 且不满足上述 `32` 条件时 host `CheckSpec` 拒绝并返回 `ACLNN_ERR_PARAM_INVALID`（原因串 `chunkSize must be 64 (or 32 on Ascend950)`）；`A` shape 不符时报 `A shape mismatch`。整体 `chunk_kda_bwd` / `chunk_kda_bwd_v2` 总接口的 `chunk_size=64` 限制保持不变。
 
 A2/A3 tiling 要求公开 `gk` 输出缓冲存在；A5/A6 允许 `gk` 为空并由 L2 分配
 内部占位。在整体 `chunk_kda_bwd` 的 A2/A3 编排中，本算子位于
@@ -178,7 +180,7 @@ A2/A3 tiling 要求公开 `gk` 输出缓冲存在；A5/A6 允许 `gk` 为空并�
 | --- | --- |
 | `ACLNN_SUCCESS` | workspace 查询和执行成功 |
 | `ACLNN_ERR_PARAM_NULLPTR` | 必传输入/输出或 `workspaceSize`/`executor` 为空 |
-| `ACLNN_ERR_PARAM_INVALID` | dtype、shape、`chunk_size`、`input_layout` 或不连续等不合法；L0 launch 失败 |
+| `ACLNN_ERR_PARAM_INVALID` | dtype、shape（含 `A` 须为 `[B, HV, T, chunk_size]`）、`chunk_size`（非 `64`，或 `32` 在非 Ascend950 上）、`HV % HK != 0`、`input_layout` 或不连续等不合法；L0 launch 失败 |
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | executor 创建失败 |
 | `ACLNN_ERR_INNER_NULLPTR` | 中间 descriptor / 内部 `gk` 缓冲创建失败 |
 

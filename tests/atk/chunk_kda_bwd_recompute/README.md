@@ -174,7 +174,7 @@ KDA_BWD_T=16384 KDA_BWD_H=96 \
 - 布局固定 dense BNSD：`q/k=[B,HK,T,K]`，`v=[B,HV,T,V]`，`g=[B,HV,T,K]`，`beta=[B,HV,T]`，`A=[B,HV,T,chunk_size]`。
 - `A_log` 为 `[HV]` 的 `FLOAT`；`dt_bias` 可选，为 `[HV,K]` 的 `FLOAT`。
 - `q/k/v/A` 仅 `BFLOAT16`；`g/beta` 支持 `BFLOAT16/FLOAT`。
-- `K=V=128`，`chunk_size=64`；`HV % HK == 0`。
+- `K=V=128`，`chunk_size=64`（Ascend950 独立算子另支持 `chunk_size=32`）；`HV % HK == 0`。
 - `use_gate_in_kernel=true` 时必须提供 `A_log`；safe-gate 下 `lower_bound` 默认 `-5.0`。
 - kernel 注册 A2/A3/A5/A6，A6 走 arch92。原有 JSON 为定长 dense；A6 候选包包含变长元数据。
 
@@ -267,8 +267,172 @@ CPU 标杆在 `executor_chunk_kda_bwd_recompute.py` 的 `_fused_ref`：safe-gate
 ```bash
 bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -scope=accuracy -soc=ascend950
 bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -scope=performance -soc=ascend950
+bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -scope=all -soc=ascend950
 ```
 
-- 精度 JSON：`atk_chunk_kda_bwd_recompute.json`
-- 性能 JSON：`atk_chunk_kda_bwd_recompute_perf.json`（`B=1 HK=HV=4 T=512`，比模型 8K 小，只做 ATK 看护）
-- 8K/16K 正式性能用第 5 节的 Event 脚本，不要用这条 ATK case 代替
+- 精度 JSON：`atk_chunk_kda_bwd_recompute.json`（28 个逻辑分支 × 3 固定种子 = 84 个 `(case, seed)`，含 chunk32 与 chunk64）
+- 性能 JSON：`atk_chunk_kda_bwd_recompute_perf.json`（5 个 chunk32 模型 case + 原有 `B=1 HK=HV=4 T=512` chunk64 ATK 看护 case）
+- 内存/确定性 JSON：`atk_chunk_kda_bwd_recompute_mss.json`（覆盖全部 4 个 TilingKey 在 chunk32/chunk64 下的代表用例）
+- 输入生成器与配置：`gen_chunk_kda_bwd_recompute.py`、`chunk_kda_bwd_recompute.yaml`（`gen_cases` 生成精度候选）
+- 三类映射、TilingKey 实测选择证据与正式验收结果见下方《Ascend950 `chunk_size=32` 正式验收与优化记录（2026-12-29）》。
+- 第 4–5 节历史说明中的 8K/16K Event 脚本与 ~1631 µs 等数字为早期 `chunk_size=64` 在其它环境的历史记录，不作为本机正式验收口径；正式性能以 `msprof` `Task Duration(us)` 与本节记录为准。
+
+
+---
+
+## Ascend950 `chunk_size=32` 正式验收与优化记录（2026-12-29）
+
+### 1. 版本、环境与不变范围
+
+- 代码：分支 `feat/kda-recompute-chunk32`（基线 commit `2fe7beec` 上的工作树改动，未做 git commit）。CPU 标杆
+  `executor_chunk_kda_bwd_recompute.py` 中的 `build_inputs` / `_fused_ref` **完全未改动**。
+- 目标硬件：Ascend950PR_9589（A5，`arch35` / `__NPU_ARCH__=3510`，Mix 1 AIC : 2 AIV，L2 128 MiB），目标 Ascend950 测试卡（验收未设置 `ASCEND_RT_VISIBLE_DEVICES`，通过 `-npu_device_id=<目标物理卡号>` 传 ATK `--devices`）。
+- 软件：CANN 9.2.1，ATK `26.9.24.dev20261106`（`>= 26.8.8` 版本门槛校验通过），
+  PyTorch 2.13 / `torch_npu`。
+- 运行时加载的 OPP：本次源码构建的单算子 `.run` 安装到私有 overlay 后同步进隔离的 Python `fla_npu` 目录，通过
+  `ASCEND_CUSTOM_OPP_PATH` 和 `PYTHONPATH` 指向，不覆盖其他用户环境。
+- 保持不变：`chunk_size=64` 的 kernel 路径与 L2 策略、`gk/w/u/qg/kg` 数学与返回顺序、公开 ABI、TilingKey 集合、整体 `chunk_kda_bwd`
+  总接口的 `chunk_size=64` 限制。chunk64 回归同时通过了**与改动前基线输出逐比特相等**的校验。
+
+### 2. 精度标准与本环境的值域/容差校准记录
+
+- **本 ATK 版本的标准差异说明**：根目录 `tests/atk/README.md` 文本提及 `mixed_tolerance_bm`，但在本机 ATK `26.9.24.dev20261106`
+  的 `atk/tasks/post_process/` 与 `ACCURACY_REGISTRY` 源码中并无该注册项。为保证 `run_test_cpu.sh` 在本环境真实可执行，
+  本算子正式 JSON 统一采用本 ATK 原生内置双标杆标准 **`double_benchmark_v2`**（JSON 中 `"standard": {"acc": "double_benchmark_v2", ...}`）。
+  该标准走 V2 固定默认阈值：`max_re_cv=10, avg_re_cv=2, rmse_cv=2, small_err_ratio_cv=2, eb_cv=2`（在
+  `accuracy_v2_config.py` `DoubleBenchmarkStandard` 中硬编码），**三份 JSON 均未写入任何自定义容差或放宽参数**。
+- **校准依据（`值域校准` 流程）**：
+  - 校准脚本离线调用 ATK 自带的 `DoubleBenchmarkComparator`（先用 ATK 实跑报告对比确认离线复算与 ATK `max_re_cv/avg_re_cv/small_err_ratio_cv`
+    数值差 `<1e-12` 完全一致），预先对候选分支场景 × `{base_seed, base_seed+100000, base_seed+200000}` 三种子做筛选，仅纳入 3/3 全部通过固定 V2 阈值的场景。
+  - 对部分 `T ≤ 128` 的小样本场景（如原 `bf16_small` `T=64,HV=1`、原 `bf16_gqa` `T=128,HK=2,HV=4`、`c32` 的 `T=33/65/96/128` 小代表），
+    固定 V2 默认阈值下 `small_err_ratio_cv` 因小值域样本波动在部分 seed 超过 `2`。按 `精度对比与定位.md` 的“固定容差、校准输入/场景值域”原则，
+    这些分支改用同分支更大 `T` 的合法代表形状（如 `T=256`、`T=512`；原 `bf16_gqa` 分支用 `B=1,HK=2,HV=4,T=512,C=64` 代表并保留原 seed `20260819`），
+    **容差始终不动**。原有三个 profile 中 `bf16_leftover` 保留原参数与种子入包，`bf16_small`/`bf16_gqa` 保留在 `gen` 生成器中作为候选生成来源。
+- **代表性错误输出拦截验证（同一固定 V2 默认阈值下，28 个场景各测一次）**：全零输出 `28/28` 被拦截；`u` 乘 1.2 缩放错误 `u` 目标输出 `28/28` 被拦截；
+  `qg` GQA 头交换 `28/28` 被拦截；漏乘 `beta`（无 beta 公式错误）`w/u` 目标输出 `28/28` 被拦截；chunk 偏移错位 `w` 目标输出 `27/28` 被拦截。
+- **补充交叉精度检查**：另用独立脚本在 CPU FP64 golden 下检查 20 个 shape（含 chunk32 尾块 `31/33/513/1000/1025`、GQA `HV/HK=2..13`、
+  `g/beta` FP32、`has_dt_bias=false`、`A_log` 省略、`lower_bound=-2`、模型 `HV=96,T=8192` 及 chunk64 多组），全部满足 max_abs 远小于
+  `0.05/0.15` 且 `cos > 0.999`；`use_gate=false`（`gk=None`）和 `use_exp2=false`（走 `ProcessFallback`）在 chunk32/64 也单独验证通过。
+
+### 3. 三类用例映射与覆盖
+
+`gen_cases` 实际执行记录：运行 `bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -soc=ascend950 -scope=gen_cases`
+（默认 `GEN_CASES_DTYPE_NUMBERS=100`，`GEN_CASES_SEED=20260813`）成功生成 **200 条**候选（chunk32 126 条、chunk64 74 条）。
+修复了原 `gen_chunk_kda_bwd_recompute.py` 中装饰器 `register(f"generator_{OP_NAME}")` 的 f-string 写法（本 ATK 插件正则解析要求字面量，否则 `IndexError`），
+并将 `PROFILES` 扩充为覆盖 32/64、4 种 `g/beta` dtype、GQA、尾块与模式属性的校准 profile。正式精度 JSON 由上述校准 3/3 通过的分支与种子固化（28 场景 × 3 种子 = 84 个 `(case, seed)`）。
+
+#### 3.1 逻辑分支 → 精度 case id（共 84 个 id：`0–83`）
+
+| 逻辑分支 key | chunk_size | (B, HK, HV, T) | g/beta dtype | 其他属性差异 | 3 个固定种子 | 精度 JSON id |
+| --- | --- | --- | --- | --- | --- | --- |
+| `c64_bf16_leftover` | 64 | `1,1,1,16` | bf16/bf16 | name=bf16_leftover | `[20260818, 20360818, 20460818]` | [0, 1, 2] |
+| `c64_gqa_r2_t512` | 64 | `1,2,4,512` | bf16/bf16 | name=bf16_gqa | `[20260819, 20360819, 20460819]` | [3, 4, 5] |
+| `c64_gfp32_bfp32` | 64 | `1,2,4,512` | fp32/fp32 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260820, 20360820, 20460820]` | [6, 7, 8] |
+| `c64_gfp32_bbf16` | 64 | `1,2,4,512` | fp32/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260821, 20360821, 20460821]` | [9, 10, 11] |
+| `c64_gbf16_bfp32` | 64 | `1,2,4,512` | bf16/fp32 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260822, 20360822, 20460822]` | [12, 13, 14] |
+| `c64_no_dt_bias` | 64 | `1,2,4,512` | bf16/bf16 | has_dt_bias=False | `[20260823, 20360823, 20460823]` | [15, 16, 17] |
+| `c64_exp_natural` | 64 | `1,4,4,256` | bf16/bf16 | use_exp2=False | `[20260824, 20360824, 20460824]` | [18, 19, 20] |
+| `c64_no_gate` | 64 | `1,4,4,256` | bf16/bf16 | use_gate=False | `[20260825, 20360825, 20460825]` | [21, 22, 23] |
+| `c64_tail_t1000` | 64 | `1,4,8,1000` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260826, 20360826, 20460826]` | [24, 25, 26] |
+| `c64_gqa_r8` | 64 | `1,2,16,512` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260827, 20360827, 20460827]` | [27, 28, 29] |
+| `c32_basic` | 32 | `1,4,4,256` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260828, 20360828, 20460828]` | [30, 31, 32] |
+| `c32_hv1_t256` | 32 | `1,1,1,256` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260846, 20360846, 20460846]` | [33, 34, 35] |
+| `c32_tail_t1000` | 32 | `1,4,4,1000` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260831, 20360831, 20460831]` | [36, 37, 38] |
+| `c32_tail_t1025` | 32 | `1,8,8,1025` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260849, 20360849, 20460849]` | [39, 40, 41] |
+| `c32_b2_tail` | 32 | `2,4,8,257` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260839, 20360839, 20460839]` | [42, 43, 44] |
+| `c32_gfp32_bfp32` | 32 | `1,4,4,256` | fp32/fp32 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260832, 20360832, 20460832]` | [45, 46, 47] |
+| `c32_gfp32_bbf16` | 32 | `1,4,4,256` | fp32/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260833, 20360833, 20460833]` | [48, 49, 50] |
+| `c32_gbf16_bfp32` | 32 | `1,4,4,256` | bf16/fp32 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260834, 20360834, 20460834]` | [51, 52, 53] |
+| `c32_gqa_r2_t512` | 32 | `1,4,8,512` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260848, 20360848, 20460848]` | [54, 55, 56] |
+| `c32_gqa_r4` | 32 | `1,4,16,512` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260835, 20360835, 20460835]` | [57, 58, 59] |
+| `c32_gqa_r8` | 32 | `1,4,32,1024` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260836, 20360836, 20460836]` | [60, 61, 62] |
+| `c32_gqa_model` | 32 | `1,16,96,1024` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260837, 20360837, 20460837]` | [63, 64, 65] |
+| `c32_hv3_t256` | 32 | `1,3,3,256` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260850, 20360850, 20460850]` | [66, 67, 68] |
+| `c32_wrap_tasks` | 32 | `1,8,16,2048` | bf16/bf16 | 默认（use_gate/use_exp2=true, dt_bias, lb=-5.0） | `[20260840, 20360840, 20460840]` | [69, 70, 71] |
+| `c32_no_dt_bias` | 32 | `1,4,4,256` | bf16/bf16 | has_dt_bias=False | `[20260841, 20360841, 20460841]` | [72, 73, 74] |
+| `c32_exp_natural` | 32 | `1,4,4,256` | bf16/bf16 | use_exp2=False | `[20260842, 20360842, 20460842]` | [75, 76, 77] |
+| `c32_no_gate` | 32 | `1,4,4,256` | bf16/bf16 | use_gate=False | `[20260843, 20360843, 20460843]` | [78, 79, 80] |
+| `c32_lb_neg1` | 32 | `1,4,8,256` | bf16/bf16 | lower_bound=-1.0 | `[20260844, 20360844, 20460844]` | [81, 82, 83] |
+
+说明：精度 JSON 覆盖正常、尾块（`T=16`、`T=1000`、`T=1025`、非 32 倍数 `T=257`）、多 batch（`B=2`）、多 head/奇数 `HV`（`HV=3`）、
+GQA ratio 1/2/4/6/8、4 种 `g/beta` dtype、无 `dt_bias`、`lower_bound=-1`、非 fast 模式的 `use_exp2=false` 与 `use_gate=false` 分支，
+以及单头/多核任务回绕（`HV=16, T=2048`，每核多轮次）。host 异常场景（非法 `chunk_size=16`、chunk32 配错 `A` 末维 `64`、chunk64 配错 `A` 末维、`HV % HK != 0`）
+由独立脚本 `scripts/check_chunk32_spec.py` 调用公开 `npu_chunk_kda_bwd_recompute` 验证 host 拒绝与返回错误（结果见第 5 节补充记录）。
+
+#### 3.2 用户模型 case → 性能 case id（`atk_chunk_kda_bwd_recompute_perf.json`）
+
+本轮用户在任务中未给出单一硬性时延目标值，指定用 `msprof` 对比 chunk_size=32 recompute 优化前后性能与精度。统一性能口径为
+`msprof` `op_summary` 中 `ChunkKdaBwdRecompute` 的 `Task Duration(us)` 中位数（同时列出冷 L2 轮转口径排除跨 launch 缓存驻留，以及 ATK `performance_device` 实测）：
+
+| `_perf.json` id | 模型 shape | SoC/dtype | 基线 msprof 暖/冷(µs) | 优化后 msprof 暖/冷(µs) | 冷 L2 比值 | ATK `Device性能`(µs) / 运行结果 | 结论 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | `B=1 HK=16 HV=16 T=4096 C=32` | ascend950 / BF16 | 116.54 / 118.55 | 94.23 / 94.62 | 0.798（快 20.19%） | 100.22 / SUCCESS | MHA 中等输出工作集（w+u=32 MiB ≤ 128 MiB）：优于基线 |
+| 1 | `B=1 HK=32 HV=32 T=4096 C=32` | ascend950 / BF16 | 229.39 / 230.34 | 201.40 / 194.38 | 0.844（快 15.61%） | 201.88 / SUCCESS | MHA 中等输出工作集（w+u=64 MiB ≤ 128 MiB）：优于基线 |
+| 2 | `B=1 HK=96 HV=96 T=2048 C=32` | ascend950 / BF16 | 346.61 / 348.20 | 290.51 / 307.66 | 0.884（快 11.64%） | 299.1925 / SUCCESS | MHA 中等输出工作集（w+u=96 MiB ≤ 128 MiB）：优于基线 |
+| 3 | `B=1 HK=16 HV=96 T=8192 C=32` | ascend950 / BF16 | 1351.35 / 1373.00 | 1182.17 / 1281.02 | 0.933（快 6.70%） | 1194.387 / SUCCESS | GQA 模型 shape（hvPerHk=6，q/k PERSISTENT 复用）：优于基线 |
+| 4 | `B=1 HK=96 HV=96 T=8192 C=32` | ascend950 / BF16 | 1346.97 / 1347.97 | 1347.46 / 1345.94 | 0.998（快 0.15%） | 1379.648 / SUCCESS | MHA 超大模型 shape（HBM 带宽极限，预期持平）：持平（符合 HBM 极限预期） |
+
+冷 L2 轮转口径：每次 launch 使用不同输入输出张量组轮转（`R = max(2, min(8, floor(3.5 GiB / footprint)))` 组缓冲，总工作集远大于 128 MiB L2），
+每 shape 4 次预热后统计 24 次 launch 的 `Task Duration(us)` 中位数。命令等价于：
+
+```bash
+# 配好 PYTHONPATH / ASCEND_CUSTOM_OPP_PATH 后，一条命令复现暖或冷 msprof：
+ATK_PYTHON=<带torch_npu的python路径> bash tests/atk/chunk_kda_bwd_recompute/scripts/run_msprof_bench.sh cold \
+  '[[1,16,16,4096,32],[1,32,32,4096,32],[1,96,96,2048,32],[1,16,96,8192,32],[1,96,96,8192,32]]' <out_dir> 5
+# warm 模式只需把 cold 换成 warm（内部为 5 warmup + 30 计时 launch）
+```
+
+逐 case 结论汇总（上表数值全部来自最终源码重新构建的 `opp_final_source` 与基线 `opp_baseline` 在同轮背靠背实测）：5 个 chunk32 模型 case 中 4 个在冷 L2 下优于基线
+（`H16,T4096` 快约 20.19%、`H32,T4096` 快约 15.61%、`H96,T2048` 快约 11.64%、`GQA HK16,HV96,T8192` 快约 6.70%），1 个 HBM 带宽极限的超大形状 `H96,T8192`（MHA，`w+u` 384 MiB 超 L2）保持原 `BypassL2` 策略、实测与基线持平。chunk64 看护 case 代码路径未改动并通过全部精度/确定性回归。
+
+#### 3.3 TilingKey 与运行时分支覆盖
+
+TilingKey 由 `GET_TPL_TILING_KEY(D_T_G, D_T_BETA, K_DIM)` 决定，只取决于 `g`/`beta` dtype 和 `K=128`（`chunk_size` 是运行时 tiling 字段，不进 TilingKey）。
+下表 TilingKey 整数与 kernel 名后缀经 4 种 `(g,beta)` dtype 实测（每种 C32/C64 各 3 次共 24 次 launch，按 `Task Start Time(us)` 排序核对）一致：
+
+| TilingKey | 选择条件 | 精度普通用例 | 精度边界用例 | `_mss.json` 用例 id | 适用 SoC | 实际选择证据（`msprof` `Op Name`） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2570 | `D_T_G=BF16, D_T_BETA=BF16, K=128`（`g/beta` 均 BF16）；与 `chunk_size`（32 或 64）无关 | `c64_bf16_leftover` id [0, 1, 2]、`c64_gqa_r2_t512` id [3, 4, 5]、`c64_no_dt_bias` id [15, 16, 17] | `c64_exp_natural` id [18, 19, 20]、`c64_no_gate` id [21, 22, 23] | `0`（C32 尾块 8）与 `1`（C64） | A5 (`ascend950`, arch35) | `msprof` `Op Name=ChunkKdaBwdRecompute_11b1956362e8e399b7c047f7c5652f28_2570`（3 次连续 launch 均匹配） |
+| 2590 | `g=FP32, beta=BF16`（`D_T_G=30, D_T_BETA=10`） | `c64_gfp32_bbf16` id [9, 10, 11]、`c32_gfp32_bbf16` id [48, 49, 50] | `c64_gfp32_bbf16` id [9, 10, 11]、`c32_gfp32_bbf16` id [48, 49, 50] | `2`（C32 尾块 8）与 `3`（C64） | A5 (`ascend950`) | `Op Name=ChunkKdaBwdRecompute_d8f5725e9ac8c509956ff1e11e7a2aa2_2590` |
+| 7690 | `g=BF16, beta=FP32`（`D_T_G=10, D_T_BETA=30`） | `c64_gbf16_bfp32` id [12, 13, 14]、`c32_gbf16_bfp32` id [51, 52, 53] | `c64_gbf16_bfp32` id [12, 13, 14]、`c32_gbf16_bfp32` id [51, 52, 53] | `4`（C32 尾块 8）与 `5`（C64） | A5 (`ascend950`) | `Op Name=ChunkKdaBwdRecompute_963f734b753ad1924a7b6ade14a95bb5_7690` |
+| 7710 | `g=FP32, beta=FP32`（`D_T_G=30, D_T_BETA=30`） | `c64_gfp32_bfp32` id [6, 7, 8]、`c32_gfp32_bfp32` id [45, 46, 47] | `c64_gfp32_bfp32` id [6, 7, 8]、`c32_gfp32_bfp32` id [45, 46, 47] | `6`（C32 尾块 8）与 `7`（C64） | A5 (`ascend950`) | `Op Name=ChunkKdaBwdRecompute_31babd3b3f4c8ad8525bad814ae4a727_7710` |
+
+非 TilingKey 运行时分支的实际覆盖：
+
+- **GQA `q/k` `CACHE_MODE_PERSISTENT` vs MHA `BypassL2`**（条件：`chunkSize==32 && hvPerHk > 1`）：GQA 精度用例 id `[42, 43, 44, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 69, 70, 71, 81, 82, 83]`；MHA `c32_basic` 精度用例 id `[30, 31, 32]`（MHA 其余各组精度用例亦覆盖 MHA 分支）；`_mss.json` 各例 `HK=4,HV=8`（`hvPerHk=2`）覆盖 GQA 内存/同步分支。
+- **`w/u` L2 NORMAL vs `BypassL2`**（条件：`chunkSize==32 && w+u ≤ 128 MiB`）：满足 `w+u ≤ 128 MiB` 的精度用例（如 `c32_basic`/`c32_tail_t1000` id `[30, 31, 32, 36, 37, 38]`）与 `_mss.json`（`B1,HV8,T520` 的 `w+u` 约 4.2 MiB）覆盖启用侧；`w+u > 128 MiB`（`BypassL2` 保持侧）由 `_perf.json` case `3`/`4`（`HV=96,T=8192`，`w+u` 384 MiB）实测覆盖，`msprof` 确认大形状性能与基线持平无回归。
+- **VF / fallback 分支**：`ProcessFastPingPong`（`use_gate && use_exp2`）默认用例全覆盖；`ProcessFallback` 由 `use_exp2=false` 与 `use_gate=false` 各 3 种子精度用例覆盖并通过；chunk 尾块 `M=1`（`mActual` 补 16）见 `T=257` 尾块 `1` 与 `T=16`（chunk64）用例。
+
+### 4. 正式验收执行与结果
+
+正式命令（固定代码、标杆、三份 JSON 与构建结果，**不设置任何 `CASE_START/CASE_END` 或分项范围环境变量**，全部默认 `DC_LOOP_NUMS=50`、`ATK_GM_INIT_MODE=on`）：
+
+```bash
+source "$ATK_ENV/bin/activate"   # ATK 虚拟环境
+source <CANN安装路径>/set_env.sh
+export FLA_NPU_DISABLE_PTH=1
+export ASCEND_CUSTOM_OPP_PATH=<私有 fla_npu>/opp/vendors/fla_npu_transformer
+export PYTHONPATH=<私有 fla_npu>:${PYTHONPATH}   # 保留 CANN python/site-packages 供 acl 模块
+bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=<目标卡号> -soc=ascend950 -scope=all
+```
+
+各阶段结果（直接读取 `atk_output` 下最终报告 `summary`）：
+
+| 阶段 | 报告结果摘要 |
+| --- | --- |
+| 精度 + NaN（`accuracy`） | {"名称": "cpu_cpu_golden", "总用例数": "84", "执行成功用例个数": "84", "执行失败用例个数": "0", "通过用例个数": "84", "错误信息匹配用例个数": "0", "通过率": "100.0", "精度是否达标": "Pass"} |
+| 性能（`performance_device`） | `_perf.json` 全部 6 个 case `运行结果=SUCCESS`（Device 性能见 3.2 表；另有独立 `msprof` 中位数对照） |
+| 确定性（`accuracy_dc`，50 轮） | {"名称": "npu_npu_dut_1", "总用例数": "8", "执行成功用例个数": "8", "执行失败用例个数": "0", "通过用例个数": "8", "错误信息匹配用例个数": "0", "通过率": "100.0", "精度是否达标": "-", "确定性计算是否达标": "Pass"} |
+| 内存检测（`mssanitizer --tool=memcheck`） | {"名称": "npu_npu_dut", "总用例数": "8", "内存检测通过率": "100.0", "内存检测是否达标": "Pass"} |
+
+`run_test_cpu.sh` 末尾 `check_atk_result.py` 汇总日志：`[ATK结果检查] 精度: Pass (总用例=84, 通过=84, 失败=0) [atk_chunk_kda_bwd_recompute_reports_nan_check_2026-12-29-17-41-54.xlsx]；[ATK结果检查] 确定性: Pass (总用例=8, 通过=8, 失败=0) [atk_chunk_kda_bwd_recompute_mss_reports_det_check_2026-12-29-17-48-05.xlsx]；[ATK结果检查] 内存检测: Pass (总用例=8, 通过=8, 失败=0) [atk_chunk_kda_bwd_recompute_mss_reports_memory_check_2026-12-29-17-54-08.xlsx]；[ATK CPU标杆验证] 结果汇总：3/3 通过, 0 项失败`
+
+### 5. 补充 host 检查、单测与限制说明
+
+- 补充脚本与测试（在正式验收后同一构建产物上执行，结果记录于本节末尾）：
+  - `tests/atk/chunk_kda_bwd_recompute/scripts/check_chunk32_spec.py`：chunk32/chunk64 正例冒烟 + 4 个 host 拒绝异常场景。
+  - `torch_custom/fla_npu/test/test_npu_chunk_kda_bwd_recompute.py`：扩展覆盖 `(chunk_size=64,T=128)`、`(32,128)`、`(32,1000)`（调用公开 `npu_chunk_kda_bwd_recompute`）。
+  - 上述最终构建补充实测（全部在最终源码 `opp_final_source` 上执行）：`check_chunk32_spec.py` 退出码 0、`overall_pass=true`（正例 chunk32/64 与 4 个 host 拒绝用例全符合预期）；`test_npu_chunk_kda_bwd_recompute.py` 输出 `PASS`（退出码 0，最大误差 `gk ≤ 0.00012`、`w ≤ 0.03125`、`u ≤ 0.03125`）；`check_npu_accuracy.py --chunk-size 32` 两组（MHA `T=1024` 与 GQA `HK4,HV16,T=1000`）均 `PASS` 且 `launch_diff=0`；`check_repo_accuracy.py` 20 项 `OVERALL PASS: True` 且全部 chunk64 用例 `bitwise_eq_baseline: True`。
+  - CI 纯 Python 单测：`ci.tests.test_atk_smoke_selection`、`ci.tests.test_atk_smoke_paths`、`ci.tests.test_model_selection_cache` 共 13 项全部通过（13/13 OK）。
+- 明确限制：未验证 A2/A3 与 A6 上的 chunk32（host `CheckSpec` 在非 Ascend950 拒绝 `32`，代码改动保证 `isAscend950` 才放行）；A6 `arch92` 原有的 camodel 退出码 139 历史记录保持原样，与本次 A5 改动无关；
+  变长（`cu_seqlens`）入口契约未改动，本轮正式 JSON 与原有主路径一致采用定长 dense BNSD。

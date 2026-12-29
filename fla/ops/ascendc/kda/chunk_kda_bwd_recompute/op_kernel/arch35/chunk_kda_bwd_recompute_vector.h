@@ -38,8 +38,14 @@ public:
         vTensor_.SetGlobalBuffer((__gm__ QkType *)v_);
         gTensor_.SetGlobalBuffer((__gm__ GateType *)g_);
         betaTensor_.SetGlobalBuffer((__gm__ BetaType *)beta_);
-        KdaBwdRecomputeArch35::BypassL2(qTensor_);
-        KdaBwdRecomputeArch35::BypassL2(kTensor_);
+        if (tiling_->chunkSize == 32 && tiling_->hvPerHk > 1) {
+            // GQA: q/k heads are shared by hvPerHk value heads; keep them resident in L2.
+            qTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_PERSISTENT);
+            kTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_PERSISTENT);
+        } else {
+            KdaBwdRecomputeArch35::BypassL2(qTensor_);
+            KdaBwdRecomputeArch35::BypassL2(kTensor_);
+        }
         KdaBwdRecomputeArch35::BypassL2(vTensor_);
         KdaBwdRecomputeArch35::BypassL2(gTensor_);
         KdaBwdRecomputeArch35::BypassL2(betaTensor_);
