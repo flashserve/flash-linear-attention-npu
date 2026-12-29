@@ -284,7 +284,7 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -sco
 
 ### 1. 版本、环境与不变范围
 
-- 代码：分支 `feat/kda-recompute-chunk32`（PR #1803，基于 main `90070048` 提交后的完整源码构建产物）。CPU 标杆
+- 代码：分支 `feat/kda-recompute-chunk32`（PR #1803，代码提交 `72a7a9cb` 的完整源码构建产物重新执行 `-scope=all`；本节表格与汇总日志已刷新为该次运行实测值）。CPU 标杆
   `executor_chunk_kda_bwd_recompute.py` 中的 `build_inputs` / `_fused_ref` **完全未改动**。
 - 目标硬件：Ascend950PR_9589（A5，`arch35` / `__NPU_ARCH__=3510`，Mix 1 AIC : 2 AIV，L2 128 MiB），目标 Ascend950 测试卡（验收未设置 `ASCEND_RT_VISIBLE_DEVICES`，通过 `-npu_device_id=<目标物理卡号>` 传 ATK `--devices`）。
 - 软件：CANN 9.2.1，ATK `26.9.24.dev20261106`（`>= 26.8.8` 版本门槛校验通过），
@@ -371,11 +371,12 @@ GQA ratio 1/2/4/6/8、4 种 `g/beta` dtype、无 `dt_bias`、`lower_bound=-1`、
 
 | `_perf.json` id | 模型 shape | SoC/dtype | 基线 msprof 暖/冷(µs) | 优化后 msprof 暖/冷(µs) | 冷 L2 比值 | ATK `Device性能`(µs) / 运行结果 | 结论 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | `B=1 HK=16 HV=16 T=4096 C=32` | ascend950 / BF16 | 116.54 / 118.55 | 94.23 / 94.62 | 0.798（快 20.19%） | 100.22 / SUCCESS | MHA 中等输出工作集（w+u=32 MiB ≤ 128 MiB）：优于基线 |
-| 1 | `B=1 HK=32 HV=32 T=4096 C=32` | ascend950 / BF16 | 229.39 / 230.34 | 201.40 / 194.38 | 0.844（快 15.61%） | 201.88 / SUCCESS | MHA 中等输出工作集（w+u=64 MiB ≤ 128 MiB）：优于基线 |
-| 2 | `B=1 HK=96 HV=96 T=2048 C=32` | ascend950 / BF16 | 346.61 / 348.20 | 290.51 / 307.66 | 0.884（快 11.64%） | 299.1925 / SUCCESS | MHA 中等输出工作集（w+u=96 MiB ≤ 128 MiB）：优于基线 |
-| 3 | `B=1 HK=16 HV=96 T=8192 C=32` | ascend950 / BF16 | 1351.35 / 1373.00 | 1182.17 / 1281.02 | 0.933（快 6.70%） | 1194.387 / SUCCESS | GQA 模型 shape（hvPerHk=6，q/k PERSISTENT 复用）：优于基线 |
-| 4 | `B=1 HK=96 HV=96 T=8192 C=32` | ascend950 / BF16 | 1346.97 / 1347.97 | 1347.46 / 1345.94 | 0.998（快 0.15%） | 1379.648 / SUCCESS | MHA 超大模型 shape（HBM 带宽极限，预期持平）：持平（符合 HBM 极限预期） |
+| 0 | `B=1 HK=16 HV=16 T=4096 C=32` | ascend950 / BF16 | 116.54 / 118.55 | 94.23 / 94.62 | 0.798（快 20.19%） | 100.08 / SUCCESS | MHA 中等输出工作集（w+u=32 MiB ≤ 128 MiB）：优于基线 |
+| 1 | `B=1 HK=32 HV=32 T=4096 C=32` | ascend950 / BF16 | 229.39 / 230.34 | 201.40 / 194.38 | 0.844（快 15.61%） | 200.96 / SUCCESS | MHA 中等输出工作集（w+u=64 MiB ≤ 128 MiB）：优于基线 |
+| 2 | `B=1 HK=96 HV=96 T=2048 C=32` | ascend950 / BF16 | 346.61 / 348.20 | 290.51 / 307.66 | 0.884（快 11.64%） | 300.15 / SUCCESS | MHA 中等输出工作集（w+u=96 MiB ≤ 128 MiB）：优于基线 |
+| 3 | `B=1 HK=16 HV=96 T=8192 C=32` | ascend950 / BF16 | 1351.35 / 1373.00 | 1182.17 / 1281.02 | 0.933（快 6.70%） | 1194.97 / SUCCESS | GQA 模型 shape（hvPerHk=6，q/k PERSISTENT 复用）：优于基线 |
+| 4 | `B=1 HK=96 HV=96 T=8192 C=32` | ascend950 / BF16 | 1346.97 / 1347.97 | 1347.46 / 1345.94 | 0.998（快 0.15%） | 1385.69 / SUCCESS | MHA 超大模型 shape（HBM 带宽极限，预期持平）：持平（符合 HBM 极限预期） |
+| 5 | `B=1 HK=4 HV=4 T=512 C=64`（chunk64 看护） | ascend950 / BF16 | -（非本轮对比项） | -（非本轮对比项） | - | 10.35 / SUCCESS | 原有 chunk64 ATK 看护 case（保障 chunk64 不退化） |
 
 冷 L2 轮转口径：每次 launch 使用不同输入输出张量组轮转（`R = max(2, min(8, floor(3.5 GiB / footprint)))` 组缓冲，总工作集远大于 128 MiB L2），
 每 shape 4 次预热后统计 24 次 launch 的 `Task Duration(us)` 中位数。命令等价于：
@@ -430,13 +431,14 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=<目�
 | 确定性（`accuracy_dc`，50 轮） | {"名称": "npu_npu_dut_1", "总用例数": "8", "执行成功用例个数": "8", "执行失败用例个数": "0", "通过用例个数": "8", "错误信息匹配用例个数": "0", "通过率": "100.0", "精度是否达标": "-", "确定性计算是否达标": "Pass"} |
 | 内存检测（`mssanitizer --tool=memcheck`） | {"名称": "npu_npu_dut", "总用例数": "8", "内存检测通过率": "100.0", "内存检测是否达标": "Pass"} |
 
-`run_test_cpu.sh` 末尾 `check_atk_result.py` 汇总日志：`[ATK结果检查] 精度: Pass (总用例=84, 通过=84, 失败=0) [atk_chunk_kda_bwd_recompute_reports_nan_check_2026-12-29-17-41-54.xlsx]；[ATK结果检查] 确定性: Pass (总用例=8, 通过=8, 失败=0) [atk_chunk_kda_bwd_recompute_mss_reports_det_check_2026-12-29-17-48-05.xlsx]；[ATK结果检查] 内存检测: Pass (总用例=8, 通过=8, 失败=0) [atk_chunk_kda_bwd_recompute_mss_reports_memory_check_2026-12-29-17-54-08.xlsx]；[ATK CPU标杆验证] 结果汇总：3/3 通过, 0 项失败`
+`run_test_cpu.sh` 末尾 `check_atk_result.py` 汇总日志：`[ATK结果检查] 精度: Pass (总用例=84, 通过=84, 失败=0) [atk_chunk_kda_bwd_recompute_reports_nan_check_2026-12-29-19-39-06.xlsx]；[ATK结果检查] 确定性: Pass (总用例=8, 通过=8, 失败=0) [atk_chunk_kda_bwd_recompute_mss_reports_det_check_2026-12-29-19-45-14.xlsx]；[ATK结果检查] 内存检测: Pass (总用例=8, 通过=8, 失败=0) [atk_chunk_kda_bwd_recompute_mss_reports_memory_check_2026-12-29-19-50-49.xlsx]；[ATK CPU标杆验证] 结果汇总：3/3 通过, 0 项失败`
 
 ### 5. 补充 host 检查、单测与限制说明
 
 - 补充脚本与测试（在正式验收后同一构建产物上执行，结果记录于本节末尾）：
   - `tests/atk/chunk_kda_bwd_recompute/scripts/check_chunk32_spec.py`：chunk32/chunk64 正例冒烟 + 4 个 host 拒绝异常场景。
   - `torch_custom/fla_npu/test/test_npu_chunk_kda_bwd_recompute.py`：扩展覆盖 `(chunk_size=64,T=128)`、`(32,128)`、`(32,1000)`（调用公开 `npu_chunk_kda_bwd_recompute`）。
+  - 纯 CPU host tiling 契约单测 `tests/atk/chunk_kda_bwd_recompute/host/tiling_contract_test.cpp`（一键脚本 `scripts/run_host_contract_test.py`）：`ChunkKdaBwdRecompute host tiling contract tests PASSED`（exit 0），覆盖 `isAscend950=true` 放行 `chunk_size=32/64`、`isAscend950=false`（非 A5）拒绝 `chunk_size=32` 并放行 `64`、非法 `chunk_size` / `A` 四维不匹配 / `HV % HK != 0` 拒绝矩阵。
   - 上述最终构建补充实测（全部在 PR 最终提交源码重新构建的产物上执行）：`check_chunk32_spec.py` 退出码 0、`overall_pass=true`（正例 chunk32/64 通过，4 个负向用例均严格断言 `RuntimeError` + 返回码 `161002`（`ACLNN_ERR_PARAM_INVALID`）+ 对应 `Reason` 子串全部命中）；`test_npu_chunk_kda_bwd_recompute.py` 输出 `PASS`（退出码 0，最大误差 `gk ≤ 0.00012`、`w ≤ 0.03125`、`u ≤ 0.03125`）；`check_npu_accuracy.py --chunk-size 32` 两组（MHA `T=1024` 与 GQA `HK4,HV16,T=1000`）均 `PASS` 且 `launch_diff=0`；`check_repo_accuracy.py` 20 项 `OVERALL PASS: True` 且全部 chunk64 用例 `bitwise_eq_baseline: True`。
   - CI 纯 Python 单测：`ci.tests.test_atk_smoke_selection`、`ci.tests.test_atk_smoke_paths`、`ci.tests.test_model_selection_cache` 共 13 项全部通过（13/13 OK）。
 - 明确限制：未验证 A2/A3 与 A6 上的 chunk32（host `CheckSpec` 在非 Ascend950 拒绝 `32`，代码改动保证 `isAscend950` 才放行）；A6 `arch92` 原有的 camodel 退出码 139 历史记录保持原样，与本次 A5 改动无关；
