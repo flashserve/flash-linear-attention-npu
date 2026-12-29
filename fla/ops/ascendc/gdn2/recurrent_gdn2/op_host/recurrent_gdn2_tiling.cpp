@@ -825,9 +825,8 @@ ge::graphStatus RecurrentGdn2Tiling::DoOpTiling()
         return ge::GRAPH_FAILED;
     }
     const uint64_t coreLimit = compileInfo_.aivNum > 0 ? compileInfo_.aivNum : 1;
-    const uint64_t tasksPerCore = (taskCount - 1) / coreLimit + 1;
     tilingData_.taskCount = static_cast<uint32_t>(taskCount);
-    tilingData_.vectorCoreNum = static_cast<uint32_t>((taskCount - 1) / tasksPerCore + 1);
+    tilingData_.vectorCoreNum = static_cast<uint32_t>(taskCount < coreLimit ? taskCount : coreLimit);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -899,8 +898,9 @@ ge::graphStatus RecurrentGdn2Tiling::ComputeUb()
     const uint64_t workBytes =
         2u * align512(static_cast<uint64_t>(GDN2_DIM) * 4u) +
         2u * align512(static_cast<uint64_t>(GDN2_DIM) * 2u) +
-        6u * align512(btElems * 4u) +
-        align512(512u * 4u); // biasLocal[2], biasRaw[2], wq..wz, oF32, aLogUb[512]
+        2u * align512(2u * btElems * 4u) +
+        4u * align512(btElems * 4u) +
+        align512(512u * 4u); // biasLocal[2], biasRaw[2], wq/wk[8,128], wa/we/wz/oF32[4,128], aLogUb[512]
     const uint64_t total = stateBytes + 2u * oneSlotIo + workBytes;
     constexpr uint64_t ubGuard = 4u * 1024u;
     if (total + ubGuard > compileInfo_.ubSize) {

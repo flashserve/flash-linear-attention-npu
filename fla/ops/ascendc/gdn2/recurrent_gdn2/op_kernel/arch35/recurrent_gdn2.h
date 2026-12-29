@@ -914,13 +914,47 @@ public:
 
     __aicore__ inline void Process()
     {
-        // Contiguous [tStart, tEnd) partition per core (max imbalance <= 1, keeps GQA heads together)
-        const uint64_t baseCnt = taskCount_ / vectorCoreNum_;
-        const uint64_t remCnt = taskCount_ % vectorCoreNum_;
-        const uint64_t tStart = (blockIdx_ < remCnt)
-            ? blockIdx_ * (baseCnt + 1)
-            : remCnt * (baseCnt + 1) + (blockIdx_ - remCnt) * baseCnt;
-        const uint64_t tEnd = tStart + baseCnt + (blockIdx_ < remCnt ? 1 : 0);
+        // GQA-aligned balanced partition across all active AIV cores:
+        // When vectorCoreNum >= numGroups (e.g. c04: 16 groups x G=8 across 56 cores),
+        // split each GQA group cleanly (8 groups 2+2+2+2, 8 groups 3+3+2) so zero cores
+        // straddle group boundaries and all 3-task bottleneck cores get full 2/3 reuseQk.
+        const uint64_t groupSize = valueHeads_ / keyHeads_;
+        const uint64_t numGroups = static_cast<uint64_t>(batchSize_) * keyHeads_;
+        uint64_t tStart = 0;
+        uint64_t tEnd = 0;
+        if (groupSize >= 2u && vectorCoreNum_ >= numGroups && vectorCoreNum_ <= taskCount_) {
+            const uint64_t cLo = vectorCoreNum_ / numGroups;
+            const uint64_t cRem = vectorCoreNum_ % numGroups;
+            const uint64_t hiCores = cRem * (cLo + 1u);
+            uint64_t gIdx = 0;
+            uint64_t localCore = 0;
+            uint64_t coresInGroup = 0;
+            if (blockIdx_ < hiCores) {
+                gIdx = blockIdx_ / (cLo + 1u);
+                localCore = blockIdx_ % (cLo + 1u);
+                coresInGroup = cLo + 1u;
+            } else {
+                const uint64_t remBlock = blockIdx_ - hiCores;
+                gIdx = cRem + remBlock / cLo;
+                localCore = remBlock % cLo;
+                coresInGroup = cLo;
+            }
+            const uint64_t baseInG = groupSize / coresInGroup;
+            const uint64_t remInG = groupSize % coresInGroup;
+            const uint64_t localStart = (localCore < remInG)
+                ? localCore * (baseInG + 1u)
+                : remInG * (baseInG + 1u) + (localCore - remInG) * baseInG;
+            const uint64_t localCnt = baseInG + (localCore < remInG ? 1u : 0u);
+            tStart = gIdx * groupSize + localStart;
+            tEnd = tStart + localCnt;
+        } else {
+            const uint64_t baseCnt = taskCount_ / vectorCoreNum_;
+            const uint64_t remCnt = taskCount_ % vectorCoreNum_;
+            tStart = (blockIdx_ < remCnt)
+                ? blockIdx_ * (baseCnt + 1u)
+                : remCnt * (baseCnt + 1u) + (blockIdx_ - remCnt) * baseCnt;
+            tEnd = tStart + baseCnt + (blockIdx_ < remCnt ? 1u : 0u);
+        }
 
         if constexpr (std::is_same<StateType, float>::value) {
             ProcessFp32Pipelined(tStart, tEnd);
@@ -947,11 +981,12 @@ private:
 
     // Scalar dispatch to branchless (__simd_vf__, 100% if constexpr) preprocessing VFs.
     __aicore__ inline __attribute__((always_inline)) void RunPrepBlock(
-        uint32_t slot, uint32_t biasSlot, uint32_t curBt, float aLog, bool reuseQk)
+        uint32_t slot, uint32_t biasSlot, uint32_t curBt, float aLog, bool reuseQk,
+        uint32_t qkOff = 0u)
     {
         const int32_t bt = static_cast<int32_t>(curBt);
-        __ubuf__ float *wq = (__ubuf__ float *)wq_.GetPhyAddr();
-        __ubuf__ float *wk = (__ubuf__ float *)wk_.GetPhyAddr();
+        __ubuf__ float *wq = (__ubuf__ float *)wq_.GetPhyAddr() + qkOff;
+        __ubuf__ float *wk = (__ubuf__ float *)wk_.GetPhyAddr() + qkOff;
         __ubuf__ float *wa = (__ubuf__ float *)wa_.GetPhyAddr();
         __ubuf__ float *we = (__ubuf__ float *)we_.GetPhyAddr();
         __ubuf__ float *wz = (__ubuf__ float *)wz_.GetPhyAddr();
@@ -1075,6 +1110,9 @@ private:
         uint32_t outSlot = 0u;
         uint32_t biasSlot = 0u;
         int64_t prevBatchQk = -1;
+        int64_t prevSeqStart = -1;
+        int64_t prevSeqEnd = -1;
+        bool nextPrefetched = false;
 
         // Batch-DMA A_log[0..HV-1] into UB once per core (eliminates per-task synchronous GM scalar read)
         bool aLogPending = false;
@@ -1117,33 +1155,35 @@ private:
             }
             const uint64_t tokenCount = static_cast<uint64_t>(seqEnd_ - seqStart_);
             const uint64_t slotIn = ResolveInitialSlot(batch);
-
-            // Critical-path Prologue DMA FIRST: fire dt_bias + initial_state + blk0 immediately
-            // without stalling on A_log scalar read.
-            if (hasDtBias_) {
-                WaitFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
-                LoadBiasAsync(biasSlot, hv);
-                SetFlag<HardEvent::MTE2_V>(BiasEvt(biasSlot));
-            }
-
             const uint64_t numBlks = (tokenCount + GDN2_BT - 1) / GDN2_BT;
             const int64_t curBatchQk = static_cast<int64_t>(batch * keyHeads_ + qkHead);
-            const bool reuseQk = (numBlks == 1u) && (curBatchQk == prevBatchQk);
-
-            // Wait for curBank MTE3 writeback from an earlier task before loading/zeroing initial state
-            WaitFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
-            WaitFlag<HardEvent::MTE3_V>(BankEvt(curBank));
-            if (hasInitState_) {
-                LoadStateFp32Async(stateBanks_[curBank], slotIn, hv);
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            }
-
-            // Prologue: load block 0 inputs into inSlot
+            const bool reuseQk = (numBlks <= 2u) && (curBatchQk == prevBatchQk) &&
+                                 (seqStart_ == prevSeqStart) && (seqEnd_ == prevSeqEnd);
             const uint32_t bt0 = static_cast<uint32_t>(
                 tokenCount < GDN2_BT ? tokenCount : GDN2_BT);
-            WaitFlag<HardEvent::V_MTE2>(BufEvt(inSlot));
-            LoadBlockInputs(inSlot, batch, 0, bt0, qkHead, hv, reuseQk);
-            SetFlag<HardEvent::MTE2_V>(BufEvt(inSlot));
+
+            if (!nextPrefetched) {
+                // Critical-path Prologue DMA FIRST: fire initial_state + blk0 + dt_bias immediately
+                // without stalling on A_log scalar read.
+                WaitFlag<HardEvent::MTE3_MTE2>(BankEvt(curBank));
+                WaitFlag<HardEvent::MTE3_V>(BankEvt(curBank));
+                if (hasInitState_) {
+                    LoadStateFp32Async(stateBanks_[curBank], slotIn, hv);
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                }
+
+                WaitFlag<HardEvent::V_MTE2>(BufEvt(inSlot));
+                LoadBlockInputs(inSlot, batch, 0, bt0, qkHead, hv, reuseQk);
+                SetFlag<HardEvent::MTE2_V>(BufEvt(inSlot));
+
+                if (hasDtBias_) {
+                    WaitFlag<HardEvent::V_MTE2>(BiasEvt(biasSlot));
+                    LoadBiasAsync(biasSlot, hv);
+                    SetFlag<HardEvent::MTE2_V>(BiasEvt(biasSlot));
+                }
+            } else {
+                nextPrefetched = false;
+            }
 
             // Finish one-time A_log UB DMA wait (already in flight since entry) and read from UB
             if (aLogPending) {
@@ -1178,10 +1218,13 @@ private:
                 const uint32_t curBt = static_cast<uint32_t>(
                     (tokenCount - blkStart) < GDN2_BT ? (tokenCount - blkStart) : GDN2_BT);
                 const bool hasNextBlk = (blk + 1 < numBlks);
+                const uint32_t qkOff = (numBlks <= 2u)
+                    ? static_cast<uint32_t>(blk * (GDN2_BT * GDN2_DIM))
+                    : 0u;
 
                 // Wait for curSlot inputs -> preprocess all curBt tokens via branchless if-constexpr VFs
                 WaitFlag<HardEvent::MTE2_V>(BufEvt(curSlot));
-                RunPrepBlock(curSlot, biasSlot, curBt, aLog, reuseQk);
+                RunPrepBlock(curSlot, biasSlot, curBt, aLog, reuseQk, qkOff);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(BufEvt(curSlot));
                 if (hasDtBias_ && !hasNextBlk) {
@@ -1190,16 +1233,17 @@ private:
                 }
 
                 // Recurrence: issue main FMA VF onto PIPE_V immediately so RVECEX has zero gap after Prep,
-                // then let Scalar issue next-block MTE2 prefetch under the multi-us FMA execution shadow.
+                // then let Scalar issue next-block or next-task MTE2 prefetch under the multi-us FMA shadow.
                 if (!is2dSidx_) {
                     __ubuf__ float *hAddr = (__ubuf__ float *)stateBanks_[curBank].GetPhyAddr();
+                    __ubuf__ float *wkAddr = (__ubuf__ float *)wk_.GetPhyAddr() + qkOff;
+                    __ubuf__ float *wqAddr = (__ubuf__ float *)wq_.GetPhyAddr() + qkOff;
                     if (stateVFirst_) {
                         Gdn2FmaVFirstVselrVf<true>(
                             hAddr, hAddr,
                             (__ubuf__ float *)we_.GetPhyAddr(),
                             (__ubuf__ float *)wa_.GetPhyAddr(),
-                            (__ubuf__ float *)wk_.GetPhyAddr(),
-                            (__ubuf__ float *)wq_.GetPhyAddr(),
+                            wkAddr, wqAddr,
                             (__ubuf__ float *)wz_.GetPhyAddr(),
                             (__ubuf__ float *)oF32_.GetPhyAddr(),
                             static_cast<int32_t>(curBt));
@@ -1208,8 +1252,7 @@ private:
                             hAddr,
                             (__ubuf__ float *)we_.GetPhyAddr(),
                             (__ubuf__ float *)wa_.GetPhyAddr(),
-                            (__ubuf__ float *)wk_.GetPhyAddr(),
-                            (__ubuf__ float *)wq_.GetPhyAddr(),
+                            wkAddr, wqAddr,
                             (__ubuf__ float *)wz_.GetPhyAddr(),
                             (__ubuf__ float *)oF32_.GetPhyAddr(),
                             static_cast<int32_t>(curBt));
@@ -1218,8 +1261,7 @@ private:
                             hAddr, hAddr,
                             (__ubuf__ float *)we_.GetPhyAddr(),
                             (__ubuf__ float *)wa_.GetPhyAddr(),
-                            (__ubuf__ float *)wk_.GetPhyAddr(),
-                            (__ubuf__ float *)wq_.GetPhyAddr(),
+                            wkAddr, wqAddr,
                             (__ubuf__ float *)wz_.GetPhyAddr(),
                             (__ubuf__ float *)oF32_.GetPhyAddr());
                     }
@@ -1228,12 +1270,43 @@ private:
                         const uint32_t nxtBt = static_cast<uint32_t>(
                             (tokenCount - nxtStart) < GDN2_BT ? (tokenCount - nxtStart) : GDN2_BT);
                         WaitFlag<HardEvent::V_MTE2>(BufEvt(nxtSlot));
-                        LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt, qkHead, hv, false);
+                        LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt,
+                                        qkHead, hv, reuseQk);
                         SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
+                    } else if ((taskIdx + 1u < tEnd) && !varlen_) {
+                        // CP-SAT optimal cross-task prefetch: overlap Task k+1's LoadState -> LoadBlk0 -> LoadBias
+                        // directly under Task k's last-block FMA execution window for zero-bubble handoff.
+                        const uint64_t nxtTask = taskIdx + 1u;
+                        const uint64_t nxtBatch = nxtTask / valueHeads_;
+                        const uint64_t nxtHv = nxtTask % valueHeads_;
+                        const uint64_t nxtQkHead = nxtHv / (valueHeads_ / keyHeads_);
+                        const uint64_t nxtSlotIn = ResolveInitialSlot(nxtBatch);
+                        const bool nxtReuseQk = (numBlks <= 2u) &&
+                            (static_cast<int64_t>(nxtBatch * keyHeads_ + nxtQkHead) == curBatchQk);
+                        const uint32_t nxtBank = (curBank + 1u) % GDN2_STATE_BANKS;
+                        const uint32_t nxtBiasSlot = hasDtBias_ ? (biasSlot ^ 1u) : biasSlot;
+
+                        WaitFlag<HardEvent::MTE3_MTE2>(BankEvt(nxtBank));
+                        WaitFlag<HardEvent::MTE3_V>(BankEvt(nxtBank));
+                        if (hasInitState_) {
+                            LoadStateFp32Async(stateBanks_[nxtBank], nxtSlotIn, nxtHv);
+                            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                        }
+                        WaitFlag<HardEvent::V_MTE2>(BufEvt(nxtSlot));
+                        LoadBlockInputs(nxtSlot, nxtBatch, 0, bt0, nxtQkHead, nxtHv, nxtReuseQk);
+                        SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
+                        if (hasDtBias_) {
+                            WaitFlag<HardEvent::V_MTE2>(BiasEvt(nxtBiasSlot));
+                            LoadBiasAsync(nxtBiasSlot, nxtHv);
+                            SetFlag<HardEvent::MTE2_V>(BiasEvt(nxtBiasSlot));
+                        }
+                        nextPrefetched = true;
                     }
                     PipeBarrier<PIPE_V>();
                 } else {
                     // 2D MTP: per-frame 3-Bank ring (curBank -> nxtBank) with async MTE3 writeback
+                    __ubuf__ float *wkBase = (__ubuf__ float *)wk_.GetPhyAddr() + qkOff;
+                    __ubuf__ float *wqBase = (__ubuf__ float *)wq_.GetPhyAddr() + qkOff;
                     for (uint32_t bi = 0; bi < curBt; ++bi) {
                         const uint32_t off = bi * GDN2_DIM;
                         const uint32_t nxtBank = (curBank + 1u) % GDN2_STATE_BANKS;
@@ -1247,8 +1320,7 @@ private:
                                 hSrc, hDst,
                                 (__ubuf__ float *)we_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wa_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wk_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wq_.GetPhyAddr() + off,
+                                wkBase + off, wqBase + off,
                                 (__ubuf__ float *)wz_.GetPhyAddr() + off,
                                 (__ubuf__ float *)oF32_.GetPhyAddr() + off, 1);
                         } else {
@@ -1256,8 +1328,7 @@ private:
                                 hSrc, hDst,
                                 (__ubuf__ float *)we_.GetPhyAddr() + off,
                                 (__ubuf__ float *)wa_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wk_.GetPhyAddr() + off,
-                                (__ubuf__ float *)wq_.GetPhyAddr() + off,
+                                wkBase + off, wqBase + off,
                                 (__ubuf__ float *)wz_.GetPhyAddr() + off,
                                 (__ubuf__ float *)oF32_.GetPhyAddr() + off);
                         }
@@ -1266,7 +1337,8 @@ private:
                             const uint32_t nxtBt = static_cast<uint32_t>(
                                 (tokenCount - nxtStart) < GDN2_BT ? (tokenCount - nxtStart) : GDN2_BT);
                             WaitFlag<HardEvent::V_MTE2>(BufEvt(nxtSlot));
-                            LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt, qkHead, hv, false);
+                            LoadBlockInputs(nxtSlot, batch, static_cast<int64_t>(nxtStart), nxtBt,
+                                            qkHead, hv, reuseQk);
                             SetFlag<HardEvent::MTE2_V>(BufEvt(nxtSlot));
                         }
                         PipeBarrier<PIPE_V>();
@@ -1301,7 +1373,13 @@ private:
                 outSlot ^= 1u;
             }
 
-            prevBatchQk = (numBlks == 1u) ? curBatchQk : -1;
+            if (numBlks <= 2u) {
+                prevBatchQk = curBatchQk;
+                prevSeqStart = seqStart_;
+                prevSeqEnd = seqEnd_;
+            } else {
+                prevBatchQk = -1;
+            }
             if (hasDtBias_) {
                 biasSlot ^= 1u;
             }
@@ -1520,14 +1598,16 @@ private:
         biasRaw_[1]   = LocalTensor<bfloat16_t>(TPosition::VECCALC, kBiasBase + 1536u, GDN2_DIM);
 
         constexpr uint32_t kWorkBase = kBiasBase + 2048u;
-        wq_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase, kBtElems);
-        wk_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz, kBtElems);
-        wa_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 2u, kBtElems);
-        we_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 3u, kBtElems);
-        wz_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 4u, kBtElems);
-        oF32_ = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kF32BtSz * 5u, kBtElems);
+        constexpr uint32_t kQkCacheElems = 2u * kBtElems;
+        constexpr uint32_t kQkCacheSz = Gdn2Align512(kQkCacheElems * sizeof(float));
+        wq_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase, kQkCacheElems);
+        wk_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kQkCacheSz, kQkCacheElems);
+        wa_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kQkCacheSz * 2u, kBtElems);
+        we_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kQkCacheSz * 2u + kF32BtSz, kBtElems);
+        wz_   = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kQkCacheSz * 2u + kF32BtSz * 2u, kBtElems);
+        oF32_ = LocalTensor<float>(TPosition::VECCALC, kWorkBase + kQkCacheSz * 2u + kF32BtSz * 3u, kBtElems);
 
-        constexpr uint32_t kALogBase = kWorkBase + kF32BtSz * 6u;
+        constexpr uint32_t kALogBase = kWorkBase + kQkCacheSz * 2u + kF32BtSz * 4u;
         aLogUb_ = LocalTensor<float>(TPosition::VECCALC, kALogBase, GDN2_ALOG_UB_MAX);
     }
 

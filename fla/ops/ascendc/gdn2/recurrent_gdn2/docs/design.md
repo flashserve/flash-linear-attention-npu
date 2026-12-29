@@ -80,17 +80,18 @@ Ascend 950 单核 UB 上限 **256.0 KB**，所有缓冲区在 `Gdn2Kernel::InitB
 | `gLocal_/bLocal_/wLocal_[0..1]` | `3×[4,128]` fp32 | 2 (DB) | 12.0 KB | `[198.0, 210.0)` | `g, b, w` 双缓冲（bf16 时单份 1.0 KB；`EVENT_ID3..4`） |
 | `oBf16_[0..1]` | `[4,128]` bf16 | 2 (DB) | 2.0 KB | `[210.0, 212.0)` | `attn_out` 写回双缓冲（`EVENT_ID3..4`，`V_MTE3` / `MTE3_V`） |
 | `biasLocal_[0..1]` + `biasRaw_[0..1]` | `[128]` fp32 + `[128]` bf16（各 512 B 对齐） | 2 (DB) | 2.0 KB | `[212.0, 214.0)` | `dt_bias[hv, :]` 跨任务双缓冲（`EVENT_ID5..6`，`V_MTE2` / `MTE2_V`） |
-| `wq_/wk_/wa_/we_/wz_/oF32_` | `6×[4,128]` fp32 | 1 | 12.0 KB | `[214.0, 226.0)` | 预处理输出（$\tilde{q}_t, \hat{k}_t, \alpha_t, e_t, z_t$）与递推 FP32 输出 $o_t$ |
-| `aLogUb_` | `[512]` fp32 | 1 | 2.0 KB | `[226.0, 228.0)` | `A_log[0..HV-1]` 核入口一次性批量预取（`HV ≤ 512` 走 `EVENT_ID7` `MTE2_S`，`HV > 512` 回退 GM 标量读） |
+| `wq_/wk_` | `2×[8,128]` fp32 | 1 | 8.0 KB | `[214.0, 222.0)` | 跨任务 GQA Q/K 缓存（$\tilde{q}_t, \hat{k}_t$，支持 `T ≤ 8` 两块 `numBlks ≤ 2` 复用） |
+| `wa_/we_/wz_/oF32_` | `4×[4,128]` fp32 | 1 | 8.0 KB | `[222.0, 230.0)` | 预处理输出（$\alpha_t, e_t, z_t$）与递推 FP32 输出 $o_t$ |
+| `aLogUb_` | `[512]` fp32 | 1 | 2.0 KB | `[230.0, 232.0)` | `A_log[0..HV-1]` 核入口一次性批量预取（`HV ≤ 512` 走 `EVENT_ID7` `MTE2_S`，`HV > 512` 回退 GM 标量读） |
 
-- **总占用与余量**：最坏情况（FP32 状态 + FP32 `g/b/w` + `aLogUb_`）共占 **228.0 KB**（`233,472 B`；空闲余量 **28.0 KB**，满足 `≤ UB − 4 KB` 门禁）。`InitBuffers()` 采用全编译期 `constexpr` 扁平偏移排布，零运行时循环与对齐开销。索引张量（`cu_seqlens` / `ssm_state_indices` / `num_accepted_tokens`）由 Scalar 直接通过 `GlobalTensor::GetValue` 读取，不占 UB。
+- **总占用与余量**：最坏情况（FP32 状态 + FP32 `g/b/w` + `wq_/wk_` 8-token 缓存 + `aLogUb_`）共占 **232.0 KB**（`237,568 B`；空闲余量 **24.0 KB**，满足 `≤ UB − 4 KB` 门禁）。`InitBuffers()` 采用全编译期 `constexpr` 扁平偏移排布，零运行时循环与对齐开销。索引张量（`cu_seqlens` / `ssm_state_indices` / `num_accepted_tokens`）由 Scalar 直接通过 `GlobalTensor::GetValue` 读取，不占 UB。
 
 ## 2 实现补充（与当前 kernel 对齐）
 
 - **实现形态**：`op_kernel/recurrent_gdn2.cpp`（薄入口，`KERNEL_TYPE_AIV_ONLY`）+ `op_kernel/arch35/recurrent_gdn2.h`（kernel 主体），全程**零转置**。
-- **连续分核与 GQA 复用**：一个 task =（sequence, value head），`taskCount = N × HV`，`vectorCoreNum = ceil(taskCount / ceil(taskCount / aiv))`；每核按连续区间 `[tStart, tEnd)` 领取任务（最大负载偏差 ≤ 1），使同 `(batch, qkHead)` 的连续值头落在同一核内，在单块短序列（`T ≤ BT = 4`）下复用 `wq / wk` 及 L2Norm 结果。
-- **3-Bank 异步状态环 + `BT = 4` 双缓冲流水**：
-  - FP32 状态在 UB 内分配 3 个 64 KB Bank（`stateBanks_[0..2]`，共 192 KB），常规/1D 序列采用跨任务异步 `MTE3` 写回重叠，2D MTP 采用逐帧 `curBank → nxtBank` 3-Bank 异步快照写回（`SetFlag/WaitFlag` 替代 `PipeBarrier<PIPE_ALL>()`）；内层按 `BT = 4` 双缓冲重叠 `MTE2 ∥ VEC ∥ MTE3`。
+- **全核 GQA 组内对齐分核与 `T ≤ 8` Q/K 复用**：`vectorCoreNum = min(taskCount, aivNum)` 启满可用 AIV 核；当 `cores ≥ N×HK` 时按 GQA 组均匀分配核数（如 `c04` 16 组 × `G=8` 在 56 核上切为 8 组 `2+2+2+2` + 8 组 `3+3+2`，零跨组切分）；匹配键绑定 `(batch, qkHead, seqStart, seqEnd)`，在 `numBlks ≤ 2`（`T ≤ 8`）下复用 `wq_/wk_` 两块缓存并跳过 `q/k` MTE2 搬运与 L2Norm 计算。
+- **CP-SAT 跨任务提前预取 + 3-Bank 异步状态环 + `BT = 4` 双缓冲流水**：
+  - FP32 状态在 UB 内分配 3 个 64 KB Bank（`stateBanks_[0..2]`，共 192 KB），常规非 varlen 序列在 `Task k` 末块 FMA 送入 `PIPE_V` 后立即按 `LoadState → LoadBlk0 → LoadBias` 预取 `Task k+1` 至下一 Bank/Slot，实现跨任务零气泡交接；2D MTP 采用逐帧 `curBank → nxtBank` 3-Bank 异步快照写回。
   - BF16 状态分配 32 KB IO + 64 KB FP32 计算缓冲，`Cast(CAST_NONE)` 升档计算、`Cast(CAST_RINT)` 写回。
 - **零 `SLDI` / 零转置 RegBase FMA 内核**：
   - `K-first`（`state_v_first = false`）：`Gdn2FmaKFirstVselrFusedVf` / `Gdn2FmaKFirstVselrStepVf` 以 `LoadAlign` 整块加载 `w_a/w_k/w_q/w_e` 至向量寄存器，用 `Gather`（`VSELR.b32`）纯向量广播替代 `SLDI.b32` 标量 UB 读，全部算术走纯向量 `Mul / MulAddDst`；多帧原地递推进一步融合 `Pass2(t) + Pass1(t+1)`，省去 `(cur_bt - 1)` 遍 `H` 读取。
