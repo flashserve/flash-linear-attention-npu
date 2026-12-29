@@ -35,7 +35,8 @@ ASCENDC_TPL_ARGS_DECL(RecurrentGatedDeltaRule, ASCENDC_TPL_DTYPE_DECL(D_T_STATE,
 
 #define RGDR_TPL_SEL_ONE(STATE_TYPE, G_TYPE, BETA_TYPE, USE_QK_L2NORM_VALUE, USE_GATE_IN_KERNEL_VALUE,              \
                             USE_BETA_SIGMOID_VALUE, ALLOW_NEG_EIGVAL_VALUE)                                            \
-    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_DTYPE_SEL(D_T_STATE, STATE_TYPE), ASCENDC_TPL_DTYPE_SEL(D_T_G, G_TYPE),           \
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_AIV_ONLY),                                            \
+                         ASCENDC_TPL_DTYPE_SEL(D_T_STATE, STATE_TYPE), ASCENDC_TPL_DTYPE_SEL(D_T_G, G_TYPE),           \
                          ASCENDC_TPL_DTYPE_SEL(D_T_BETA, BETA_TYPE),                                                   \
                          ASCENDC_TPL_BOOL_SEL(USE_QK_L2NORM, USE_QK_L2NORM_VALUE),                                     \
                          ASCENDC_TPL_BOOL_SEL(USE_GATE_IN_KERNEL, USE_GATE_IN_KERNEL_VALUE),                           \

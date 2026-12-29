@@ -510,6 +510,16 @@ public:
         acceptedInt32Gm_.SetGlobalBuffer((__gm__ int32_t *)params.numAcceptedTokens);
         attnOutGm_.SetGlobalBuffer((__gm__ outType *)params.attnOut);
         finalStateGm_.SetGlobalBuffer((__gm__ stateType *)params.finalState);
+        // Bypass L2 for one-shot streaming states when total state traffic exceeds L2 capacity,
+        // keeping smaller decode states L2-resident while avoiding dirty eviction amplification on large B.
+        const uint64_t statePoolBytes =
+            static_cast<uint64_t>(B_) * NV_ * REQUIRED_DIM * REQUIRED_DIM * sizeof(stateType);
+        if (statePoolBytes > 64ULL * 1024ULL * 1024ULL) {
+            initStateGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
+        if (statePoolBytes > 128ULL * 1024ULL * 1024ULL) {
+            finalStateGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         InitBuffers();
     }
 

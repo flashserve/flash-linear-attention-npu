@@ -590,6 +590,16 @@ public:
         betaGm_.SetGlobalBuffer((__gm__ Beta *)beta);
         stateGm_.SetGlobalBuffer((__gm__ State *)state);
         stateOutGm_.SetGlobalBuffer((__gm__ State *)stateOutput);
+        // Bypass L2 for one-shot streaming states when state footprint exceeds L2 capacity,
+        // preserving L2 residency for small batches while preventing eviction thrashing at large B.
+        const uint64_t statePoolBytes =
+            static_cast<uint64_t>(tiling_->b) * tiling_->nv * DIM * tiling_->dv * sizeof(State);
+        if (statePoolBytes > 64ULL * 1024ULL * 1024ULL) {
+            stateGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
+        if (statePoolBytes > 128ULL * 1024ULL * 1024ULL) {
+            stateOutGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         outputGm_.SetGlobalBuffer((__gm__ bfloat16_t *)output);
         aLogGm_.SetGlobalBuffer((__gm__ float *)aLog);
         biasGm_.SetGlobalBuffer((__gm__ float *)bias);
