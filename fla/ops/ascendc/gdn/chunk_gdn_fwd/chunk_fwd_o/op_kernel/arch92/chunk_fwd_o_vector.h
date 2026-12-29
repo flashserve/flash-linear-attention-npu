@@ -348,6 +348,8 @@ public:
     __aicore__ inline void Init(const ChunkFwdOTilingData &tiling, TPipe *pipe)
     {
         tiling_ = tiling;
+        gGm_.SetGlobalBuffer((__gm__ GT *)g_);
+        gGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         oGm_.SetGlobalBuffer((__gm__ bfloat16_t *)o_);
         pipe->InitBuffer(ubBuf_, CHUNK_FWD_O_UB_TOTAL_BYTES);
         // Use the same absolute L1 offsets as the AIC for A-prime.
@@ -476,20 +478,18 @@ private:
 
     __aicore__ inline void LoadStage1G(const ChunkFwdOChunkLoc &loc, int64_t hv, uint32_t streamSlot)
     {
-        GlobalTensor<GT> gGm;
-        gGm.SetGlobalBuffer((__gm__ GT *)g_);
         const int64_t gOffset = ChunkFwdOGOffset(tiling_, loc, hv);
         const uint32_t bt = static_cast<uint32_t>(CHUNK_FWD_O_A6_BT);
         const uint32_t gScratchOff = ChunkFwdOGScratchOffset(streamSlot);
 
         if constexpr (std::is_same<GT, float>::value) {
             LocalTensor<float> gFp32 = ubBuf_.GetWithOffset<float>(bt, gScratchOff);
-            DataCopyPad(gFp32, gGm[gOffset],
+            DataCopyPad(gFp32, gGm_[gOffset],
                         {1, static_cast<uint32_t>(loc.chunkLen * sizeof(GT)), 0, 0, 0},
                         {false, 0, 0, 0});
         } else {
             LocalTensor<GT> gLocal = ubBuf_.GetWithOffset<GT>(bt, gScratchOff);
-            DataCopyPad(gLocal, gGm[gOffset],
+            DataCopyPad(gLocal, gGm_[gOffset],
                         {1, static_cast<uint32_t>(loc.chunkLen * sizeof(GT)), 0, 0, 0},
                         {false, 0, 0, 0});
         }
@@ -503,6 +503,7 @@ private:
     ChunkFwdOTilingData tiling_{};
     TBuf<TPosition::VECCALC> ubBuf_;
     TBuf<TPosition::A1> l1Buf_;
+    GlobalTensor<GT> gGm_;
     GlobalTensor<bfloat16_t> oGm_;
     TEventID gReady_[kHeads];
     TEventID gFree_[kHeads];

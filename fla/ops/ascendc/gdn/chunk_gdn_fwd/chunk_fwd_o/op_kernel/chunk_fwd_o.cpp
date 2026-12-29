@@ -135,11 +135,15 @@ __global__ __aicore__ void chunk_fwd_o(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR 
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+    GM_ADDR user = workspace;
+    if constexpr (!OUTPUT_TOKEN_FIRST) {
+        user = AscendC::GetUserWorkspace(workspace);
+    }
 #else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    GM_ADDR user = AscendC::GetUserWorkspace(workspace);
 #endif
 
-    GM_ADDR user = AscendC::GetUserWorkspace(workspace);
     REGISTER_TILING_DEFAULT(GDN::ChunkFwdOTilingData);
     GET_TILING_DATA_WITH_STRUCT(GDN::ChunkFwdOTilingData, tilingData, tiling);
 
