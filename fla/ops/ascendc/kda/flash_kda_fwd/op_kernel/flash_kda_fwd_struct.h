@@ -200,11 +200,13 @@ constexpr uint16_t kFlagSplitC2V = 10U;
 constexpr uint16_t kFlagSplitAllC = 11U;
 
 // Path A Time-Split workspace extension (appended right after blockDim * kWsCoreBytes):
-//   [0, 32 KiB)               : 128B-aligned control flags (splitRepairAny[0..79] at 0..10K, coreCmd[0..63] at
-//   16K..24K) [32 KiB, +numSegs*128K)   : Per-segment H_spec [128,128] FP32 (64K) + H_end [128,128] FP32 (64K)
-constexpr uint32_t kMaxPathASplitSegs = 80U;
+//   [0, 32 KiB)               : 128B-aligned control flags (splitRepairAny[0..127] at 0..16K, coreCmd[0..63] at
+//   16K..24K, coalesced anyDirty at 24K) [32 KiB, +numSegs*128K)   : Per-segment H_spec [128,128] FP32 (64K) + H_end
+//   [128,128] FP32 (64K)
+constexpr uint32_t kMaxPathASplitSegs = 128U;
 constexpr uint32_t kPathASplitCtrlBytes = 32U * kKiB;
 constexpr uint32_t kPathASplitCoreCmdOff = 16U * kKiB;
+constexpr uint32_t kPathASplitAnyDirtyOff = 24U * kKiB;
 constexpr uint32_t kPathASplitStateStride = 128U * kKiB;
 constexpr uint32_t kPathASplitHEndOff = 64U * kKiB;
 
@@ -221,6 +223,10 @@ __aicore__ inline __gm__ int32_t *PathASplitCoreCmdPtr(GM_ADDR ws, uint32_t bloc
 {
     return reinterpret_cast<__gm__ int32_t *>(ws + PathASplitBaseOff(blockDim) + kPathASplitCoreCmdOff +
                                               uint64_t(coreIdx) * 128ULL);
+}
+__aicore__ inline __gm__ int32_t *PathASplitAnyDirtyPtr(GM_ADDR ws, uint32_t blockDim)
+{
+    return reinterpret_cast<__gm__ int32_t *>(ws + PathASplitBaseOff(blockDim) + kPathASplitAnyDirtyOff);
 }
 __aicore__ inline GM_ADDR PathASegHSpecPtr(GM_ADDR ws, uint32_t blockDim, uint32_t segId)
 {

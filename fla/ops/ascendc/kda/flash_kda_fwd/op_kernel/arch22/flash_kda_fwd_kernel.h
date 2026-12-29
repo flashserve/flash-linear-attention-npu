@@ -33,7 +33,6 @@ __aicore__ inline GM_ADDR SlotPtr10(GM_ADDR coreBase, uint32_t p5, uint32_t sub)
 __aicore__ inline void GlobalBarrierMix()
 {
 #if defined(__DAV_C220_VEC__)
-    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagSplitV2C);
     AscendC::CrossCoreWaitFlag(kFlagSplitC2V);
 #else
@@ -417,13 +416,8 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
         if (t.splitNumSegs > 0U) {
             GlobalBarrierMix();
             GlobalBarrierMix();
-            bool anyRepair = false;
-            for (uint32_t s = 0U; s < t.splitNumSegs; ++s) {
-                if (AscendC::ReadGmBypassDCache<int32_t>(PathASplitRepairAnyPtr(workspace, t.blockDim, s)) != 0) {
-                    anyRepair = true;
-                    break;
-                }
-            }
+            const bool anyRepair =
+                AscendC::ReadGmBypassDCache<int32_t>(PathASplitAnyDirtyPtr(workspace, t.blockDim)) != 0;
             if (__builtin_expect(anyRepair, false)) {
                 for (uint32_t round = 1U; round < t.splitMaxP; ++round) {
                     for (uint32_t ti = taskBegin; ti < taskEnd; ++ti) {
@@ -507,6 +501,12 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
 
     FlashKdaFwdVec vec;
     vec.template Init<SaveKey>(pipe, subIdx, t, coreBase);
+    if constexpr (SaveKey == 0 && GateKey == 0) {
+        if (t.splitNumSegs > 0U && coreIdx == 0U && subIdx == 0U) {
+            AscendC::WriteGmBypassDCache<int32_t>(PathASplitAnyDirtyPtr(workspace, t.blockDim), 0);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        }
+    }
     const bool linkGlobalOk =
         (SaveKey == 0U) && (GateKey == 0U) && (t.hasInitialState == 0U) &&
         ((t.outputMask & kOutBitChunkStates) == 0U) &&
@@ -855,7 +855,8 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     vNxt = 1U;
                     vNxt2 = 2U;
                     vNxt4 = 4U;
-                    // Prologue: S0(0..3) (each fires P1S0a early; p==3 prefetches gCum(4)!)
+                    // Prologue: S0(0), S0(1), S0(2)+fused S2(0), S0(3)+fused S2(1) -> hides S2(0..1) & starts FwdH(0)
+                    // 1 chunk earlier!
                     for (uint32_t p = 0; p < 4U; ++p) {
                         const uint32_t pTok = tokStart + p * kChunk;
                         const uint32_t pRem = seqLen - p * kChunk;
@@ -863,26 +864,23 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         const bool hasNextP = (p + 1U < numChunks);
                         const uint32_t npRem = hasNextP ? (seqLen - (p + 1U) * kChunk) : 0U;
                         const uint32_t npValidM = (npRem > kChunk) ? kChunk : npRem;
+                        const bool doFuseS2 = (p >= 2U);
+                        const uint32_t s2Idx = doFuseS2 ? (p - 2U) : 0U;
+                        const uint32_t s2Rem = doFuseS2 ? (seqLen - s2Idx * kChunk) : kChunk;
+                        const uint32_t s2ValidM = (s2Rem > kChunk) ? kChunk : s2Rem;
                         if (active) {
                             vec.template RunS0_Chunk32<0, 0>(p, seqId, pTok, pValidM, myHk, myHv, myEmitPub,
                                                              SlotPtr(coreBase, myS, p), t, ptrs, hasNextP,
-                                                             pTok + kChunk, npValidM, false, 0U, kChunk, nullptr, false,
-                                                             kInvalidHead, kInvalidHead, true);
+                                                             pTok + kChunk, npValidM, doFuseS2, s2Idx, s2ValidM,
+                                                             doFuseS2 ? SlotPtr(coreBase, myS, s2Idx) : nullptr, false,
+                                                             kInvalidHead, kInvalidHead, true, doFuseS2);
                         } else {
+                            if (doFuseS2) {
+                                AscendC::CrossCoreWaitFlag(kFlagP1S1);
+                                AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
+                            }
                             AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S0a);
                         }
-                    }
-                    // Prologue: S2(0), S2(1)
-                    for (uint32_t p = 0; p < 2U; ++p) {
-                        const uint32_t pTok = tokStart + p * kChunk;
-                        const uint32_t pRem = seqLen - p * kChunk;
-                        const uint32_t pValidM = (pRem > kChunk) ? kChunk : pRem;
-                        AscendC::CrossCoreWaitFlag(kFlagP1S1);
-                        if (active) {
-                            vec.template RunS2_Solve32<0, 0>(p, seqId, pTok, pValidM, myHv, SlotPtr(coreBase, myS, p),
-                                                             t, ptrs);
-                        }
-                        AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
                     }
                 }
 
@@ -970,13 +968,14 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
                     }
                     if (isDual) {
+                        vec.RunS6_PreDecayHalf0(vCur);
                         if (subIdx == 0U) {
                             if (c > 0U) {
                                 AscendC::CrossCoreWaitFlag(kFlagP2Delta1Ready); // Drain prev chunk's Delta1 (0 wait!)
                             }
                             AscendC::CrossCoreWaitFlag(kFlagP2DeltaReady); // Wake ~1,000 ns EARLY on Delta0!
                             vec.template RunS6_UpdateState<0>(vCur, seqId, tok, validM, myHv, hasNext, curSlot, nxtSlot,
-                                                              t, ptrs);
+                                                              t, ptrs, true);
                             if (hasNext) {
                                 AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2HReady);  // H0 ready!
                                 AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2H1Ready); // H1 partner
@@ -988,7 +987,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                                 AscendC::CrossCoreSetFlag<2, PIPE_MTE2>(kFlagP2HReady); // H0 partner (immediate!)
                             }
                             vec.template RunS6_UpdateState<0>(vCur, seqId, tok, validM, myHv, hasNext, curSlot, nxtSlot,
-                                                              t, ptrs);
+                                                              t, ptrs, true);
                             if (hasNext) {
                                 AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2H1Ready); // H1 ready!
                             }
@@ -1005,7 +1004,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     }
                     if (__builtin_expect(warmupChunks > 0U && c + 1U == warmupChunks, false)) {
                         if (active) {
-                            vec.SaveStateBandToGm(kHeadDim, PathASegHSpecPtr(workspace, t.blockDim, mySegId));
+                            vec.SaveStateFullToGmAsync(PathASegHSpecPtr(workspace, t.blockDim, mySegId));
                         }
                     }
                     vCur = (vCur == 4U) ? 0U : (vCur + 1U);
@@ -1197,24 +1196,18 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                 const uint32_t packed = AscendC::ReadGmByPassDCache<uint32_t>(&task->chunkBase);
                 const uint32_t mySeg = UnpackSplitSegId(packed, myS);
                 const uint32_t myParent = UnpackSplitParent(packed, myS);
-                int32_t need = 0;
                 if (myParent != kInvalidSeg) {
-                    need = vec.CheckBoundaryDiffFp32(PathASegHEndPtr(workspace, t.blockDim, myParent),
-                                                     PathASegHSpecPtr(workspace, t.blockDim, mySeg), 1e-5F) ?
-                               1 :
-                               0;
+                    if (vec.CheckBoundaryDiffFp32(PathASegHEndPtr(workspace, t.blockDim, myParent),
+                                                  PathASegHSpecPtr(workspace, t.blockDim, mySeg), 1e-5F)) {
+                        AscendC::WriteGmBypassDCache<int32_t>(PathASplitAnyDirtyPtr(workspace, t.blockDim), 1);
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                    }
                 }
-                AscendC::WriteGmBypassDCache<int32_t>(PathASplitRepairAnyPtr(workspace, t.blockDim, mySeg), need);
             }
             GlobalBarrierMix();
-            // Step 2: Fast exit if all boundaries matched within 1e-5 (99.9%+ of inputs!)
-            bool anyRepair = false;
-            for (uint32_t s = 0U; s < t.splitNumSegs; ++s) {
-                if (AscendC::ReadGmBypassDCache<int32_t>(PathASplitRepairAnyPtr(workspace, t.blockDim, s)) != 0) {
-                    anyRepair = true;
-                    break;
-                }
-            }
+            // Step 2: O(1) fast exit (1 single DDR read instead of up to 128!) if all boundaries matched within 1e-5
+            const bool anyRepair =
+                AscendC::ReadGmBypassDCache<int32_t>(PathASplitAnyDirtyPtr(workspace, t.blockDim)) != 0;
             if (__builtin_expect(anyRepair, false)) {
                 for (uint32_t round = 1U; round < t.splitMaxP; ++round) {
                     for (uint32_t ti = taskBegin; ti < taskEnd; ++ti) {

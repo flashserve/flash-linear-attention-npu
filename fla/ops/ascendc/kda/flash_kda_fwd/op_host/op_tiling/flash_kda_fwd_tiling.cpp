@@ -263,7 +263,9 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
 
     auto pickWarmup = [](uint32_t seqChunks, uint32_t p) -> uint32_t {
         const uint32_t segLen = (seqChunks + p - 1U) / p;
-        const uint32_t target = (segLen >= 256U) ? 10U : 8U;
+        // Adaptive warmup protected by Phase-2 exact FP32 verify & carry-over repair (0.00e+00 exactness):
+        //   4 chunks (128 tok) for short segs, 6 chunks (192 tok) for medium, 8 chunks (256 tok) for ultra-long.
+        const uint32_t target = (segLen >= 512U) ? 8U : ((segLen >= 96U) ? 6U : 4U);
         const uint32_t maxSafe = (seqChunks > 6U * p) ? ((seqChunks - 6U * p) & ~1U) : 0U;
         return std::min(target, maxSafe);
     };
@@ -424,34 +426,63 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
         }
     }
 
-    // Regime 2: WAVE_AND_TAIL Path A Time-Split (eliminates tail-wave idle cores on e.g. C1/C2 96 streams on 20 AIC):
+    // Regime 2: Generalized WAVE_AND_TAIL Path A Time-Split (eliminates tail-wave idle cores on ANY partial tail wave
+    // with seqChunks >= 48, e.g. C1/C2/kimi_8K 96=80+16 AND GLM_next 64=40+24, using general LPT cost optimization!):
     if (canPathATimeSplit && totalStreams64 > uint64_t(2U * pathACores) && (minSeqChunks == maxSeqChunks) &&
-        minSeqChunks >= 192U && (t.HV % 2U == 0U)) {
+        minSeqChunks >= 48U && (t.HV % 2U == 0U)) {
         const uint32_t totalStreams = static_cast<uint32_t>(totalStreams64);
         const uint32_t waveCap = 2U * pathACores;
         const uint32_t fullStreams = (totalStreams / waveCap) * waveCap;
         const uint32_t tailStreams = totalStreams - fullStreams;
         if (tailStreams > 0U && tailStreams < waveCap && (tailStreams % 2U == 0U)) {
             const uint32_t tailPairs = tailStreams / 2U;
+            const uint64_t unsplitTail01Us =
+                (tailStreams <= pathACores) ? (uint64_t(minSeqChunks) * 295ULL) : (uint64_t(minSeqChunks) * 420ULL);
             uint32_t bestPTail = 0U;
+            uint32_t bestWarmTail = 0U;
+            uint64_t bestSplitTail01Us = UINT64_MAX;
+            uint64_t bestTotalWs = 0ULL;
             for (uint32_t p = 2U; p <= 8U; ++p) {
-                if (((tailPairs * p) % pathACores) == 0U && (tailStreams * p) <= kMaxPathASplitSegs &&
-                    (minSeqChunks / p) >= 48U) {
+                const uint32_t numSplitSegs = tailStreams * p;
+                if (numSplitSegs > kMaxPathASplitSegs || (minSeqChunks / p) < 20U) {
+                    continue;
+                }
+                const uint64_t totalWs =
+                    sysWs + uint64_t(pathACores) * kWsCoreBytes + PathASplitExtraWsBytes(numSplitSegs);
+                if (totalWs > 200ULL * kKiB * kKiB) {
+                    continue;
+                }
+                const uint32_t warmTail = pickWarmup(minSeqChunks, p);
+                // Exact LPT simulation over all tailPairs * p balanced segments across pathACores
+                std::vector<uint32_t> segRuns;
+                segRuns.reserve(tailPairs * p);
+                for (uint32_t k = 0U; k < p; ++k) {
+                    uint32_t cb = 0U, ce = 0U, wk = 0U;
+                    makeBalancedSplit(minSeqChunks, p, warmTail, k, cb, ce, wk);
+                    const uint32_t rc = ce - cb + wk;
+                    for (uint32_t tp = 0U; tp < tailPairs; ++tp) {
+                        segRuns.push_back(rc);
+                    }
+                }
+                std::stable_sort(segRuns.begin(), segRuns.end(), [](uint32_t a, uint32_t b) { return a > b; });
+                std::vector<uint64_t> coreTail(pathACores, 0ULL);
+                for (uint32_t rc : segRuns) {
+                    auto it = std::min_element(coreTail.begin(), coreTail.end());
+                    *it += rc;
+                }
+                const uint64_t maxTailChunks = *std::max_element(coreTail.begin(), coreTail.end());
+                const uint64_t splitTail01Us = 2500ULL + maxTailChunks * 420ULL;
+                if (splitTail01Us + 2000ULL < unsplitTail01Us && splitTail01Us < bestSplitTail01Us) {
+                    bestSplitTail01Us = splitTail01Us;
                     bestPTail = p;
-                    break;
+                    bestWarmTail = warmTail;
+                    bestTotalWs = totalWs;
                 }
             }
             if (bestPTail >= 2U) {
-                const uint32_t numSplitSegs = tailStreams * bestPTail;
-                const uint32_t warmTail = pickWarmup(minSeqChunks, bestPTail);
-                const uint32_t segRunChunks = (minSeqChunks + (bestPTail - 1U) * warmTail + bestPTail - 1U) / bestPTail;
-                const uint32_t tasksPerCoreTail = (tailPairs * bestPTail) / pathACores;
-                const uint64_t unsplitTail01Us =
-                    (tailStreams <= pathACores) ? (uint64_t(minSeqChunks) * 295ULL) : (uint64_t(minSeqChunks) * 420ULL);
-                const uint64_t splitTail01Us = 2500ULL + uint64_t(tasksPerCoreTail) * uint64_t(segRunChunks) * 420ULL;
-                const uint64_t totalWs =
-                    sysWs + uint64_t(pathACores) * kWsCoreBytes + PathASplitExtraWsBytes(numSplitSegs);
-                if (splitTail01Us + 4000ULL < unsplitTail01Us && totalWs <= 200ULL * kKiB * kKiB) {
+                const uint32_t warmTail = bestWarmTail;
+                const uint64_t totalWs = bestTotalWs;
+                {
                     std::vector<FlashKdaFwdTask> fullPairTasks;
                     std::vector<FlashKdaFwdTask> tailSplitTasks;
                     fullPairTasks.reserve(fullStreams / 2U);

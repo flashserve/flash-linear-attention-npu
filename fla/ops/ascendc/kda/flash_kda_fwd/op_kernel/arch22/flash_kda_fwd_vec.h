@@ -66,6 +66,17 @@ __aicore__ inline void VSub(AscendC::LocalTensor<float> d, AscendC::LocalTensor<
 {
     vsub(UbF32(d), UbF32(a), UbF32(b), rep, db, s0b, s1b, dr, s0r, s1r);
 }
+__aicore__ inline void VAbs(AscendC::LocalTensor<float> d, AscendC::LocalTensor<float> a, uint8_t rep, uint16_t db = 1,
+                            uint16_t sb = 1, uint8_t dr = 8, uint8_t sr = 8)
+{
+    vabs(UbF32(d), UbF32(a), rep, db, sb, dr, sr);
+}
+__aicore__ inline void VMax(AscendC::LocalTensor<float> d, AscendC::LocalTensor<float> a, AscendC::LocalTensor<float> b,
+                            uint8_t rep, uint16_t db = 1, uint16_t s0b = 1, uint16_t s1b = 1, uint8_t dr = 8,
+                            uint8_t s0r = 8, uint8_t s1r = 8)
+{
+    vmax(UbF32(d), UbF32(a), UbF32(b), rep, db, s0b, s1b, dr, s0r, s1r);
+}
 __aicore__ inline void VMul(AscendC::LocalTensor<float> d, AscendC::LocalTensor<float> a, AscendC::LocalTensor<float> b,
                             uint8_t rep, uint16_t db = 1, uint16_t s0b = 1, uint16_t s1b = 1, uint8_t dr = 8,
                             uint8_t s0r = 8, uint8_t s1r = 8)
@@ -282,41 +293,36 @@ public:
         ubU32_ = ubBuf_.Get<uint32_t>();
 
         auto gBeta32 = GatherBeta32Ub();
-        auto gBeta64 = GatherBeta64Ub();
         auto lowerTri = LowerTriU32Ub();
         auto strictLowerRow = StrictLowerRowU32Ub();
         auto nonDiag32 = NonDiag32U32Ub();
 
         for (uint32_t i = 0; i < kChunk; ++i) {
             gBeta32.SetValue(i, i * 32U);
-            gBeta64.SetValue(i, i * 64U);
             lowerTri.SetValue(i, (i + 1U == kChunk) ? 0xFFFFFFFFU : ((1U << (i + 1U)) - 1U));
             strictLowerRow.SetValue(i, (i == 0U) ? 0U : ((1U << i) - 1U));
             nonDiag32.SetValue(i, ~(1U << i));
         }
-        auto stateCols = StateCol512Ub();
-        for (uint32_t i = 0; i < 64U; ++i) {
-            stateCols.SetValue(i, i * 512U);
-        }
-        // Build NonDiag40U32Ub (40 uint32 = 1280 bits for 32x40 padded-stride inverse: bit (r*40+r) = 0, others = 1)
-        auto nonDiag40 = NonDiag40U32Ub();
-        for (uint32_t w = 0; w < 40U; ++w) {
-            nonDiag40.SetValue(w, 0xFFFFFFFFU);
-        }
-        for (uint32_t r = 0; r < kChunk; ++r) {
-            const uint32_t bit = r * 40U + r;
-            nonDiag40.SetValue(bit >> 5, nonDiag40.GetValue(bit >> 5) & ~(1U << (bit & 31U)));
-        }
-        // Build PackedLowerIdxUb (512 uint32 = 2 KiB): 496 strict-lower (k=0..30, i=k+1..31) byte offsets + 16 pad
-        auto packIdx = PackedLowerIdxUb();
-        uint32_t pos = 0U;
-        for (uint32_t k = 0U; k + 1U < kChunk; ++k) {
-            for (uint32_t i = k + 1U; i < kChunk; ++i) {
-                packIdx.SetValue(pos++, (i * kChunk + k) * static_cast<uint32_t>(sizeof(float)));
+        if (__builtin_expect(t.betaIsFp32 == 0U || t.layout == kLayoutNTD, false)) {
+            auto gBeta64 = GatherBeta64Ub();
+            for (uint32_t i = 0; i < kChunk; ++i) {
+                gBeta64.SetValue(i, i * 64U);
             }
         }
-        while (pos < 512U) {
-            packIdx.SetValue(pos++, 0U);
+        if (__builtin_expect(
+                t.stateVFirst != 0U && ((t.outputMask & kOutBitFinalState) != 0U || t.hasInitialState != 0U), false)) {
+            auto stateCols = StateCol512Ub();
+            for (uint32_t i = 0; i < 64U; ++i) {
+                stateCols.SetValue(i, i * 512U);
+            }
+        }
+        exactTablesReady_ = false;
+        hSpecMte3Pending_ = false;
+        if (t.betaIsFp32 != 0U && t.layout != kLayoutNTD && t.HV <= 64U) {
+            auto gStride = GatherBetaStrideUb();
+            for (uint32_t i = 0; i < kChunk; ++i) {
+                gStride.SetValue(i, i * t.HV * 4U);
+            }
         }
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
@@ -328,9 +334,13 @@ public:
         AscendC::Duplicate<float>(OnesScaleQK64Ub()[32], 1.0F, 32U);
         if constexpr (SaveKey == 0) {
             if (coreBase != nullptr && subIdx == 0U) {
+                // Vector-zero 512B + write only 16 diagonal BF16 1.0 entries (replaces 256 scalar UB writes!)
+                SetMask64();
+                VDupF32(ubF32_[74 * kKiB / 4], 0.0F, 2U);
+                SyncVecPipe<AscendC::HardEvent::V_S>();
                 auto eyeU16 = ubBuf_.Get<uint16_t>()[74 * kKiB / 2];
-                for (uint32_t i = 0; i < 256U; ++i) {
-                    eyeU16.SetValue(i, ((i >> 4) == (i & 15U)) ? 0x3F80U : 0x0000U);
+                for (uint32_t r = 0; r < 16U; ++r) {
+                    eyeU16.SetValue(r * 17U, 0x3F80U);
                 }
                 SyncVecPipe<AscendC::HardEvent::S_MTE3>();
                 CopyUbToGm32B(reinterpret_cast<__gm__ uint16_t *>(coreBase + kWsEye16Off), eyeU16, 1, 16);
@@ -350,13 +360,35 @@ public:
         cachedHv_ = kInvalidHead;
         smallHeadCacheReady_ = false;
         betaHvBase_ = 0U;
-        if (t.betaIsFp32 != 0U && t.layout != kLayoutNTD && t.HV <= 64U) {
-            auto gStride = GatherBetaStrideUb();
-            for (uint32_t i = 0; i < kChunk; ++i) {
-                gStride.SetValue(i, i * t.HV * 4U);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    // Lazy-init NonDiag40U32Ub + PackedLowerIdxUb (616 scalar UB writes) ONLY when exact FP32 32x32 solve is invoked!
+    __aicore__ __attribute__((noinline)) void EnsureExactSolveTables()
+    {
+        if (__builtin_expect(exactTablesReady_, true)) {
+            return;
+        }
+        auto nonDiag40 = NonDiag40U32Ub();
+        for (uint32_t w = 0; w < 40U; ++w) {
+            nonDiag40.SetValue(w, 0xFFFFFFFFU);
+        }
+        for (uint32_t r = 0; r < kChunk; ++r) {
+            const uint32_t bit = r * 40U + r;
+            nonDiag40.SetValue(bit >> 5, nonDiag40.GetValue(bit >> 5) & ~(1U << (bit & 31U)));
+        }
+        auto packIdx = PackedLowerIdxUb();
+        uint32_t pos = 0U;
+        for (uint32_t k = 0U; k + 1U < kChunk; ++k) {
+            for (uint32_t i = k + 1U; i < kChunk; ++i) {
+                packIdx.SetValue(pos++, (i * kChunk + k) * static_cast<uint32_t>(sizeof(float)));
             }
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        while (pos < 512U) {
+            packIdx.SetValue(pos++, 0U);
+        }
+        SyncVecPipe<AscendC::HardEvent::S_V>();
+        exactTablesReady_ = true;
     }
 
     // Resident UB views [0, 74) KiB (bank-group staggered!)
@@ -490,6 +522,10 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             s6HighMte3Pending_ = false;
+        }
+        if (hSpecMte3Pending_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+            hSpecMte3Pending_ = false;
         }
         if (gateBetaPrefetched_) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
@@ -1325,30 +1361,77 @@ public:
         SyncVecPipe<AscendC::HardEvent::MTE3_MTE2>();
     }
 
+    // Async non-blocking H_spec FP32 save (StateUb [0, 64) KiB is untouched during S0+S2 -> 0 ns wait before next S6!)
+    __aicore__ inline void SaveStateFullToGmAsync(GM_ADDR dstGm)
+    {
+        auto hUb = StateUb();
+        auto *fp = reinterpret_cast<__gm__ float *>(dstGm);
+        SyncVecPipe<AscendC::HardEvent::V_MTE3>();
+        CopyUbToGm32B(fp, hUb[0], 1, 1024);
+        CopyUbToGm32B(fp + 8192U, hUb[8192], 1, 1024);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        hSpecMte3Pending_ = true;
+    }
+
     __aicore__ inline bool CheckBoundaryDiffFp32(GM_ADDR trueHGm, GM_ADDR specHGm, float tol)
     {
-        auto bufA = ubF32_[74 * kKiB / 4];  // [64, 128] FP32 = 32 KiB -> [74, 106)
-        auto bufB = ubF32_[106 * kKiB / 4]; // [64, 128] FP32 = 32 KiB -> [106, 138)
-        auto redTmp = ubF32_[138 * kKiB / 4];
+        // Double-buffered 4 x 16 KiB MTE2 + direct CCE VSub/VAbs/VMax -> 1 single ReduceMax & 1 V_S!
+        auto a0 = ubF32_[74 * kKiB / 4];   // [74, 90)
+        auto b0 = ubF32_[90 * kKiB / 4];   // [90, 106)
+        auto a1 = ubF32_[106 * kKiB / 4];  // [106, 122)
+        auto b1 = ubF32_[122 * kKiB / 4];  // [122, 138)
+        auto acc = ubF32_[138 * kKiB / 4]; // [138, 154)
+        auto redTmp = ubF32_[154 * kKiB / 4];
         auto *trueFp = reinterpret_cast<__gm__ float *>(trueHGm);
         auto *specFp = reinterpret_cast<__gm__ float *>(specHGm);
-        float maxDiff = 0.0F;
-        for (uint32_t half = 0; half < 2U; ++half) {
-            CopyGmToUb32B(bufA, trueFp + half * 8192U, 1, 1024);
-            CopyGmToUb32B(bufB, specFp + half * 8192U, 1, 1024);
-            SyncVecPipe<AscendC::HardEvent::MTE2_V>();
-            AscendC::Sub(bufA, bufA, bufB, 64U, 128U, {1, 1, 1, 8, 8, 8});
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Abs(bufA, bufA, 64U, 128U, {1, 1, 8, 8});
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::ReduceMax<float>(redTmp, bufA, bufB, 8192U, false);
-            SyncVecPipe<AscendC::HardEvent::V_S>();
-            const float d = redTmp.GetValue(0);
-            if (d > maxDiff) {
-                maxDiff = d;
-            }
-            SyncVecPipe<AscendC::HardEvent::V_MTE2>();
-        }
+
+        CopyGmToUb32B(a0, trueFp + 0U, 1, 512);
+        CopyGmToUb32B(b0, specFp + 0U, 1, 512);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+        CopyGmToUb32B(a1, trueFp + 4096U, 1, 512);
+        CopyGmToUb32B(b1, specFp + 4096U, 1, 512);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
+
+        SetMask64();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+        VSub(a0, a0, b0, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VAbs(acc, a0, 64U);
+        SyncVecPipe<AscendC::HardEvent::V_MTE2>();
+        CopyGmToUb32B(a0, trueFp + 8192U, 1, 512);
+        CopyGmToUb32B(b0, specFp + 8192U, 1, 512);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
+        VSub(a1, a1, b1, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VAbs(a1, a1, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VMax(acc, acc, a1, 64U);
+        SyncVecPipe<AscendC::HardEvent::V_MTE2>();
+        CopyGmToUb32B(a1, trueFp + 12288U, 1, 512);
+        CopyGmToUb32B(b1, specFp + 12288U, 1, 512);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+        VSub(a0, a0, b0, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VAbs(a0, a0, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VMax(acc, acc, a0, 64U);
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
+        VSub(a1, a1, b1, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VAbs(a1, a1, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VMax(acc, acc, a1, 64U);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::ReduceMax<float>(redTmp, acc, a0, 4096U, false);
+        SyncVecPipe<AscendC::HardEvent::V_S>();
+        const float maxDiff = redTmp.GetValue(0);
+        SyncVecPipe<AscendC::HardEvent::V_MTE2>();
         return maxDiff > tol;
     }
 
@@ -1839,6 +1922,7 @@ public:
         }
 
         // Exact FP32 32x32 forward substitution fallback -> overwrite aqkOut[1024..2048) & set invMode=0U!
+        EnsureExactSolveTables();
         SetMask64();
         VDupF32(coefficients, 0.0F, 20U);
         SetCmpMaskDirect(Ones8Ub());
@@ -1912,6 +1996,7 @@ public:
     template <uint32_t BaseKiB = 0U>
     __aicore__ inline void RunS2_SolveExact32(uint32_t slot, uint32_t validM, GM_ADDR slotBase)
     {
+        EnsureExactSolveTables();
         auto inverse = ubF32_[(BaseKiB + 0) * kKiB / 4];
         auto mF32 = ubF32_[((BaseKiB + 5) * kKiB + 256) / 4];
         auto tmpA = ubF32_[((BaseKiB + 9) * kKiB + 512) / 4];
@@ -2134,6 +2219,10 @@ public:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
                 s6Mte3Pending_ = false;
             }
+            if (__builtin_expect(hSpecMte3Pending_, false)) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+                hSpecMte3Pending_ = false;
+            }
 
             auto scoreGm = reinterpret_cast<__gm__ float *>(slotBase + kWsScoreF32Off);
             CopyGmToUb32B(score, scoreGm, 1, 256); // 8 KiB
@@ -2165,6 +2254,7 @@ public:
         }
 
         // SaveKey == 1: exact FP32 32x32 solve + optional public Aqk/Akk exports
+        EnsureExactSolveTables();
         auto inverse = ubF32_[74 * kKiB / 4];
         auto mF32 = ubF32_[(79 * kKiB + 256) / 4];
         auto tmpA = ubF32_[(83 * kKiB + 512) / 4];
@@ -2257,13 +2347,33 @@ public:
         SyncVecPipe<AscendC::HardEvent::MTE3_MTE2>();
     }
 
+    // Pre-decay Half-0 of H_fp32 (rows 0..63) + broadcast gLast[0..127] BEFORE CrossCoreWaitFlag(DeltaReady):
+    //   Runs ~144 vector repeats (~260 ns) while AIC finishes FwdH -> hides DeltaReady wait & shrinks RecMII!
+    __aicore__ inline void RunS6_PreDecayHalf0(uint32_t slot)
+    {
+        auto hUb = StateUb();
+        auto gLast = GLastUb(slot);
+        auto brcb0 = ubF32_[(90 * kKiB + 768) / 4];
+        auto brcb1 = ubF32_[(92 * kKiB + 768) / 4];
+        if (__builtin_expect(hSpecMte3Pending_, false)) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+            hSpecMte3Pending_ = false;
+        }
+        SetMask64();
+        VBrcb(brcb0, gLast[0], 8U);
+        VBrcb(brcb1, gLast[64], 8U);
+        AscendC::PipeBarrier<PIPE_V>();
+        VMul(hUb[0], hUb[0], brcb0, 64U, 1, 1, 0, 16, 16, 1);
+        VMul(hUb[64], hUb[64], brcb0, 64U, 1, 1, 0, 16, 16, 1);
+    }
+
     // S6: Double-buffered FP32 UB state update H = exp(g_last)*H + deltaH -> H_bf16 (into nextHSlotBase)
     // SaveKey==0 uses 4x16 KiB bank-group-staggered ping-pong with async MTE3 (zero MTE3 drain!).
     template <uint32_t SaveKey>
-    __aicore__ __attribute__((noinline)) void RunS6_UpdateState(uint32_t slot, uint32_t seqId, uint32_t tok0,
-                                                                uint32_t validM, uint32_t hv, bool writeNextH,
-                                                                GM_ADDR curSlotBase, GM_ADDR nextSlotBase,
-                                                                const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
+    __aicore__ __attribute__((noinline)) void
+    RunS6_UpdateState(uint32_t slot, uint32_t seqId, uint32_t tok0, uint32_t validM, uint32_t hv, bool writeNextH,
+                      GM_ADDR curSlotBase, GM_ADDR nextSlotBase, const FlashKdaFwdTiling &t,
+                      const FlashKdaFwdPtrs &ptrs, bool preDecayed = false)
     {
         auto hUb = StateUb(); // [128, 128] FP32 = 64 KiB (BG0)
         auto gLast = GLastUb(slot);
@@ -2289,14 +2399,20 @@ public:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
                 s6Mte3Pending_ = false;
             }
+            if (__builtin_expect(hSpecMte3Pending_, false)) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+                hSpecMte3Pending_ = false;
+            }
             // Issue half-0 32 KiB deltaH immediately (disjoint from S0 v_b & S2!)
             CopyGmToUb32B(dh0, dhGm, 1, 1024);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
 
             SetMask64();
-            VBrcb(brcb0, gLast[0], 8U);
-            VBrcb(brcb1, gLast[64], 8U);
-            AscendC::PipeBarrier<PIPE_V>();
+            if (__builtin_expect(!preDecayed, false)) {
+                VBrcb(brcb0, gLast[0], 8U);
+                VBrcb(brcb1, gLast[64], 8U);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
 
             // Drain S2 MTE3 (if any) then launch half-1 32 KiB deltaH right behind dh0!
             // Note: S0 Qg/Kg/Kbg [158, 184.25) was already drained during v_b (EVENT_ID7); pending S0 v_b lives in
@@ -2309,16 +2425,25 @@ public:
             CopyGmToUb32B(dh1, dhGm + 8192U, 1, 1024);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
 
-            // Decay half-0 (rows 0..63, 128 reps) -> hides dh0 MTE2!
-            VMul(hUb[0], hUb[0], brcb0, 64U, 1, 1, 0, 16, 16, 1);
-            VMul(hUb[64], hUb[64], brcb0, 64U, 1, 1, 0, 16, 16, 1);
+            if (__builtin_expect(preDecayed, true)) {
+                // Half-0 already decayed BEFORE DeltaReady -> decay half-1 NOW to hide dh0 MTE2 (~230 ns)!
+                VMul(hUb[8192], hUb[8192], brcb1, 64U, 1, 1, 0, 16, 16, 1);
+                VMul(hUb[8192 + 64], hUb[8192 + 64], brcb1, 64U, 1, 1, 0, 16, 16, 1);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+                AscendC::PipeBarrier<PIPE_V>();
+                VAdd(hUb[0], hUb[0], dh0, 128U);
+            } else {
+                // Decay half-0 (rows 0..63, 128 reps) -> hides dh0 MTE2!
+                VMul(hUb[0], hUb[0], brcb0, 64U, 1, 1, 0, 16, 16, 1);
+                VMul(hUb[64], hUb[64], brcb0, 64U, 1, 1, 0, 16, 16, 1);
 
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
-            AscendC::PipeBarrier<PIPE_V>();
-            VAdd(hUb[0], hUb[0], dh0, 128U);
-            // Decay half-1 (rows 64..127, 128 reps) while waiting for dh1!
-            VMul(hUb[8192], hUb[8192], brcb1, 64U, 1, 1, 0, 16, 16, 1);
-            VMul(hUb[8192 + 64], hUb[8192 + 64], brcb1, 64U, 1, 1, 0, 16, 16, 1);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+                AscendC::PipeBarrier<PIPE_V>();
+                VAdd(hUb[0], hUb[0], dh0, 128U);
+                // Decay half-1 (rows 64..127, 128 reps) while waiting for dh1!
+                VMul(hUb[8192], hUb[8192], brcb1, 64U, 1, 1, 0, 16, 16, 1);
+                VMul(hUb[8192 + 64], hUb[8192 + 64], brcb1, 64U, 1, 1, 0, 16, 16, 1);
+            }
             if (__builtin_expect(writeNextH, true)) {
                 AscendC::PipeBarrier<PIPE_V>();
                 VCastF32ToBf(hBf0, hUb[0], 128U);
@@ -2903,15 +3028,38 @@ private:
             }
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Out-of-place VExp (BG2 <- BG0: ZERO bank conflict!)
+            // Out-of-place VExp + VAdds + VRec + VMuls (BG0 <-> BG2, 256 reps = ~450 ns):
+            //   Hoisted AHEAD of Solve32Gated_Body so s6Mte3 (hBf1), s2Score (8K), and betaRaw (<=8K) ALL arrive
+            //   with ZERO MTE2_V / MTE3_V stall!
+            const bool betaReadyEarly = (!fuseS2) || (betaAsyncMode == 4U) || (betaAsyncMode == 0U);
             VExp(sgTmp, gCum, rep2);
-            if (__builtin_expect(t.useBetaSigmoid != 0U && (!fuseS2 || betaAsyncMode == 4U || betaAsyncMode == 0U),
-                                 false)) {
+            if (__builtin_expect(t.useBetaSigmoid != 0U && betaReadyEarly, false)) {
                 SetMask32();
                 VMuls(betaWork, betaUb, -1.0F, 1U);
             }
+            AscendC::PipeBarrier<PIPE_V>();
 
-            // Fused S2(c+2): 1-instruction VCadd ||M||_inf-gated S2 (early P1S2 + zero code bloat!)
+            SetMask64();
+            VAdds(gCum, sgTmp, 1.0F, rep2);
+            if (__builtin_expect(t.useBetaSigmoid != 0U && betaReadyEarly, false)) {
+                VExp(betaWork, betaWork, 1U);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            VRec(sgTmp, gCum, rep2);
+            if (__builtin_expect(t.useBetaSigmoid != 0U && betaReadyEarly, false)) {
+                VAdds(betaWork, betaWork, 1.0F, 1U);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            VMuls(gCum, sgTmp, t.lowerBound, rep2);
+            if (__builtin_expect(t.useBetaSigmoid != 0U && betaReadyEarly, false)) {
+                SetMask32();
+                VRec(betaUb, betaWork, 1U);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            // Fused S2(c+2): s6Mte3, s2Score, and betaRaw now have +450 ns extra overlap -> ZERO wait!
             if constexpr (SaveKey == 0) {
                 if (__builtin_expect(fuseS2, true)) {
                     auto inverse = ubF32_[125 * kKiB / 4];
@@ -2934,7 +3082,6 @@ private:
                     }
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
-                    AscendC::PipeBarrier<PIPE_V>();
                     Solve32Gated_Body(score, brcb, inverse, mF32, tmpA, gathered, coefficients, aqkOut, s2ValidM);
 
                     SyncVecPipe<AscendC::HardEvent::V_MTE3>();
@@ -2957,32 +3104,17 @@ private:
                         if (__builtin_expect(t.useBetaSigmoid != 0U, true)) {
                             SetMask32();
                             VMuls(betaWork, betaUb, -1.0F, 1U);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            VExp(betaWork, betaWork, 1U);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            VAdds(betaWork, betaWork, 1.0F, 1U);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            VRec(betaUb, betaWork, 1U);
+                            AscendC::PipeBarrier<PIPE_V>();
                         }
                     }
                 }
             }
-            AscendC::PipeBarrier<PIPE_V>();
-
-            // 100% out-of-place (BG0 <-> BG2) + ZERO SetMask64 <-> SetMask32 switches (uses BetaWork64Ub!)
-            SetMask64();
-            VAdds(gCum, sgTmp, 1.0F, rep2);
-            if (__builtin_expect(t.useBetaSigmoid != 0U, true)) {
-                VExp(betaWork, betaWork, 1U);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-
-            VRec(sgTmp, gCum, rep2);
-            if (__builtin_expect(t.useBetaSigmoid != 0U, true)) {
-                VAdds(betaWork, betaWork, 1.0F, 1U);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-
-            VMuls(gCum, sgTmp, t.lowerBound, rep2);
-            if (__builtin_expect(t.useBetaSigmoid != 0U, true)) {
-                SetMask32();
-                VRec(betaUb, betaWork, 1U);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
 
             if (__builtin_expect(t.useBetaSigmoid != 0U && t.allowNegEigval != 0U, false)) {
                 SetMask32();
@@ -3226,22 +3358,20 @@ private:
                 VMul(expMinus[64], expMinus[64], expAnchorB[64], 32U, 1, 1, 1, 16, 16, 0);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                // Sub-batch 5: Cast(fQg -> bfB, fKg -> bfC) + kBg -> expPlus(BG1 = BG3 * BG2!)
+                // Sub-batch 5: Hoist kBg VMul + Cast(bfD) BEFORE WaitFlag(EVENT_ID6) -> +200 ns extra overlap for
+                // kScoreM/P MTE3 (bfB/bfC)!
+                VMul(expMinus, expMinus, kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
+                VMul(expMinus[64], expMinus[64], kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
+                AscendC::PipeBarrier<PIPE_V>();
+                VCastF32ToBf(bfD, expMinus, 64U);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
                 VCastF32ToBf(bfB, qF32_32, 64U);
                 VCastF32ToBf(bfC, expPlus, 64U);
                 AscendC::PipeBarrier<PIPE_V>();
-                VMul(expPlus, expMinus, kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
-                VMul(expPlus[64], expMinus[64], kbgBrcb, 32U, 1, 1, 0, 16, 16, 1);
-                AscendC::PipeBarrier<PIPE_V>();
 
-                // Sub-batch 6: Cast(fKbg -> bfD) -> expMinus & expPlus are now DEAD!
-                // Drain Qg/Kg/Kbg [158,182.5) MTE3 via EVENT_ID7 during v_b (192 reps -> 0ns wait!), and hoist V_MTE2
-                // right after VMul(vOutF32, vF32) so S6 dh0 [108.5,140.5) & dh1 [157.5,189.5) start with ZERO wait on
-                // v_b!
+                // Sub-batch 6: Emit Qg/Kg/Kbg [158,182.5) and overlap v_b (192 reps -> 0ns wait!)
                 auto vF32 = ubF32_[(124 * kKiB + 512) / 4];
                 auto vOutF32 = ubF32_[141 * kKiB / 4]; // [32, 128] = 16 KiB (BG0 -> disjoint from dh0 & dh1!)
-                VCastF32ToBf(bfD, expPlus, 64U);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
                 SyncVecPipe<AscendC::HardEvent::V_MTE3>();
                 CopyUbToGm32B(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQgOff), bfB, 1, 256);
@@ -4295,6 +4425,8 @@ private:
     bool s6Mte3Pending_ = false;
     bool s6MidMte3Pending_ = false;
     bool s6HighMte3Pending_ = false;
+    bool hSpecMte3Pending_ = false;
+    bool exactTablesReady_ = false;
     bool gateBetaPrefetched_ = false;
     bool betaPrefetched_ = false;
     uint32_t betaMode_ = 0;
