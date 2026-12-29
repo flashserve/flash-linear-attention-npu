@@ -16,7 +16,7 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     auto owner = [&](int j) { return folded ? std::min(j, total-1-j) : j; };
     // No rank-local decision, even when just one remote shard overflows.
     bool dynamic = false;
-    if (n - 1 + parts - 1 > MaxSegments) {
+    if (n > MaxSegments + 2 - parts) {
         for (int i = 1; i < n; ++i) if (edges[i] <= edges[i-1]) return false;
         int counts[MaxRanks]{};
         for (int j = 0; j < total; ++j) {
