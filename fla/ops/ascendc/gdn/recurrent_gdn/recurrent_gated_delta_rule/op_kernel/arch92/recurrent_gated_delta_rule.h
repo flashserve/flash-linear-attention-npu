@@ -22,7 +22,7 @@ using namespace AscendC::MicroAPI;
 
 constexpr uint32_t TOKEN_TILE = 32;
 constexpr uint32_t INPUT_BUFFERS = 2;
-constexpr uint32_t STATE_BANKS = 3;
+constexpr uint32_t MAX_STATE_BANKS = 4;
 constexpr uint32_t STATE_IO_BUFFERS = 2;
 constexpr uint32_t DATA_BLOCK_BYTES = 32;
 constexpr uint32_t BF16_PER_BLOCK = DATA_BLOCK_BYTES / sizeof(bfloat16_t);
@@ -418,7 +418,7 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleRunVf(
 
 constexpr uint8_t INPUT_MUTEX[INPUT_BUFFERS] = {3, 4};
 constexpr uint8_t OUTPUT_MUTEX[INPUT_BUFFERS] = {5, 6};
-constexpr uint8_t STATE_MUTEX[STATE_BANKS] = {7, 8, 9};
+constexpr uint8_t STATE_MUTEX[MAX_STATE_BANKS] = {7, 8, 9, 10};
 constexpr uint8_t STATE_IO_MUTEX[STATE_IO_BUFFERS] = {10, 11};
 struct RGDRV2InitParams {
     GM_ADDR query;
@@ -439,6 +439,8 @@ struct RGDRV2InitParams {
 template <typename inType, typename outType, typename stateType, typename gType, typename betaType>
 class RGDRV2 {
 public:
+    static constexpr uint32_t STATE_BANKS = std::is_same<stateType, float>::value ? 4U : 3U;
+
     __aicore__ inline explicit RGDRV2(
         const RecurrentGatedDeltaRule::RecurrentGatedDeltaRuleTilingData *tilingData)
     {
@@ -451,10 +453,10 @@ public:
         NK_ = tilingData->nk;
         NV_ = tilingData->nv;
         vStep_ = static_cast<uint16_t>(
-            (tilingData->vStep == 32U || tilingData->vStep == 64U) ?
+            (tilingData->vStep == 16U || tilingData->vStep == 32U || tilingData->vStep == 64U) ?
             tilingData->vStep : REQUIRED_DIM);
         const uint32_t vSlices = REQUIRED_DIM / vStep_;
-        vSliceShift_ = vSlices == 4U ? 2U : (vSlices == 2U ? 1U : 0U);
+        vSliceShift_ = vSlices == 8U ? 3U : (vSlices == 4U ? 2U : (vSlices == 2U ? 1U : 0U));
         vSliceMask_ = vSlices - 1U;
         nvSlices_ = NV_ << vSliceShift_;
         qkGroupSize_ = NV_ / NK_;
@@ -735,12 +737,16 @@ private:
                                      stateInStride1_ * task.head +
                                      stateInStride2_ * task.vOffset;
         LocalTensor<stateType> stateInput = stateBanks_[bank].template ReinterpretCast<stateType>();
-        const DataCopyExtParams params{
-            vStep_, REQUIRED_DIM * sizeof(stateType),
-            static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
-        const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
         Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[bank]);
-        DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
+        if (stateInStride2_ == REQUIRED_DIM && (stateOffset * sizeof(stateType)) % 32 == 0) {
+            DataCopy(stateInput, initStateGm_[stateOffset], static_cast<uint32_t>(vStep_) * REQUIRED_DIM);
+        } else {
+            const DataCopyExtParams params{
+                vStep_, REQUIRED_DIM * sizeof(stateType),
+                static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
+            const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
+            DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
+        }
         Mutex::Unlock<PIPE_MTE2>(STATE_MUTEX[bank]);
     }
 
@@ -899,6 +905,16 @@ private:
         const uint64_t offset = stateOutStride0_ * stateSlot +
                                 stateOutStride1_ * head +
                                 stateOutStride2_ * vOffset;
+        if (stateOutStride2_ == REQUIRED_DIM && (offset * sizeof(stateType)) % 32 == 0) {
+            if constexpr (std::is_same<stateType, float>::value) {
+                DataCopy(finalStateGm_[offset], stateBanks_[bank],
+                         static_cast<uint32_t>(vStep_) * REQUIRED_DIM);
+            } else {
+                DataCopy(finalStateGm_[offset], stateIo_[stateIoBuffer],
+                         static_cast<uint32_t>(vStep_) * REQUIRED_DIM);
+            }
+            return;
+        }
         const DataCopyExtParams params{
             vStep_, REQUIRED_DIM * sizeof(stateType), 0,
             static_cast<uint32_t>((stateOutStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0};
@@ -949,6 +965,7 @@ private:
             LoadStateSlotAt(baseMetaOffset) : task.stateSlot;
         uint64_t prevSlot0 = INVALID_STATE_SLOT;
         uint64_t prevSlot1 = INVALID_STATE_SLOT;
+        uint64_t prevSlot2 = INVALID_STATE_SLOT;
         for (int64_t start = task.seq0; start < task.seq1; start += TOKEN_TILE, ++tileIndex) {
             const int64_t end = start + TOKEN_TILE < task.seq1 ? start + TOKEN_TILE : task.seq1;
             const uint16_t rows = static_cast<uint16_t>(end - start);
@@ -993,6 +1010,12 @@ private:
                 const uint16_t runLen = static_cast<uint16_t>(runEnd - runStart + 1U);
                 const uint32_t nextBank = (currentBank + 1U) % STATE_BANKS;
                 const uint32_t stateIoBuffer = stateIoPhase;
+                // Overlap next task's initial-state MTE2 load with the final run's VF
+                // (nextInitialBank is disjoint from both currentBank and nextBank).
+                if (hasNextTask && tokenCount > 1 && isLastToken) {
+                    nextInitialBank = (nextBank + 1U) % STATE_BANKS;
+                    PrefetchInitialState(nextTask, nextInitialBank);
+                }
                 Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if constexpr (std::is_same<stateType, float>::value) {
                     DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
@@ -1050,13 +1073,10 @@ private:
                     }
                 }
                 Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
-                if (hasNextTask && tokenCount > 1 && isLastToken) {
-                    nextInitialBank = (nextBank + 1U) % STATE_BANKS;
-                    PrefetchInitialState(nextTask, nextInitialBank);
-                }
                 if constexpr (!std::is_same<stateType, float>::value) {
                     (void)prevSlot0;
                     (void)prevSlot1;
+                    (void)prevSlot2;
                     if (storeCheckpoint) {
                         Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
                         CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head, task.vOffset);
@@ -1065,10 +1085,13 @@ private:
                     }
                 } else {
                     if (storeCheckpoint) {
-                        if (outputSlot == prevSlot0 || outputSlot == prevSlot1) {
+                        if (outputSlot == prevSlot0 || outputSlot == prevSlot1 ||
+                            outputSlot == prevSlot2) {
                             PipeBarrier<PIPE_MTE3>();
                             prevSlot1 = INVALID_STATE_SLOT;
+                            prevSlot2 = INVALID_STATE_SLOT;
                         } else {
+                            prevSlot2 = prevSlot1;
                             prevSlot1 = prevSlot0;
                         }
                         prevSlot0 = outputSlot;
@@ -1076,6 +1099,7 @@ private:
                         CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head, task.vOffset);
                         Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                     } else {
+                        prevSlot2 = prevSlot1;
                         prevSlot1 = prevSlot0;
                         prevSlot0 = INVALID_STATE_SLOT;
                     }
