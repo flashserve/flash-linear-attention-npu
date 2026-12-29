@@ -260,8 +260,6 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         hv, factor = _validate_fast_inputs(_LAYOUT_IDS[layout], session.device, session.num_heads,
                                            cp_context.metadata.num_tokens, *inputs, alpha, bias, scale)
         training, full, save_h = _save_policy((*inputs, alpha, bias), disable_recompute, return_intermediate_states)
-        if session._protocol >= 2 and (training or save_h):
-            raise ValueError("A3 checkpoints require auto or relay")
         if training:
             inputs = tuple(x.detach() for x in inputs)
             alpha = None if alpha is None else alpha.detach()

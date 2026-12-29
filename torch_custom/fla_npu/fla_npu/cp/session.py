@@ -89,8 +89,6 @@ def estimate_flash_kda_cp_memory_bytes(*, world_size, num_heads, max_tokens_per_
         raise ValueError("expected bool memory options")
     if disable_recompute and not enable_training:
         raise ValueError("disable_recompute requires training")
-    if protocol >= 2 and (enable_training or return_intermediate_states):
-        raise ValueError("A3 checkpoints require auto or relay")
     if partition_layout not in ("contiguous", "zigzag") or (partition_layout == "zigzag" and length % 2):
         raise ValueError("invalid partition layout or length")
     h = num_heads if qk_heads is None else qk_heads

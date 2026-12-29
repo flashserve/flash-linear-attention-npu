@@ -143,7 +143,8 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                                    pos+span < s.stop || s.to == -2,
                                    pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK
 #ifdef FLA_CP_IO
-                                   , inputs.io, firstChunk * view.heads + h
+                                   , inputs.io, firstChunk * view.heads + h, uint64_t(h) * view.tokens + pos,
+                                   pos == s.start && (inputs.io->segmented || !i) ? int64_t(i)*view.heads+h : -1
 #endif
                                    );
 #ifdef FLA_CP_IO
