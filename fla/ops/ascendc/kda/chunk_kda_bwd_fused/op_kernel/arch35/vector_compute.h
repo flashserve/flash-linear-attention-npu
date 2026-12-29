@@ -144,19 +144,12 @@ public:
                 Cast<float, bfloat16_t, ctHalf2Fp32Zero>(highFp, high, full);
                 Sub(residual, mmadValue, highFp, full);
                 Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(low, residual, full);
-                RegTensor<uint16_t> column, block;
-                MaskReg indexMask = CreateMask<half, MaskPattern::ALL>();
-                RegTensor<uint16_t> nzIndex;
-                Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-                ShiftRights(block, column, int16_t(4), indexMask);
-                Muls(block, block, uint16_t(240), indexMask);
-                Add(nzIndex, column, block, indexMask);
                 uint32_t count = 32;
                 MaskReg mask = UpdateMask<bfloat16_t>(count);
                 DeInterleave(packed, unused, high, high);
-                Scatter(post + row * 16, packed, nzIndex, mask);
+                StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(post + row * 16, packed, 16u, mask);
                 DeInterleave(packed, unused, low, low);
-                Scatter(post + 512 + row * 16, packed, nzIndex, mask);
+                StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(post + 512 + row * 16, packed, 16u, mask);
             }
         }
     }
@@ -414,32 +407,33 @@ public:
         StoreAlign<float, StoreDist::DIST_INTLV_B32>(dst, v0, v1, mask);
     }
 
+    // Each NZ row spans 16-element BF16 blocks spaced 16 blocks apart.
     __simd_callee__ inline void KdaStorePairNz128(__ubuf__ bfloat16_t *dst, uint32_t row, uint32_t localCount,
                                                   RegTensor<float> &v0, RegTensor<float> &v1,
-                                                  RegTensor<uint16_t> &nzIndex, MaskReg &fpMask)
+                                                  MaskReg &fpMask)
     {
         RegTensor<bfloat16_t> packed;
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, v1, fpMask);
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, v0, fpMask);
         MaskReg all = CreateMask<half, MaskPattern::ALL>();
-        Scatter(dst + row * 16, packed, nzIndex, all);
+        StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(dst + row * 16, packed, 16u, all);
         RegTensor<float> hi0, hi1, low0, low1;
         CastHalf2Float<bfloat16_t>(hi0, hi1, packed, all);
         Sub(low0, v0, hi0, fpMask);
         Sub(low1, v1, hi1, fpMask);
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, low1, fpMask);
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, low0, fpMask);
-        Scatter(dst + localCount + row * 16, packed, nzIndex, all);
+        StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(dst + localCount + row * 16, packed, 16u, all);
     }
 
     __simd_callee__ inline void KdaStoreSingleNz128(__ubuf__ bfloat16_t *dst, uint32_t row, RegTensor<float> &v0,
-                                                    RegTensor<float> &v1, RegTensor<uint16_t> &nzIndex, MaskReg &fpMask)
+                                                    RegTensor<float> &v1, MaskReg &fpMask)
     {
         RegTensor<bfloat16_t> packed;
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, v1, fpMask);
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, v0, fpMask);
         MaskReg all = CreateMask<half, MaskPattern::ALL>();
-        Scatter(dst + row * 16, packed, nzIndex, all);
+        StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(dst + row * 16, packed, 16u, all);
     }
 
     template <int LANE>
@@ -507,16 +501,10 @@ public:
         __VEC_SCOPE__
         {
             MaskReg full = CreateMask<float, MaskPattern::ALL>();
-            MaskReg indexMask = CreateMask<half, MaskPattern::ALL>();
-            RegTensor<uint16_t> column, block, nzIndex;
-            Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-            ShiftRights(block, column, int16_t(4), indexMask);
-            Muls(block, block, uint16_t(240), indexMask);
-            Add(nzIndex, column, block, indexMask);
             for (uint16_t row = 0; row < 16; ++row) {
                 RegTensor<float> v0, v1;
                 KdaLoadF32(v0, v1, src + row * 128, full);
-                KdaStorePairNz128(out, row, 2048, v0, v1, nzIndex, full);
+                KdaStorePairNz128(out, row, 2048, v0, v1, full);
             }
         }
     }
@@ -561,12 +549,6 @@ public:
         __VEC_SCOPE__
         {
             MaskReg full = CreateMask<float, MaskPattern::ALL>();
-            RegTensor<uint16_t> column, block, nzIndex;
-            MaskReg indexMask = CreateMask<half, MaskPattern::ALL>();
-            Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-            ShiftRights(block, column, int16_t(4), indexMask);
-            Muls(block, block, uint16_t(240), indexMask);
-            Add(nzIndex, column, block, indexMask);
             for (uint16_t row = 0; row < 16; ++row) {
                 RegTensor<float> value;
                 LoadAlign(value, raw + row * 32);
@@ -585,9 +567,9 @@ public:
                 uint32_t count = 32;
                 MaskReg mask = UpdateMask<bfloat16_t>(count);
                 DeInterleave(packed, unused, high, high);
-                Scatter(nz + row * 16, packed, nzIndex, mask);
+                StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nz + row * 16, packed, 16u, mask);
                 DeInterleave(packed, unused, low, low);
-                Scatter(nz + 512 + row * 16, packed, nzIndex, mask);
+                StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nz + 512 + row * 16, packed, 16u, mask);
             }
         }
     }
@@ -617,12 +599,6 @@ public:
         __VEC_SCOPE__
         {
             MaskReg full = CreateMask<float, MaskPattern::ALL>();
-            RegTensor<uint16_t> column, block, nzIndex;
-            MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
-            Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-            ShiftRights(block, column, int16_t(4), bfMask);
-            Muls(block, block, uint16_t(240), bfMask);
-            Add(nzIndex, column, block, bfMask);
             for (uint16_t row = 0; row < 16; ++row) {
                 const uint32_t offset = row * 128;
                 RegTensor<float> g0, g1, k0, k1;
@@ -640,7 +616,7 @@ public:
                 LoadIn<float, true>(b1, betaEff + row);
                 Mul(k0, k0, b0, full);
                 Mul(k1, k1, b1, full);
-                KdaStoreSingleNz128(bkeNz, row, k0, k1, nzIndex, full);
+                KdaStoreSingleNz128(bkeNz, row, k0, k1, full);
             }
         }
     }
@@ -684,12 +660,6 @@ public:
         __VEC_SCOPE__
         {
             MaskReg full = CreateMask<float, MaskPattern::ALL>();
-            RegTensor<uint16_t> column, block, nzIndex;
-            MaskReg indexMask = CreateMask<half, MaskPattern::ALL>();
-            Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-            ShiftRights(block, column, int16_t(4), indexMask);
-            Muls(block, block, uint16_t(240), indexMask);
-            Add(nzIndex, column, block, indexMask);
             RegTensor<float> lastRaw0, lastRaw1, lastExp0, lastExp1;
             KdaLoadF32(lastRaw0, lastRaw1, last, full);
             Muls(lastExp0, lastRaw0, KDA_LN2, full);
@@ -814,11 +784,6 @@ public:
         {
             MaskReg full = CreateMask<float, MaskPattern::ALL>();
             MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
-            RegTensor<uint16_t> column, block, nzIndex;
-            Arange(reinterpret_cast<RegTensor<int16_t> &>(column), int16_t(0));
-            ShiftRights(block, column, int16_t(4), bfMask);
-            Muls(block, block, uint16_t(240), bfMask);
-            Add(nzIndex, column, block, bfMask);
             RegTensor<bfloat16_t> zeroBf;
             Duplicate(zeroBf, static_cast<bfloat16_t>(0), bfMask);
             // Both panels share the same row loads and conversions.
@@ -852,7 +817,7 @@ public:
                         Exp(inv1, inv1, full);
                         Mul(inv0, inv0, k0, full);
                         Mul(inv1, inv1, k1, full);
-                        KdaStorePairNz128(knBand, row, 2048, inv0, inv1, nzIndex, full);
+                        KdaStorePairNz128(knBand, row, 2048, inv0, inv1, full);
                     } else {
                         StoreAlign(knBand + row * 128, zeroBf, bfMask);
                         StoreAlign(knBand + 2048 + row * 128, zeroBf, bfMask);
@@ -867,12 +832,12 @@ public:
                         Exp(pos1, pos1, full);
                         Mul(result0, q0, pos0, full);
                         Mul(result1, q1, pos1, full);
-                        KdaStorePairNz128(qpBand, row, 2048, result0, result1, nzIndex, full);
+                        KdaStorePairNz128(qpBand, row, 2048, result0, result1, full);
                         Mul(result0, k0, pos0, full);
                         Mul(result1, k1, pos1, full);
                         Mul(result0, result0, betaFp, full);
                         Mul(result1, result1, betaFp, full);
-                        KdaStorePairNz128(bpBand, row, 2048, result0, result1, nzIndex, full);
+                        KdaStorePairNz128(bpBand, row, 2048, result0, result1, full);
                     } else {
                         StoreAlign(qpBand + row * 128, zeroBf, bfMask);
                         StoreAlign(qpBand + 2048 + row * 128, zeroBf, bfMask);
