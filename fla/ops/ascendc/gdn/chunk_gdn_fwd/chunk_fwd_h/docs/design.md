@@ -305,9 +305,10 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 ## 7. 变长序列
 
 变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且非递减。
-空序列不生成 chunk，递推为恒等映射。A2 和 A5 请求末态时，在扫描开始前
-由每个 AIC 组的第一个 AIV 按原序列编号轮转处理，仅将空序列各 head 的初态
-原样写回或在无初态时写零。临时 UB 至多 64 KiB，写回完成后交给扫描器复用。
+空序列不生成 chunk，递推为恒等映射。A2 和 A5 的普通扫描在现有工作单元中处理 chunk 数为 0 的序列。
+请求末态时，各 AIV 只写回自己负责的 head，按原始布局复制初态或写零，不进入 Cube 流水。
+A5 使用两个 P/D 槽之后的状态区，避免与下一工作单元的 Fixpipe 输出重叠。
+A2 gated 在原有边界压缩循环中写回空序列。
 空序列与非空序列的末态写回区间互斥。
 `chunk_indices` 若存在，必须是 sequence-major canonical `(seq_id, chunk_id)`。连续 head task
 区间跨 sequence 时按边界拆为独立 work unit；同一 sequence 的不同 value head 也可分配到

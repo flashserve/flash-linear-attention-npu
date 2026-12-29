@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <type_traits>
 #include "kernel_operator.h"
+#include "chunk_fwd_h_vec.h"
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
@@ -706,8 +707,10 @@ struct BlockSchedulerGdnFwdHPreload {
     CATLASS_DEVICE
     BlockSchedulerGdnFwdHPreload() {}
 
+    template <typename StateT = void>
     CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, const ChunkGatedDeltaRuleFwdHTilingData &tiling, uint32_t coreIdx, uint32_t coreNum) {
+    void Init(GM_ADDR cu_seqlens, const ChunkGatedDeltaRuleFwdHTilingData &tiling, uint32_t coreIdx,
+              uint32_t coreNum, GM_ADDR initial = nullptr, GM_ADDR finalState = nullptr) {
 
         batch = tiling.batch;
         seqlen = tiling.seqlen;
@@ -736,6 +739,12 @@ struct BlockSchedulerGdnFwdHPreload {
                 if (currSeq > prevSeq) {
                     actualBatch++;
                     chunkSum += (static_cast<uint64_t>(currSeq - prevSeq) + chunkSize - 1) / chunkSize;
+                } else if constexpr (!std::is_void_v<StateT>) {
+                    // This traversal drops the empty sequence from the preload queue.
+                    if (storeFinalState && AscendC::GetSubBlockIdx() == 0 && (b - 1) % coreNum == coreIdx) {
+                        GDN::FwdHWriteSkippedHeads<StateT>(useInitialState ? initial : nullptr, finalState,
+                            static_cast<uint64_t>(b - 1) * vNumHead, vNumHead, 1);
+                    }
                 }
                 prevSeq = currSeq;
             }
@@ -969,9 +978,12 @@ struct BlockSchedulerGdnFwdHPreloadVec : public BlockSchedulerGdnFwdHPreload {
     CATLASS_DEVICE
     BlockSchedulerGdnFwdHPreloadVec() {}
 
+    template <typename StateT>
     CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, const ChunkGatedDeltaRuleFwdHTilingData &tiling) {
-        BlockSchedulerGdnFwdHPreload::Init(cu_seqlens, tiling, AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum());
+    void Init(GM_ADDR cu_seqlens, const ChunkGatedDeltaRuleFwdHTilingData &tiling,
+              GM_ADDR initial, GM_ADDR finalState) {
+        BlockSchedulerGdnFwdHPreload::Init<StateT>(cu_seqlens, tiling,
+            AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum(), initial, finalState);
     }
 
 };
@@ -1784,7 +1796,7 @@ public:
         }
 
         if ASCEND_IS_AIV {
-            vecBlockScheduler.Init(cu_seqlens, tiling);
+            vecBlockScheduler.template Init<ElementFinalState>(cu_seqlens, tiling, inital_state, final_state);
         }
     }
     
