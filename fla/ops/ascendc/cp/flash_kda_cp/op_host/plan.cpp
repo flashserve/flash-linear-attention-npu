@@ -185,6 +185,27 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
 } // namespace FlashKdaCp::Host
 
 namespace FlashKdaCp::Host {
+// Extra cached rows must amortize the affine summary and the prefix tree.
+// Only replicated boundaries, the agreed budget and the requested output set
+// enter this decision. A local segment count would diverge across ranks.
+static bool CacheRelay(const FlashKdaCpShape &s, Contract::Saves saves, int groups, bool folded)
+{
+    const int width = s.tokens / (folded ? 2 : 1);
+    int64_t chain = 0;
+    for (int i = 1; i < s.boundaryCount; ++i) {
+        chain = std::max(chain, s.cuSeqlens[i]-s.cuSeqlens[i-1]);
+    }
+    const int waves = (s.heads + groups - 1) / groups;
+    // Charge an extra local pass if a published shard cannot stay resident.
+    // A replay of full caches also has to reconstruct every transformed tile.
+    const bool replay = width > DirectTiles * Chunk;
+    const int replayCost = !replay ? 0 : (saves == Contract::Saves::Full ? 3 : 2);
+    // A short prefix can be cheaper to relay than to form an affine summary.
+    // Training exports amortize a split at a smaller chain-to-shard ratio.
+    const int startup = saves == Contract::Saves::Intermediate ? 2 : 1;
+    return chain <= int64_t(waves + startup + replayCost) * s.tokens;
+}
+
 // Keep global sequence numbers and logical part numbers distinct. The two
 // pieces touching the midpoint are adjacent on the same physical rank.
 bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
@@ -249,13 +270,8 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         if (folded && !side && pos != b.front) return false;
     }
     if (pos + 1 != b.length) return false;
-    // A single owner sees every true entry, including the local turn.
-    if (b.saves != Contract::Saves::None && b.protocol == FLASH_KDA_CP_DOUBLING) return true;
-    if (b.saves != Contract::Saves::None && !b.protocol && slice.Width() > 1) {
-        slice.Bind(plan);
-        return true;
-    }
-    if ((b.saves != Contract::Saves::None && !b.protocol) || b.protocol == FLASH_KDA_CP_RELAY) {
+    // Explicit relay remains distinct from requesting a checkpoint.
+    if (b.protocol == FLASH_KDA_CP_RELAY) {
         plan.route = FLASH_KDA_CP_ZIGZAG_C1;
         plan.words = HeaderWords;
         return true;
@@ -267,12 +283,22 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     // In units of tokens on a single worker, a pipelined recurrence
     // pays for the longest dependency chain and the remaining head waves.
     // A scan pays for local summary and output passes in every wave.
-    int64_t longestChain = 0;
-    for (int i = 1; i < n; ++i) longestChain = std::max(longestChain, e[i]-e[i-1]);
-    const int waves = (s.heads + groups - 1) / groups;
-    if (!b.protocol && longestChain <= int64_t(waves + 1) * s.tokens) {
-        plan.route = FLASH_KDA_CP_ZIGZAG_C1;
-        return true;
+    if (!b.protocol) {
+        const bool saved = b.saves != Contract::Saves::None;
+        bool relay;
+        if (saved) {
+            relay = CacheRelay(s, b.saves, groups, folded);
+        } else {
+            int64_t longestChain = 0;
+            for (int i = 1; i < n; ++i) longestChain = std::max(longestChain, e[i]-e[i-1]);
+            const int waves = (s.heads + groups - 1) / groups;
+            relay = longestChain <= int64_t(waves + 1) * s.tokens;
+        }
+        if (relay) {
+            plan.route = FLASH_KDA_CP_ZIGZAG_C1;
+            if (saved) plan.words = HeaderWords;
+            return true;
+        }
     }
     if (b.protocol == FLASH_KDA_CP_DOUBLING) return true;
     const bool singleChain = n == 2;

@@ -45,7 +45,7 @@ Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
     const int limit = std::min(budget, shortest / (2 * pair));
     for (int time = 2; time <= limit; ++time) {
         const int peak = (maxRows / pair + time - 1) / time;
-        if (peak * pair + (aligned ? 0 : pair - 1) > DirectTiles * Chunk) continue;
+        if (int64_t(peak) * pair + (aligned ? 0 : pair - 1) > DirectTiles * Chunk) continue;
         const int slow = 2 * ((longest / pair + time - 1) / time) + Tiles(longest % pair);
         const Work cost = Work(slow) * (fixed + W::Direct) + Work(Depth(time)) * 2 * W::Compose;
         if (cost < best) {

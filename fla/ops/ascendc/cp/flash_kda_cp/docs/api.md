@@ -188,14 +188,17 @@ SHMEM 库，打开会话时核对 ABI、库摘要与各 Rank 参数。仅支持 
 
 | exchange_mode | A3 行为 |
 |---|---|
-| None 或 auto | 原有自动规划。请求 h 或训练缓存时使用 C1 逐段接力，以获取真实入口 |
+| None 或 auto | 普通推理沿用原策略。保存缓存时，根据分片、可用核数、Head 波次、序列跨度及保存模式选择接力、倍增、多根树或时间切分 |
 | intra_direct_relay | 单机 C1 接力，允许保存缓存 |
-| ptp_scan_em | 倍增扫描，不允许显式要求保存缓存 |
-| hierarchical_scan | 条件满足时用多根树，否则倍增，不允许显式要求保存缓存 |
+| ptp_scan_em | 倍增扫描，支持保存缓存 |
+| hierarchical_scan | 满足多根树条件时用多根树，否则倍增，支持保存缓存 |
 
 `multiroot=True/False` 在 auto 下分别选择分层扫描或倍增，不能和相矛盾的协议同时传入。
 `max_cache_mb` 为 64 至 8192 的整数，限制可选的扫描额外缓存，超出时保留有界重算。
 该参数不限制必要的工作区和调用方要求保存的输出。
+任意 Rank 超过 64 段时，全组优先走动态段协议，独立段按长度和 Head 分配。
+可选任务表每个本地段占 8 字节，会话按峰值复用。C 入口另存一份 INT32 本地边界。
+这两项和调用者持有的上下文不在基础工作区估算内。
 `estimate_flash_kda_cp_memory_bytes` 按 `enable_training`、`disable_recompute`、
 `return_intermediate_states`、归一化与 sigmoid 选项分别计算 `out_bytes`、
 `final_state_bytes` 和 `cache_bytes`。建议传入实际 `qk_heads`、`num_segments`、
