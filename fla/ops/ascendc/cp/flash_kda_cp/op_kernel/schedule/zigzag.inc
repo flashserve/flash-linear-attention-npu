@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 // Included inside FlashKdaCp by zigzag.h. Keep declaration order.
 #ifdef FLA_CP_EXTENDED
-template<uint32_t Gate, bool Roots, bool Extended>
+template<uint32_t Gate, bool Roots, unsigned Extended>
 #else
 template<uint32_t Gate, bool Roots>
 #endif
@@ -25,8 +25,9 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                   view.mode, view.scale, view.bound};
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
-    if (view.mode & Contract::WithIO)
-        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+#ifdef FLA_CP_IO
+    inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+#endif
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
     const auto* links = reinterpret_cast<__gm__ Links*>(meta + sizeof(View));

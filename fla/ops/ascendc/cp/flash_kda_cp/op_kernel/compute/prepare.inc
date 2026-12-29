@@ -75,10 +75,12 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.k = src.k + qkBytes;
     a.v = src.v + offsetBytes;
 #ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
     a.io = src.io;
     a.valueRow = row;
     a.qkRow = qkBytes / (K * sizeof(bfloat16_t));
     a.ownsQk = h % src.qkGroup == 0;
+#endif
     a.tiling.hasDtBias = src.bias != nullptr;
     if (a.tiling.hasDtBias) a.dtBias = src.bias + uint64_t(h) * K * sizeof(float);
     a.gateFloat = (src.mode & Contract::GateFloat) != 0;
@@ -89,7 +91,7 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.rawGate = src.gate + offsetBytes;
     a.beta = src.beta + row * sizeof(bfloat16_t);
 #endif
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
     if (src.io) {
         auto strides = src.io->stride;
         a.q = src.q + (strides[0][0]*qkHead + strides[0][1]*pos)*2;

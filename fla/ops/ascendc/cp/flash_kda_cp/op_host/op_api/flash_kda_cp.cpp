@@ -15,7 +15,7 @@ int kda_reserve_mix(int launch, int primary, int scan, int heads, int tokens, in
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
-                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged, bool extended, uint8_t *bias, uint8_t *initial, uint8_t *final);
+                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged, unsigned extended, uint8_t *bias, uint8_t *initial, uint8_t *final);
 int kda_close();
 void *kda_error_line();
 }
@@ -242,10 +242,13 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
         if (rc) return session.Fail(rc);
         session.dirty = false;
     }
+    const bool typed = (mode & ExtendedMask) ||
+                       (session.protocol && session.route == FLASH_KDA_CP_ZIGZAG);
+    const unsigned family = io ? 2u : unsigned(typed);
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
                        DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged,
-                       (mode & ExtendedMask) != 0 || (session.protocol && session.route == FLASH_KDA_CP_ZIGZAG), DevicePtr(bias), DevicePtr(initial), DevicePtr(final));
+                       family, DevicePtr(bias), DevicePtr(initial), DevicePtr(final));
     if (rc) return session.Fail(rc);
     rc = aclrtMemcpyAsync(slot + CopyBytes, StatusBytes, kda_error_line(), StatusBytes,
                           ACL_MEMCPY_DEVICE_TO_HOST, session.stream);

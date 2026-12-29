@@ -227,7 +227,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
                            uint8_t* q, uint8_t* k,
                            uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta
 #ifdef FLA_CP_MIX
-                           , bool multiRoot, bool ragged, bool extended, uint8_t *bias, uint8_t *initial, uint8_t *final
+                           , bool multiRoot, bool ragged, unsigned extended, uint8_t *bias, uint8_t *initial, uint8_t *final
 #endif
                            )
 {
@@ -255,7 +255,9 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         args.channelLevels = session.levels;
         args.extension = arena + session.DirectedBase();
     }
-    if (extended) {
+    if (extended == 2) {
+        if (!LaunchIO(key, args, bias, initial, final)) return -1;
+    } else if (extended) {
         if (!LaunchExtended(key, args, bias, initial, final)) return -1;
     } else if (!VisitVariant<false>(key, [&](auto spec) {
         using V = decltype(spec);

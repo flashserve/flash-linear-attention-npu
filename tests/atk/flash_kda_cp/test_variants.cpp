@@ -14,7 +14,7 @@ int main()
     for (unsigned a = 0; a <= 2; ++a)
     for (unsigned m = 0; m <= 2; ++m)
     for (unsigned g = 0; g <= 2; ++g)
-    for (unsigned e = 0; e <= 2; ++e) {
+    for (unsigned e = 0; e <= 3; ++e) {
         if (!LegalVariant(r,a,m,g,e)) { ++rejected; continue; }
         const auto key = GET_TPL_TILING_KEY(r,a,m,g,e);
         assert(seen.insert(key).second);
@@ -24,10 +24,11 @@ int main()
             ++calls;
             assert(r == V::route && a == V::assisted && m == V::roots && g == V::ragged && e == V::extended);
         };
-        assert(VisitVariant<true>(key,check) == bool(e));
-        assert(VisitVariant<false>(key,check) == !e);
+        assert(VisitVariant<2>(key,check) == (e == 2));
+        assert(VisitVariant<1>(key,check) == (e == 1));
+        assert(VisitVariant<0>(key,check) == !e);
         assert(calls == 1);
     }
-    assert(seen.size() == 22 && rejected == 869);
-    std::puts("22 unique CANN keys, 869 rejected, one dispatch per legal key");
+    assert(seen.size() == 26 && rejected == 1162);
+    std::puts("26 unique CANN keys, 1162 rejected, one dispatch per legal key");
 }

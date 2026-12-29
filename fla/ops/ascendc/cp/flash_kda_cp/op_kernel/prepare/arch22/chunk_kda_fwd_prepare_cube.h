@@ -206,7 +206,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             CopyNz(L1(lane,L1RhsK),source[RhsK/2],64,128);
 #endif
             CopyNz(L1(lane,L1RhsV),source[RhsV/2],64,128);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
             constexpr uint32_t identity = L1RhsV + 64*128*2;
             static_assert(identity + 64*64*2 <= L1LaneBytes);
             if (a_.io && a_.io->akk) CopyNz(L1(lane,identity),source[Eye/2],64,64);
@@ -247,7 +247,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         auto B=lb_.Get<bfloat16_t>()[lane*16384];
         WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
         LoadA(A,L1(lane,X),m,m);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io && a_.io->akk) {
             // Export the merged inverse, including cross-leaf terms. B is
             // released before loading RHS. Each L0C result has one consumer.
@@ -293,7 +293,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
 #endif
             SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
             // Next head uses distinct A/B banks while this head's MAC is active.
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
             const bool saveInverse = a_.io && a_.io->akk;
             if(!saveInverse && lane==0 && w_.active[1]) PreloadWu(1);
 #else
@@ -330,7 +330,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off),C[8192],p);
 #endif
             SetFlag<HardEvent::FIX_M>(cFree_);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
             if(saveInverse && lane==0 && w_.active[1]) PreloadWu(1);
 #endif
         }

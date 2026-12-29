@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Included inside FlashKdaCp by slice.h. Keep declaration order.
 #ifdef FLA_CP_EXTENDED
-template<uint32_t Gate, bool Extended>
+template<uint32_t Gate, unsigned Extended>
 #else
 template<uint32_t Gate>
 #endif
@@ -26,8 +26,9 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                   view.mode,view.scale,view.bound};
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
-    if (view.mode & Contract::WithIO)
-        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+#ifdef FLA_CP_IO
+    inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+#endif
 #endif
     const int h = worker / pt;
     const int sub = worker % pt;

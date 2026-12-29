@@ -8,7 +8,7 @@
 #include "variant_traits.h"
 
 namespace FlashKdaCp {
-template<int RouteId, bool Roots, bool Extended>
+template<int RouteId, bool Roots, unsigned Extended>
 static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
 {
     static_assert(Extended);
@@ -27,9 +27,15 @@ static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint
     }
 }
 
+#ifdef FLA_CP_IO
+constexpr unsigned Family = 2;
+bool LaunchIO(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
+#else
+constexpr unsigned Family = 1;
 bool LaunchExtended(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
+#endif
 {
-    return VisitVariant<true>(key, [&](auto spec) {
+    return VisitVariant<Family>(key, [&](auto spec) {
         using V = decltype(spec);
         Dispatch<V::route, V::roots, V::extended>(a, bias, initial, final);
     });

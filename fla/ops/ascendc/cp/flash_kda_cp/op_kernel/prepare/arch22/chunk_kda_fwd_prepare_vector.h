@@ -135,7 +135,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
 #endif
     }
 #endif
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
     // Head and window offsets have already been applied. The two virtual
     // time lanes occupy adjacent parts of this physical head.
     template<class T>
@@ -188,7 +188,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         }
         VBarrier();
         const auto &t=a_.tiling;uint32_t h=w_.head[lane_],qh=w_.qh[lane_];
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io) {
             ReadView(q_,a_.q,0,Row());
             ReadView(k_,a_.k,1,Row());
@@ -203,12 +203,15 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         auto gateRaw=work_.template ReinterpretCast<bfloat16_t>();
         auto raw=small_[2048].template ReinterpretCast<bfloat16_t>();
         const auto go=GateInputOffset(t,w_,h,128), bo=BetaInputOffset(t,w_,h);
+#ifdef FLA_CP_IO
         if (a_.io) {
             if (a_.gateFloat) ReadView(g_,a_.rawGate,3,Row());
             else ReadView(gateRaw,a_.rawGate,3,Row());
             if (a_.betaFloat) ReadView(beta_,a_.beta,4,Row());
             else ReadView(raw,a_.beta,4,Row());
-        } else {
+        } else
+#endif
+        {
             if (a_.gateFloat) Read(g_,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
             else Read(gateRaw,a_.rawGate,go,w_.rows,128,t.valueHeadNum,false,true);
             if (a_.betaFloat) Read(beta_,a_.beta,bo,1,w_.rows,1,false);
@@ -294,7 +297,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             if(t.betaMode==2){Muls(beta_,beta_,2.0F,w_.rows);VBarrier();}
         }
         Normalize(q_,qr_);Normalize(k_,kr_,true);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io && a_.io->h0) {
             const auto &io = *a_.io;
             const auto row = a_.qkRow + Row();
@@ -320,7 +323,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io && a_.io->gk)
             Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,g_,w_.rows*128);
 #endif
@@ -533,7 +536,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     __aicore__ inline void LoadValue(LocalTensor<bfloat16_t> dst,uint32_t h) {
         const auto &t=a_.tiling;
         if(w_.rows<64) {Duplicate(dst,bfloat16_t(0),8192);VBarrier();}
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io) {
             ReadView(dst,a_.v,2,Row());
             return;
@@ -611,7 +614,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if(t.outputMode==2)Write(a_.qg,Out(t,w_,h,t.valueHeadNum,128),qg,count,false);
         Cast(values,qg,RoundMode::CAST_NONE,count);VBarrier();Muls(values,values,t.scale,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io && a_.io->qg)
             Write(reinterpret_cast<GM_ADDR>(a_.io->qg),(a_.valueRow+Row())*128,v_,count,false);
 #endif
@@ -641,7 +644,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.kg,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io && a_.io->kg)
             Write(reinterpret_cast<GM_ADDR>(a_.io->kg),(a_.valueRow+Row())*128,v_,count,false);
 #endif
@@ -777,7 +780,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         {
             Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
         }
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (a_.io && a_.io->aqk)
             Write(reinterpret_cast<GM_ADDR>(a_.io->aqk),(a_.valueRow+Row())*64,v_,w_.rows*64,false);
 #endif

@@ -4,13 +4,13 @@
 #include "../op_kernel/flash_kda_cp_tiling_key.h"
 
 namespace FlashKdaCp {
-template<int Route, bool Assisted, bool MultiRoot, bool Ragged, bool Extended>
+template<int Route, bool Assisted, bool MultiRoot, bool Ragged, unsigned Extended>
 struct Variant {
     static constexpr int route = Route;
     static constexpr bool assisted = Assisted;
     static constexpr bool roots = MultiRoot;
     static constexpr bool ragged = Ragged;
-    static constexpr bool extended = Extended;
+    static constexpr unsigned extended = Extended;
     static constexpr bool directed = Route == FLASH_KDA_CP_SLICE || Route == FLASH_KDA_CP_ZIGZAG ||
                                      Route == FLASH_KDA_CP_ZIGZAG_C1;
     static_assert(!directed || (!assisted && !ragged));
@@ -24,7 +24,9 @@ inline bool LegalVariant(unsigned route, unsigned aux, unsigned mr, unsigned rag
 #define KDA_ROW(R, A, M, G, E) if (route == FLASH_KDA_CP_##R && aux == A && mr == M && ragged == G && ext == E) return true;
 #define KDA_BASE(R, A, M, G) KDA_ROW(R, A, M, G, 0)
 #define KDA_EXT(R, A, M, G) KDA_ROW(R, A, M, G, 1)
+#define KDA_IO(R, A, M, G) KDA_ROW(R, A, M, G, 2)
 #include "variants.def"
+#undef KDA_IO
 #undef KDA_EXT
 #undef KDA_BASE
 #undef KDA_ROW
@@ -32,11 +34,11 @@ inline bool LegalVariant(unsigned route, unsigned aux, unsigned mr, unsigned rag
 }
 
 // A host-only visitor. Each instantiation references exactly one translation-unit family.
-template<bool Extended, typename Visitor>
+template<unsigned Extended, typename Visitor>
 inline bool VisitVariant(uint64_t key, Visitor visit)
 {
 #define KDA_ROW(R, A, M, G, E) \
-    if constexpr (Extended == bool(E)) { \
+    if constexpr (Extended == E) { \
         if (key == GET_TPL_TILING_KEY(FLASH_KDA_CP_##R, A, M, G, E)) { \
             visit(Variant<FLASH_KDA_CP_##R, A, M, G, E>{}); \
             return true; \
@@ -44,7 +46,9 @@ inline bool VisitVariant(uint64_t key, Visitor visit)
     }
 #define KDA_BASE(R, A, M, G) KDA_ROW(R, A, M, G, 0)
 #define KDA_EXT(R, A, M, G) KDA_ROW(R, A, M, G, 1)
+#define KDA_IO(R, A, M, G) KDA_ROW(R, A, M, G, 2)
 #include "variants.def"
+#undef KDA_IO
 #undef KDA_EXT
 #undef KDA_BASE
 #undef KDA_ROW

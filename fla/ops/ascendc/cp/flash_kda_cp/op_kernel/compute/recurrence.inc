@@ -45,7 +45,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
 #endif
                                )
 {
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
     const bool localX = LOCAL_X && !(io && io->corrected);
 #else
     constexpr bool localX = LOCAL_X;
@@ -97,7 +97,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
         auto h = Gm<float>(entry ? entry : Bytes(group.left.b))[row];
         DataCopy(state, h, HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
         if (io && io->h0 && seedRow >= 0)
             ExportState(pipe,reinterpret_cast<GM_ADDR>(io->h0) + uint64_t(seedRow)*STATE_BYTES,state,work,vk);
 #endif
@@ -105,7 +105,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             if (incoming && tile + offset == incoming->tile) {
                 incoming->Wait(group);
             }
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
             if (io && io->h) {
                 // UB residual is dead between tiles. TransposeState borrows
                 // its first words for offsets before this tile computes X.
@@ -142,7 +142,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                 Fence<HardEvent::MTE2_V>(pipe);
                 Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
                 CrossCoreWaitFlag<2, PIPE_MTE2>(1);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
                 if (io && io->w) {
                     // Flag 1 retires the cube's shadow read. Preserve
                     // the public positive W despite the private -W cache.
@@ -183,7 +183,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                     DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[CacheIndex(s, tile, alternate, offset) * TILE + tok + n], u[n], HALF_X - n);
                 }
                 Fence<HardEvent::V_MTE3>(pipe);
-#ifdef FLA_CP_EXTENDED
+#ifdef FLA_CP_IO
                 if (io && io->corrected && live > 0) {
                     DataCopy(Gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(io->corrected))[
                         valueRow*K + tile*TILE + tok],u,live < HALF_X ? live : HALF_X);

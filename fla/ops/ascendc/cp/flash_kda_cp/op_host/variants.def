@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Ordered specialization manifest. No header guard: included for validation and dispatch.
-// Family(route, assisted, multi-root, ragged). Four extended instances share one TU.
+// Family(route, assisted, multi-root, ragged). Each non-base family shares one TU.
 KDA_BASE(COLUMNS, 0, 0, 0)
 KDA_BASE(COLUMNS, 0, 0, 1)
 KDA_BASE(DIRECT, 0, 0, 0)
@@ -23,3 +23,7 @@ KDA_EXT(SLICE, 0, 0, 0)
 KDA_EXT(ZIGZAG_C1, 0, 0, 0)
 KDA_EXT(ZIGZAG, 0, 1, 0)
 KDA_EXT(ZIGZAG, 0, 0, 0)
+KDA_IO(SLICE, 0, 0, 0)
+KDA_IO(ZIGZAG_C1, 0, 0, 0)
+KDA_IO(ZIGZAG, 0, 1, 0)
+KDA_IO(ZIGZAG, 0, 0, 0)
