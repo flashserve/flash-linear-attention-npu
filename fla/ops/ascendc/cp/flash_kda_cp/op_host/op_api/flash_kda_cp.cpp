@@ -44,7 +44,8 @@ constexpr int Poisoned = -10;
 struct Binding {
     uintptr_t globalId = 0, localId = 0;
     int hv, tokens, count, length, pre, post, front, preBack, postBack;
-    bool extended, splitTurn, relay;
+    bool extended, splitTurn;
+    FlashKdaCp::Contract::Saves saves;
     int chunks;
 
     bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
@@ -55,7 +56,7 @@ struct Binding {
                length == x.length && pre == x.pre && post == x.post &&
             front == x.front && preBack == x.preBack && postBack == x.postBack &&
                extended == bool(x.mode & ExtendedMask) && splitTurn == bool(x.mode & StateMask) &&
-               relay == bool(x.mode & FlashKdaCp::Contract::WithCheckpoints) && chunks == x.chunks;
+               saves == x.saves && chunks == x.chunks;
     }
 };
 struct Session {
@@ -352,7 +353,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
     ShardBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, bool(x.mode & StateMask)};
-    zig.relay = (x.mode & FlashKdaCp::Contract::WithCheckpoints) != 0;
+    zig.saves = x.saves;
     zig.protocol = session.protocol;
     if (x.chunks) {
         int64_t chunks = 0;
@@ -373,7 +374,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
                            x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,
-                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask), zig.relay, x.chunks};
+                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask), zig.saves, x.chunks};
     }
     return rc;
 }

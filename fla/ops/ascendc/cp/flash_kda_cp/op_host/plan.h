@@ -80,7 +80,7 @@ struct ShardBinding {
     const int32_t *local;
     int length, front, pre[2], post[2];
     bool splitTurn = false;
-    bool relay = false;
+    Contract::Saves saves = Contract::Saves::None;
     int protocol = 0;
 };
 using ZigzagBinding = ShardBinding;

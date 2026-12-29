@@ -277,7 +277,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         signature = (cp_context.batch_id, cp_context.partition_layout, layout, q.shape, hv, factor, bound, safe_gate,
                      use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None,
                      g.dtype, beta.dtype, bias is not None, seed is not None,
-                     output_final_state, state_v_first, training, full, save_h,
+                     output_final_state, state_v_first, training, full, save_h, session._protocol,
                      layout in ("BSND", "TND") or training or save_h or
                      any(not x.is_contiguous() for x in inputs))
     except (ValueError, TypeError, NotImplementedError, OverflowError, RuntimeError) as exc:

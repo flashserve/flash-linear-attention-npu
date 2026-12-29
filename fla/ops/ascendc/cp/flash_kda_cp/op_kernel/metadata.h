@@ -36,6 +36,8 @@ constexpr int WithSeed = 128;
 constexpr int WithFinal = 256, StateVK = 512;
 constexpr int WithIO = 1024;
 constexpr int WithCheckpoints = 2048;
+// Host plan identity, never a TilingKey or part of the public ABI.
+enum class Saves : uint8_t { None, Intermediate, Recompute, RecomputeH, Full };
 constexpr int StateMask = WithSeed | WithFinal | WithCheckpoints;
 constexpr int PlanWords = HeaderWords + 2 * Levels * MaxSegments + MultiRootLayout::Words;
 constexpr int IoWord = (PlanWords + 1) & ~1;

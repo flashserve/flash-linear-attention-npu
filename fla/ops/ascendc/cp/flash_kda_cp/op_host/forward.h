@@ -14,6 +14,7 @@ struct ForwardArgs {
     void *final;
     Contract::ForwardIO io{};
     int chunks = 0;
+    Contract::Saves saves = Contract::Saves::None;
 };
 int RunForward(aclrtStream stream, const ForwardArgs &x);
 } // namespace FlashKdaCp::Host

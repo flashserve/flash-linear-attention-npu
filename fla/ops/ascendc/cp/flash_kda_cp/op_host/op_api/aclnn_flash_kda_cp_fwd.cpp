@@ -114,6 +114,13 @@ aclnnStatus Launch(void*, const op::OpArgContext* args, aclrtStream stream) noex
             *target[i] = reinterpret_cast<uintptr_t>(tensor->GetData());
             if (i == 8) x.chunks = tensor->GetViewShape().GetDim(0);
         }
+        // Resolve from the validated output set, independently of protocol.
+        using FlashKdaCp::Contract::Saves;
+        if (io.gk) x.saves = Saves::Full;
+        else if (io.h0) x.saves = io.h ? Saves::RecomputeH : Saves::Recompute;
+        else if (io.h) x.saves = Saves::Intermediate;
+        if ((x.saves != Saves::None) != bool(x.mode & FlashKdaCp::Contract::WithCheckpoints))
+            return ACLNN_ERR_PARAM_INVALID;
         for (int i = 0; i < 5; ++i) {
             auto *tensor = static_cast<const aclTensor*>(inputs[i].value.data.pointer);
             if (!Strides(tensor, attr(15), i == 4, io.stride[i])) return ACLNN_ERR_PARAM_INVALID;
