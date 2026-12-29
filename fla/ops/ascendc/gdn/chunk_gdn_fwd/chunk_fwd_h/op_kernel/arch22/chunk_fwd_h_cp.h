@@ -15,6 +15,31 @@ namespace GDN {
 constexpr uint16_t FWD_H_CP_PRODUCT_READY = 9;
 constexpr uint16_t FWD_H_CP_SEED_READY = 10;
 
+// Each compact chain owns the gap before its original sequence. The last
+// chain for each head also owns the trailing gap. No cu_seqlens rescan.
+template <typename StateT>
+__aicore__ inline void FwdHCpWriteGaps(const FwdHKernelArgs &args, uint32_t chain)
+{
+    const auto &t = args.tiling;
+    if (!t.storeFinalState || !t.isVariedLen || t.batch == t.tokenBatch) {
+        return;
+    }
+    const uint32_t heads = t.vNumHead;
+    const uint32_t compact = chain / heads;
+    const uint32_t hv = chain % heads;
+    const uint32_t original = t.coreBoundsGm[2 * compact];
+    const uint32_t begin = compact == 0 ? 0 : t.coreBoundsGm[2 * (compact - 1)] + 1;
+    GM_ADDR initial = t.useInitialState ? args.initialState : nullptr;
+    if (begin < original) {
+        FwdHWriteSkippedHeads<StateT>(initial, args.finalState,
+            static_cast<uint64_t>(begin) * heads + hv, original - begin, heads);
+    }
+    if (compact + 1 == t.batch && original + 1 < t.tokenBatch) {
+        FwdHWriteSkippedHeads<StateT>(initial, args.finalState,
+            static_cast<uint64_t>(original + 1) * heads + hv, t.tokenBatch - original - 1, heads);
+    }
+}
+
 // The compact sequence index addresses scratch. Only public state pointers
 // need a displacement back to the original sequence (including empty slots).
 template <bool STATE_FP32>
@@ -337,6 +362,9 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
     const FwdHCpMixedMemory mem(args);
     if ASCEND_IS_AIV {
         if (core < chains) {
+            if (sub == 0) {
+                FwdHCpWriteGaps<bfloat16_t>(args, core);
+            }
             AscendC::TPipe pipe;
             FwdHCpMixedPrefix prefix;
             prefix.Init(core, sub);
@@ -435,6 +463,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     if ASCEND_IS_AIV {
         const uint32_t chain = core * FWD_H_AIV_COUNT + subblock;
         if (chain < chains) {
+            FwdHCpWriteGaps<float>(args, chain);
             AscendC::TPipe pipe;
             FwdHCpVector vector;
             vector.Initialize(mem, chain);
@@ -533,13 +562,6 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
 template <typename GateT, typename Policy, bool STATE_V_FIRST>
 __aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
 {
-    if ASCEND_IS_AIV {
-        if (args.tiling.storeFinalState && args.tiling.isVariedLen &&
-            args.tiling.batch < args.tiling.tokenBatch) {
-            using StateT = std::conditional_t<Policy::STATE_FP32, float, bfloat16_t>;
-            FwdHStoreEmptyStates<StateT>(args);
-        }
-    }
     if constexpr (Policy::STATE_FP32) {
         FwdHCpFp32<GateT, Policy, STATE_V_FIRST>(args);
     } else {

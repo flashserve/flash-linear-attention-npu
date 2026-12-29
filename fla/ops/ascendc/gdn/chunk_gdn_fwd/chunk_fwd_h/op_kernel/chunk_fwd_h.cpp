@@ -4,8 +4,6 @@
  * the BSD 3-Clause License (the "License").
  */
 
-#include <type_traits>
-
 #include "chunk_fwd_h_tiling_key.h"
 #include "chunk_fwd_h_policy.h"
 
@@ -56,16 +54,6 @@ struct FwdHKernelTraits {
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
 __aicore__ inline void RunFwdHScan(const FwdHKernelArgs &args)
 {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
-    if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
-        if ASCEND_IS_AIV {
-            if (args.tiling.isVariedLen) {
-                using StateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
-                FwdHStoreEmptyStates<StateT>(args);
-            }
-        }
-    }
-#endif
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     if (RunFwdHGatedDispatch<GateT, CompilePolicy, STATE_V_FIRST>(args)) {
         return;
