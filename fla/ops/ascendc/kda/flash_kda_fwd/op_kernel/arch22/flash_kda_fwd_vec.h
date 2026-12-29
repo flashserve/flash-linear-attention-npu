@@ -367,7 +367,7 @@ public:
     __aicore__ inline AscendC::LocalTensor<float> DtBiasUb()
     {
         return ubF32_[(64 * kKiB + 256) / 4];
-    } // 512 B (BG1)
+    }                                                                    // 512 B (BG1)
     __aicore__ inline AscendC::LocalTensor<float> GLastUb(uint32_t slot) // 512 B x 5 (slot 4 @ 72.25 KiB)
     {
         return (slot < 4U) ? ubF32_[(64 * kKiB + 768 + slot * 512) / 4] : ubF32_[(72 * kKiB + 256) / 4];
@@ -1298,6 +1298,80 @@ public:
         return true;
     }
 
+    // Path A Time-Split helpers: zero-state init, half-state GM save, pure boundary check, and repair state load!
+    __aicore__ inline void ZeroStateFull()
+    {
+        auto hUb = StateUb();
+        AscendC::Duplicate<float>(hUb[0], 0.0F, 8192U);
+        AscendC::Duplicate<float>(hUb[8192], 0.0F, 8192U);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void ZeroStateHalf()
+    {
+        auto hUb = StateUb();
+        AscendC::Duplicate<float>(hUb[0], 0.0F, 8192U);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void SaveStateHalfToGm(GM_ADDR dstGm)
+    {
+        auto hUb = StateUb();
+        auto *fp = reinterpret_cast<__gm__ float *>(dstGm) + subIdx_ * 8192U;
+        SyncVecPipe<AscendC::HardEvent::V_MTE3>();
+        CopyUbToGm32B(fp, hUb[0], 1, 1024);
+        SyncVecPipe<AscendC::HardEvent::MTE3_S>();
+        SyncVecPipe<AscendC::HardEvent::MTE3_V>();
+        SyncVecPipe<AscendC::HardEvent::MTE3_MTE2>();
+    }
+
+    __aicore__ inline bool CheckBoundaryDiffFp32(GM_ADDR trueHGm, GM_ADDR specHGm, float tol)
+    {
+        auto bufA = ubF32_[74 * kKiB / 4];  // [64, 128] FP32 = 32 KiB -> [74, 106)
+        auto bufB = ubF32_[106 * kKiB / 4]; // [64, 128] FP32 = 32 KiB -> [106, 138)
+        auto redTmp = ubF32_[138 * kKiB / 4];
+        auto *trueFp = reinterpret_cast<__gm__ float *>(trueHGm);
+        auto *specFp = reinterpret_cast<__gm__ float *>(specHGm);
+        float maxDiff = 0.0F;
+        for (uint32_t half = 0; half < 2U; ++half) {
+            CopyGmToUb32B(bufA, trueFp + half * 8192U, 1, 1024);
+            CopyGmToUb32B(bufB, specFp + half * 8192U, 1, 1024);
+            SyncVecPipe<AscendC::HardEvent::MTE2_V>();
+            AscendC::Sub(bufA, bufA, bufB, 64U, 128U, {1, 1, 1, 8, 8, 8});
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Abs(bufA, bufA, 64U, 128U, {1, 1, 8, 8});
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::ReduceMax<float>(redTmp, bufA, bufB, 8192U, false);
+            SyncVecPipe<AscendC::HardEvent::V_S>();
+            const float d = redTmp.GetValue(0);
+            if (d > maxDiff) {
+                maxDiff = d;
+            }
+            SyncVecPipe<AscendC::HardEvent::V_MTE2>();
+        }
+        return maxDiff > tol;
+    }
+
+    __aicore__ inline void LoadRepairStateFromGm(GM_ADDR trueHGm, GM_ADDR slot0Base)
+    {
+        auto hUb = StateUb();
+        auto hBf0 = ubBf16_[136 * kKiB / 2]; // [64, 128] BF16 = 16 KiB
+        auto hBf1 = ubBf16_[152 * kKiB / 2]; // [64, 128] BF16 = 16 KiB
+        auto *trueFp = reinterpret_cast<__gm__ float *>(trueHGm);
+        CopyGmToUb32B(hUb[0], trueFp, 1, 1024);
+        CopyGmToUb32B(hUb[8192], trueFp + 8192U, 1, 1024);
+        SyncVecPipe<AscendC::HardEvent::MTE2_V>();
+        AscendC::Cast(hBf0, hUb[0], AscendC::RoundMode::CAST_RINT, 64U, 128U, {1, 1, 4, 8});
+        AscendC::Cast(hBf1, hUb[8192], AscendC::RoundMode::CAST_RINT, 64U, 128U, {1, 1, 4, 8});
+        SyncVecPipe<AscendC::HardEvent::V_MTE3>();
+        auto *dstBf = reinterpret_cast<__gm__ bfloat16_t *>(slot0Base + kWsHBf16Off);
+        CopyUbToGm32B(dstBf, hBf0, 1, 512);
+        CopyUbToGm32B(dstBf + 8192U, hBf1, 1, 512);
+        SyncVecPipe<AscendC::HardEvent::MTE3_S>();
+        SyncVecPipe<AscendC::HardEvent::MTE3_V>();
+        SyncVecPipe<AscendC::HardEvent::MTE3_MTE2>();
+    }
+
     __aicore__ inline void StoreFinalStateBand(uint32_t seqId, uint32_t hv, uint32_t vCols, uint32_t vColOff,
                                                const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
     {
@@ -1978,6 +2052,27 @@ public:
         } else {
             AscendC::PipeBarrier<PIPE_V>();
         }
+        SetMask64();
+        VDupF32(hUb[0], 0.0F, 128U);
+        VDupF32(hUb[8192], 0.0F, 128U);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void SaveSegEndAndZeroLinked(GM_ADDR dstGm, bool storeFinal, uint32_t seqId, uint32_t hv,
+                                                   const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs)
+    {
+        auto hUb = StateUb();
+        auto *dst = reinterpret_cast<__gm__ float *>(dstGm);
+        SyncVecPipe<AscendC::HardEvent::V_MTE3>();
+        CopyUbToGm32B(dst, hUb[0], 1, 1024);
+        CopyUbToGm32B(dst + 8192U, hUb[8192], 1, 1024);
+        if (storeFinal && ((t.outputMask & kOutBitFinalState) != 0U)) {
+            const uint64_t off = (uint64_t(seqId) * t.HV + hv) * 16384ULL;
+            auto fp = reinterpret_cast<__gm__ float *>(ptrs.finalState) + off;
+            CopyUbToGm32B(fp, hUb[0], 1, 1024);
+            CopyUbToGm32B(fp + 8192U, hUb[8192], 1, 1024);
+        }
+        SyncVecPipe<AscendC::HardEvent::MTE3_V>();
         SetMask64();
         VDupF32(hUb[0], 0.0F, 128U);
         VDupF32(hUb[8192], 0.0F, 128U);
@@ -3178,7 +3273,7 @@ private:
         // Tail chunk / SaveKey==1 / useQkL2norm==0 fallback (separate noinline function -> zero register spills in
         // fast32!)
         RunS0_SafeGate32_Slow<SaveKey>(slot, seqId, tok0, validM, hk, hv, emitPub, slotBase, t, ptrs, hasNextPrefetch,
-                                       nextTok0, nextValidM, emitGLastGm);
+                                       nextTok0, nextValidM, emitGLastGm, nextSeqId, nextHv);
         if (__builtin_expect(signalP1S0aEarly, false)) {
             AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S0a);
         }
@@ -3188,7 +3283,8 @@ private:
     __aicore__ __attribute__((noinline)) void
     RunS0_SafeGate32_Slow(uint32_t slot, uint32_t seqId, uint32_t tok0, uint32_t validM, uint32_t hk, uint32_t hv,
                           bool emitPub, GM_ADDR slotBase, const FlashKdaFwdTiling &t, const FlashKdaFwdPtrs &ptrs,
-                          bool hasNextPrefetch, uint32_t nextTok0, uint32_t nextValidM, bool emitGLastGm)
+                          bool hasNextPrefetch, uint32_t nextTok0, uint32_t nextValidM, bool emitGLastGm,
+                          uint32_t nextSeqId, uint32_t nextHv)
     {
         auto gCum = ubF32_[74 * kKiB / 4];
         auto t0 = ubF32_[(90 * kKiB + 256) / 4];
@@ -3515,10 +3611,11 @@ private:
                 if (half == 1U && hasNextPrefetch && nextValidM == kChunk && t.gIsFp32 != 0U && gGapOk_) {
                     SyncVecPipe<AscendC::HardEvent::V_MTE2>();
                     const uint64_t gStrideT = (t.layout == kLayoutNTD) ? uint64_t(kHeadDim) : uint64_t(t.HV) * kHeadDim;
-                    const uint64_t nextGOff = (t.layout == kLayoutNTD) ?
-                                                  ((uint64_t(hv) * t.T + nextTok0) * kHeadDim) :
-                                                  (((t.layout < kLayoutTND) ? uint64_t(seqId) * t.S * gStrideT : 0ULL) +
-                                                   uint64_t(nextTok0) * gStrideT + uint64_t(hv) * kHeadDim);
+                    const uint64_t nextGOff =
+                        (t.layout == kLayoutNTD) ?
+                            ((uint64_t(nextHv) * t.T + nextTok0) * kHeadDim) :
+                            (((t.layout < kLayoutTND) ? uint64_t(nextSeqId) * t.S * gStrideT : 0ULL) +
+                             uint64_t(nextTok0) * gStrideT + uint64_t(nextHv) * kHeadDim);
                     if (gGap_ == 0U) {
                         CopyGmToUb32B(gCum, reinterpret_cast<__gm__ float *>(ptrs.g) + nextGOff, 1,
                                       static_cast<uint16_t>(kChunk * 16U));

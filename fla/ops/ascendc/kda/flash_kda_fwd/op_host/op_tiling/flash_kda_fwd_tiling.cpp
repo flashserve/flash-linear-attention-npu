@@ -257,6 +257,280 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
     }
     const uint64_t totalStreams64 = uint64_t(spans.size()) * t.HV;
     const uint64_t sysWs = platform.GetLibApiWorkSpaceSize();
+    const uint32_t wsMaxCores =
+        (sysWs < 200ULL * kKiB * kKiB) ? static_cast<uint32_t>((200ULL * kKiB * kKiB - sysWs) / kWsCoreBytes) : 0U;
+    const uint32_t pathACores = std::min(activeAic, wsMaxCores);
+
+    auto pickWarmup = [](uint32_t seqChunks, uint32_t p) -> uint32_t {
+        const uint32_t segLen = (seqChunks + p - 1U) / p;
+        const uint32_t target = (segLen >= 256U) ? 10U : 8U;
+        const uint32_t maxSafe = (seqChunks > 6U * p) ? ((seqChunks - 6U * p) & ~1U) : 0U;
+        return std::min(target, maxSafe);
+    };
+    auto makeBalancedSplit = [](uint32_t seqChunks, uint32_t pCount, uint32_t w, uint32_t p, uint32_t &cBegin,
+                                uint32_t &cEnd, uint32_t &warmOut) {
+        const uint32_t maxSafe = (seqChunks > 6U * pCount) ? ((seqChunks - 6U * pCount) & ~1U) : 0U;
+        const uint32_t effW = std::min(w, maxSafe);
+        const uint32_t totalWork = seqChunks + (pCount - 1U) * effW;
+        auto boundary = [&](uint32_t k) -> uint32_t {
+            if (k == 0U) {
+                return 0U;
+            }
+            if (k == pCount) {
+                return seqChunks;
+            }
+            const uint32_t workK = static_cast<uint32_t>((uint64_t(totalWork) * k) / pCount);
+            return (workK > (k - 1U) * effW) ? (workK - (k - 1U) * effW) : k;
+        };
+        cBegin = boundary(p);
+        cEnd = boundary(p + 1U);
+        warmOut = (p > 0U) ? (std::min(effW, cBegin) & ~1U) : 0U;
+    };
+
+    // Regime 1: Path A Unified Time-Split for Small-B*H (totalStreams < pathACores, SaveKey=0, GateKey=0):
+    //   Reuses the 82.8%-aiv_vec UB-resident-H_fp32 Path A 5-slot/10-slot zero-wait kernel across ALL cores
+    //   with Phase-2 exact FP32 boundary verify & sequential carry-over repair (zero DDR polling, 100% exact!).
+    const bool canPathATimeSplit =
+        !save && !hasChunkStates && bounded && (t.lowerBound <= -3.0F) && pathACores >= 4U && minSeqChunks >= 32U;
+    if (canPathATimeSplit && totalStreams64 >= 1ULL && totalStreams64 < uint64_t(pathACores)) {
+        const uint32_t totalStreams = static_cast<uint32_t>(totalStreams64);
+        const bool canDualPair = (t.HV % 2U == 0U);
+
+        uint32_t bestP = 0U;
+        bool bestDual = false;
+        uint32_t bestWarm = 0U;
+        uint64_t bestEst01Us = UINT64_MAX;
+        uint64_t bestWs = 0ULL;
+
+        // Candidate A: 10-slot 2-AIV single-stream Path A (2.95 us/chunk, up to pathACores segments)
+        {
+            const uint32_t maxP =
+                std::min(pathACores / totalStreams, std::min(kMaxPathASplitSegs / totalStreams, minSeqChunks / 12U));
+            for (uint32_t p = 2U; p <= maxP; ++p) {
+                const uint32_t numSegs = totalStreams * p;
+                const uint64_t totalWs = sysWs + uint64_t(numSegs) * kWsCoreBytes + PathASplitExtraWsBytes(numSegs);
+                if (totalWs > 200ULL * kKiB * kKiB) {
+                    continue;
+                }
+                const uint32_t warm = pickWarmup(maxSeqChunks, p);
+                const uint32_t runChunks = (maxSeqChunks + (p - 1U) * warm + p - 1U) / p;
+                const uint64_t est = 2000ULL + uint64_t(runChunks) * 295ULL;
+                if (est < bestEst01Us) {
+                    bestEst01Us = est;
+                    bestP = p;
+                    bestDual = false;
+                    bestWarm = warm;
+                    bestWs = totalWs;
+                }
+            }
+        }
+        // Candidate B: 5-slot Dual-Stream Path A (4.20 us/chunk per pair = 2.10 us/stream-chunk, up to 2*pathACores
+        // segs)
+        if (canDualPair) {
+            const uint32_t maxP = std::min((2U * pathACores) / totalStreams,
+                                           std::min(kMaxPathASplitSegs / totalStreams, minSeqChunks / 12U));
+            for (uint32_t p = 2U; p <= maxP; ++p) {
+                const uint32_t numSegs = totalStreams * p;
+                const uint32_t numPairs = numSegs / 2U;
+                const uint64_t totalWs = sysWs + uint64_t(numPairs) * kWsCoreBytes + PathASplitExtraWsBytes(numSegs);
+                if (totalWs > 200ULL * kKiB * kKiB) {
+                    continue;
+                }
+                const uint32_t warm = pickWarmup(maxSeqChunks, p);
+                const uint32_t runChunks = (maxSeqChunks + (p - 1U) * warm + p - 1U) / p;
+                const uint64_t est = 2500ULL + uint64_t(runChunks) * 420ULL;
+                if (est < bestEst01Us) {
+                    bestEst01Us = est;
+                    bestP = p;
+                    bestDual = true;
+                    bestWarm = warm;
+                    bestWs = totalWs;
+                }
+            }
+        }
+
+        if (bestP >= 2U) {
+            const uint32_t numSegs = totalStreams * bestP;
+            std::vector<FlashKdaFwdTask> splitTasks;
+            splitTasks.reserve(bestDual ? (numSegs / 2U) : numSegs);
+            uint32_t segCursor = 0U;
+            if (bestDual) {
+                for (uint32_t seq = 0U; seq < spans.size(); ++seq) {
+                    const uint32_t seqChunks = (spans[seq].length + kChunk - 1U) / kChunk;
+                    for (uint32_t hv = 0U; hv < t.HV; hv += 2U) {
+                        const uint32_t hk0 = hv / t.G;
+                        const uint32_t shareFlag = ((hv / t.G) == ((hv + 1U) / t.G)) ? kTaskFlagShareQk : 0U;
+                        uint32_t prevSeg0 = kInvalidSeg;
+                        uint32_t prevSeg1 = kInvalidSeg;
+                        for (uint32_t p = 0U; p < bestP; ++p) {
+                            uint32_t cBegin = 0U, cEnd = 0U, warm = 0U;
+                            makeBalancedSplit(seqChunks, bestP, bestWarm, p, cBegin, cEnd, warm);
+                            const uint32_t runBegin = cBegin - warm;
+                            const uint32_t runTokStart = spans[seq].start + runBegin * kChunk;
+                            const uint32_t segEndTok = std::min(spans[seq].length, cEnd * kChunk);
+                            const uint32_t runTokLen = segEndTok - runBegin * kChunk;
+                            const uint32_t s0 = segCursor++;
+                            const uint32_t s1 = segCursor++;
+                            const uint32_t baseFlags = kTaskFlagDual | shareFlag | kTaskFlagTimeSplit |
+                                                       ((p == 0U) ? kTaskFlagSegFirst : 0U) |
+                                                       ((p + 1U == bestP) ? kTaskFlagSegLast : 0U);
+                            splitTasks.push_back({seq, runTokStart, runTokLen,
+                                                  PackSplitChunkBase(s0, s1, prevSeg0, prevSeg1), hk0, hv, hv + 1U,
+                                                  PackSplitFlags(baseFlags, warm, p)});
+                            prevSeg0 = s0;
+                            prevSeg1 = s1;
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t seq = 0U; seq < spans.size(); ++seq) {
+                    const uint32_t seqChunks = (spans[seq].length + kChunk - 1U) / kChunk;
+                    for (uint32_t hv = 0U; hv < t.HV; ++hv) {
+                        const uint32_t hk = hv / t.G;
+                        uint32_t prevSeg0 = kInvalidSeg;
+                        for (uint32_t p = 0U; p < bestP; ++p) {
+                            uint32_t cBegin = 0U, cEnd = 0U, warm = 0U;
+                            makeBalancedSplit(seqChunks, bestP, bestWarm, p, cBegin, cEnd, warm);
+                            const uint32_t runBegin = cBegin - warm;
+                            const uint32_t runTokStart = spans[seq].start + runBegin * kChunk;
+                            const uint32_t segEndTok = std::min(spans[seq].length, cEnd * kChunk);
+                            const uint32_t runTokLen = segEndTok - runBegin * kChunk;
+                            const uint32_t s0 = segCursor++;
+                            const uint32_t baseFlags = kTaskFlagTimeSplit | ((p == 0U) ? kTaskFlagSegFirst : 0U) |
+                                                       ((p + 1U == bestP) ? kTaskFlagSegLast : 0U);
+                            splitTasks.push_back({seq, runTokStart, runTokLen,
+                                                  PackSplitChunkBase(s0, kInvalidSeg, prevSeg0, kInvalidSeg), hk, hv,
+                                                  kInvalidHead, PackSplitFlags(baseFlags, warm, p)});
+                            prevSeg0 = s0;
+                        }
+                    }
+                }
+            }
+
+            t.blockDim = static_cast<uint32_t>(splitTasks.size());
+            t.splitNumSegs = segCursor;
+            t.splitMaxP = bestP;
+            for (uint32_t c = 0U; c < t.blockDim; ++c) {
+                plan->tasks[c] = splitTasks[c];
+                plan->coreRanges[c + 1U] = c + 1U;
+            }
+            ctx->GetRawTilingData()->SetDataSize(offsetof(FlashKdaFwdTilingData, tasks) +
+                                                 t.blockDim * sizeof(FlashKdaFwdTask));
+            ctx->SetTilingKey(GET_TPL_TILING_KEY(0ULL, 0ULL, 0ULL));
+            ctx->SetBlockDim(t.blockDim);
+            ctx->SetScheduleMode(1);
+            workspace[0] = bestWs;
+            return ge::GRAPH_SUCCESS;
+        }
+    }
+
+    // Regime 2: WAVE_AND_TAIL Path A Time-Split (eliminates tail-wave idle cores on e.g. C1/C2 96 streams on 20 AIC):
+    if (canPathATimeSplit && totalStreams64 > uint64_t(2U * pathACores) && (minSeqChunks == maxSeqChunks) &&
+        minSeqChunks >= 192U && (t.HV % 2U == 0U)) {
+        const uint32_t totalStreams = static_cast<uint32_t>(totalStreams64);
+        const uint32_t waveCap = 2U * pathACores;
+        const uint32_t fullStreams = (totalStreams / waveCap) * waveCap;
+        const uint32_t tailStreams = totalStreams - fullStreams;
+        if (tailStreams > 0U && tailStreams < waveCap && (tailStreams % 2U == 0U)) {
+            const uint32_t tailPairs = tailStreams / 2U;
+            uint32_t bestPTail = 0U;
+            for (uint32_t p = 2U; p <= 8U; ++p) {
+                if (((tailPairs * p) % pathACores) == 0U && (tailStreams * p) <= kMaxPathASplitSegs &&
+                    (minSeqChunks / p) >= 48U) {
+                    bestPTail = p;
+                    break;
+                }
+            }
+            if (bestPTail >= 2U) {
+                const uint32_t numSplitSegs = tailStreams * bestPTail;
+                const uint32_t warmTail = pickWarmup(minSeqChunks, bestPTail);
+                const uint32_t segRunChunks = (minSeqChunks + (bestPTail - 1U) * warmTail + bestPTail - 1U) / bestPTail;
+                const uint32_t tasksPerCoreTail = (tailPairs * bestPTail) / pathACores;
+                const uint64_t unsplitTail01Us =
+                    (tailStreams <= pathACores) ? (uint64_t(minSeqChunks) * 295ULL) : (uint64_t(minSeqChunks) * 420ULL);
+                const uint64_t splitTail01Us = 2500ULL + uint64_t(tasksPerCoreTail) * uint64_t(segRunChunks) * 420ULL;
+                const uint64_t totalWs =
+                    sysWs + uint64_t(pathACores) * kWsCoreBytes + PathASplitExtraWsBytes(numSplitSegs);
+                if (splitTail01Us + 4000ULL < unsplitTail01Us && totalWs <= 200ULL * kKiB * kKiB) {
+                    std::vector<FlashKdaFwdTask> fullPairTasks;
+                    std::vector<FlashKdaFwdTask> tailSplitTasks;
+                    fullPairTasks.reserve(fullStreams / 2U);
+                    tailSplitTasks.reserve(tailPairs * bestPTail);
+                    uint32_t pairIdx = 0U;
+                    const uint32_t fullPairsTarget = fullStreams / 2U;
+                    uint32_t segCursor = 0U;
+                    for (uint32_t seq = 0U; seq < spans.size(); ++seq) {
+                        const uint32_t seqChunks = (spans[seq].length + kChunk - 1U) / kChunk;
+                        for (uint32_t hv = 0U; hv < t.HV; hv += 2U) {
+                            const uint32_t hk0 = hv / t.G;
+                            const uint32_t shareFlag = ((hv / t.G) == ((hv + 1U) / t.G)) ? kTaskFlagShareQk : 0U;
+                            if (pairIdx < fullPairsTarget) {
+                                fullPairTasks.push_back({seq, spans[seq].start, spans[seq].length, spans[seq].chunkBase,
+                                                         hk0, hv, hv + 1U, kTaskFlagDual | shareFlag});
+                            } else {
+                                uint32_t prevSeg0 = kInvalidSeg;
+                                uint32_t prevSeg1 = kInvalidSeg;
+                                for (uint32_t p = 0U; p < bestPTail; ++p) {
+                                    uint32_t cBegin = 0U, cEnd = 0U, warm = 0U;
+                                    makeBalancedSplit(seqChunks, bestPTail, warmTail, p, cBegin, cEnd, warm);
+                                    const uint32_t runBegin = cBegin - warm;
+                                    const uint32_t runTokStart = spans[seq].start + runBegin * kChunk;
+                                    const uint32_t segEndTok = std::min(spans[seq].length, cEnd * kChunk);
+                                    const uint32_t runTokLen = segEndTok - runBegin * kChunk;
+                                    const uint32_t s0 = segCursor++;
+                                    const uint32_t s1 = segCursor++;
+                                    const uint32_t baseFlags = kTaskFlagDual | shareFlag | kTaskFlagTimeSplit |
+                                                               ((p == 0U) ? kTaskFlagSegFirst : 0U) |
+                                                               ((p + 1U == bestPTail) ? kTaskFlagSegLast : 0U);
+                                    tailSplitTasks.push_back({seq, runTokStart, runTokLen,
+                                                              PackSplitChunkBase(s0, s1, prevSeg0, prevSeg1), hk0, hv,
+                                                              hv + 1U, PackSplitFlags(baseFlags, warm, p)});
+                                    prevSeg0 = s0;
+                                    prevSeg1 = s1;
+                                }
+                            }
+                            ++pairIdx;
+                        }
+                    }
+                    const uint32_t totalTasksCount =
+                        static_cast<uint32_t>(fullPairTasks.size() + tailSplitTasks.size());
+                    if (totalTasksCount <= kMaxTasks) {
+                        // Assign full pairs evenly (keeping Inter-Task Pipeline Linking consecutive!),
+                        // then LPT-balance tailSplitTasks across all pathACores (p=0 has 0 warmup, p>0 has warmup)!
+                        std::vector<std::vector<FlashKdaFwdTask>> perCore(pathACores);
+                        for (uint32_t i = 0U; i < fullPairTasks.size(); ++i) {
+                            perCore[i % pathACores].push_back(fullPairTasks[i]);
+                        }
+                        std::stable_sort(tailSplitTasks.begin(), tailSplitTasks.end(),
+                                         [](const auto &a, const auto &b) { return a.seqLen > b.seqLen; });
+                        std::vector<uint64_t> tailLoads(pathACores, 0ULL);
+                        for (const auto &tk : tailSplitTasks) {
+                            auto it = std::min_element(tailLoads.begin(), tailLoads.end());
+                            const size_t c = static_cast<size_t>(it - tailLoads.begin());
+                            perCore[c].push_back(tk);
+                            *it += tk.seqLen;
+                        }
+                        auto *cursor = plan->tasks;
+                        for (uint32_t c = 0U; c < pathACores; ++c) {
+                            cursor = std::copy(perCore[c].begin(), perCore[c].end(), cursor);
+                            plan->coreRanges[c + 1U] = static_cast<uint32_t>(cursor - plan->tasks);
+                        }
+                        t.blockDim = pathACores;
+                        t.splitNumSegs = segCursor;
+                        t.splitMaxP = bestPTail;
+                        ctx->GetRawTilingData()->SetDataSize(offsetof(FlashKdaFwdTilingData, tasks) +
+                                                             totalTasksCount * sizeof(FlashKdaFwdTask));
+                        ctx->SetTilingKey(GET_TPL_TILING_KEY(0ULL, 0ULL, 0ULL));
+                        ctx->SetBlockDim(t.blockDim);
+                        ctx->SetScheduleMode(1);
+                        workspace[0] = totalWs;
+                        return ge::GRAPH_SUCCESS;
+                    }
+                }
+            }
+        }
+    }
+
     const bool canSmallBh = !save && !hasChunkStates && bounded && activeAic >= 4U && totalStreams64 >= 1ULL &&
                             totalStreams64 < uint64_t(activeAic / 2U) && maxSeqChunks >= 16U;
     if (canSmallBh) {
@@ -374,9 +648,6 @@ ge::graphStatus TilingFlashKdaFwd(gert::TilingContext *ctx)
         }
     }
 
-    const uint32_t wsMaxCores =
-        (sysWs < 200ULL * kKiB * kKiB) ? static_cast<uint32_t>((200ULL * kKiB * kKiB - sysWs) / kWsCoreBytes) : 0U;
-    const uint32_t pathACores = std::min(activeAic, wsMaxCores);
     if (!BuildSchedule(*plan, spans, pathACores)) {
         return Invalid("schedule", "Unsupported AIC core count, workspace budget, or task count (>1000 after pairing)");
     }

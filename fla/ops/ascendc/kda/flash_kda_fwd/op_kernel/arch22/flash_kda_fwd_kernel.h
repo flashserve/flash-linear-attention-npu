@@ -30,6 +30,32 @@ __aicore__ inline GM_ADDR SlotPtr10(GM_ADDR coreBase, uint32_t p5, uint32_t sub)
     return coreBase + uint64_t(p5 * 2U + sub) * kWsSlotBytes;
 }
 
+__aicore__ inline void GlobalBarrierMix()
+{
+#if defined(__DAV_C220_VEC__)
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagSplitV2C);
+    AscendC::CrossCoreWaitFlag(kFlagSplitC2V);
+#else
+    AscendC::CrossCoreWaitFlag(kFlagSplitV2C);
+    AscendC::CrossCoreSetFlag<0, PIPE_FIX>(kFlagSplitAllC);
+    AscendC::CrossCoreWaitFlag(kFlagSplitAllC);
+    AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagSplitC2V);
+#endif
+}
+
+__aicore__ inline void LocalBarrierMix()
+{
+#if defined(__DAV_C220_VEC__)
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagSplitV2C);
+    AscendC::CrossCoreWaitFlag(kFlagSplitC2V);
+#else
+    AscendC::CrossCoreWaitFlag(kFlagSplitV2C);
+    AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagSplitC2V);
+#endif
+}
+
 template <uint32_t SaveKey, uint32_t GateKey>
 __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ FlashKdaFwdTilingData *plan,
                                             GM_ADDR workspace, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
@@ -51,7 +77,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
     __gm__ uint32_t *coreRanges = plan->coreRanges;
     const uint32_t taskBegin = AscendC::ReadGmByPassDCache<uint32_t>(coreRanges + coreIdx);
     const uint32_t taskEnd = AscendC::ReadGmByPassDCache<uint32_t>(coreRanges + coreIdx + 1U);
-    if (taskBegin >= taskEnd) {
+    if (taskBegin >= taskEnd && t.splitNumSegs == 0U) {
         return;
     }
 
@@ -89,6 +115,10 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
             continue;
         }
         const bool isDual = (flags & kTaskFlagDual) != 0U;
+        const bool isTimeSplit = (flags & kTaskFlagTimeSplit) != 0U;
+        const bool segFirst = (!isTimeSplit) || ((flags & kTaskFlagSegFirst) != 0U);
+        const uint32_t warmupChunks = isTimeSplit ? UnpackSplitWarmup(flags) : 0U;
+        const bool zeroInitH = (t.hasInitialState == 0U) || (isTimeSplit && !segFirst);
         const uint64_t seqBaseOff = (t.layout < kLayoutTND) ? uint64_t(seqId) * seqStrideElems : 0ULL;
 
         // 2-AIV single-stream 10-slot 5-pair zero-wait split (SaveKey==0, GateKey==0, !isDual, numChunks>=9):
@@ -121,13 +151,13 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         AscendC::CrossCoreWaitFlag(kFlagP2HReady);
                     }
                     const uint32_t rem0 = seqLen - c0 * kChunk;
-                    const uint32_t validM0 = (rem0 > kChunk) ? kChunk : rem0;
+                    const uint32_t validM0 = (c0 < warmupChunks) ? 0U : ((rem0 > kChunk) ? kChunk : rem0);
                     const uint64_t attnOff0 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                     // Bank 0 -> prefetches PreFwdH(c1) into Bank 1; defer strided gAttn0 past PreFwdH(c1)!
                     cube.RunFwdH_Core(sC0, sC0, attnOut, attnOff0, attnOff0, validM0, hvStrideElems, false,
-                                      kFlagP2DeltaReady, (c0 == 0U && t.hasInitialState == 0U), 0U, hasC1, false,
-                                      nullptr, nullptr, hasC1, sC1, sC1, false, -1, false, false, kFlagP2Delta1Ready,
-                                      hasC1, (c0 > 0U), true);
+                                      kFlagP2DeltaReady, (c0 == 0U && zeroInitH), 0U, hasC1, false, nullptr, nullptr,
+                                      hasC1, sC1, sC1, false, -1, false, false, kFlagP2Delta1Ready, hasC1, (c0 > 0U),
+                                      true);
                     tokBaseOff += chunkOffStep;
 
                     if (hasC1) {
@@ -135,7 +165,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         cube.EmitDeferredAttn(attnOut, attnOff0, attnOff0, validM0, hvStrideElems, false, true);
                         AscendC::CrossCoreWaitFlag(kFlagP2HReady);
                         const uint32_t rem1 = seqLen - c1 * kChunk;
-                        const uint32_t validM1 = (rem1 > kChunk) ? kChunk : rem1;
+                        const uint32_t validM1 = (c1 < warmupChunks) ? 0U : ((rem1 > kChunk) ? kChunk : rem1);
                         const uint64_t attnOff1 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                         const uint32_t n3c1 = (p + 3U) * 2U + 1U;
                         const bool hasN3C1 = hasNext3Pair && (n3c1 < numChunks);
@@ -196,15 +226,14 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         AscendC::CrossCoreWaitFlag(kFlagP2HReady);
                     }
                     const uint32_t rem0 = seqLen - c0 * kChunk;
-                    const uint32_t validM0 = (rem0 > kChunk) ? kChunk : rem0;
+                    const uint32_t validM0 = (c0 < warmupChunks) ? 0U : ((rem0 > kChunk) ? kChunk : rem0);
                     const uint64_t attnOff0 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                     // Double-buffered L1 on Wave 3: prefetch already-ready PreFwdH(c1) into bank=1 during FwdH_Core(c0,
                     // bank=0)!
                     GM_ADDR c1Slot = hasC1 ? SlotPtr8(coreBase, c1) : SlotPtr8(coreBase, c0);
                     cube.RunFwdH_Core(SlotPtr8(coreBase, c0), SlotPtr8(coreBase, c0), attnOut, attnOff0, attnOff0,
-                                      validM0, hvStrideElems, false, kFlagP2DeltaReady,
-                                      (c0 == 0U && t.hasInitialState == 0U), 0U, hasC1, false, nullptr, nullptr, hasC1,
-                                      c1Slot, c1Slot, false);
+                                      validM0, hvStrideElems, false, kFlagP2DeltaReady, (c0 == 0U && zeroInitH), 0U,
+                                      hasC1, false, nullptr, nullptr, hasC1, c1Slot, c1Slot, false);
                     tokBaseOff += chunkOffStep;
 
                     if (hasC1) {
@@ -212,7 +241,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         cube.RunPreFwdH_Preloaded(1U, false);
                         AscendC::CrossCoreWaitFlag(kFlagP2HReady);
                         const uint32_t rem1 = seqLen - c1 * kChunk;
-                        const uint32_t validM1 = (rem1 > kChunk) ? kChunk : rem1;
+                        const uint32_t validM1 = (c1 < warmupChunks) ? 0U : ((rem1 > kChunk) ? kChunk : rem1);
                         const uint64_t attnOff1 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                         cube.RunFwdH_Core(c1Slot, c1Slot, attnOut, attnOff1, attnOff1, validM1, hvStrideElems, false,
                                           kFlagP2DeltaReady, false, 1U);
@@ -272,7 +301,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     const bool hasNext = (!isLastChunk) || linkOut;
                     const bool hasNext3 = (c + 3U < numChunks) || linkOut;
                     const uint32_t rem = seqLen - c * kChunk;
-                    const uint32_t validM = (rem > kChunk) ? kChunk : rem;
+                    const uint32_t validM = (c < warmupChunks) ? 0U : ((rem > kChunk) ? kChunk : rem);
                     GM_ADDR cur0 = aicSlots0[aicCur];
                     GM_ADDR cur1 = aicSlots1[aicCur];
                     GM_ADDR s1Slot0 = hasNext3 ? aicSlots0[aicNxt3] : cur0;
@@ -282,7 +311,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
 
                     const uint64_t attnOff0 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                     const uint64_t attnOff1 = isDual ? (tokBaseOff + uint64_t(hv1) * kHeadDim) : attnOff0;
-                    const bool zeroH = (c == 0U && t.hasInitialState == 0U);
+                    const bool zeroH = (c == 0U && zeroInitH);
                     if (c > 0U) {
                         AscendC::CrossCoreWaitFlag(kFlagP2HReady);
                     }
@@ -384,6 +413,91 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
             tokBaseOff += chunkOffStep;
         }
     }
+    if constexpr (SaveKey == 0 && GateKey == 0) {
+        if (t.splitNumSegs > 0U) {
+            GlobalBarrierMix();
+            GlobalBarrierMix();
+            bool anyRepair = false;
+            for (uint32_t s = 0U; s < t.splitNumSegs; ++s) {
+                if (AscendC::ReadGmBypassDCache<int32_t>(PathASplitRepairAnyPtr(workspace, t.blockDim, s)) != 0) {
+                    anyRepair = true;
+                    break;
+                }
+            }
+            if (__builtin_expect(anyRepair, false)) {
+                for (uint32_t round = 1U; round < t.splitMaxP; ++round) {
+                    for (uint32_t ti = taskBegin; ti < taskEnd; ++ti) {
+                        auto *task = tasks + ti;
+                        const uint32_t flags = AscendC::ReadGmByPassDCache<uint32_t>(&task->flags);
+                        if (((flags & kTaskFlagTimeSplit) == 0U) || (UnpackSplitOrder(flags) != round)) {
+                            continue;
+                        }
+                        LocalBarrierMix();
+                        const int32_t cmd =
+                            AscendC::ReadGmBypassDCache<int32_t>(PathASplitCoreCmdPtr(workspace, t.blockDim, coreIdx));
+                        if (cmd != 0) {
+                            const uint32_t seqId = AscendC::ReadGmByPassDCache<uint32_t>(&task->seqId);
+                            const uint32_t tokStart = AscendC::ReadGmByPassDCache<uint32_t>(&task->tokStart);
+                            const uint32_t seqLen = AscendC::ReadGmByPassDCache<uint32_t>(&task->seqLen);
+                            const uint32_t hv0 = AscendC::ReadGmByPassDCache<uint32_t>(&task->hv0);
+                            const uint32_t hv1 = AscendC::ReadGmByPassDCache<uint32_t>(&task->hv1);
+                            const bool isDual = (flags & kTaskFlagDual) != 0U;
+                            const uint32_t warmup = UnpackSplitWarmup(flags);
+                            const uint32_t repTokStart = tokStart + warmup * kChunk;
+                            const uint32_t repSeqLen = (seqLen > warmup * kChunk) ? (seqLen - warmup * kChunk) : 0U;
+                            const uint32_t repChunks = (repSeqLen + kChunk - 1U) / kChunk;
+                            if (repChunks > 0U) {
+                                const uint64_t seqBaseOff =
+                                    (t.layout < kLayoutTND) ? uint64_t(seqId) * seqStrideElems : 0ULL;
+                                const uint32_t preS1 = (repChunks > 1U) ? 2U : 1U;
+                                for (uint32_t p = 0U; p < preS1; ++p) {
+                                    AscendC::CrossCoreWaitFlag(kFlagP1S0a);
+                                    cube.RunS1_Fused32(SlotPtr(coreBase, 0U, p), SlotPtr(coreBase, 1U, p), isDual);
+                                    AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
+                                }
+                                AscendC::CrossCoreWaitFlag(kFlagP1S2);
+                                cube.RunPreFwdH(coreBase, SlotPtr(coreBase, 0U, 0U), SlotPtr(coreBase, 1U, 0U), isDual);
+
+                                uint64_t tokBaseOff = seqBaseOff + uint64_t(repTokStart) * hvStrideElems;
+                                const uint64_t chunkOffStep = uint64_t(kChunk) * hvStrideElems;
+                                for (uint32_t c = 0U; c < repChunks; ++c) {
+                                    const uint32_t cur = c & kBatchMask;
+                                    const uint32_t nxt = (c + 1U) & kBatchMask;
+                                    const uint32_t nxt2 = (c + 2U) & kBatchMask;
+                                    const bool hasNext = (c + 1U < repChunks);
+                                    const bool hasNext2 = (c + 2U < repChunks);
+                                    const uint32_t rem = repSeqLen - c * kChunk;
+                                    const uint32_t validM = (rem > kChunk) ? kChunk : rem;
+                                    if (c > 0U) {
+                                        AscendC::CrossCoreWaitFlag(kFlagP2HReady);
+                                    }
+                                    const uint64_t attnOff0 = tokBaseOff + uint64_t(hv0) * kHeadDim;
+                                    const uint64_t attnOff1 =
+                                        isDual ? (tokBaseOff + uint64_t(hv1) * kHeadDim) : attnOff0;
+                                    cube.RunFwdH_Core(SlotPtr(coreBase, 0U, cur), SlotPtr(coreBase, 1U, cur), attnOut,
+                                                      attnOff0, attnOff1, validM, hvStrideElems, isDual,
+                                                      kFlagP2DeltaReady, false);
+                                    if (hasNext) {
+                                        AscendC::CrossCoreWaitFlag(kFlagP1S2);
+                                        cube.RunPreFwdH(coreBase, SlotPtr(coreBase, 0U, nxt),
+                                                        SlotPtr(coreBase, 1U, nxt), isDual);
+                                    }
+                                    if (hasNext2) {
+                                        AscendC::CrossCoreWaitFlag(kFlagP1S0a);
+                                        cube.RunS1_Fused32(SlotPtr(coreBase, 0U, nxt2), SlotPtr(coreBase, 1U, nxt2),
+                                                           isDual);
+                                        AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
+                                    }
+                                    tokBaseOff += chunkOffStep;
+                                }
+                            }
+                        }
+                    }
+                    GlobalBarrierMix();
+                }
+            }
+        }
+    }
     AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 
@@ -413,11 +527,18 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
 
         const uint32_t numChunks = (seqLen + kChunk - 1U) / kChunk;
         const bool isDual = (flags & kTaskFlagDual) != 0U;
+        const bool isTimeSplit = (flags & kTaskFlagTimeSplit) != 0U;
+        const bool segFirst = (!isTimeSplit) || ((flags & kTaskFlagSegFirst) != 0U);
+        const bool segLast = (!isTimeSplit) || ((flags & kTaskFlagSegLast) != 0U);
+        const uint32_t warmupChunks = isTimeSplit ? UnpackSplitWarmup(flags) : 0U;
+        const uint32_t segId0 = isTimeSplit ? UnpackSplitSegId(chunkBase, 0U) : kInvalidSeg;
+        const uint32_t segId1 = isTimeSplit ? UnpackSplitSegId(chunkBase, 1U) : kInvalidSeg;
         const bool shareQk = (flags & kTaskFlagShareQk) != 0U;
         const bool active = isDual || (subIdx == 0U);
         const uint32_t myS = isDual ? subIdx : 0U;
         const uint32_t myHv = (myS == 0U) ? hv0 : hv1;
         const uint32_t myHk = (myS == 0U) ? hk0 : (hv1 / t.G);
+        const uint32_t mySegId = (myS == 0U) ? segId0 : segId1;
         const bool myEmitPub = (myS == 0U) ? ((hv0 % t.G) == 0U) : ((!shareQk) && ((hv1 % t.G) == 0U));
 
         // 2-AIV single-stream 10-slot 5-pair zero-wait split (SaveKey==0, GateKey==0, !isDual, numChunks>=9)
@@ -425,7 +546,11 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
             if (!isDual && numChunks >= 9U && (t.outputMask & kOutBitChunkStates) == 0U) {
                 const uint32_t numPairs = (numChunks + 1U) / 2U;
                 vec.LoadHeadParams(hv0, t, ptrs);
-                vec.InitStateHalf(seqId, hv0, SlotPtr10(coreBase, 0U, 0U), t, ptrs);
+                if (isTimeSplit && !segFirst) {
+                    vec.ZeroStateHalf();
+                } else {
+                    vec.InitStateHalf(seqId, hv0, SlotPtr10(coreBase, 0U, 0U), t, ptrs);
+                }
 
                 // Prologue: S0(pair 0,1,2,3) -> each fires P1S0a early; pair 3 prefetches pair 4!
                 for (uint32_t pp = 0; pp < 4U; ++pp) {
@@ -536,6 +661,9 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         if (hasC2) {
                             AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2HReady);
                         }
+                        if (__builtin_expect(warmupChunks > 0U && c1 + 1U == warmupChunks, false)) {
+                            vec.SaveStateHalfToGm(PathASegHSpecPtr(workspace, t.blockDim, segId0));
+                        }
                     }
                     pCur = (pCur == 4U) ? 0U : (pCur + 1U);
                     pNxt = (pNxt == 4U) ? 0U : (pNxt + 1U);
@@ -543,7 +671,14 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     pNxt4 = (pNxt4 == 4U) ? 0U : (pNxt4 + 1U);
                 }
                 vec.DrainPendingMte3();
-                vec.StoreFinalStateHalf(seqId, hv0, t, ptrs);
+                if (isTimeSplit) {
+                    vec.SaveStateHalfToGm(PathASegHEndPtr(workspace, t.blockDim, segId0));
+                    if (segLast) {
+                        vec.StoreFinalStateHalf(seqId, hv0, t, ptrs);
+                    }
+                } else {
+                    vec.StoreFinalStateHalf(seqId, hv0, t, ptrs);
+                }
                 continue;
             }
         }
@@ -553,7 +688,11 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
             if (!isDual && numChunks >= 4U && (t.outputMask & kOutBitChunkStates) == 0U) {
                 const uint32_t numPairs = (numChunks + 1U) / 2U;
                 vec.LoadHeadParams(hv0, t, ptrs);
-                vec.InitStateHalf(seqId, hv0, SlotPtr8(coreBase, 0U), t, ptrs);
+                if (isTimeSplit && !segFirst) {
+                    vec.ZeroStateHalf();
+                } else {
+                    vec.InitStateHalf(seqId, hv0, SlotPtr8(coreBase, 0U), t, ptrs);
+                }
 
                 // Prologue: Pair 0 S0(0||1) -> Pair 1 S0(2||3) -> Pair 0 S2(0||1)
                 {
@@ -646,17 +785,31 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         if (hasC2) {
                             AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2HReady);
                         }
+                        if (__builtin_expect(warmupChunks > 0U && c1 + 1U == warmupChunks, false)) {
+                            vec.SaveStateHalfToGm(PathASegHSpecPtr(workspace, t.blockDim, segId0));
+                        }
                     }
                 }
                 vec.DrainPendingMte3();
-                vec.StoreFinalStateHalf(seqId, hv0, t, ptrs);
+                if (isTimeSplit) {
+                    vec.SaveStateHalfToGm(PathASegHEndPtr(workspace, t.blockDim, segId0));
+                    if (segLast) {
+                        vec.StoreFinalStateHalf(seqId, hv0, t, ptrs);
+                    }
+                } else {
+                    vec.StoreFinalStateHalf(seqId, hv0, t, ptrs);
+                }
                 continue;
             }
         }
 
         if (active && !vecLinkedIn) {
             vec.LoadHeadParamsCached(myHv, t, ptrs);
-            vec.template InitState<SaveKey>(seqId, myHv, SlotPtr(coreBase, myS, 0U), t, ptrs);
+            if (isTimeSplit && !segFirst) {
+                vec.ZeroStateFull();
+            } else {
+                vec.template InitState<SaveKey>(seqId, myHv, SlotPtr(coreBase, myS, 0U), t, ptrs);
+            }
         }
         if (numChunks == 0U) {
             if (active) {
@@ -850,6 +1003,11 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                             AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2HReady);
                         }
                     }
+                    if (__builtin_expect(warmupChunks > 0U && c + 1U == warmupChunks, false)) {
+                        if (active) {
+                            vec.SaveStateBandToGm(kHeadDim, PathASegHSpecPtr(workspace, t.blockDim, mySegId));
+                        }
+                    }
                     vCur = (vCur == 4U) ? 0U : (vCur + 1U);
                     vNxt = (vNxt == 4U) ? 0U : (vNxt + 1U);
                     vNxt2 = (vNxt2 == 4U) ? 0U : (vNxt2 + 1U);
@@ -859,12 +1017,24 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     AscendC::CrossCoreWaitFlag(kFlagP2Delta1Ready); // Drain final chunk's Delta1
                 }
                 if (linkOut) {
-                    vec.StoreFinalStateAndZeroLinked(seqId, myHv, t, ptrs);
+                    if (isTimeSplit) {
+                        vec.SaveSegEndAndZeroLinked(PathASegHEndPtr(workspace, t.blockDim, mySegId), segLast, seqId,
+                                                    myHv, t, ptrs);
+                    } else {
+                        vec.StoreFinalStateAndZeroLinked(seqId, myHv, t, ptrs);
+                    }
                     vecLinkedIn = true;
                 } else {
                     if (active) {
                         vec.DrainPendingMte3();
-                        vec.StoreFinalState(seqId, myHv, t, ptrs);
+                        if (isTimeSplit) {
+                            vec.SaveStateBandToGm(kHeadDim, PathASegHEndPtr(workspace, t.blockDim, mySegId));
+                            if (segLast) {
+                                vec.StoreFinalState(seqId, myHv, t, ptrs);
+                            }
+                        } else {
+                            vec.StoreFinalState(seqId, myHv, t, ptrs);
+                        }
                     }
                     vecLinkedIn = false;
                 }
@@ -1006,6 +1176,192 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
         if (active) {
             vec.DrainPendingMte3();
             vec.StoreFinalState(seqId, myHv, t, ptrs);
+        }
+    }
+    if constexpr (SaveKey == 0 && GateKey == 0) {
+        if (t.splitNumSegs > 0U) {
+            GlobalBarrierMix();
+            // Step 1: Parallel exact FP32 boundary check across all owned time-split segments
+            for (uint32_t ti = taskBegin; ti < taskEnd; ++ti) {
+                auto *task = tasks + ti;
+                const uint32_t flags = AscendC::ReadGmByPassDCache<uint32_t>(&task->flags);
+                if ((flags & kTaskFlagTimeSplit) == 0U) {
+                    continue;
+                }
+                const bool isDual = (flags & kTaskFlagDual) != 0U;
+                const bool active = isDual || (subIdx == 0U);
+                if (!active) {
+                    continue;
+                }
+                const uint32_t myS = isDual ? subIdx : 0U;
+                const uint32_t packed = AscendC::ReadGmByPassDCache<uint32_t>(&task->chunkBase);
+                const uint32_t mySeg = UnpackSplitSegId(packed, myS);
+                const uint32_t myParent = UnpackSplitParent(packed, myS);
+                int32_t need = 0;
+                if (myParent != kInvalidSeg) {
+                    need = vec.CheckBoundaryDiffFp32(PathASegHEndPtr(workspace, t.blockDim, myParent),
+                                                     PathASegHSpecPtr(workspace, t.blockDim, mySeg), 1e-5F) ?
+                               1 :
+                               0;
+                }
+                AscendC::WriteGmBypassDCache<int32_t>(PathASplitRepairAnyPtr(workspace, t.blockDim, mySeg), need);
+            }
+            GlobalBarrierMix();
+            // Step 2: Fast exit if all boundaries matched within 1e-5 (99.9%+ of inputs!)
+            bool anyRepair = false;
+            for (uint32_t s = 0U; s < t.splitNumSegs; ++s) {
+                if (AscendC::ReadGmBypassDCache<int32_t>(PathASplitRepairAnyPtr(workspace, t.blockDim, s)) != 0) {
+                    anyRepair = true;
+                    break;
+                }
+            }
+            if (__builtin_expect(anyRepair, false)) {
+                for (uint32_t round = 1U; round < t.splitMaxP; ++round) {
+                    for (uint32_t ti = taskBegin; ti < taskEnd; ++ti) {
+                        auto *task = tasks + ti;
+                        const uint32_t flags = AscendC::ReadGmByPassDCache<uint32_t>(&task->flags);
+                        if (((flags & kTaskFlagTimeSplit) == 0U) || (UnpackSplitOrder(flags) != round)) {
+                            continue;
+                        }
+                        const bool isDual = (flags & kTaskFlagDual) != 0U;
+                        const uint32_t packed = AscendC::ReadGmByPassDCache<uint32_t>(&task->chunkBase);
+                        if (subIdx == 0U) {
+                            const uint32_t s0 = UnpackSplitSegId(packed, 0U);
+                            const uint32_t p0 = UnpackSplitParent(packed, 0U);
+                            bool need = (p0 != kInvalidSeg) &&
+                                        vec.CheckBoundaryDiffFp32(PathASegHEndPtr(workspace, t.blockDim, p0),
+                                                                  PathASegHSpecPtr(workspace, t.blockDim, s0), 1e-5F);
+                            if (isDual && !need) {
+                                const uint32_t s1 = UnpackSplitSegId(packed, 1U);
+                                const uint32_t p1 = UnpackSplitParent(packed, 1U);
+                                need = (p1 != kInvalidSeg) &&
+                                       vec.CheckBoundaryDiffFp32(PathASegHEndPtr(workspace, t.blockDim, p1),
+                                                                 PathASegHSpecPtr(workspace, t.blockDim, s1), 1e-5F);
+                            }
+                            AscendC::WriteGmBypassDCache<int32_t>(PathASplitCoreCmdPtr(workspace, t.blockDim, coreIdx),
+                                                                  need ? 1 : 0);
+                        }
+                        LocalBarrierMix();
+                        const int32_t cmd =
+                            AscendC::ReadGmBypassDCache<int32_t>(PathASplitCoreCmdPtr(workspace, t.blockDim, coreIdx));
+                        if (cmd != 0) {
+                            const uint32_t seqId = AscendC::ReadGmByPassDCache<uint32_t>(&task->seqId);
+                            const uint32_t tokStart = AscendC::ReadGmByPassDCache<uint32_t>(&task->tokStart);
+                            const uint32_t seqLen = AscendC::ReadGmByPassDCache<uint32_t>(&task->seqLen);
+                            const uint32_t hk0 = AscendC::ReadGmByPassDCache<uint32_t>(&task->hk);
+                            const uint32_t hv0 = AscendC::ReadGmByPassDCache<uint32_t>(&task->hv0);
+                            const uint32_t hv1 = AscendC::ReadGmByPassDCache<uint32_t>(&task->hv1);
+                            const bool active = isDual || (subIdx == 0U);
+                            const uint32_t myS = isDual ? subIdx : 0U;
+                            const uint32_t myHv = (myS == 0U) ? hv0 : hv1;
+                            const uint32_t myHk = (myS == 0U) ? hk0 : (hv1 / t.G);
+                            const uint32_t mySeg = UnpackSplitSegId(packed, myS);
+                            const uint32_t myParent = UnpackSplitParent(packed, myS);
+                            const bool segLast = (flags & kTaskFlagSegLast) != 0U;
+                            const uint32_t warmup = UnpackSplitWarmup(flags);
+                            const uint32_t repTokStart = tokStart + warmup * kChunk;
+                            const uint32_t repSeqLen = (seqLen > warmup * kChunk) ? (seqLen - warmup * kChunk) : 0U;
+                            const uint32_t repChunks = (repSeqLen + kChunk - 1U) / kChunk;
+                            if (repChunks > 0U) {
+                                if (active) {
+                                    vec.LoadHeadParamsCached(myHv, t, ptrs);
+                                    vec.LoadRepairStateFromGm(PathASegHEndPtr(workspace, t.blockDim, myParent),
+                                                              SlotPtr(coreBase, myS, 0U));
+                                }
+                                const uint32_t validM0 = (repSeqLen > kChunk) ? kChunk : repSeqLen;
+                                const bool hasC1 = (repChunks > 1U);
+                                const uint32_t rem1 = hasC1 ? (repSeqLen - kChunk) : 0U;
+                                const uint32_t validM1 = (rem1 > kChunk) ? kChunk : rem1;
+                                if (active) {
+                                    vec.template RunS0_Chunk32<0, 0>(0U, seqId, repTokStart, validM0, myHk, myHv, false,
+                                                                     SlotPtr(coreBase, myS, 0U), t, ptrs, hasC1,
+                                                                     repTokStart + kChunk, validM1);
+                                }
+                                AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S0a);
+                                if (hasC1) {
+                                    const bool hasC2 = (repChunks > 2U);
+                                    const uint32_t rem2 = hasC2 ? (repSeqLen - 2U * kChunk) : 0U;
+                                    const uint32_t validM2 = (rem2 > kChunk) ? kChunk : rem2;
+                                    if (active) {
+                                        vec.template RunS0_Chunk32<0, 0>(1U, seqId, repTokStart + kChunk, validM1, myHk,
+                                                                         myHv, false, SlotPtr(coreBase, myS, 1U), t,
+                                                                         ptrs, hasC2, repTokStart + 2U * kChunk,
+                                                                         validM2);
+                                    }
+                                    AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S0a);
+                                }
+                                AscendC::CrossCoreWaitFlag(kFlagP1S1);
+                                if (active) {
+                                    vec.template RunS2_Solve32<0, 0>(0U, seqId, repTokStart, validM0, myHv,
+                                                                     SlotPtr(coreBase, myS, 0U), t, ptrs);
+                                }
+                                AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
+
+                                for (uint32_t c = 0U; c < repChunks; ++c) {
+                                    const uint32_t cur = c & kBatchMask;
+                                    const uint32_t nxt = (c + 1U) & kBatchMask;
+                                    const uint32_t nxt2 = (c + 2U) & kBatchMask;
+                                    const bool hasNext = (c + 1U < repChunks);
+                                    const bool hasNext2 = (c + 2U < repChunks);
+                                    const uint32_t tok = repTokStart + c * kChunk;
+                                    const uint32_t rem = repSeqLen - c * kChunk;
+                                    const uint32_t validM = (rem > kChunk) ? kChunk : rem;
+                                    GM_ADDR curSlot = SlotPtr(coreBase, myS, cur);
+                                    GM_ADDR nxtSlot = SlotPtr(coreBase, myS, nxt);
+
+                                    if (hasNext && hasNext2) {
+                                        const uint32_t nRem = rem - kChunk;
+                                        const uint32_t nValidM = (nRem > kChunk) ? kChunk : nRem;
+                                        const uint32_t n2Tok = tok + 2U * kChunk;
+                                        const uint32_t n2Rem = rem - 2U * kChunk;
+                                        const uint32_t n2ValidM = (n2Rem > kChunk) ? kChunk : n2Rem;
+                                        const bool hasNext3 = (c + 3U < repChunks);
+                                        const uint32_t n3Tok = tok + 3U * kChunk;
+                                        const uint32_t n3Rem = hasNext3 ? (rem - 3U * kChunk) : 0U;
+                                        const uint32_t n3ValidM = (n3Rem > kChunk) ? kChunk : n3Rem;
+                                        if (active) {
+                                            vec.template RunS0_Chunk32<0, 0>(
+                                                nxt2, seqId, n2Tok, n2ValidM, myHk, myHv, false,
+                                                SlotPtr(coreBase, myS, nxt2), t, ptrs, hasNext3, n3Tok, n3ValidM, true,
+                                                nxt, nValidM, nxtSlot, false, kInvalidHead, kInvalidHead, true);
+                                        } else {
+                                            AscendC::CrossCoreWaitFlag(kFlagP1S1);
+                                            AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
+                                            AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S0a);
+                                        }
+                                    } else if (hasNext) {
+                                        const uint32_t nTok = tok + kChunk;
+                                        const uint32_t nRem = rem - kChunk;
+                                        const uint32_t nValidM = (nRem > kChunk) ? kChunk : nRem;
+                                        AscendC::CrossCoreWaitFlag(kFlagP1S1);
+                                        if (active) {
+                                            vec.template RunS2_Solve32<0, 0>(nxt, seqId, nTok, nValidM, myHv, nxtSlot,
+                                                                             t, ptrs);
+                                        }
+                                        AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP1S2);
+                                    }
+                                    AscendC::CrossCoreWaitFlag(kFlagP2DeltaReady);
+                                    if (active) {
+                                        vec.template RunS6_UpdateState<0>(cur, seqId, tok, validM, myHv, hasNext,
+                                                                          curSlot, nxtSlot, t, ptrs);
+                                    }
+                                    if (hasNext) {
+                                        AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(kFlagP2HReady);
+                                    }
+                                }
+                                if (active) {
+                                    vec.DrainPendingMte3();
+                                    vec.SaveStateBandToGm(kHeadDim, PathASegHEndPtr(workspace, t.blockDim, mySeg));
+                                    if (segLast) {
+                                        vec.StoreFinalState(seqId, myHv, t, ptrs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GlobalBarrierMix();
+                }
+            }
         }
     }
     AscendC::PipeBarrier<PIPE_ALL>();

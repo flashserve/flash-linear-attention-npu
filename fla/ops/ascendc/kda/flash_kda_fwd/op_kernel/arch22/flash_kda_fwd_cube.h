@@ -779,15 +779,17 @@ public:
     __aicore__ inline void EmitDeferredAttn(GM_ADDR attnOutBase, uint64_t attnOff0, uint64_t attnOff1, uint32_t validM,
                                             uint32_t hvStrideElems, bool isDual, bool markFixM = true)
     {
-        auto fixAttn = AscendC::FixpipeParamsV220(128, static_cast<uint16_t>(validM), 32, hvStrideElems, false);
-        fixAttn.quantPre = QuantMode_t::F322BF16;
-        AscendC::GlobalTensor<bfloat16_t> gAttn0;
-        gAttn0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff0);
-        StoreNd<bfloat16_t>(gAttn0, l0c_[24576], fixAttn);
-        if (isDual) {
-            AscendC::GlobalTensor<bfloat16_t> gAttn1;
-            gAttn1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff1);
-            StoreNd<bfloat16_t>(gAttn1, l0c_[28672], fixAttn);
+        if (__builtin_expect(validM > 0U, true)) {
+            auto fixAttn = AscendC::FixpipeParamsV220(128, static_cast<uint16_t>(validM), 32, hvStrideElems, false);
+            fixAttn.quantPre = QuantMode_t::F322BF16;
+            AscendC::GlobalTensor<bfloat16_t> gAttn0;
+            gAttn0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff0);
+            StoreNd<bfloat16_t>(gAttn0, l0c_[24576], fixAttn);
+            if (isDual) {
+                AscendC::GlobalTensor<bfloat16_t> gAttn1;
+                gAttn1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff1);
+                StoreNd<bfloat16_t>(gAttn1, l0c_[28672], fixAttn);
+            }
         }
         if (markFixM) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID4);
@@ -1058,13 +1060,15 @@ public:
         // 5. Emit attn[0] & attn[1] direct BF16 GM stores AFTER deltaReadyFlag (or defer past S1+PreFwdH!)
         if (!deferAttn) {
             SyncCube<AscendC::HardEvent::M_FIX>();
-            AscendC::GlobalTensor<bfloat16_t> gAttn0;
-            gAttn0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff0);
-            StoreNd<bfloat16_t>(gAttn0, l0c_[24576], fixAttn);
-            if (isDual) {
-                AscendC::GlobalTensor<bfloat16_t> gAttn1;
-                gAttn1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff1);
-                StoreNd<bfloat16_t>(gAttn1, l0c_[28672], fixAttn);
+            if (__builtin_expect(validM > 0U, true)) {
+                AscendC::GlobalTensor<bfloat16_t> gAttn0;
+                gAttn0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff0);
+                StoreNd<bfloat16_t>(gAttn0, l0c_[24576], fixAttn);
+                if (isDual) {
+                    AscendC::GlobalTensor<bfloat16_t> gAttn1;
+                    gAttn1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff1);
+                    StoreNd<bfloat16_t>(gAttn1, l0c_[28672], fixAttn);
+                }
             }
         } else {
             SyncCube<AscendC::HardEvent::M_FIX>();

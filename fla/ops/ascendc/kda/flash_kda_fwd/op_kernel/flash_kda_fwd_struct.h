@@ -43,8 +43,43 @@ constexpr uint32_t kBackwardCacheMask = kOutBitAqk | kOutBitAkk | kOutBitW | kOu
 // Task flags
 constexpr uint32_t kTaskFlagShareQk = 1U << 0;
 constexpr uint32_t kTaskFlagDual = 1U << 1;
+constexpr uint32_t kTaskFlagTimeSplit = 1U << 2; // Path A time-split segment (SaveKey=0, GateKey=0, !hasChunkStates)
+constexpr uint32_t kTaskFlagSegFirst = 1U << 3;  // First segment of stream (reads initial_state, warmup=0)
+constexpr uint32_t kTaskFlagSegLast = 1U << 4;   // Last segment of stream (writes final_state)
 
 constexpr uint32_t kInvalidHead = 0xFFFFFFFFU;
+constexpr uint32_t kInvalidSeg = 0xFFU;
+
+// Bit-packed Time-Split metadata inside FlashKdaFwdTask (zero struct size change!):
+//   flags:     [0..4] flags | [8..15] warmupChunks (even, 0..254) | [16..23] segOrder (0..P-1)
+//   chunkBase: [0..7] segId0 | [8..15] segId1 | [16..23] parentSeg0 | [24..31] parentSeg1
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__)
+__aicore__ inline uint32_t UnpackSplitWarmup(uint32_t flags)
+{
+    return (flags >> 8U) & 0xFFU;
+}
+__aicore__ inline uint32_t UnpackSplitOrder(uint32_t flags)
+{
+    return (flags >> 16U) & 0xFFU;
+}
+__aicore__ inline uint32_t UnpackSplitSegId(uint32_t packed, uint32_t s)
+{
+    return (packed >> (s * 8U)) & 0xFFU;
+}
+__aicore__ inline uint32_t UnpackSplitParent(uint32_t packed, uint32_t s)
+{
+    return (packed >> (16U + s * 8U)) & 0xFFU;
+}
+#else
+inline uint32_t PackSplitFlags(uint32_t baseFlags, uint32_t warmupChunks, uint32_t segOrder)
+{
+    return baseFlags | ((warmupChunks & 0xFFU) << 8U) | ((segOrder & 0xFFU) << 16U);
+}
+inline uint32_t PackSplitChunkBase(uint32_t segId0, uint32_t segId1, uint32_t parent0, uint32_t parent1)
+{
+    return (segId0 & 0xFFU) | ((segId1 & 0xFFU) << 8U) | ((parent0 & 0xFFU) << 16U) | ((parent1 & 0xFFU) << 24U);
+}
+#endif
 
 // Each record describes one or two value heads of the same sequence.
 struct FlashKdaFwdTask {
@@ -159,6 +194,49 @@ constexpr uint16_t kFlagP2S4Ready = 6U;     // AIV -> AIC (SaveKey=1: v_new read
 constexpr uint16_t kFlagP2Delta1Ready = 5U; // AIC -> AIV (SaveKey=0 Dual: Stream 1 deltaH_f32 ready)
 constexpr uint16_t kFlagP2H1Ready = 6U;     // AIV -> AIC (SaveKey=0 Dual: Stream 1 H_bf16 ready)
 
+// Disjoint Path A Time-Split Global Barrier & Phase-2 flags (9..11, never collide with 0..6!)
+constexpr uint16_t kFlagSplitV2C = 9U;
+constexpr uint16_t kFlagSplitC2V = 10U;
+constexpr uint16_t kFlagSplitAllC = 11U;
+
+// Path A Time-Split workspace extension (appended right after blockDim * kWsCoreBytes):
+//   [0, 32 KiB)               : 128B-aligned control flags (splitRepairAny[0..79] at 0..10K, coreCmd[0..63] at
+//   16K..24K) [32 KiB, +numSegs*128K)   : Per-segment H_spec [128,128] FP32 (64K) + H_end [128,128] FP32 (64K)
+constexpr uint32_t kMaxPathASplitSegs = 80U;
+constexpr uint32_t kPathASplitCtrlBytes = 32U * kKiB;
+constexpr uint32_t kPathASplitCoreCmdOff = 16U * kKiB;
+constexpr uint32_t kPathASplitStateStride = 128U * kKiB;
+constexpr uint32_t kPathASplitHEndOff = 64U * kKiB;
+
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__)
+__aicore__ inline uint64_t PathASplitBaseOff(uint32_t blockDim)
+{
+    return uint64_t(blockDim) * kWsCoreBytes;
+}
+__aicore__ inline __gm__ int32_t *PathASplitRepairAnyPtr(GM_ADDR ws, uint32_t blockDim, uint32_t segId)
+{
+    return reinterpret_cast<__gm__ int32_t *>(ws + PathASplitBaseOff(blockDim) + uint64_t(segId) * 128ULL);
+}
+__aicore__ inline __gm__ int32_t *PathASplitCoreCmdPtr(GM_ADDR ws, uint32_t blockDim, uint32_t coreIdx)
+{
+    return reinterpret_cast<__gm__ int32_t *>(ws + PathASplitBaseOff(blockDim) + kPathASplitCoreCmdOff +
+                                              uint64_t(coreIdx) * 128ULL);
+}
+__aicore__ inline GM_ADDR PathASegHSpecPtr(GM_ADDR ws, uint32_t blockDim, uint32_t segId)
+{
+    return ws + PathASplitBaseOff(blockDim) + kPathASplitCtrlBytes + uint64_t(segId) * kPathASplitStateStride;
+}
+__aicore__ inline GM_ADDR PathASegHEndPtr(GM_ADDR ws, uint32_t blockDim, uint32_t segId)
+{
+    return PathASegHSpecPtr(ws, blockDim, segId) + kPathASplitHEndOff;
+}
+#else
+inline uint64_t PathASplitExtraWsBytes(uint32_t numSegs)
+{
+    return (numSegs == 0U) ? 0ULL : (uint64_t(kPathASplitCtrlBytes) + uint64_t(numSegs) * kPathASplitStateStride);
+}
+#endif
+
 struct FlashKdaFwdTiling {
     uint32_t S;
     uint32_t T;
@@ -206,6 +284,10 @@ struct FlashKdaFwdTiling {
     uint32_t smallBhMaxChunks;   // Max runChunks across virtual segments
     uint32_t smallBhTimeSplit;   // 1 if any stream uses P_time >= 2 (enables exact FP32 verify/repair)
     uint32_t smallBhTwoAivCons;  // 1 = 2-AIV Consumer w/ hardware CrossCoreSetFlag<2>, 0 = 1-AIV Consumer
+
+    // Path A Unified Time-Split (SMALL_BH == 0) parameters (0 = disabled)
+    uint32_t splitNumSegs; // Total virtual time-split segments in [0, kMaxPathASplitSegs]
+    uint32_t splitMaxP;    // Max segments per stream (for Phase-2 sequential exact repair rounds)
 };
 
 constexpr uint32_t kMaxTasks = 1000U;
