@@ -51,8 +51,17 @@ class InstalledTest(unittest.TestCase):
         np.testing.assert_array_equal(actual[:, idle], unpack(pages[1])[:, idle])
         ratios = metrics(actual[:, active], golden[:, active], same[:, active], state_type == torch.bfloat16)
         self.assertTrue(np.all(ratios <= [10, 2, 2, 2]), ratios)
-        with self.assertRaises(ValueError):
+        # Both invalid plans must be rejected by the native call before mutation.
+        versions = [x._version for group in groups[:2] for x in group]
+        with self.assertRaises(RuntimeError):
             commit(*groups, vectors[0].long(), *vectors[1:], 0, align)
+        with self.assertRaises(RuntimeError):
+            commit(*groups, *vectors, 2**31, align)
+        empty = [x[:0] if x is not None else None for x in vectors]
+        self.assertIsNone(commit(*groups, *empty, 0, align))
+        with self.assertRaises(RuntimeError):
+            commit(*groups, empty[0].long(), *empty[1:], 0, align)
+        self.assertEqual([x._version for group in groups[:2] for x in group], versions)
 
 
 if __name__ == "__main__":

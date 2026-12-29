@@ -30,10 +30,24 @@ std::tuple<> discard_gdn_layers(GdnTensor anchor, int64_t call) {
   return {};
 }
 
+// Tiling receives logical shapes, not torch device IDs or storage strides.
+// Reject unsafe addresses before stripping this information from the handles.
+using GdnMeta = fla_npu_stable::stable::TensorMeta;
+
+void check_gdn_storage(const GdnMeta& meta, int32_t device_index, const char* name) {
+  if (!meta.defined || meta.device_type != aoti_torch_device_type_privateuse1() ||
+      meta.device_index != device_index) {
+    throw std::runtime_error(std::string("GDN: ") + name + " must be on the same NPU as state_indices");
+  }
+  if (!meta.contiguous) {
+    throw std::runtime_error(std::string("GDN: ") + name + " must be contiguous");
+  }
+}
+
 struct GdnAclList;
 class GdnListArg {
  public:
-  explicit GdnListArg(std::vector<GdnTensor> pages) {
+  GdnListArg(std::vector<GdnTensor> pages, int32_t device_index, const char* name) {
     using namespace fla_npu_stable::stable;
     using Create = GdnAclList* (*)(const aclTensor* const*, uint64_t);
     using Destroy = int (*)(const GdnAclList*);
@@ -43,7 +57,9 @@ class GdnListArg {
     std::vector<AclTensorView> views;
     std::vector<const aclTensor*> members;
     for (const auto& page : pages) {
-      views.emplace_back(meta_of(page), kAclFormatNd, true);
+      auto meta = meta_of(page);
+      check_gdn_storage(meta, device_index, name);
+      views.emplace_back(meta, kAclFormatNd, true);
       members.push_back(views.back().get());
     }
     auto* list = create(members.data(), members.size());
@@ -71,11 +87,28 @@ std::tuple<> run_gdn_commit(int64_t call, GdnTensor src, GdnTensor dst, GdnTenso
   if (batch.empty()) throw std::runtime_error("GDN: missing layer lists");
   auto& p = batch.mapped();
   const auto device = meta_of(src);
+  const auto index = device.device_index;
+  check_gdn_storage(device, index, "state_indices");
+  const auto checked = [&](const GdnTensor& t, const char* name) {
+    auto meta = meta_of(t);
+    check_gdn_storage(meta, index, name);
+    return meta;
+  };
+  const auto optional = [&](const std::optional<GdnTensor>& t, const char* name) -> std::optional<GdnMeta> {
+    if (!t) return std::nullopt;
+    return checked(*t, name);
+  };
   FLA_STABLE_EXEC("aclnnInplaceGdnRecoverssmCommitCompactFused", device, stream,
-                  GdnListArg(std::move(p[0])), GdnListArg(std::move(p[1])), GdnListArg(std::move(p[2])),
-                  GdnListArg(std::move(p[3])), GdnListArg(std::move(p[4])),
-                  nd_tensor(src), nd_tensor(dst), nd_tensor(lengths), nd_optional_tensor(boundary),
-                  nd_optional_tensor(recovery), nd_optional_tensor(boundary_length),
+                  GdnListArg(std::move(p[0]), index, "convstates"),
+                  GdnListArg(std::move(p[1]), index, "state"),
+                  GdnListArg(std::move(p[2]), index, "correction"),
+                  GdnListArg(std::move(p[3]), index, "normalized_key"),
+                  GdnListArg(std::move(p[4]), index, "decay"),
+                  nd_tensor(device), nd_tensor(checked(dst, "final_state_indices")),
+                  nd_tensor(checked(lengths, "state_commit_lens")),
+                  nd_optional_tensor(optional(boundary, "boundary_state_indices")),
+                  nd_optional_tensor(optional(recovery, "boundary_recovery_lens")),
+                  nd_optional_tensor(optional(boundary_length, "boundary_commit_lens")),
                   scalar(sentinel), scalar(align));
   return {};
 }

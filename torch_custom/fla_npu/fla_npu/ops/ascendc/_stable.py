@@ -1202,55 +1202,23 @@ def npu_gdn_recoverssm_commit_compact_fused(
     boundary_commit_lens: torch.Tensor | None, null_block_id: int, align_mode: bool,
 ) -> None:
     """Commit the replay prefix and compact convolution history in place."""
-    torch, torch_npu = _modules()
+    _, torch_npu = _modules()
     groups = (convstates, state, correction, normalized_key, decay)
-    layers = len(state)
-    if not 1 <= layers <= 128 or any(len(group) != layers for group in groups):
-        raise ValueError("GDN expects five equally sized lists of 1..128 layers")
-    if not isinstance(null_block_id, int) or not -(2**31) <= null_block_id < 2**31:
-        raise ValueError("null_block_id must fit int32")
-    if not isinstance(align_mode, bool):
-        raise TypeError("align_mode must be bool")
+    # Only guard what cannot be represented safely by the boxed transport.
+    # zip would otherwise silently discard layers from a longer TensorList.
+    if not state or any(len(group) != len(state) for group in groups):
+        raise ValueError("GDN requires non-empty TensorLists of equal length for layer collection")
+    if not isinstance(null_block_id, int) or not isinstance(align_mode, bool):
+        raise TypeError("GDN expects an integer null_block_id and a boolean align_mode")
     device = state_indices.device
-    if device.type != "npu" or state_indices.ndim != 1:
-        raise ValueError("state_indices must be a 1D NPU tensor")
-    batch = state_indices.numel()
-    if batch > 32:
-        raise ValueError("batch exceeds 32")
-    if align_mode and (boundary_state_indices is None or boundary_recovery_lens is None):
-        raise ValueError("align_mode requires boundary indices and recovery lengths")
     plan = (state_indices, final_state_indices, state_commit_lens, boundary_state_indices,
             boundary_recovery_lens, boundary_commit_lens)
-    for i, vector in enumerate(plan):
-        if vector is None and i >= 3:
-            continue
-        if (not isinstance(vector, torch.Tensor) or vector.device != device or
-                vector.dtype != torch.int32 or vector.shape != (batch,) or not vector.is_contiguous()):
-            raise ValueError(f"plan input {i} must be contiguous int32 [B] on {device}")
-    if state[0].ndim != 4 or convstates[0].ndim != 3 or correction[0].ndim != 4:
-        raise ValueError("expected rank 4 state/correction and rank 3 convolution")
-    blocks, heads, v, k = state[0].shape
-    key_heads = normalized_key[0].shape[1] if normalized_key[0].ndim == 4 else 0
-    if not key_heads or heads % key_heads:
-        raise ValueError("normalized_key head count must divide the state head count")
-    _, channels, width = convstates[0].shape
-    tokens = correction[0].shape[2]
-    if (not 1 <= heads <= 128 or (v, k) != (128, 128) or not 1 <= tokens <= 16 or
-            width < tokens or min(blocks, channels) < 1):
-        raise ValueError("invalid GDN block, head, state, replay or history dimensions")
-    shapes = ((blocks, channels, width), (blocks, heads, v, k),
-              (blocks, heads, tokens, v), (blocks, key_heads, tokens, k), (blocks, heads, tokens))
-    dtypes = ((torch.float16, torch.bfloat16), (torch.float32, torch.bfloat16),
-              (torch.float32,), (torch.bfloat16,), (torch.bfloat16,))
-    for i, pages in enumerate(groups):
+    # Autograd metadata does not cross the Stable ABI. Device and stride
+    # checks run in the native adapter before ACL tensor descriptors are built.
+    for pages in (convstates, state):
         for page in pages:
-            if (page.shape != shapes[i] or page.dtype not in dtypes[i] or page.dtype != pages[0].dtype
-                    or page.device != device or not page.is_contiguous()):
-                raise ValueError(f"invalid GDN tensor in list {i}")
-            if i < 2:
-                _refuse_grad_state("npu_gdn_recoverssm_commit_compact_fused", page)
-    if not batch:
-        return
+            _refuse_grad_state("npu_gdn_recoverssm_commit_compact_fused", page)
+    # All operator shape, dtype, layer-limit and plan constraints belong to Host Tiling.
     collect = _op("_gdn_collect_layer")
     discard = _op("_gdn_discard_layers")
     launch = _op("npu_gdn_recoverssm_commit_compact_fused")
@@ -1263,7 +1231,9 @@ def npu_gdn_recoverssm_commit_compact_fused(
         except BaseException:
             discard(state_indices, call)
             raise
-    _increment_version()((*convstates, *state))
+    # Empty plans also require Host validation, but do not mutate either state.
+    if state_indices.shape != (0,):
+        _increment_version()((*convstates, *state))
 
 
 def npu_causal_conv1d_update(
