@@ -774,17 +774,22 @@ public:
                 Add(dg1, dg1, dkg1, full);
                 Muls(dg0, dg0, -1.0f, full);
                 Muls(dg1, dg1, -1.0f, full);
-                if (sub == 1 && row == 15) {
-                    Add(dg0, dg0, gateState0, full);
-                    Add(dg1, dg1, gateState1, full);
-                    RegTensor<float> rh0, rh1;
-                    KdaLoadF32(rh0, rh1, rH, full);
-                    Mul(lastExp0, lastExp0, rh0, full);
-                    Mul(lastExp1, lastExp1, rh1, full);
-                    Add(dg0, dg0, lastExp0, full);
-                    Add(dg1, dg1, lastExp1, full);
-                }
                 KdaStoreF32(dgBase + offset, dg0, dg1, full);
+            }
+            // Only the last token receives the state contribution.
+            if (sub == 1) {
+                LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+                RegTensor<float> dg0, dg1;
+                KdaLoadF32(dg0, dg1, dgBase + 15 * 128, full);
+                Add(dg0, dg0, gateState0, full);
+                Add(dg1, dg1, gateState1, full);
+                RegTensor<float> rh0, rh1;
+                KdaLoadF32(rh0, rh1, rH, full);
+                Mul(lastExp0, lastExp0, rh0, full);
+                Mul(lastExp1, lastExp1, rh1, full);
+                Add(dg0, dg0, lastExp0, full);
+                Add(dg1, dg1, lastExp1, full);
+                KdaStoreF32(dgBase + 15 * 128, dg0, dg1, full);
             }
             KdaStoreF32(gateState, gateState0, gateState1, full);
         }
@@ -904,6 +909,16 @@ public:
             MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
             RegTensor<float> center0, center1;
             KdaIntraCenter(g, center0, center1, full, sub);
+            // Apply the remote contribution before the row-wise dG additions.
+            if (sub == 1) {
+                RegTensor<float> base0, base1, remote0, remote1;
+                KdaLoadF32(base0, base1, dgBase + 15 * 128, full);
+                KdaLoadF32(remote0, remote1, gateRemote, full);
+                Add(base0, base0, remote0, full);
+                Add(base1, base1, remote1, full);
+                KdaStoreF32(dgBase + 15 * 128, base0, base1, full);
+                LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+            }
             for (uint16_t row = 0; row < 16; ++row) {
                 const uint32_t offset = row * 128;
                 RegTensor<float> e0, e1, g0, g1;
@@ -944,12 +959,6 @@ public:
                 Add(out1, out1, x1, full);
                 RegTensor<float> dg0, dg1, base0, base1, p0, p1;
                 KdaLoadF32(base0, base1, dgBase + offset, full);
-                if (sub == 1 && row == 15) {
-                    RegTensor<float> remote0, remote1;
-                    KdaLoadF32(remote0, remote1, gateRemote, full);
-                    Add(base0, base0, remote0, full);
-                    Add(base1, base1, remote1, full);
-                }
                 Mul(p0, q0, dqb0, full);
                 Mul(p1, q1, dqb1, full);
                 Add(dg0, base0, p0, full);
