@@ -19,7 +19,7 @@ int main()
             t.rank = r;
             owned.clear();
             assert(PlanSegments(t,s,nullptr,plan,groups,owned));
-            assert(plan.dynamic == (n > 64));
+            assert(plan.dynamic); // same task representation on either side of 64
             if (plan.dynamic) {
                 assert(plan.meta[2] == (r ? 1 : n));
                 assert(owned.front() == 0 && owned.back() == n);

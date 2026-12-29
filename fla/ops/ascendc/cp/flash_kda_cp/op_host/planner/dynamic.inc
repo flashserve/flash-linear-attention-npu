@@ -15,20 +15,24 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     const int total = t.world * parts, w = s.tokens / parts;
     auto owner = [&](int j) { return folded ? std::min(j, total-1-j) : j; };
     // No rank-local decision, even when just one remote shard overflows.
-    bool dynamic = false;
-    if (n > MaxSegments + 2 - parts) {
+    // Inline storage capacity and independent work are different properties.
+    // Count private pieces globally. A single piece may touch both edges.
+    bool overflow = false, packed = false;
+    constexpr int MinPrivate = 8;
+    if (n > MinPrivate) {
         for (int i = 1; i < n; ++i) if (edges[i] <= edges[i-1]) return false;
-        int counts[MaxRanks]{};
+        int counts[MaxRanks]{}, independent[MaxRanks]{};
         for (int j = 0; j < total; ++j) {
-            auto begin = std::upper_bound(edges, edges+n, int64_t(j)*w)-1;
-            auto end = std::lower_bound(begin, edges+n, int64_t(j+1)*w);
-            if ((counts[owner(j)] += int(end-begin)) > MaxSegments) {
-                dynamic = true;
-                break;
-            }
+            const int64_t a = int64_t(j)*w, z = a+w;
+            auto begin = std::upper_bound(edges, edges+n, a)-1;
+            auto end = std::lower_bound(begin, edges+n, z);
+            const int r = owner(j), count = int(end-begin);
+            overflow |= (counts[r] += count) > MaxSegments;
+            const int linked = std::min(count, int(*begin < a) + int(*end > z));
+            packed |= (independent[r] += count-linked) >= MinPrivate;
         }
     }
-    if (!dynamic) return b ? BuildZigzag(t, s, *b, plan, groups) : BuildPlan(t, s, plan, groups);
+    if (!overflow && (!packed || (b && b->protocol))) return b ? BuildZigzag(t, s, *b, plan, groups) : BuildPlan(t, s, plan, groups);
     if (b && (!b->local || b->length <= parts || b->length > s.tokens+1 ||
               b->local[0] || b->front < 0 || b->front >= b->length-1)) return false;
 
