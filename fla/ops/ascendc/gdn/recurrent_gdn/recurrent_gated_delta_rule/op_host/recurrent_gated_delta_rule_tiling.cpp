@@ -511,14 +511,15 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         const bool isPrefill = tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / 16ULL &&
                                tilingData_.totalTokens >= tilingData_.batchSize * 16ULL;
         if (baseTasks > 0 &&
+            isPrefill &&
             baseTasks <= std::numeric_limits<uint64_t>::max() / 8ULL &&
             tilingData_.valueStrides[0] >= 16ULL &&
             tilingData_.valueStrides[0] - 16ULL <= maxDmaElements &&
             tilingData_.valueHeads * dim - 16ULL <= maxDmaElements) {
-            // Decode/MTP is state-DMA bound (smaller per-slice header tax), while
-            // prefill amortizes Q/K/gate header (~14 V-rows). Enable V-slicing down
-            // to 16 across all T when it reduces wave-adjusted cost by >= 10%.
-            const uint64_t headerRowCost = isPrefill ? 14ULL : 6ULL;
+            // Only V-slice on prefill (T >= 16 per sequence) where Q/K/gate header
+            // (~14 V-rows) is amortized; Decode (T=1) keeps vStep=128 with 4 FP32
+            // state banks and dense DataCopy to avoid multiplying Q/K/scalar DMA.
+            constexpr uint64_t headerRowCost = 14ULL;
             uint64_t bestCost = ((baseTasks - 1) / compileInfo_.aivNum + 1) * (dim + headerRowCost);
             for (uint32_t candidateVStep : {64U, 32U, 16U}) {
                 const uint64_t slices = dim / candidateVStep;
