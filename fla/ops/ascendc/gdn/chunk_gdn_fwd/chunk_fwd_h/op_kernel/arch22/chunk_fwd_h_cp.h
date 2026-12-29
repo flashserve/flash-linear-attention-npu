@@ -15,53 +15,20 @@ namespace GDN {
 constexpr uint16_t FWD_H_CP_PRODUCT_READY = 9;
 constexpr uint16_t FWD_H_CP_SEED_READY = 10;
 
-// Each compact chain owns the gap before its original sequence. The last
-// chain for each head also owns the trailing gap. No cu_seqlens rescan.
-template <typename StateT>
-__aicore__ inline void FwdHCpWriteGaps(const FwdHKernelArgs &args, uint32_t chain)
-{
-    const auto &t = args.tiling;
-    if (!t.storeFinalState || !t.isVariedLen || t.batch == t.tokenBatch) {
-        return;
-    }
-    const uint32_t heads = t.vNumHead;
-    const uint32_t compact = chain / heads;
-    const uint32_t hv = chain % heads;
-    const uint32_t original = t.coreBoundsGm[2 * compact];
-    const uint32_t begin = compact == 0 ? 0 : t.coreBoundsGm[2 * (compact - 1)] + 1;
-    GM_ADDR initial = t.useInitialState ? args.initialState : nullptr;
-    if (begin < original) {
-        FwdHWriteSkippedHeads<StateT>(initial, args.finalState,
-            static_cast<uint64_t>(begin) * heads + hv, original - begin, heads);
-    }
-    if (compact + 1 == t.batch && original + 1 < t.tokenBatch) {
-        FwdHWriteSkippedHeads<StateT>(initial, args.finalState,
-            static_cast<uint64_t>(original + 1) * heads + hv, t.tokenBatch - original - 1, heads);
-    }
-}
-
-// The compact sequence index addresses scratch. Only public state pointers
-// need a displacement back to the original sequence (including empty slots).
-template <bool STATE_FP32>
-__aicore__ inline FwdHSequenceSpan FwdHCpSequence(const FwdHKernelArgs &args, uint32_t compact,
-                                                  uint64_t &stateDelta)
+__aicore__ inline FwdHSequenceSpan FwdHCpSequence(const FwdHKernelArgs &args, uint32_t sequence)
 {
     if (!args.tiling.isVariedLen) {
         FwdHSequenceCursor cursor{};
-        return FwdHResolveSequence(args, compact, cursor);
+        return FwdHResolveSequence(args, sequence, cursor);
     }
-    const auto *map = args.tiling.coreBoundsGm;
-    const uint32_t original = static_cast<uint32_t>(map[2 * compact]);
     AscendC::GlobalTensor<int64_t> cu;
     cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(args.cuSeqlens));
     FwdHSequenceSpan span{};
-    span.sequence = compact;
-    span.tokenBegin = static_cast<uint32_t>(cu.GetValue(original));
-    span.length = static_cast<uint32_t>(cu.GetValue(original + 1)) - span.tokenBegin;
+    span.sequence = sequence;
+    span.tokenBegin = static_cast<uint32_t>(cu.GetValue(sequence));
+    span.length = static_cast<uint32_t>(cu.GetValue(sequence + 1)) - span.tokenBegin;
     span.chunkCount = FwdHCeilDiv(span.length, FWD_H_CHUNK);
-    span.chunkPrefix = static_cast<uint32_t>(map[2 * compact + 1]);
-    constexpr uint32_t bytes = STATE_FP32 ? FWD_H_STATE_FP32_BYTES : FWD_H_STATE_BF16_BYTES;
-    stateDelta = static_cast<uint64_t>(original - compact) * args.tiling.vNumHead * bytes;
+    span.chunkPrefix = static_cast<uint32_t>(args.tiling.coreBoundsGm[2 * sequence + 1]);
     return span;
 }
 
@@ -362,9 +329,6 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
     const FwdHCpMixedMemory mem(args);
     if ASCEND_IS_AIV {
         if (core < chains) {
-            if (sub == 0) {
-                FwdHCpWriteGaps<bfloat16_t>(args, core);
-            }
             AscendC::TPipe pipe;
             FwdHCpMixedPrefix prefix;
             prefix.Init(core, sub);
@@ -373,17 +337,13 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
     }
     AscendC::SyncAll<false>();
 
-    uint64_t stateDelta = 0;
-    const auto seq = FwdHCpSequence<false>(args, chain / heads, stateDelta);
+    const auto seq = FwdHCpSequence(args, chain / heads);
     FwdHWorkUnit unit{seq, FwdHBuildHeadRange<Policy::GATE_MODE>(args.tiling, chain % heads, 1)};
     FwdHCpSetSequence(unit, seq.chunkCount, seq.length, segments, group);
     FwdHKernelArgs local = args;
     local.tiling.gatedEngine = 0;
     local.tiling.storeFinalState = true;
     if (group == 0) {
-        if (local.tiling.useInitialState) {
-            local.initialState += stateDelta;
-        }
         local.finalState = mem.seed;
         FwdHCpMixedScan<GateT, ScanPolicy, VK, FwdHCpScanKind::FIRST>(local, unit);
     } else {
@@ -437,9 +397,6 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
     local.tiling.storeFinalState = group + 2 == segments && args.tiling.storeFinalState;
     local.tiling.useInitialState = true;
     local.initialState = mem.seed + group * mem.stride;
-    if (local.tiling.storeFinalState) {
-        local.finalState += stateDelta;
-    }
     FwdHCpMixedScan<GateT, ScanPolicy, VK, FwdHCpScanKind::REPLAY>(local, unit);
 }
 
@@ -463,7 +420,6 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     if ASCEND_IS_AIV {
         const uint32_t chain = core * FWD_H_AIV_COUNT + subblock;
         if (chain < chains) {
-            FwdHCpWriteGaps<float>(args, chain);
             AscendC::TPipe pipe;
             FwdHCpVector vector;
             vector.Initialize(mem, chain);
@@ -476,8 +432,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
         FwdHCpBuildCoreWork(core, coreCount, segments, batches, heads, false);
     const uint32_t segment = summary.segment;
     FwdHWorkUnit unit{};
-    uint64_t summaryDelta = 0;
-    unit.sequence = FwdHCpSequence<true>(args, summary.batch, summaryDelta);
+    unit.sequence = FwdHCpSequence(args, summary.batch);
     const uint32_t summaryTokenBegin = unit.sequence.tokenBegin;
     FwdHCpSetSequence(unit, unit.sequence.chunkCount, unit.sequence.length, segments, segment);
     unit.headRound = FwdHBuildHeadRange<CpPolicy::GATE_MODE>(
@@ -489,9 +444,6 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     local.tiling.gatedEngine = 0;
     local.tiling.storeFinalState = true;
     local.tiling.useInitialState = segment == 0 && args.tiling.useInitialState;
-    if (local.tiling.useInitialState) {
-        local.initialState += summaryDelta;
-    }
     // The first pass computes the real S_1, including the user's initial state.
     local.finalState = segment == 0 ? mem.seed + mem.headsBytes
         : mem.b + segment * mem.headsBytes;
@@ -539,8 +491,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     AscendC::SyncAll<false>();
     const FwdHCpCoreWorkArch22 replay =
         FwdHCpBuildCoreWork(core, coreCount, segments, batches, heads, true);
-    uint64_t replayDelta = 0;
-    unit.sequence = FwdHCpSequence<true>(args, replay.batch, replayDelta);
+    unit.sequence = FwdHCpSequence(args, replay.batch);
     const uint32_t sequenceTokenBegin = unit.sequence.tokenBegin;
     FwdHCpSetSequence(unit, unit.sequence.chunkCount, unit.sequence.length, segments, replay.segment);
     unit.headRound = FwdHBuildHeadRange<CpPolicy::GATE_MODE>(
@@ -554,7 +505,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     local.tiling.useInitialState = true;
     local.initialState = mem.seed + replay.segment * mem.headsBytes;
     local.finalState = replay.segment + 1 == segments && args.tiling.storeFinalState
-        ? args.finalState + replayDelta : mem.b + replay.segment * mem.headsBytes;
+        ? args.finalState : mem.b + replay.segment * mem.headsBytes;
     // Segment zero's public H/v_new already came from its first summary pass.
     FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST>(local, unit);
 }

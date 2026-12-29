@@ -137,8 +137,6 @@ public:
         constexpr int64_t vHeadDim = CHUNK_FWD_H_V_DIM;
 
         tiling.cpSegments = 0;
-        // Only CP compacts the scan batch. tokenBatch always retains the
-        // original packed sequence count for empty-state output and checks.
         tiling.batch = batch;
         uint64_t minChunks = 0;
         if (ctx_.cpEligible && ctx_.kHeadDim == kHeadDim && ctx_.vHeadDim == vHeadDim &&
@@ -206,45 +204,36 @@ public:
     }
 
 private:
-    // Empty sequences have no scan work. Keep original indices for user state
-    // and packed H, and use compact indices for all intermediate matrices.
+    // Empty sequences require the ordinary or gated scan to write their final states.
     void PlanCpArch22(::ChunkFwdHPlainTilingData &tiling, int64_t batch, uint32_t &blockDim,
                       uint64_t &minChunks) const
     {
         const uint64_t cores = ctx_.aicCoreNum;
         const uint64_t heads = ctx_.vNumHead;
-        uint64_t active = 0;
+        const uint64_t active = static_cast<uint64_t>(batch);
         if (ctx_.hasCuSeqlens) {
-            if (ctx_.seqChunkCounts == nullptr || ctx_.seqCount != batch || batch > UINT32_MAX) {
+            if (ctx_.seqChunkCounts == nullptr || ctx_.seqCount != batch ||
+                batch > CHUNK_FWD_H_MAX_CORE_BOUNDS / 2) {
                 return;
             }
-            // CP never uses the ordinary per-core partition. Each pair stores
-            // (original sequence, global chunk prefix). Fallback resets the table.
+            // Keep the CP table layout: (sequence, global chunk prefix).
             uint64_t prefix = 0;
             for (int64_t i = 0; i < batch; ++i) {
                 const int64_t count = ctx_.seqChunkCounts[i];
-                if (count < 0 || count > ctx_.seqlen) {
+                if (count <= 0 || count > ctx_.seqlen || prefix + count > UINT32_MAX) {
                     return;
                 }
-                if (count == 0) {
-                    continue;
-                }
-                if (active >= CHUNK_FWD_H_MAX_CORE_BOUNDS / 2 || prefix + count > UINT32_MAX) {
-                    return;
-                }
-                tiling.coreTaskBounds[2 * active] = i;
-                tiling.coreTaskBounds[2 * active + 1] = static_cast<int64_t>(prefix);
+                tiling.coreTaskBounds[2 * i] = i;
+                tiling.coreTaskBounds[2 * i + 1] = static_cast<int64_t>(prefix);
                 prefix += count;
                 const uint64_t chunks = static_cast<uint64_t>(count);
-                minChunks = active == 0 || chunks < minChunks ? chunks : minChunks;
-                ++active;
+                minChunks = i == 0 || chunks < minChunks ? chunks : minChunks;
             }
         } else {
-            active = static_cast<uint64_t>(batch);
             minChunks = (static_cast<uint64_t>(ctx_.seqlen) + CHUNK_FWD_H_CHUNK_SIZE - 1) /
                 CHUNK_FWD_H_CHUNK_SIZE;
         }
-        // C cores, A non-empty sequences, H value heads, L = A * H independent chains.
+        // C cores, A sequences, H value heads, L = A * H independent chains.
         // At least two groups must fit. Check before multiplying A and H.
         if (active == 0 || heads == 0 || active > cores / CHUNK_FWD_H_A2_CP_MIN_CORES_PER_CHAIN / heads) {
             return;
@@ -274,7 +263,6 @@ private:
         const uint64_t scanCores = (segments - 1) * chains;
         blockDim = static_cast<uint32_t>(cores < scanCores ? cores : scanCores);
         tiling.cpSegments = segments;
-        tiling.batch = active;
         tiling.coreBoundCount = 0;
     }
 
