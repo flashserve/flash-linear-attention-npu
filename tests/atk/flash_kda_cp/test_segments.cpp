@@ -23,7 +23,11 @@ int main()
             if (plan.dynamic) {
                 assert(plan.meta[2] == (r ? 1 : n));
                 assert(owned.front() == 0 && owned.back() == n);
-                assert(plan.words == HeaderWords);
+                assert(plan.words == HeaderWords && plan.launch == groups);
+                int linked = 0;
+                auto tasks = SegmentOrder(plan, owned.data(), linked);
+                assert(linked == 1 && tasks.front().segment == (r ? 0 : n-1));
+                for (auto task : tasks) assert(task.firstChunk == task.segment);
             }
         }
         e[n-1] = e[n-2];

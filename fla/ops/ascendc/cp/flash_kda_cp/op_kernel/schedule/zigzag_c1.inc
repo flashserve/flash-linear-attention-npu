@@ -32,17 +32,44 @@ __global__ __mix__(1, 2) void KdaCpZigzagC1(uint64_t ffts, GM_ADDR arena, GM_ADD
 #endif
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
-    for (int h = worker; h < view.heads; h += groups) {
-        uint64_t chunk = 0;
-        const int ticket = (epoch - 1) * 128 + h + 1;
-        for (int i = 0; i < view.segments; ++i) {
 #ifdef FLA_CP_SEGMENTS
-            const auto edges = *reinterpret_cast<__gm__ uint64_t*>(meta + Contract::LocalEdgesWord * 4);
-            const auto* local = reinterpret_cast<const __gm__ int32_t*>(edges);
+    const auto* words = reinterpret_cast<const __gm__ int32_t*>(meta);
+    const auto edges = *reinterpret_cast<__gm__ uint64_t*>(meta + Contract::LocalEdgesWord * 4);
+    const auto addr = *reinterpret_cast<__gm__ uint64_t*>(meta + Contract::TaskListWord * 4);
+    const auto* local = reinterpret_cast<const __gm__ int32_t*>(edges);
+    const auto* tasks = reinterpret_cast<const __gm__ Contract::SegmentTask*>(addr);
+    const int heads = view.heads;
+    const int linked = addr ? words[Contract::DependentCountWord] : view.segments;
+    const int waves = worker < heads ? (heads-1-worker)/groups+1 : 0;
+    const int64_t prefix = int64_t(waves)*linked;
+    const int64_t independent = int64_t(view.segments-linked)*heads;
+    const int64_t total = prefix + (independent+groups-1-worker)/groups;
+    uint64_t chunk = 0;
+    // Linked tasks stay in logical order on h % groups. A turn's two halves
+    // are consecutive, so the second half sees exactly the first half's state.
+    for (int64_t step = 0; step < total; ++step) {
+        int h, slot;
+        if (step < prefix) {
+            h = worker + int(step/linked)*groups;
+            slot = int(step%linked);
+        } else {
+            const int64_t task = (step-prefix)*groups+worker;
+            h = int(task%heads);
+            slot = linked + int(task/heads);
+        }
+        const int ticket = (epoch - 1) * 128 + h + 1;
+        {
+            const int i = addr ? tasks[slot].segment : slot;
+            if (addr) chunk = tasks[slot].firstChunk;
+            else if (!i) chunk = 0;
             const auto& d = view.parts[i >= view.parts[0].stop];
             Segment s{local[i], local[i+1], i == d.start ? d.from : Contract::Boundary,
                       i+1 == d.stop ? d.to : Contract::Boundary, d.part};
 #else
+    for (int h = worker; h < view.heads; h += groups) {
+        uint64_t chunk = 0;
+        const int ticket = (epoch - 1) * 128 + h + 1;
+        for (int i = 0; i < view.segments; ++i) {
             const auto& d = view.parts[i];
             Segment s{d.start, d.stop, d.from, d.to, d.part};
 #endif

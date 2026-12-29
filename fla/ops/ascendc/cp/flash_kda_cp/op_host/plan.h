@@ -91,6 +91,9 @@ bool BuildZigzag(const FlashKdaCpTopology&, const FlashKdaCpShape&, const Zigzag
 bool PlanSegments(const FlashKdaCpTopology&, const FlashKdaCpShape&, const ShardBinding*,
                   Plan&, int, std::vector<int32_t>&);
 
+// Stable dependency prefix, followed by independent segments in decreasing cost.
+std::vector<Contract::SegmentTask> SegmentOrder(const Plan&, const int32_t*, int&);
+
 // Classify the placement as one, two or three-or-more hosts.
 bool ValidTopology(const FlashKdaCpTopology &topology, int &hosts);
 bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan, int groups);

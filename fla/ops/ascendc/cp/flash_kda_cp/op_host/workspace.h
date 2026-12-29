@@ -301,7 +301,8 @@ extern "C" int kda_reserve_mix(int launch, int primary, int scan, int heads, int
     if (primary <= 0 || launch > mixBudget) return -1;
     const int configured = launch - primary;
     if (configured < 0 || configured > HELPERS || (configured & 1) ||
-        (configured && primary > HelperSlots * configured) || (heads < primary && scan != FLASH_KDA_CP_SLICE) ||
+        (configured && primary > HelperSlots * configured) || // C1 dynamic workers may own disjoint segments of the same head.
+        (heads < primary && scan != FLASH_KDA_CP_SLICE && scan != FLASH_KDA_CP_ZIGZAG_C1) ||
         heads > 128) return -1;
     if ((configured == 0) != (policy == PrepPolicy::None)) return -1;
 #else

@@ -12,6 +12,12 @@ constexpr int HelperCapacity = 8;
 constexpr int SlotsPerHelper = 5;
 // Inline plan capacity only. Dynamic plans store two shard ranges instead.
 constexpr int MaxSegments = 64;
+constexpr int TaskListWord = 16;
+constexpr int DependentCountWord = 18;
+struct SegmentTask {
+    int segment;
+    int firstChunk;
+};
 constexpr int LocalEdgesWord = 14; // after two descriptors, aligned GM address
 static_assert(LocalEdgesWord % 2 == 0 && LocalEdgesWord >= 3 + 2 * 5);
 constexpr int Levels = 7;
@@ -21,6 +27,8 @@ constexpr int ModeWord = QkGroupWord + 1;
 constexpr int ScaleWord = ModeWord + 1;
 constexpr int BoundWord = ScaleWord + 1;
 constexpr int HeaderWords = BoundWord + 1;
+static_assert(TaskListWord % 2 == 0 && TaskListWord >= LocalEdgesWord + 2 &&
+              DependentCountWord >= TaskListWord + 2 && DependentCountWord < QkGroupWord);
 constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
 constexpr int GateFloat = 16, BetaFloat = 32;
 constexpr int WithBias = 64;

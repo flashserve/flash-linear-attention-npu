@@ -70,6 +70,8 @@ struct Session {
     // The C API has no device edges. Keep an owned copy until stream drain.
     void *ownedEdges = nullptr;
     size_t edgeBytes = 0;
+    void *tasks = nullptr;
+    size_t taskBytes = 0;
     int heads = 0;
     int route = 0;
     Plan plan{};
@@ -109,6 +111,7 @@ struct Session {
         int rc = 0;
         for (auto event : events) if (event) rc |= aclrtDestroyEvent(event);
         if (pinned) rc |= aclrtFreeHost(pinned);
+        if (tasks) rc |= aclrtFree(tasks);
         if (ownedEdges) rc |= aclrtFree(ownedEdges);
         if (meta) rc |= aclrtFree(meta);
         return rc;
@@ -168,6 +171,37 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
     return 0;
 }
 
+// Called only after a stream drain. O(S) storage, never O(S * heads).
+// If the optional list cannot be allocated this rank processes whole heads
+// in order. The peer mapping, group count and wire tickets stay identical.
+static int SchedulePrivate(Plan &plan, const int32_t *local)
+{
+    using namespace FlashKdaCp::Contract;
+    if (plan.meta[2] <= 1) return 0;
+    std::vector<SegmentTask> order;
+    int dependent = 0;
+    try {
+        order = SegmentOrder(plan, local, dependent);
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+    if (dependent == plan.meta[2]) return 0;
+    const size_t bytes = order.size() * sizeof(SegmentTask);
+    if (bytes > session.taskBytes) {
+        void *next = nullptr;
+        if (aclrtMalloc(&next, bytes, ACL_MEM_MALLOC_NORMAL_ONLY)) return 0;
+        if (session.tasks) aclrtFree(session.tasks);
+        session.tasks = next;
+        session.taskBytes = bytes;
+    }
+    int rc = aclrtMemcpy(session.tasks, session.taskBytes, order.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    if (rc) return rc;
+    const uint64_t addr = reinterpret_cast<uintptr_t>(session.tasks);
+    std::memcpy(plan.meta + TaskListWord, &addr, sizeof(addr));
+    plan.meta[DependentCountWord] = dependent;
+    return 0;
+}
+
 static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const ShardBinding *zig,
                        const void *deviceLocal = nullptr)
 {
@@ -195,6 +229,8 @@ static int PreparePlan(const FlashKdaCpShape *shape, FlashKdaCpInfo *info, const
                 if (rc) return rc;
                 deviceLocal = session.ownedEdges;
             }
+            const int rc = SchedulePrivate(plan, zig ? zig->local : owned.data());
+            if (rc) return rc;
             const uint64_t address = reinterpret_cast<uintptr_t>(deviceLocal);
             std::memcpy(plan.meta + FlashKdaCp::Contract::LocalEdgesWord, &address, sizeof(address));
         }

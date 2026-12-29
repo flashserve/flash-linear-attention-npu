@@ -35,7 +35,9 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     plan = {};
     plan.dynamic = true;
     plan.route = FLASH_KDA_CP_ZIGZAG_C1;
-    plan.primary = plan.launch = std::min(s.heads, groups);
+    // Wire owners depend only on the negotiated budget, even on ranks with
+    // no private work or when optional scheduling storage is unavailable.
+    plan.primary = plan.launch = groups;
     plan.words = HeaderWords;
     auto *m = plan.meta;
     m[0] = s.tokens;
@@ -70,4 +72,28 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     }
     m[2] = pos;
     return !b || pos == b->length-1;
+}
+
+std::vector<Contract::SegmentTask> SegmentOrder(const Plan &plan, const int32_t *local, int &dependent)
+{
+    const auto *m = plan.meta;
+    const int count = m[2];
+    std::vector<Contract::SegmentTask> order(count);
+    int chunks = 0, end = count;
+    dependent = 0;
+    for (int i = 0; i < count; ++i) {
+        auto *d = m + Contract::SegmentBase;
+        if (i >= d[1]) d += Contract::SegmentWords;
+        const bool linked = (i == d[0] && d[2] != Contract::Boundary) ||
+                            (i+1 == d[1] && d[3] != Contract::Boundary);
+        order[linked ? dependent++ : --end] = {i, chunks};
+        chunks += (local[i+1]-local[i]+63)/64;
+    }
+    // C64 cost dominates. Break ties by useful rows, then by natural index.
+    auto length = [&](int i) { return local[i+1] - local[i]; };
+    std::sort(order.begin()+dependent, order.end(), [&](auto a, auto b) {
+        const int x = length(a.segment), y = length(b.segment);
+        return x != y ? x > y : a.segment < b.segment;
+    });
+    return order;
 }
