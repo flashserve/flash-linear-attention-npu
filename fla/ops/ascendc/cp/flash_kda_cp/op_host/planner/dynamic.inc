@@ -69,12 +69,20 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     // Inline storage capacity and independent work are different properties.
     // Count private pieces globally. A single piece may touch both edges.
     bool overflow = false, packed = false, hasPrivate = false;
-    int longestPath = 1;
+    int longestPath = 1, multiHop = 0;
+    bool residentTurn = false;
+    const int64_t middle = int64_t(t.world)*w;
     constexpr int MinPrivate = 8;
     if (n > 2) {
         for (int i = 1; i < n; ++i) {
             if (edges[i] <= edges[i-1] || edges[i] > edges[n-1]) return false;
-            longestPath = std::max(longestPath, 1 + int((edges[i]-1)/w - edges[i-1]/w));
+            const int span = 1 + int((edges[i]-1)/w - edges[i-1]/w);
+            longestPath = std::max(longestPath, span);
+            if (span > 2) {
+                ++multiHop;
+                residentTurn |= folded && s.tokens <= DirectTiles*Chunk &&
+                                edges[i-1] <= middle-w && edges[i] >= middle+w;
+            }
         }
         int counts[MaxRanks]{}, independent[MaxRanks]{};
         for (int j = 0; j < total; ++j) {
@@ -95,7 +103,12 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     // The inline plain scan already distributes private pieces. It avoids
     // the indexed view for a one-tile shard or fully populated head waves.
     const bool inlineScan = !b && (!spare || (longestPath == 1 && w <= Chunk));
-    if (!overflow && ((!packed && !fringe) || inlineScan))
+    // A single resident through-chain can prepare both halves in one
+    // pass when the head waves fill the device. Preserve the fused turn
+    // only when no caller-visible state or checkpoint needs the split.
+    const bool fusedTurn = residentTurn && multiHop == 1 && !spare && b && !b->protocol &&
+                           !b->splitTurn && b->saves == Contract::Saves::None;
+    if (!overflow && ((!packed && !fringe) || inlineScan || fusedTurn))
         return b ? BuildZigzag(t, s, *b, plan, groups) : BuildPlan(t, s, plan, groups);
     if (b && (!b->local || b->length <= parts || b->length > s.tokens+1 ||
               b->local[0] || b->front < 0 || b->front >= b->length-1)) return false;
