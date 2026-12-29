@@ -41,6 +41,8 @@ bool ReadPages(gert::TilingContext *ctx, GdnCommitTiling &p)
     p.channels = conv.GetDim(1);
     p.width = conv.GetDim(2);
     p.heads = state.GetDim(1);
+    p.keyHeads = ctx->GetDynamicInputShape(3, 0)->GetOriginShape().GetDim(1);
+    if (!p.keyHeads || p.heads % p.keyHeads != 0) return false;
     p.tokens = ctx->GetDynamicInputShape(2, 0)->GetOriginShape().GetDim(2);
     auto ct = ctx->GetDynamicInputDesc(0, 0)->GetDataType();
     auto st = ctx->GetDynamicInputDesc(1, 0)->GetDataType();
@@ -51,7 +53,7 @@ bool ReadPages(gert::TilingContext *ctx, GdnCommitTiling &p)
         if (!CheckTensor(ctx, 0, l, ct, {p.blocks, p.channels, p.width}) ||
             !CheckTensor(ctx, 1, l, st, {p.blocks, p.heads, 128, 128}) ||
             !CheckTensor(ctx, 2, l, ge::DT_FLOAT, {p.blocks, p.heads, p.tokens, 128}) ||
-            !CheckTensor(ctx, 3, l, ge::DT_BF16, {p.blocks, p.heads, p.tokens, 128}) ||
+            !CheckTensor(ctx, 3, l, ge::DT_BF16, {p.blocks, p.keyHeads, p.tokens, 128}) ||
             !CheckTensor(ctx, 4, l, ge::DT_BF16, {p.blocks, p.heads, p.tokens})) return false;
     }
     return true;

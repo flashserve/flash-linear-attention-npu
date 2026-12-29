@@ -2,7 +2,7 @@
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "inplace_gdn_recoverssm_commit_compact_fused_tiling.h"
-#include "arch22/gdn_commit.h"
+#include "gdn_commit.h"
 
 extern "C" __global__ __aicore__ void inplace_gdn_recoverssm_commit_compact_fused(
     GM_ADDR conv, GM_ADDR state, GM_ADDR correction, GM_ADDR key, GM_ADDR decay,

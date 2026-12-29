@@ -1230,13 +1230,16 @@ def npu_gdn_recoverssm_commit_compact_fused(
     if state[0].ndim != 4 or convstates[0].ndim != 3 or correction[0].ndim != 4:
         raise ValueError("expected rank 4 state/correction and rank 3 convolution")
     blocks, heads, v, k = state[0].shape
+    key_heads = normalized_key[0].shape[1] if normalized_key[0].ndim == 4 else 0
+    if not key_heads or heads % key_heads:
+        raise ValueError("normalized_key head count must divide the state head count")
     _, channels, width = convstates[0].shape
     tokens = correction[0].shape[2]
     if (not 1 <= heads <= 128 or (v, k) != (128, 128) or not 1 <= tokens <= 16 or
             width < tokens or min(blocks, channels) < 1):
         raise ValueError("invalid GDN block, head, state, replay or history dimensions")
     shapes = ((blocks, channels, width), (blocks, heads, v, k),
-              (blocks, heads, tokens, v), (blocks, heads, tokens, k), (blocks, heads, tokens))
+              (blocks, heads, tokens, v), (blocks, key_heads, tokens, k), (blocks, heads, tokens))
     dtypes = ((torch.float16, torch.bfloat16), (torch.float32, torch.bfloat16),
               (torch.float32,), (torch.bfloat16,), (torch.bfloat16,))
     for i, pages in enumerate(groups):

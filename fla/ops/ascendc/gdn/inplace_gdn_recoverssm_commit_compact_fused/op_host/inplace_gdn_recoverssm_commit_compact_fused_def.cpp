@@ -31,6 +31,7 @@ public:
             .ExtendCfgInfo("opFile.value", "inplace_gdn_recoverssm_commit_compact_fused")
             .ExtendCfgInfo("opInterface.value", "inplace_gdn_recoverssm_commit_compact_fused");
         this->AICore().AddConfig("ascend910b", config);
+        this->AICore().AddConfig("ascend950", config);
     }
 };
 OP_ADD(InplaceGdnRecoverssmCommitCompactFused);

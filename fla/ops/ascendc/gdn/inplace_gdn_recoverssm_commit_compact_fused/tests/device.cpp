@@ -81,11 +81,12 @@ using Ratios = std::array<double, 4>;
 Ratios Run(aclrtStream stream, GdnCommitTiling p, unsigned seed, int repeats, bool profile, bool retest = false)
 {
     Buffers mem;
+    if (!p.keyHeads) p.keyHeads = p.heads;
     const size_t pages = p.layers * p.blocks;
     const size_t words = pages * p.heads * 128 * 128;
     const size_t records = pages * p.heads * p.tokens;
     std::vector<float> state(words), c(records * 128);
-    std::vector<uint16_t> shortState(words), key(c.size()), decay(records), conv(pages * p.channels * p.width);
+    std::vector<uint16_t> shortState(words), key(pages * p.keyHeads * p.tokens * 128), decay(records), conv(pages * p.channels * p.width);
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-1, 1);
     auto params = rng;
@@ -99,7 +100,7 @@ Ratios Run(aclrtStream stream, GdnCommitTiling p, unsigned seed, int repeats, bo
     }
     for (size_t i = 0; i < c.size(); ++i) {
         c[i] = seed < 3 ? dist(rng) : sample();
-        key[i] = Bf(seed < 3 ? dist(rng) : sample());
+        if (i < key.size()) key[i] = Bf(seed < 3 ? dist(rng) : sample());
     }
     for (auto &d : decay) d = Bf(seed < 3 ? .5f + .5f * dist(rng) : sample());
     for (auto &v : conv) v = rng();
@@ -182,7 +183,9 @@ Ratios Run(aclrtStream stream, GdnCommitTiling p, unsigned seed, int repeats, bo
             double g = f;
             for (int t = 0; t < steps; ++t) {
                 size_t rec = (from * p.heads + i / 16384) * p.tokens + t;
-                float x = c[rec * 128 + i / 128 % 128], y = Float(key[rec * 128 + i % 128]);
+                size_t hk = (i / 16384) / (p.heads / p.keyHeads);
+                size_t keyRec = (from * p.keyHeads + hk) * p.tokens + t;
+                float x = c[rec * 128 + i / 128 % 128], y = Float(key[keyRec * 128 + i % 128]);
                 float d = Float(decay[rec]);
                 f = std::fma(x, y, f * d);
                 g = g * d + double(x) * y;
@@ -261,6 +264,8 @@ int main(int argc, char **argv)
     } else if (argc == 5 && std::string(argv[1]) == "recheck") {
         ok = Recheck(stream, std::stoul(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]));
     } else if (argc > 1 && std::string(argv[1]) == "edges") {
+        ok &= Passed(Run(stream, {2,10,8,5,65,7,3,1,0,1,1,96,4}, 18, repeats, false));
+        ok &= Passed(Run(stream, {1,10,48,9,32,11,3,0,0,0,0,288,16}, 20, repeats, false));
         // Each maximum is independent, keeping the fixture below one GiB.
         ok &= Passed(Run(stream, {1,10,1,1,1,1,3,0,0,0,0,6}, 10, repeats, false));
         ok &= Passed(Run(stream, {1,10,1,4,4099,6,3,1,0,1,1,6}, 12, repeats, false));

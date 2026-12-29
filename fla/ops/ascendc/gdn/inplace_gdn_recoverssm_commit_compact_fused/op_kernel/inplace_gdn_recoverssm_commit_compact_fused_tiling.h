@@ -7,5 +7,5 @@ struct GdnCommitTiling {
     uint32_t channels, width, batch, align;
     int32_t nullId;
     uint32_t bf16, hasBoundaryLength;
-    uint32_t tasks;
+    uint32_t tasks, keyHeads;
 };

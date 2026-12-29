@@ -18,6 +18,7 @@ def unpack(x):
 def reference(pages, plan, null_block_id, align_mode, high=False):
     """Use original sources even when the boundary overwrites the source."""
     conv, state, correction, key, decay = pages
+    key = np.repeat(key, state.shape[2] // key.shape[2], axis=2)
     windows = conv.copy()
     output = unpack(state).astype(np.float64 if high else np.float32)
     src, dst, lengths, boundary, recovery, boundary_lengths = plan

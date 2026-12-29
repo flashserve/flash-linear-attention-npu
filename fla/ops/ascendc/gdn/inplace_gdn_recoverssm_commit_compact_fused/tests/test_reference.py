@@ -18,6 +18,16 @@ class CommitTest(unittest.TestCase):
         np.testing.assert_array_equal(window[0, 2, 0], [8, 9, 10, 15, 16, 17])
         np.testing.assert_array_equal(state, 1)
 
+    def test_grouped_key(self):
+        state = np.zeros((1, 2, 6, 128, 128), np.float32)
+        conv = np.zeros((1, 2, 1, 1), np.uint16)
+        c = np.ones((1, 2, 6, 1, 128), np.float32)
+        key = c[:, :, :2].copy()
+        key[:, :, 1] *= 2
+        pages = (conv, state, c, bf16(key), bf16(c[..., 0]))
+        _, out = reference(pages, ([1], [1], [1], None, None, None), 0, False)
+        np.testing.assert_array_equal(out[0, 1, :, 0, 0], [1, 1, 1, 2, 2, 2])
+
     def test_main(self):
         rng = np.random.default_rng(0)
         state = rng.normal(size=(1, 10, 48, 128, 128)).astype(np.float32) * .05
