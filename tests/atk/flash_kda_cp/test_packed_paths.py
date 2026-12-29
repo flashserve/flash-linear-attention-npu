@@ -170,6 +170,9 @@ def requested(mode, numeric):
 
 def digest(x):
     import torch
+    # A transposed empty VK seed keeps its strides even after contiguous().
+    if not x.numel():
+        return hashlib.sha256(b"").hexdigest()
     return hashlib.sha256(x.contiguous().view(torch.uint8).numpy()).hexdigest()
 
 
