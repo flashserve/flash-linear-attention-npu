@@ -136,11 +136,19 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     }
 #endif
 #ifdef FLA_CP_IO
+    __aicore__ inline const __gm__ FlashKdaCp::Contract::ForwardIO *ReadDescriptor() {
+#ifdef FLA_CP_SEGMENTS
+        return a_.io;
+#else
+        return a_.inputView;
+#endif
+    }
+
     // Head and window offsets have already been applied. The two virtual
     // time lanes occupy adjacent parts of this physical head.
     template<class T>
     __aicore__ inline void ReadView(LocalTensor<T> dst, GM_ADDR base, int which, uint64_t offset) {
-        auto strides = a_.inputView->stride[which];
+        auto strides = ReadDescriptor()->stride[which];
         uint64_t pitch = strides[1], inner = strides[2];
         const int width = which == 4 ? 1 : 128;
         auto data = Gm<T>(base,offset*pitch);
@@ -189,7 +197,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         VBarrier();
         const auto &t=a_.tiling;uint32_t h=w_.head[lane_],qh=w_.qh[lane_];
 #ifdef FLA_CP_IO
-        if (a_.inputView) {
+        if (ReadDescriptor()) {
             ReadView(q_,a_.q,0,Row());
             ReadView(k_,a_.k,1,Row());
         } else
@@ -204,7 +212,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         auto raw=small_[2048].template ReinterpretCast<bfloat16_t>();
         const auto go=GateInputOffset(t,w_,h,128), bo=BetaInputOffset(t,w_,h);
 #ifdef FLA_CP_IO
-        if (a_.inputView) {
+        if (ReadDescriptor()) {
             if (a_.gateFloat) ReadView(g_,a_.rawGate,3,Row());
             else ReadView(gateRaw,a_.rawGate,3,Row());
             if (a_.betaFloat) ReadView(beta_,a_.beta,4,Row());
@@ -537,7 +545,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         const auto &t=a_.tiling;
         if(w_.rows<64) {Duplicate(dst,bfloat16_t(0),8192);VBarrier();}
 #ifdef FLA_CP_IO
-        if (a_.inputView) {
+        if (ReadDescriptor()) {
             ReadView(dst,a_.v,2,Row());
             return;
         }

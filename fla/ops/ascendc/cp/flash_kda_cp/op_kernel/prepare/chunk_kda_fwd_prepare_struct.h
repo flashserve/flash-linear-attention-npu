@@ -56,7 +56,7 @@ struct ChunkRange {
 struct PrepareKernelArgs {
 #ifdef FLA_CP_EXTENDED
     const __gm__ FlashKdaCp::Contract::ForwardIO *io = nullptr;
-#ifdef FLA_CP_IO
+#if defined(FLA_CP_IO) && !defined(FLA_CP_SEGMENTS)
     const __gm__ FlashKdaCp::Contract::ForwardIO *inputView = nullptr;
 #endif
     uint64_t valueRow = 0, qkRow = 0;

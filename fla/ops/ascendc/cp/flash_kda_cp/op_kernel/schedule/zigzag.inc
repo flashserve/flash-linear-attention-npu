@@ -113,7 +113,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
             // Prepare depends only on the local tokens. Reuse the first
             // pass directly when it fits in the permanent bank.
             for (int pass = publish ? 0 : 1; pass < 2; ++pass) {
-#ifdef FLA_CP_IO
+#if defined(FLA_CP_IO) && !defined(FLA_CP_SEGMENTS)
                 // Summary reuses resident Prepare. Long windows are replayed,
                 // so only the second pass may export their cache tensors.
                 inputs.savePrepare = resident || pass;

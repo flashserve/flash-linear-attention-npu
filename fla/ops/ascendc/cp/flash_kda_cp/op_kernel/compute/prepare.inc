@@ -76,8 +76,13 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     a.v = src.v + offsetBytes;
 #ifdef FLA_CP_EXTENDED
 #ifdef FLA_CP_IO
+#ifdef FLA_CP_SEGMENTS
+    // Dynamic segments have a single output pass and never replay.
+    a.io = src.io;
+#else
     a.inputView = src.io;
     a.io = src.savePrepare ? src.io : nullptr;
+#endif
     a.valueRow = row;
     a.qkRow = qkBytes / (K * sizeof(bfloat16_t));
     a.ownsQk = h % src.qkGroup == 0;
