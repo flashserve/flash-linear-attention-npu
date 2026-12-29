@@ -127,9 +127,6 @@ struct Slots {
     static constexpr uint32_t gamma_h0 = 18;
     static constexpr uint32_t mqk_h0 = 18;
     static constexpr uint32_t mm_h0 = 3;
-    static constexpr uint32_t mmt_h0 = 3;
-    static constexpr uint32_t m_h0 = 3;
-    static constexpr uint32_t mm1_h0 = 29;
     static constexpr uint32_t s1_h0 = 1;
     static constexpr uint32_t v_kds1_h0 = 16;
     static constexpr uint32_t y1_h0 = 17;
@@ -146,9 +143,6 @@ struct Slots {
     static constexpr uint32_t gamma_h1 = 10;
     static constexpr uint32_t mqk_h1 = 9;
     static constexpr uint32_t mm_h1 = 8;
-    static constexpr uint32_t mmt_h1 = 8;
-    static constexpr uint32_t m_h1 = 8;
-    static constexpr uint32_t mm1_h1 = 7;
     static constexpr uint32_t s1_h1 = 0;
     static constexpr uint32_t v_kds1_h1 = 6;
     static constexpr uint32_t y1_h1 = 5;
@@ -158,8 +152,6 @@ struct Slots {
     static constexpr uint32_t addrL0A[9] = {0, 24, 24, 40, 64, 64, 64, 64};
     static constexpr uint32_t kdki_a_h0 = 0;
     static constexpr uint32_t qdki_a_h0 = 3;
-    static constexpr uint32_t mm1_a_h0 = 0;
-    static constexpr uint32_t mm2_a_h0 = 0;
     static constexpr uint32_t kds_qds1_a_h0 = 0;
     static constexpr uint32_t y1_a_h0 = 0;
     static constexpr uint32_t iter_out1_a_h0 = 0;
@@ -168,8 +160,6 @@ struct Slots {
     static constexpr uint32_t iter_out2_a_h0 = 0;
     static constexpr uint32_t kdki_a_h1 = 0;
     static constexpr uint32_t qdki_a_h1 = 3;
-    static constexpr uint32_t mm1_a_h1 = 0;
-    static constexpr uint32_t mm2_a_h1 = 0;
     static constexpr uint32_t kds_qds1_a_h1 = 0;
     static constexpr uint32_t y1_a_h1 = 0;
     static constexpr uint32_t iter_out1_a_h1 = 3;
@@ -179,8 +169,6 @@ struct Slots {
     static constexpr uint32_t addrL0B[9] = {0, 32, 32, 32, 64, 64, 64, 64};
     static constexpr uint32_t kdki_b_h0 = 0;
     static constexpr uint32_t qdki_b_h0 = 3;
-    static constexpr uint32_t mm1_b_h0 = 0;
-    static constexpr uint32_t mm2_b_h0 = 0;
     static constexpr uint32_t kds_qds1_b_h0 = 0;
     static constexpr uint32_t y1_b_h0 = 0;
     static constexpr uint32_t iter_out1_b_h0 = 0;
@@ -189,8 +177,6 @@ struct Slots {
     static constexpr uint32_t iter_out2_b_h0 = 0;
     static constexpr uint32_t kdki_b_h1 = 0;
     static constexpr uint32_t qdki_b_h1 = 3;
-    static constexpr uint32_t mm1_b_h1 = 0;
-    static constexpr uint32_t mm2_b_h1 = 0;
     static constexpr uint32_t kds_qds1_b_h1 = 0;
     static constexpr uint32_t y1_b_h1 = 0;
     static constexpr uint32_t iter_out1_b_h1 = 3;
@@ -200,8 +186,6 @@ struct Slots {
     static constexpr uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
     static constexpr uint32_t kdki_c_h0 = 0;
     static constexpr uint32_t qdki_c_h0 = 6;
-    static constexpr uint32_t mm1_c_h0 = 6;
-    static constexpr uint32_t mm2_c_h0 = 1;
     static constexpr uint32_t kds1_c_h0 = 6;
     static constexpr uint32_t qds1_c_h0 = 4;
     static constexpr uint32_t y1_c_h0 = 6;
@@ -220,8 +204,6 @@ struct Slots {
     static constexpr uint32_t s2_delta_c4_h0 = 7;
     static constexpr uint32_t kdki_c_h1 = 0;
     static constexpr uint32_t qdki_c_h1 = 3;
-    static constexpr uint32_t mm1_c_h1 = 0;
-    static constexpr uint32_t mm2_c_h1 = 4;
     static constexpr uint32_t kds1_c_h1 = 1;
     static constexpr uint32_t qds1_c_h1 = 6;
     static constexpr uint32_t y1_c_h1 = 3;

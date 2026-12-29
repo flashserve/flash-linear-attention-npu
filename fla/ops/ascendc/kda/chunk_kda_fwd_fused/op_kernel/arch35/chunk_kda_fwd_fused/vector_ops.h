@@ -42,17 +42,6 @@ protected:
         head.vec_tril(mqk_ub_addr, l_ub_addr, kdki_ub_addr, qdki_ub_addr, beta_ub_addr);
     }
 
-    __aicore__ inline void vec_tril_inv(Head &head, uint32_t m_ub, uint32_t l_ub)
-    {
-        auto m_ub_addr = Ptr(m_ub);
-        auto l_ub_addr = Ptr(l_ub);
-        auto m2_ub_addr = (__ubuf__ void *)Ub(Layout::addrUB[m_ub] * 512 + 16 * 16 * 2 * 3).GetPhyAddr();
-        auto l2_ub_addr = (__ubuf__ void *)Ub(Layout::addrUB[l_ub] * 512 + 16 * 16 * 4 * 3).GetPhyAddr();
-        head.vec_tril_inv(m_ub_addr, l_ub_addr);
-        head.vec_tril_cast(m_ub_addr, l_ub_addr);
-        head.vec_tril_inv(m2_ub_addr, l2_ub_addr);
-    }
-
     template <int Slot>
     __aicore__ inline void vec_prepare_qdkd_kikr(Head &head, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub,
                                                  uint32_t qd2_ub, uint32_t ki_ub, uint32_t kr_ub,

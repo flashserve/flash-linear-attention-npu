@@ -69,6 +69,10 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(l_ub_h1);
+        if constexpr (phase != Fill) {
+            kdaImp1.InvertTop((__ubuf__ float *)Ptr(m1_ub_h1),
+                              (__ubuf__ float *)Ptr(l_ub_h1), (__ubuf__ float *)kdaImp1.identity);
+        }
         AscendC::Mutex::Lock<PIPE_MTE3>(out1_ub_h0);
         if constexpr (phase != Fill) {
             ub_to_gm_out(kdaImp0, 2 * (iter - 1) + 0, out1_ub_h0, 0);
@@ -80,7 +84,8 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(m_ub_h1);
         if constexpr (phase != Fill) {
-            vec_tril_inv(kdaImp1, m_ub_h1, l_ub_h1);
+            kdaImp1.InvertBottom((__ubuf__ uint32_t *)Ptr(m_ub_h1), (__ubuf__ float *)Ptr(m1_ub_h1),
+                                 (__ubuf__ float *)Ptr(l_ub_h1), (__ubuf__ float *)kdaImp1.identity);
             syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub4_h1);
         }
         AscendC::Mutex::Unlock<PIPE_V>(m_ub_h1);
@@ -421,6 +426,10 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(l_ub_h0);
+        if constexpr (phase != Drain) {
+            kdaImp0.InvertTop((__ubuf__ float *)Ptr(m1_ub_h0),
+                              (__ubuf__ float *)Ptr(l_ub_h0), (__ubuf__ float *)kdaImp0.identity);
+        }
         AscendC::Mutex::Lock<PIPE_MTE3>(out1_ub_h1);
 
         if constexpr (phase != Fill) {
@@ -436,7 +445,8 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(m_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h0);
         if constexpr (phase != Drain) {
-            vec_tril_inv(kdaImp0, m_ub_h0, l_ub_h0);
+            kdaImp0.InvertBottom((__ubuf__ uint32_t *)Ptr(m_ub_h0), (__ubuf__ float *)Ptr(m1_ub_h0),
+                                 (__ubuf__ float *)Ptr(l_ub_h0), (__ubuf__ float *)kdaImp0.identity);
         }
         AscendC::Mutex::Unlock<PIPE_V>(l_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(m_ub_h0);

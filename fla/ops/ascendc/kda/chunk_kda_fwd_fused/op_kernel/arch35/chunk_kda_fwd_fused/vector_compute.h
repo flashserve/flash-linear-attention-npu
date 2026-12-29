@@ -737,7 +737,9 @@ public:
                     DataCopy(vreg_qk1, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8);
                     DataCopy(vreg_qk2, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8 + 16 * 4);
                     Mul(vreg_kk1, vreg_kk1, vreg_beta1, preg_all);
+                    Muls(vreg_kk1, vreg_kk1, -1.0f, preg_all);
                     Mul(vreg_kk2, vreg_kk2, vreg_beta2, preg_all);
+                    Muls(vreg_kk2, vreg_kk2, -1.0f, preg_all);
                     DataCopy(vreg_tril_mask1, (__ubuf__ float *)strict_tril_mask + j * 16 * 8);
                     DataCopy(vreg_tril_mask2, (__ubuf__ float *)strict_tril_mask + j * 16 * 8 + 16 * 4);
                     Mul(vreg_kk1, vreg_kk1, vreg_tril_mask1, preg_all);
@@ -780,12 +782,14 @@ public:
                 DataCopy(vreg_qk2, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8 + 16 * 4);
                 DataCopy(vreg_qk3, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 1 + j * 16 * 8);
                 DataCopy(vreg_qk4, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 1 + j * 16 * 8 + 16 * 4);
-                Muls(vreg_kkk1, vreg_kkk1, (float)-1.0, preg_all);
-                Muls(vreg_kkk2, vreg_kkk2, (float)-1.0, preg_all);
                 Mul(vreg_kk1, vreg_kk1, vreg_beta1, preg_all);
+                Muls(vreg_kk1, vreg_kk1, -1.0f, preg_all);
                 Mul(vreg_kk2, vreg_kk2, vreg_beta2, preg_all);
+                Muls(vreg_kk2, vreg_kk2, -1.0f, preg_all);
                 Mul(vreg_kkk1, vreg_kkk1, vreg_beta1, preg_all);
+                Muls(vreg_kkk1, vreg_kkk1, -1.0f, preg_all);
                 Mul(vreg_kkk2, vreg_kkk2, vreg_beta2, preg_all);
+                Muls(vreg_kkk2, vreg_kkk2, -1.0f, preg_all);
                 DataCopy(vreg_tril_mask1, (__ubuf__ float *)strict_tril_mask + j * 16 * 8);
                 DataCopy(vreg_tril_mask2, (__ubuf__ float *)strict_tril_mask + j * 16 * 8 + 16 * 4);
                 Mul(vreg_kk1, vreg_kk1, vreg_tril_mask1, preg_all);
@@ -819,630 +823,89 @@ public:
             }
         }
     }
-    __no_simd_vf_fusion__ __simd_vf__ static inline void vec_tril_cast(__ubuf__ void *m_ub, __ubuf__ void *l_ub)
+    // The producer stores -L, so adding each solved row performs forward substitution.
+    template <int Col = 0>
+    __simd_callee__ static inline void SolvePanel(RegTensor<float> (&rows)[16], __ubuf__ float *lower, MaskReg &mask)
     {
-        RegTensor<float> vreg1, vreg2, vreg3, vreg4;
-        RegTensor<bfloat16_t> vreg0;
-        MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
-        Duplicate(vreg0, (uint16_t)0);
-        DataCopy(vreg1, (__ubuf__ float *)l_ub + 16 * 16 + 0 * 16 * 4);
-        DataCopy(vreg2, (__ubuf__ float *)l_ub + 16 * 16 + 1 * 16 * 4);
-        DataCopy(vreg3, (__ubuf__ float *)l_ub + 16 * 16 + 2 * 16 * 4);
-        DataCopy(vreg4, (__ubuf__ float *)l_ub + 16 * 16 + 3 * 16 * 4);
-        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg1, vreg1, preg_all);
-        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg2, vreg2, preg_all);
-        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg3, vreg3, preg_all);
-        Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg4, vreg4, preg_all);
-        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 0 * 16 * 4),
-            (RegTensor<uint32_t> &)vreg1, preg_all);
-        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 1 * 16 * 4),
-            (RegTensor<uint32_t> &)vreg2, preg_all);
-        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 2 * 16 * 4),
-            (RegTensor<uint32_t> &)vreg3, preg_all);
-        DataCopy<uint32_t, StoreDist::DIST_PACK_B32>(
-            (__ubuf__ uint32_t *)((__ubuf__ bfloat16_t *)m_ub + 16 * 16 + 3 * 16 * 4),
-            (RegTensor<uint32_t> &)vreg4, preg_all);
-        DataCopy((__ubuf__ bfloat16_t *)m_ub + 16 * 16 * 2 + 0 * 16 * 8, vreg0, preg_all);
-        DataCopy((__ubuf__ bfloat16_t *)m_ub + 16 * 16 * 2 + 1 * 16 * 8, vreg0, preg_all);
-    }
-    __aicore__ inline void vec_tril_inv(__ubuf__ void *m_ub, __ubuf__ void *l_ub)
-    {
-        __ubuf__ float *l_ub1 = (__ubuf__ float *)l_ub + 16 * 1;
-        __ubuf__ float *l_ub2 = (__ubuf__ float *)l_ub + 16 * 2;
-        __ubuf__ float *l_ub3 = (__ubuf__ float *)l_ub + 16 * 3;
-        __ubuf__ float *l_ub4 = (__ubuf__ float *)l_ub + 16 * 4;
-        __ubuf__ float *id_ub1 = (__ubuf__ float *)identity + 16 * 0;
-        __ubuf__ float *id_ub2 = (__ubuf__ float *)identity + 16 * 1;
-        __ubuf__ float *id_ub3 = (__ubuf__ float *)identity + 16 * 2;
-        __ubuf__ float *id_ub4 = (__ubuf__ float *)identity + 16 * 3;
-        __ubuf__ uint32_t *m_ub1 = (__ubuf__ uint32_t *)m_ub;
-        __VEC_SCOPE__
-        {
-            MaskReg preg_val = CreateMask<uint32_t, MaskPattern::Q>();
-            RegTensor<float> vreg1, vreg2, vreg3, vreg4, vreg5, vreg6, vreg7, vreg8, vreg9, vreg10, vreg11, vreg12,
-                vreg13, vreg14, vreg15, vreg16;
-            RegTensor<float> vreg_s1, vreg_s2, vreg_s3, vreg_s4;
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg1, id_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg2, id_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg3, id_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg4, id_ub4, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg5, id_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg6, id_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg7, id_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg8, id_ub4, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg9, id_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg10, id_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg11, id_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg12, id_ub4, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg13, id_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg14, id_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg15, id_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg16, id_ub4, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg1, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg1, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg1, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg1, vreg_s4, preg_val);
-            Sub(vreg2, vreg2, vreg_s1, preg_val);
-            Sub(vreg3, vreg3, vreg_s2, preg_val);
-            Sub(vreg4, vreg4, vreg_s3, preg_val);
-            Sub(vreg5, vreg5, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg1, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg1, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg1, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg1, vreg_s4, preg_val);
-            Sub(vreg6, vreg6, vreg_s1, preg_val);
-            Sub(vreg7, vreg7, vreg_s2, preg_val);
-            Sub(vreg8, vreg8, vreg_s3, preg_val);
-            Sub(vreg9, vreg9, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg1, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg1, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg1, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg1, vreg_s4, preg_val);
-            Sub(vreg10, vreg10, vreg_s1, preg_val);
-            Sub(vreg11, vreg11, vreg_s2, preg_val);
-            Sub(vreg12, vreg12, vreg_s3, preg_val);
-            Sub(vreg13, vreg13, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-12 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-12 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-12 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg1, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg1, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg1, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s1, preg_val);
-            Sub(vreg15, vreg15, vreg_s2, preg_val);
-            Sub(vreg16, vreg16, vreg_s3, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg1, vreg1, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg1,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg2, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg2, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg2, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg2, vreg_s4, preg_val);
-            Sub(vreg3, vreg3, vreg_s1, preg_val);
-            Sub(vreg4, vreg4, vreg_s2, preg_val);
-            Sub(vreg5, vreg5, vreg_s3, preg_val);
-            Sub(vreg6, vreg6, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg2, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg2, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg2, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg2, vreg_s4, preg_val);
-            Sub(vreg7, vreg7, vreg_s1, preg_val);
-            Sub(vreg8, vreg8, vreg_s2, preg_val);
-            Sub(vreg9, vreg9, vreg_s3, preg_val);
-            Sub(vreg10, vreg10, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg2, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg2, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg2, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg2, vreg_s4, preg_val);
-            Sub(vreg11, vreg11, vreg_s1, preg_val);
-            Sub(vreg12, vreg12, vreg_s2, preg_val);
-            Sub(vreg13, vreg13, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-12 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-12 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg2, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg2, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s2, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg2, vreg2, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg2,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg3, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg3, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg3, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg3, vreg_s4, preg_val);
-            Sub(vreg4, vreg4, vreg_s1, preg_val);
-            Sub(vreg5, vreg5, vreg_s2, preg_val);
-            Sub(vreg6, vreg6, vreg_s3, preg_val);
-            Sub(vreg7, vreg7, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg3, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg3, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg3, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg3, vreg_s4, preg_val);
-            Sub(vreg8, vreg8, vreg_s1, preg_val);
-            Sub(vreg9, vreg9, vreg_s2, preg_val);
-            Sub(vreg10, vreg10, vreg_s3, preg_val);
-            Sub(vreg11, vreg11, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg3, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg3, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg3, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg3, vreg_s4, preg_val);
-            Sub(vreg12, vreg12, vreg_s1, preg_val);
-            Sub(vreg13, vreg13, vreg_s2, preg_val);
-            Sub(vreg14, vreg14, vreg_s3, preg_val);
-            Sub(vreg15, vreg15, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-12 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg3, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s1, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg3, vreg3, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg3,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg4, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg4, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg4, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg4, vreg_s4, preg_val);
-            Sub(vreg5, vreg5, vreg_s1, preg_val);
-            Sub(vreg6, vreg6, vreg_s2, preg_val);
-            Sub(vreg7, vreg7, vreg_s3, preg_val);
-            Sub(vreg8, vreg8, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg4, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg4, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg4, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg4, vreg_s4, preg_val);
-            Sub(vreg9, vreg9, vreg_s1, preg_val);
-            Sub(vreg10, vreg10, vreg_s2, preg_val);
-            Sub(vreg11, vreg11, vreg_s3, preg_val);
-            Sub(vreg12, vreg12, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg4, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg4, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg4, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg4, vreg_s4, preg_val);
-            Sub(vreg13, vreg13, vreg_s1, preg_val);
-            Sub(vreg14, vreg14, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s3, preg_val);
-            Sub(vreg16, vreg16, vreg_s4, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg4, vreg4, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg4,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg5, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg5, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg5, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg5, vreg_s4, preg_val);
-            Sub(vreg6, vreg6, vreg_s1, preg_val);
-            Sub(vreg7, vreg7, vreg_s2, preg_val);
-            Sub(vreg8, vreg8, vreg_s3, preg_val);
-            Sub(vreg9, vreg9, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg5, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg5, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg5, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg5, vreg_s4, preg_val);
-            Sub(vreg10, vreg10, vreg_s1, preg_val);
-            Sub(vreg11, vreg11, vreg_s2, preg_val);
-            Sub(vreg12, vreg12, vreg_s3, preg_val);
-            Sub(vreg13, vreg13, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg5, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg5, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg5, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s1, preg_val);
-            Sub(vreg15, vreg15, vreg_s2, preg_val);
-            Sub(vreg16, vreg16, vreg_s3, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg5, vreg5, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg5,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg6, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg6, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg6, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg6, vreg_s4, preg_val);
-            Sub(vreg7, vreg7, vreg_s1, preg_val);
-            Sub(vreg8, vreg8, vreg_s2, preg_val);
-            Sub(vreg9, vreg9, vreg_s3, preg_val);
-            Sub(vreg10, vreg10, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg6, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg6, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg6, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg6, vreg_s4, preg_val);
-            Sub(vreg11, vreg11, vreg_s1, preg_val);
-            Sub(vreg12, vreg12, vreg_s2, preg_val);
-            Sub(vreg13, vreg13, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-8 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg6, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg6, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s2, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg6, vreg6, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg6,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg7, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg7, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg7, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg7, vreg_s4, preg_val);
-            Sub(vreg8, vreg8, vreg_s1, preg_val);
-            Sub(vreg9, vreg9, vreg_s2, preg_val);
-            Sub(vreg10, vreg10, vreg_s3, preg_val);
-            Sub(vreg11, vreg11, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg7, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg7, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg7, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg7, vreg_s4, preg_val);
-            Sub(vreg12, vreg12, vreg_s1, preg_val);
-            Sub(vreg13, vreg13, vreg_s2, preg_val);
-            Sub(vreg14, vreg14, vreg_s3, preg_val);
-            Sub(vreg15, vreg15, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-8 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg7, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s1, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg7, vreg7, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg7,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, 4 * 16);
-            Mul(vreg_s1, vreg8, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg8, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg8, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg8, vreg_s4, preg_val);
-            Sub(vreg9, vreg9, vreg_s1, preg_val);
-            Sub(vreg10, vreg10, vreg_s2, preg_val);
-            Sub(vreg11, vreg11, vreg_s3, preg_val);
-            Sub(vreg12, vreg12, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg8, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg8, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg8, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg8, vreg_s4, preg_val);
-            Sub(vreg13, vreg13, vreg_s1, preg_val);
-            Sub(vreg14, vreg14, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s3, preg_val);
-            Sub(vreg16, vreg16, vreg_s4, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg8, vreg8, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg8,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg9, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg9, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg9, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg9, vreg_s4, preg_val);
-            Sub(vreg10, vreg10, vreg_s1, preg_val);
-            Sub(vreg11, vreg11, vreg_s2, preg_val);
-            Sub(vreg12, vreg12, vreg_s3, preg_val);
-            Sub(vreg13, vreg13, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg9, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg9, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg9, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s1, preg_val);
-            Sub(vreg15, vreg15, vreg_s2, preg_val);
-            Sub(vreg16, vreg16, vreg_s3, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg9, vreg9, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg9,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg10, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg10, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg10, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg10, vreg_s4, preg_val);
-            Sub(vreg11, vreg11, vreg_s1, preg_val);
-            Sub(vreg12, vreg12, vreg_s2, preg_val);
-            Sub(vreg13, vreg13, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-4 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg10, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg10, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s2, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg10, vreg10, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg10,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, 4 * 16);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg11, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg11, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg11, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg11, vreg_s4, preg_val);
-            Sub(vreg12, vreg12, vreg_s1, preg_val);
-            Sub(vreg13, vreg13, vreg_s2, preg_val);
-            Sub(vreg14, vreg14, vreg_s3, preg_val);
-            Sub(vreg15, vreg15, vreg_s4, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (-4 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg11, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s1, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg11, vreg11, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg11,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s4, l_ub4, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg12, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg12, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg12, vreg_s3, preg_val);
-            Mul(vreg_s4, vreg12, vreg_s4, preg_val);
-            Sub(vreg13, vreg13, vreg_s1, preg_val);
-            Sub(vreg14, vreg14, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s3, preg_val);
-            Sub(vreg16, vreg16, vreg_s4, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg12, vreg12, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg12,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s3, l_ub3, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg13, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg13, vreg_s2, preg_val);
-            Mul(vreg_s3, vreg13, vreg_s3, preg_val);
-            Sub(vreg14, vreg14, vreg_s1, preg_val);
-            Sub(vreg15, vreg15, vreg_s2, preg_val);
-            Sub(vreg16, vreg16, vreg_s3, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg13, vreg13, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg13,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (0 + 1) * 16 + 1);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s2, l_ub2, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg14, vreg_s1, preg_val);
-            Mul(vreg_s2, vreg14, vreg_s2, preg_val);
-            Sub(vreg15, vreg15, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s2, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg14, vreg14, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg14,
-                                                                             8, preg_val);
-            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_BRC_B32>(vreg_s1, l_ub1, (0 + 1) * 16 + 1);
-            Mul(vreg_s1, vreg15, vreg_s1, preg_val);
-            Sub(vreg16, vreg16, vreg_s1, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg15, vreg15, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg15,
-                                                                             8, preg_val);
-            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)vreg16, vreg16, preg_val);
-            AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B32>(m_ub1, (RegTensor<uint32_t> &)vreg16,
-                                                                             8, preg_val);
+        // After row 15, advance to (Col + 2, Col + 1) in the next column.
+        constexpr int nextColumn = (Col + 2 - 15) * 16 + 1;
+        RegTensor<float> scale;
+#pragma unroll
+        for (uint16_t i = Col + 1; i < 16; ++i) {
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_BRC_B32>(
+                scale, lower, i == 15 ? nextColumn : 16);
+            MulAddDst(rows[i], rows[Col], scale, mask);
+        }
+        if constexpr (Col < 14) {
+            SolvePanel<Col + 1>(rows, lower, mask);
         }
     }
+
+    // The top rows of the inverse are [A^-1, 0]. Keep A^-1 in FP32 for the bottom rows.
+    __no_simd_vf_fusion__ __simd_vf__ static inline void InvertTop(__ubuf__ float *top, __ubuf__ float *lower,
+                                                                   __ubuf__ float *eye)
+    {
+        RegTensor<float> rows[16];
+        MaskReg left = CreateMask<uint32_t, MaskPattern::Q>();
+#pragma unroll
+        for (uint16_t i = 0; i < 16; ++i) {
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_NORM>(rows[i], eye, 16);
+        }
+        SolvePanel(rows, lower + 16, left);
+#pragma unroll
+        for (uint16_t i = 0; i < 16; ++i) {
+            StoreAlign<float, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_NORM_B32>(top, rows[i], 16, left);
+        }
+    }
+
+    // Solve C X = [-B A^-1, I] in FP32 and store the inverse as four BF16 NZ blocks.
+    __no_simd_vf_fusion__ __simd_vf__ static inline void InvertBottom(__ubuf__ uint32_t *dst, __ubuf__ float *top,
+                                                                      __ubuf__ float *lower, __ubuf__ float *eye)
+    {
+        RegTensor<float> rows[16], zero, x, scale;
+        MaskReg left = CreateMask<uint32_t, MaskPattern::Q>();
+        MaskReg full = CreateMask<uint32_t, MaskPattern::H>();
+        MaskReg right;
+        AscendC::Reg::Xor(right, left, full, full);
+        Duplicate(zero, 0.0f, full);
+        // The left lanes are masked out. The right lanes load one row of the 16x16 identity.
+        __ubuf__ float *eyeRight = eye - 16;
+        __ubuf__ float *cross = lower + 256;
+        __ubuf__ uint32_t *first = dst;
+        __ubuf__ uint32_t *bottomLeft = dst + 128;
+        __ubuf__ uint32_t *bottomRight = dst + 384 - 8;
+#pragma unroll
+        for (uint16_t i = 0; i < 16; ++i) {
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_NORM>(rows[i], eyeRight, 16);
+            Select(rows[i], zero, rows[i], left);
+        }
+        for (uint16_t k = 0; k < 16; ++k) {
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_NORM>(x, top, 16);
+            Select(x, x, zero, left);
+#pragma unroll
+            for (uint16_t i = 0; i < 16; ++i) {
+                LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_BRC_B32>(
+                    scale, cross, i == 15 ? 1 - 15 * 16 : 16);
+                MulAddDst(rows[i], x, scale, full);
+            }
+            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)x, x, left);
+            StoreAlign<uint32_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK_B32>(
+                first, (RegTensor<uint32_t> &)x, 8, left);
+        }
+        for (uint16_t i = 0; i < 4; ++i) {
+            StoreAlign(dst + 256 + i * 32, (RegTensor<uint32_t> &)zero, full);
+        }
+        SolvePanel(rows, lower + 768 + 16, full);
+#pragma unroll
+        for (uint16_t i = 0; i < 16; ++i) {
+            Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)rows[i], rows[i], full);
+            StoreAlign<uint32_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK_B32>(
+                bottomLeft, (RegTensor<uint32_t> &)rows[i], 8, left);
+            StoreAlign<uint32_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK_B32>(
+                bottomRight, (RegTensor<uint32_t> &)rows[i], 8, right);
+        }
+    }
+
     template <uint16_t slot> __aicore__ inline void load_v(uint32_t chunk)
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot + 2);

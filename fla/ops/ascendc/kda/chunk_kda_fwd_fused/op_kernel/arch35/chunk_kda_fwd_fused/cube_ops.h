@@ -95,18 +95,6 @@ protected:
         mmad<32, 128, 128>(qds_l0c_addr, qd_l0a_addr, s_l0b_addr);
     }
 
-    __aicore__ inline void matmul_mm(uint32_t mm1_c, uint32_t mm1_a, uint32_t mm1_b)
-    {
-        auto inv_b_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[mm1_a] * 1024);
-        auto inv_b_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[mm1_a] * 1024 + 16 * 16 * 2);
-        auto inv_a_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[mm1_b] * 1024);
-        auto inv_a_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[mm1_b] * 1024 + 16 * 16 * 2);
-        auto mm_l0c_addr1 = L0c<float>(Layout::addrL0C[mm1_c] * 1024);
-        auto mm_l0c_addr2 = L0c<float>(Layout::addrL0C[mm1_c] * 1024 + 16 * 16 * 4);
-        mmad<16, 16, 16>(mm_l0c_addr1, inv_b_l0a_addr1, inv_a_l0b_addr1);
-        mmad<16, 16, 16>(mm_l0c_addr2, inv_b_l0a_addr2, inv_a_l0b_addr2);
-    }
-
     __aicore__ inline void l1_to_l0ab_y1(uint32_t y1_a, uint32_t y1_b, uint32_t m, uint32_t v_kds1)
     {
         auto m1_addr = L1b<bfloat16_t>(Layout::addrL1[m] * 1024);
@@ -140,6 +128,7 @@ protected:
         copy_l1_to_l0b_transpose<32, 32, 0>(y1_addr4, y_l0b_addr4);
     }
 
+    template <bool EarlyQ = false>
     __aicore__ inline void l1_to_l0ab_dki(uint32_t kdki_a, uint32_t kdki_b, uint32_t kd, uint32_t kd2, uint32_t ki)
     {
         auto kd_addr1 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024);
@@ -162,6 +151,11 @@ protected:
         copy_l1_to_l0a<32, 128, 0>(kd_addr2, kd_l0a_addr2);
         copy_l1_to_l0a<16, 128, 0>(kd2_addr1, kd2_l0a_addr1);
         copy_l1_to_l0a<16, 128, 0>(kd2_addr2, kd2_l0a_addr2);
+        if constexpr (EarlyQ) {
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+        }
         copy_l1_to_l0b<16, 128, 16>(ki1_addr1, ki1_l0b_addr1);
         copy_l1_to_l0b<16, 128, 16>(ki2_addr1, ki2_l0b_addr1);
         copy_l1_to_l0b<16, 128, 16>(ki1_addr2, ki1_l0b_addr2);
@@ -233,48 +227,6 @@ protected:
         copy_l1_to_l0a<32, 128, 0>(qd_addr1, qd_l0a_addr);
     }
 
-    __aicore__ inline void l1_to_l0ab_mm1(uint32_t mm1_a, uint32_t mm1_b, uint32_t mm)
-    {
-        auto inv_a_addr1 = L1b<bfloat16_t>(Layout::addrL1[mm] * 1024);
-        auto inv_a_addr2 = L1b<bfloat16_t>(Layout::addrL1[mm] * 1024 + 32 * 32 * 2);
-        auto inv_b_addr1 = L1b<bfloat16_t>(Layout::addrL1[mm] * 1024 + 16 * 16 * 2);
-        auto inv_b_addr2 = L1b<bfloat16_t>(Layout::addrL1[mm] * 1024 + 16 * 16 * 2 + 32 * 32 * 2);
-        auto inv_b_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[mm1_a] * 1024);
-        auto inv_b_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[mm1_a] * 1024 + 16 * 16 * 2);
-        auto inv_a_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[mm1_b] * 1024);
-        auto inv_a_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[mm1_b] * 1024 + 16 * 16 * 2);
-        copy_l1_to_l0a<16, 16, 0>(inv_b_addr1, inv_b_l0a_addr1);
-        copy_l1_to_l0a<16, 16, 0>(inv_b_addr2, inv_b_l0a_addr2);
-        copy_l1_to_l0b_transpose<16, 16, 0>(inv_a_addr1, inv_a_l0b_addr1);
-        copy_l1_to_l0b_transpose<16, 16, 0>(inv_a_addr2, inv_a_l0b_addr2);
-    }
-
-    __aicore__ inline void l1_to_l0ab_mm2(uint32_t mm2_a, uint32_t mm2_b, uint32_t mmt, uint32_t mm, uint32_t mm1)
-    {
-        auto inv_c_addr1 = L1b<bfloat16_t>(Layout::addrL1[mm] * 1024 + 16 * 16 * 2 * 3);
-        auto inv_c_addr2 = L1b<bfloat16_t>(Layout::addrL1[mm] * 1024 + 16 * 16 * 2 * 3 + 32 * 32 * 2);
-        auto mm1_addr1 = L1b<bfloat16_t>(Layout::addrL1[mm1] * 1024);
-        auto mm1_addr2 = L1b<bfloat16_t>(Layout::addrL1[mm1] * 1024 + 16 * 16 * 2);
-        auto inv_c_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[mm2_a] * 1024);
-        auto inv_c_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[mm2_a] * 1024 + 16 * 16 * 2);
-        auto mm1_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[mm2_b] * 1024);
-        auto mm1_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[mm2_b] * 1024 + 16 * 16 * 2);
-        copy_l1_to_l0a<16, 16, 0>(inv_c_addr1, inv_c_l0a_addr1);
-        copy_l1_to_l0a<16, 16, 0>(inv_c_addr2, inv_c_l0a_addr2);
-        copy_l1_to_l0b_transpose<16, 16, 0>(mm1_addr1, mm1_l0b_addr1);
-        copy_l1_to_l0b_transpose<16, 16, 0>(mm1_addr2, mm1_l0b_addr2);
-    }
-
-    __aicore__ inline void l0c_to_l1_mm2(uint32_t m, uint32_t mm2_c, uint32_t mmt)
-    {
-        auto mm2_l0c_addr1 = L0c<float>(Layout::addrL0C[mm2_c] * 1024);
-        auto mm2_l0c_addr2 = L0c<float>(Layout::addrL0C[mm2_c] * 1024 + 16 * 16 * 4);
-        auto m_addr1 = L1b<bfloat16_t>(Layout::addrL1[m] * 1024 + 16 * 16 * 2);
-        auto m_addr2 = L1b<bfloat16_t>(Layout::addrL1[m] * 1024 + 16 * 16 * 2 + 32 * 32 * 2);
-        copy_l0c_to_l1_bf16<16, 16>(m_addr1, mm2_l0c_addr1);
-        copy_l0c_to_l1_bf16<16, 16>(m_addr2, mm2_l0c_addr2);
-    }
-
     __aicore__ inline void l0c_to_l1_y(uint32_t y1, uint32_t y1_c)
     {
         auto y1_l0c_addr = L0c<float>(Layout::addrL0C[y1_c] * 1024);
@@ -317,16 +269,6 @@ protected:
         AscendC::PipeBarrier<PIPE_FIX>();
         CopyBf16Half(kds_ub_addr, kds_l0c_addr1, false);
         CopyBf16Half(kds_ub_addr, kds_l0c_addr2, true);
-    }
-
-    __aicore__ inline void l0c_to_l1_mm1(uint32_t mm1, uint32_t mm1_c)
-    {
-        auto mm1_l0c_addr1 = L0c<float>(Layout::addrL0C[mm1_c] * 1024);
-        auto mm1_l0c_addr2 = L0c<float>(Layout::addrL0C[mm1_c] * 1024 + 16 * 16 * 4);
-        auto mm1_addr1 = L1b<bfloat16_t>(Layout::addrL1[mm1] * 1024);
-        auto mm1_addr2 = L1b<bfloat16_t>(Layout::addrL1[mm1] * 1024 + 16 * 16 * 2);
-        copy_l0c_to_l1_bf16<16, 16>(mm1_addr1, mm1_l0c_addr1);
-        copy_l0c_to_l1_bf16<16, 16>(mm1_addr2, mm1_l0c_addr2);
     }
 
     __aicore__ inline void load_state_l0b(uint32_t dst, uint32_t src)

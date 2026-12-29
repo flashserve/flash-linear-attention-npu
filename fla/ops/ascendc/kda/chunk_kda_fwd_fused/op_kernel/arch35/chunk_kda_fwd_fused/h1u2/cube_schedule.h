@@ -45,16 +45,16 @@ public:
         if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(y2_a_h0);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(m_h0);
+        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h0);
         if constexpr (phase != Fill) {
-            l1_to_l0ab_y2(y2_a_h0, y2_b_h0, m_h0, v_kds2_h0);
+            l1_to_l0ab_y2(y2_a_h0, y2_b_h0, mm_h0, v_kds2_h0);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(y2_a_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(v_kds2_h0);
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(ki_h0);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(m_h0);
+        AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h0);
         if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(kdki_c_h1);
             l0c_to_ub_dki(kdki_ub_h1, kdki_c_h1);
@@ -121,15 +121,10 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(s2_delta_c2_h0);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(s2_delta_c4_h0);
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mm1_a_h1);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h1);
         if constexpr (phase != Fill) {
-            l1_to_l0ab_mm1(mm1_a_h1, mm1_b_h1, mm_h1);
             l0c_to_ub_delta(s2_delta_ub4_h0, s2_delta_c4_h0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mm1_a_h1);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h1);
         if constexpr (phase != Fill) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(s2_delta_c4_h0);
             syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4_h0);
@@ -143,20 +138,6 @@ public:
             l0c_to_ub_bf16_pair(out2_ub_h0, out2_c_h0);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(out2_c_h0);
             syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub_h0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mm1_a_h1);
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(mm1_c_h1);
-            matmul_mm(mm1_c_h1, mm1_a_h1, mm1_b_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(mm1_a_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(mm1_c_h1);
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(mm1_c_h1);
-        }
-        AscendC::Mutex::Lock<PIPE_FIX>(mm1_h1);
-        if constexpr (phase != Fill) {
-            l0c_to_l1_mm1(mm1_h1, mm1_c_h1);
-        }
-        AscendC::Mutex::Unlock<PIPE_FIX>(mm1_h1);
-        if constexpr (phase != Fill) {
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(mm1_c_h1);
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(qd_h1);
         AscendC::Mutex::Lock<PIPE_MTE1>(kd_h1);
@@ -178,61 +159,40 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(qd_h1);
         if constexpr (phase != Fill) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mm2_a_h1);
-        }
-        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h1);
-        if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(qds1_c_h1);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kds_qds1_a_h1);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(mm1_h1);
         if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kds1_c_h1);
             matmul_kds_qds<true>(kds1_c_h1, qds1_c_h1, kds_qds1_a_h1, kds_qds1_b_h1);
-            l1_to_l0ab_mm2(mm2_a_h1, mm2_b_h1, mmt_h1, mm_h1, mm1_h1);
         }
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(beta_h0);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(mmt_h1);
         if constexpr (phase != Fill) {
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kds_qds1_a_h1);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(mm1_h1);
         if constexpr (phase != Fill) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mm2_a_h1);
             Wait<PIPE_FIX, MTE3toFIX_UBRelease>();
             Wait<PIPE_FIX, MTE3toFIX_UBRelease>();
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mm2_a_h1);
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(mm2_c_h1);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(kds1_c_h1);
             l0c_to_ub_bf16_pair(kds1_ub_h1, kds1_c_h1);
-            matmul_mm(mm2_c_h1, mm2_a_h1, mm2_b_h1);
             syncCV.SetIntraBlock<FIXtoV_UBReady>(kds1_ub_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(mm2_a_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(mm2_c_h1);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(kds1_c_h1);
         }
-        AscendC::Mutex::Lock<PIPE_FIX>(mmt_h1);
         if constexpr (phase != Fill) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(mm2_c_h1);
-            l0c_to_l1_mm2(m_h1, mm2_c_h1, mmt_h1);
-        }
-        AscendC::Mutex::Unlock<PIPE_FIX>(m_h1);
-        if constexpr (phase != Fill) {
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(mm2_c_h1);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(y1_a_h1);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(m_h1);
+        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h1);
         AscendC::Mutex::Lock<PIPE_MTE1>(v_kds1_h1);
         if constexpr (phase != Fill) {
-            l1_to_l0ab_y1(y1_a_h1, y1_b_h1, m_h1, v_kds1_h1);
+            l1_to_l0ab_y1(y1_a_h1, y1_b_h1, mm_h1, v_kds1_h1);
         }
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd_h0);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(m_h1);
+        AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h1);
         AscendC::Mutex::Unlock<PIPE_MTE1>(v_kds1_h1);
         if constexpr (phase != Fill) {
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(y1_a_h1);
@@ -433,11 +393,11 @@ public:
         if constexpr (phase != Fill) {
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(m_h1);
+        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h1);
         AscendC::Mutex::Lock<PIPE_MTE1>(v_kds2_h1);
         if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(y2_a_h1);
-            l1_to_l0ab_y2(y2_a_h1, y2_b_h1, m_h1, v_kds2_h1);
+            l1_to_l0ab_y2(y2_a_h1, y2_b_h1, mm_h1, v_kds2_h1);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(y2_a_h1);
         }
         if constexpr (phase != Drain) {
@@ -445,7 +405,7 @@ public:
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(kd2_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(v_kds2_h1);
-        AscendC::Mutex::Unlock<PIPE_MTE1>(m_h1);
+        AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h1);
         if constexpr (phase != Drain) {
             Wait<PIPE_FIX, MTE3toFIX_UBRelease>();
         }
@@ -532,25 +492,16 @@ public:
         }
         if constexpr (phase != Drain) {
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mm1_a_h0);
         }
         if constexpr (phase != Fill) {
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(s2_delta_c4_h1);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h0);
-        if constexpr (phase != Drain) {
-            l1_to_l0ab_mm1(mm1_a_h0, mm1_b_h0, mm_h0);
-        }
         if constexpr (phase != Fill) {
             l0c_to_ub_delta(s2_delta_ub4_h1, s2_delta_c4_h1);
-        }
-        if constexpr (phase != Drain) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mm1_a_h0);
         }
         if constexpr (phase != Fill) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(s2_delta_c4_h1);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h0);
         if constexpr (phase != Fill) {
             syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4_h1);
         }
@@ -569,20 +520,6 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(out2_c_h1);
             syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub_h1);
         }
-        if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mm1_a_h0);
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(mm1_c_h0);
-            matmul_mm(mm1_c_h0, mm1_a_h0, mm1_b_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(mm1_a_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(mm1_c_h0);
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(mm1_c_h0);
-        }
-        AscendC::Mutex::Lock<PIPE_FIX>(mm1_h0);
-        if constexpr (phase != Drain) {
-            l0c_to_l1_mm1(mm1_h0, mm1_c_h0);
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(mm1_c_h0);
-        }
-        AscendC::Mutex::Unlock<PIPE_FIX>(mm1_h0);
         AscendC::Mutex::Lock<PIPE_MTE1>(qd_h0);
         AscendC::Mutex::Lock<PIPE_MTE1>(kd_h0);
         if constexpr (phase != Drain) {
@@ -606,53 +543,34 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(qds1_c_h0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kds1_c_h0);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(mm1_h0);
-        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h0);
         if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mm2_a_h0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kds_qds1_a_h0);
             matmul_kds_qds<true>(kds1_c_h0, qds1_c_h0, kds_qds1_a_h0, kds_qds1_b_h0);
-            l1_to_l0ab_mm2(mm2_a_h0, mm2_b_h0, mmt_h0, mm_h0, mm1_h0);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(mmt_h0);
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(beta_h1);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kds_qds1_a_h0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mm2_a_h0);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(mm1_h0);
         if constexpr (phase == Fill) {
             Wait<PIPE_FIX, MTE3toFIX_UBRelease>();
         }
         if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(mm2_c_h0);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(kds1_c_h0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mm2_a_h0);
-            matmul_mm(mm2_c_h0, mm2_a_h0, mm2_b_h0);
             l0c_to_ub_bf16_pair(kds1_ub_h0, kds1_c_h0);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(kds1_c_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(mm2_a_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(mm2_c_h0);
             syncCV.SetIntraBlock<FIXtoV_UBReady>(kds1_ub_h0);
         }
-        AscendC::Mutex::Lock<PIPE_FIX>(mmt_h0);
         if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(mm2_c_h0);
-            l0c_to_l1_mm2(m_h0, mm2_c_h0, mmt_h0);
-        }
-        AscendC::Mutex::Unlock<PIPE_FIX>(m_h0);
-        if constexpr (phase != Drain) {
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(mm2_c_h0);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(y1_a_h0);
         }
-        AscendC::Mutex::Lock<PIPE_MTE1>(m_h0);
+        AscendC::Mutex::Lock<PIPE_MTE1>(mm_h0);
         AscendC::Mutex::Lock<PIPE_MTE1>(v_kds1_h0);
         if constexpr (phase != Drain) {
-            l1_to_l0ab_y1(y1_a_h0, y1_b_h0, m_h0, v_kds1_h0);
+            l1_to_l0ab_y1(y1_a_h0, y1_b_h0, mm_h0, v_kds1_h0);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(y1_a_h0);
         }
-        AscendC::Mutex::Unlock<PIPE_MTE1>(m_h0);
+        AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h0);
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(ki_h1);
         }
