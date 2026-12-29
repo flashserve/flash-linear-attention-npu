@@ -33,3 +33,34 @@ Gloo 测试还需 `MASTER_ADDR`、`MASTER_PORT`。可用 torchrun 在单机启�
 额外任务只计同一 Rank 的同步点和主核之间的设备任务。合计按 Rank 先求和，独立取中位数的两列不能直接相加。
 显存列为各 Rank 中最大的 PyTorch 活跃分配峰值增量，参考另列的实际输出总字节数。
 独立库工作区、SHMEM、调用前已分配的输入和驱动开销不在该增量内。
+
+## 动态段与并行缓存
+
+使用同一份源码构建独立库，在每个 PE 上以普通 Python 运行 `run_parallel.py`。
+沿用上面的会话环境，另设 `LOCAL_WORLD_SIZE` 为每台主机参与测试的 PE 数。
+该测试入口使用相邻 PE 对调的映射，要求偶数个 Rank、各节点 PE 数相同。
+跨节点 CP16 采用两个节点各 8 个 PE。普通启动使用设备默认配额，`--quota 20` 在流上设置并读回资源配额。
+
+| 参数 | 验证内容 |
+|---|---|
+| dynamic | 63 至 2048 段、单卡超限、非均匀段、跨卡及折返。CP2、4、8 增加 FP64 随机场景 |
+| cross | 跨节点短分片 FP64 检查，每个逻辑分片 3 行，覆盖 h、重算、重算带 h 和全量保存 |
+| handoff | 末态接续、初态掩码隔离、H0、h、vNew |
+| numeric --protocol db | CP2 随机输入，四布局与逐字段误差 |
+| numeric --protocol mr | CP8 随机输入，分层扫描 |
+| numeric --protocol slice | CP2 时间切分形状 |
+| exact | 解析值与各字段摘要，覆盖普通推理、仅末态、推理 h、训练重算、重算带 h、全量保存 |
+| cache | 每卡 2048 个 token，HV 为 4、16、24 |
+| segments | 动态段性能，含低 HV 短段及不同保存模式 |
+| legacy | 1、63、64 段的原有输入性能 |
+
+`exact` 与 `cache` 可选 `--protocol db`、`--protocol mr` 或 `--protocol slice`。
+DB 指定倍增。MR 指定分层，在不满足条件时允许回到倍增。
+Slice 通过可切分的形状触发自动策略。核验命中要同时查看每个 Rank 的 msprof 任务名、模板参数和 Block Num。
+使用 `--baseline` 时不向冻结版写入强制协议。运行冻结版时须同时选择该版 Python 包和库。
+新旧版分别启动进程，保持输入、PE 排列、配额相同。性能套件丢弃每组首轮，
+对其后三轮每轮先取所有 Rank 中最大的 Task Duration(us)，再取中位数。
+解析检查、FP64 比较、性能采样分别运行，输出摘要只用于跨版本核对。
+
+`test_segments.cpp` 和 `test_cache_routes.cpp` 分别校验动态规划与缓存协议一致性。
+用 C++17 将各自与 op_host 中的 plan.cpp 一起编译，加入同一目录的头文件搜索路径，保持断言开启。

@@ -81,12 +81,9 @@ def exercise(s, mode):
     args[0].requires_grad_(True)
     with torch.no_grad():
         reject(lambda: call(*args, disable_recompute=True))
-    if mode in ("hierarchical_scan", "ptp_scan_em"):
-        reject(lambda: call(*args))
-    else:
-        result = call(*args, disable_recompute=True)
-        s.check_completion()
-        assert result.h.size(0) == again.metadata.num_chunks
+    result = call(*args, disable_recompute=True)
+    s.check_completion()
+    assert result.h.size(0) == again.metadata.num_chunks
     if mode == "auto":
         # Wrap the host descriptor ring while retaining all earlier results.
         # Each step changes the output pointers and the true value of X.

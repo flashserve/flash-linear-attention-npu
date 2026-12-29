@@ -8,7 +8,7 @@ import torch
 from test_extended import FlashKdaCpSession, build_flash_kda_cp_context, flash_kda_cp
 
 
-def check(s, p, rank, width, zig, edges, vk):
+def check(s, p, rank, width, zig, edges, vk, hv=4):
     part = "zigzag" if zig else "contiguous"
     ctx = build_flash_kda_cp_context(edges, session=s, partition_layout=part)
     m = ctx.metadata
@@ -19,7 +19,7 @@ def check(s, p, rank, width, zig, edges, vk):
     assert m.local_seg_seq_ids == tuple(j for j, _, _ in spans)
     assert m.local_seg_is_final == tuple(b == edges[j+1] for j, _, b in spans)
     idx = torch.cat([torch.arange(a, b) for _, a, b in spans])
-    total, hv = len(idx), 4
+    total = len(idx)
     q = torch.zeros(2, total, 128, dtype=torch.bfloat16)
     q[:, :, 0] = 1
     gate = torch.zeros(hv, total, 128, dtype=torch.bfloat16)

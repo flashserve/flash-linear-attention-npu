@@ -74,12 +74,14 @@ LIMITS = {'aqk': (.001, .025), 'akk': (.002, .025), 'q_hat': (.001, .005), 'k_ha
           'v_new': (.018, .015), 'w': (.0015, .008)}
 
 
-def sample(session, tag, width, folded, policy, norm=True, logits=True, seeded=False, vk=False, fmt="BNSD"):
+def sample(session, tag, width, folded, policy, norm=True, logits=True, seeded=False, vk=False, fmt="BNSD", hv=4):
     r, p = session.rank, session.world_size
     n = p * width * (2 if folded else 1)
     edges = [0, n] if not seeded else [0, 1, n-3, n]
     if tag.startswith(("dynamic_", "inline_")):
         edges = list(range(69 if tag.startswith("dynamic_") else 63)) + [n]
+    if tag.startswith("parallel_"):
+        edges = [0, n]
     if tag.startswith('packed'):
         edges = [0, 33, 64, n]
     ctx = build_flash_kda_cp_context(edges, session=session, partition_layout='zigzag' if folded else 'contiguous')
@@ -89,16 +91,18 @@ def sample(session, tag, width, folded, policy, norm=True, logits=True, seeded=F
     idx = torch.cat([torch.arange(a, b) for a, b in pieces])
     assert ctx.metadata.num_chunks == sum((b-a+63)//64 for a, b in pieces)
     torch.manual_seed(4242 + width)
-    q, k, v = [torch.randn(n, heads, 128).bfloat16() for heads in (2, 2, 4)]
+    q, k, v = [torch.randn(n, heads, 128).bfloat16() for heads in (2, 2, hv)]
     if not norm:
         q, k = (torch.nn.functional.normalize(x.float(), dim=-1).bfloat16() for x in (q, k))
-    alpha = torch.randn(4) * .35
-    g, beta = torch.randn(n, 4, 128)-2.75, torch.randn(n, 4)
+    alpha = torch.randn(hv) * .35
+    g, beta = torch.randn(n, hv, 128)-2.75, torch.randn(n, hv)
     if not logits:
         beta = beta.sigmoid()
-    bias = torch.randn(4, 128) * .1
-    seeds = torch.randn(len(edges)-1, 4, 128, 128) if seeded else None
+    bias = torch.randn(hv, 128) * .1
+    seeds = torch.randn(len(edges)-1, hv, 128, 128) if seeded else None
     mask = torch.arange(len(edges)-1) % 3 != 0
+    if tag.startswith("parallel_"):
+        mask[0] = True
     opts = {}
     if seeded:
         seeds[~mask] = float('nan')
@@ -145,7 +149,7 @@ def sample(session, tag, width, folded, policy, norm=True, logits=True, seeded=F
         if name == 'out' and got.ndim == 4:
             got = got[0]
         assert got.shape == expected.shape and torch.isfinite(got).all(), (name, got.shape, expected.shape)
-        if tag.startswith(("dynamic_", "inline_")):
+        if tag.startswith(("dynamic_", "inline_", "parallel_")):
             import hashlib
             digest = hashlib.sha256(x.cpu().view(torch.uint8).numpy()).hexdigest()
             print("FIELD", tag, name, str(x.dtype), list(x.shape), digest,
