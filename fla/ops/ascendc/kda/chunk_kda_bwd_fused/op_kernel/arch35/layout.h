@@ -85,7 +85,7 @@ struct Layout {
     const uint32_t dhu_state_u1 = 24;
     const uint32_t dhu_partial_u1 = 28;
     const uint32_t dhu_dh_u1 = 24;
-    const uint32_t dhu_ds_acc_u1 = 3;
+    const uint32_t dhu_ds_acc_u1 = 1;
     const uint32_t dhu_dvs_u1 = 20;
     const uint32_t dhu_tq_u1 = 8;
     const uint32_t dhu_tw_u1 = 8;

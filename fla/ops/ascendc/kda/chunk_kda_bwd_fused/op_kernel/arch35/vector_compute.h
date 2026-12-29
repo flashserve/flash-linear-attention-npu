@@ -245,7 +245,7 @@ public:
     template <int LANE>
     __aicore__ inline void dhu_dvs_add_impl(int loop_id, uint32_t dhu_dvs, uint32_t dhu_ds_acc, uint32_t prep_dv0_ub)
     {
-        auto *acc = KdaUBPtr<bfloat16_t>(dhu_ds_acc, 4 * 1024);
+        auto *acc = KdaUBPtr<float>(dhu_ds_acc, 8 * 1024);
         auto *dv0 = KdaUBPtr<float>(prep_dv0_ub, 8 * 1024);
         auto *out = KdaUBPtr<bfloat16_t>(dhu_dvs, 4 * 1024);
         __VEC_SCOPE__
@@ -254,12 +254,11 @@ public:
             MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
             for (uint16_t row = 0; row < 16; ++row) {
                 const uint32_t offset = row * 128;
-                RegTensor<bfloat16_t> accRaw, packed;
+                RegTensor<bfloat16_t> packed;
                 RegTensor<float> a0, a1, b0, b1;
                 // Both NZ inputs are fully read before the aliased output is written.
-                LoadIn<bfloat16_t, false>(accRaw, acc + offset);
+                KdaLoadF32(a0, a1, acc + offset, full);
                 KdaLoadF32(b0, b1, dv0 + offset, full);
-                CastHalf2Float<bfloat16_t>(a0, a1, accRaw, bfMask);
                 Add(a0, a0, b0, full);
                 Add(a1, a1, b1, full);
                 Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, a1, full);

@@ -482,8 +482,8 @@ public:
     template <int LANE>
     __aicore__ inline void dhu_dvs_fix_impl(int loop_id, uint32_t dhu_ds_acc, uint32_t dhu_dsc)
     {
-        KdaFixBandsNZ<PrepCopyDUB, bfloat16_t>(KdaL0C<float>(dhu_dsc, 16 * 1024),
-                                               KdaUB<bfloat16_t>(dhu_ds_acc, 4 * 1024), 32, 128);
+        KdaFixBandsNZ<PrepCopyDUB, float>(KdaL0C<float>(dhu_dsc, 16 * 1024),
+                                          KdaUB<float>(dhu_ds_acc, 8 * 1024), 32, 128);
     }
 
     template <int LANE>

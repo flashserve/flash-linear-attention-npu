@@ -25,7 +25,7 @@ q/k/v/beta/raw_g/A_log/dt_bias/d_o
 Aqk/Akk/w/qg/kg/v_new/h/gk
 ```
 
-普通 case 的公开 cache 为 BF16，`gk` 为 FP32。cache 只是反向测试输入，不要求由前向 executor 或前向 kernel 生成。DUT、FP64 golden 和低精度 benchmark 使用同一份公开 BF16 cache，不额外给 golden 保留 FP64 cache。
+`gk` 和 `beta_eff` 为 FP32。启用 sigmoid 时，先按输入 dtype 保存 beta logits，再以 FP32 计算 `beta_eff`。cache 只是反向测试输入，不要求由前向 executor 或前向 kernel 生成。DUT、FP64 golden 和低精度 benchmark 使用同一份公开 BF16 cache，不额外给 golden 保留 FP64 cache。
 
 ### 1.2 高低精度角色
 
@@ -36,14 +36,15 @@ if not high:
     outputs = _cast_cpu_outputs_to_abi(outputs, self.spec)
 ```
 
-高精度角色从同一组 BF16 cache 转 FP64 后计算；低精度角色使用 PR #1418 的 FP32 算术和 BF16 stage handoff。`cpu_benchmark`、`_finalize_reference`、`round_bfloat16` 和输出 ABI 转换保持 PR #1418 的实现。
+高精度标杆使用 FP64 计算。低精度标杆跨 chunk 保留 FP32 dH，矩阵乘法使用 BF16 输入、FP32 累加，Vector 运算使用 FP32。
+`termQ`、`termW`、`dv_local` 和 `dv_state` 保留 FP32。dH 快照以 BF16 送入 Cube，`dv_local + dv_state` 在 FP32 下相加后转为 BF16。
 
 ### 1.3 fused DUT 的必要适配
 
 仅做以下 route 修改：
 
 - chunk64 改为 chunk32，同步 cache shape、chunk 遍历和 metadata；
-- DUT 的 `qg` 改为 `BF16(FP32(qg) × scale)`，即 qgScaled；
+- 生成输入时将 `BF16(FP32(qg) × scale)` 存入 `qg`，DUT 和两套 CPU 标杆直接读取同一份 qgScaled；
 - DUT 的 W slot 可传 `None`，CPU golden/benchmark 与 DUT 都使用无-W、经过 P 的公式；
 - executor 直接读取当前 JSON 的完整 `case_spec`，不依赖旧 `PROFILES/gen` 和 standalone self-test。
 

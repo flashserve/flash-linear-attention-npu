@@ -77,7 +77,7 @@ def _randn(
     return (torch.randn(shape, generator=generator) * std + mean).to(dtype)
 
 
-def build_inputs(spec: dict[str, Any], *, exact_caches: bool = False) -> dict[str, Any]:
+def build_inputs(spec: dict[str, Any]) -> dict[str, Any]:
     """Build deterministic public inputs in canonical CPU head-major layout."""
 
     generator = torch.Generator(device="cpu").manual_seed(int(spec["seed"]))
@@ -95,9 +95,15 @@ def build_inputs(spec: dict[str, Any], *, exact_caches: bool = False) -> dict[st
     x["v"] = _randn(generator, shape, float(spec["v_std"]))
     x["d_o"] = _randn(generator, shape, float(spec["do_std"]))
     beta_low, beta_high = (float(value) for value in spec["beta_range"])
-    x["beta"] = (
-        torch.rand(shape[:-1], generator=generator) * (beta_high - beta_low) + beta_low
-    ).to(DTYPES[str(spec["beta_dtype"])])
+    # Preserve the configured effective-beta range, then apply sigmoid to the actual input logits.
+    sample = torch.rand(shape[:-1], generator=generator) * (beta_high - beta_low) + beta_low
+    beta_dtype = DTYPES[spec["beta_dtype"]]
+    if spec["use_beta_sigmoid_in_kernel"]:
+        factor = 2 if spec["allow_neg_eigval"] else 1
+        x["beta_logits"] = torch.logit(sample / factor).to(beta_dtype)
+        x["beta"] = torch.sigmoid(x["beta_logits"].float()) * factor
+    else:
+        x["beta"] = sample.to(beta_dtype)
     x["raw_g"] = _randn(
         generator,
         shape,
@@ -113,8 +119,8 @@ def build_inputs(spec: dict[str, Any], *, exact_caches: bool = False) -> dict[st
         if spec["with_bias"] else None
     )
 
-    cache_dtype = torch.float64 if exact_caches else torch.bfloat16
-    calc_dtype = torch.float64 if exact_caches else torch.float32
+    cache_dtype = torch.bfloat16
+    calc_dtype = torch.float32
     if spec["mode"] == "varlen":
         chunk_count = sum((int(length) + 31) // 32 for length in spec["seqlens"])
     else:
@@ -153,7 +159,8 @@ def build_inputs(spec: dict[str, Any], *, exact_caches: bool = False) -> dict[st
                 inverse = inverse.to(cache_dtype).to(calc_dtype)
                 w = (inverse @ (beta[:, None] * k * cumulative.exp())).to(cache_dtype).to(calc_dtype)
                 u = (inverse @ (beta[:, None] * v)).to(cache_dtype).to(calc_dtype)
-                qg = (q * cumulative.exp()).to(cache_dtype).to(calc_dtype)
+                # The public chunk32 qg slot holds the scaled BF16 cache.
+                qg = (q * cumulative.exp()).to(cache_dtype).to(calc_dtype) * float(spec["scale"])
                 kg = (k * (cumulative[-1] - cumulative).exp()).to(cache_dtype).to(calc_dtype)
                 x["h"][batch, chunk, head] = state.to(cache_dtype)
                 v_new = (u - w @ state.to(cache_dtype).to(calc_dtype)).to(cache_dtype).to(calc_dtype)
@@ -199,7 +206,7 @@ def recompute_cpu_caches(
                 inverse = x["Akk"][index][..., : end - start].to(calc_dtype)
                 w = quantize(inverse @ quantize(beta[:, None] * k * cumulative.exp()))
                 u = quantize(inverse @ quantize(beta[:, None] * v))
-                qg = quantize(q * cumulative.exp())
+                qg = quantize(q * cumulative.exp()) * float(spec["scale"])
                 kg = quantize(k * (cumulative[-1] - cumulative).exp())
                 x["h"][batch, chunk, head] = state.to(cache_dtype)
                 v_new = quantize(u - w @ quantize(state))
@@ -240,7 +247,7 @@ def cpu_reference(
     x = inputs
     if not spec["disable_recompute"]:
         x = recompute_cpu_caches(inputs, spec, high_precision)
-    calc_dtype = torch.float64 if high_precision else torch.float32
+    calc_dtype = torch.float64
     out = {
         name: torch.zeros_like(x[source], dtype=calc_dtype)
         for name, source in (
@@ -253,9 +260,6 @@ def cpu_reference(
         None if x["dt_bias"] is None else torch.zeros_like(x["dt_bias"], dtype=calc_dtype)
     )
 
-    def stage(value: torch.Tensor) -> torch.Tensor:
-        return value if high_precision else value.to(torch.bfloat16).float()
-
     for batch, token_begin, token_end, chunk_begin in sequences(spec):
         for head in range(int(spec["H"])):
             dh = torch.zeros((128, 128), dtype=calc_dtype)
@@ -263,11 +267,11 @@ def cpu_reference(
             for chunk, start in reversed(spans):
                 end = min(start + 32, token_end)
                 index = (batch, head, slice(start, end))
-                q, k, v, beta, raw_g, d_o, v_new, w, qg, kg = (
+                q, k, v, beta, raw_g, d_o, v_new, qg, kg = (
                     x[name][index].to(calc_dtype)
                     for name in (
                         "q", "k", "v", "beta", "raw_g", "d_o",
-                        "v_new", "w", "qg", "kg",
+                        "v_new", "qg", "kg",
                     )
                 )
                 cumulative = x["gk"][index].to(calc_dtype) * math.log(2)
@@ -278,13 +282,13 @@ def cpu_reference(
 
                 # Prepare, P=no-W state scan and state contributions.
                 d_aqk = (d_o @ v_new.T).tril() * float(spec["scale"])
-                dv_local = stage(aqk.T @ d_o)
-                ds = stage(dv_local + kg @ dh)
+                dv_local = aqk.T @ d_o
+                ds = dv_local + kg @ dh
                 p = inverse.T @ ds
                 term_w = (beta[:, None] * k * cumulative.exp()).T @ p
-                dh_previous = stage(
+                dh_previous = (
                     cumulative[-1].exp()[:, None] * dh
-                    + float(spec["scale"]) * qg.T @ d_o
+                    + qg.T @ d_o
                     - term_w
                 )
 
@@ -349,9 +353,6 @@ def cpu_reference(
                     out[name][index] = value
                 dh = dh_previous
 
-    if not high_precision:
-        # Low-precision output casting is applied by the public executor.
-        out["dv"] = out["dv"].to(torch.bfloat16)
     for name in ("dq", "dk", "dv", "db", "dg"):
         out[name] = _format_token_output(out[name], spec, gate=name in {"db", "dg"})
     return tuple(out[name] for name in OUTPUT_NAMES)
@@ -378,6 +379,8 @@ def npu_inputs(
     absent_recompute_caches = {"gk", "w", "qg", "kg", "v_new", "h"}
     result: dict[str, Any] = {}
     for name, value in cpu_inputs.items():
+        if name == "beta_logits":
+            continue
         if not spec["disable_recompute"] and name in absent_recompute_caches:
             result[name] = None
             continue
@@ -387,8 +390,7 @@ def npu_inputs(
         if name in {"d_o", "raw_g", "beta"}:
             if name == "beta" and spec["use_beta_sigmoid_in_kernel"]:
                 result["beta_eff"] = (value.squeeze(0) if packed else value).float().contiguous().to(device)
-                divisor = 2 if spec["allow_neg_eigval"] else 1
-                value = torch.logit(value.float() / divisor).to(DTYPES[spec["beta_dtype"]])
+                value = cpu_inputs["beta_logits"]
             value = value.transpose(1, 2).contiguous()
             if packed:
                 value = value.squeeze(0)
@@ -401,7 +403,6 @@ def npu_inputs(
     # The chunk32 fused DUT consumes qgScaled and does not read W.
     if spec["disable_recompute"]:
         result["w"] = None
-        result["qg"] = (result["qg"].float() * float(spec["scale"])).bfloat16().contiguous()
 
     cu_seqlens = None
     chunk_indices = None
@@ -537,7 +538,7 @@ else:
 
 
 def cpu_benchmark(inputs, spec):
-    """CPU-only FP32 arithmetic with the published BF16 stage boundaries."""
+    """FP32 dH recurrence and vector math with BF16 matmul inputs and FP32 accumulation."""
     x = inputs if spec["disable_recompute"] else recompute_cpu_caches(inputs, spec, False)
     def bf(value):
         return value.bfloat16().float()
@@ -561,19 +562,19 @@ def cpu_benchmark(inputs, spec):
                 aq = x["Aqk"][ix][..., :stop-start].float()
                 daqk[ix][..., :stop-start] = mm(do, x["v_new"][ix].float().T).tril()*spec["scale"]
                 dqraw[ix] = mm(do, x["h"][batch,chunk,head].float().T)
-                dvlocal = bf(mm(aq.T, do))
+                dvlocal = mm(aq.T, do)
                 # Dhu outputs BF16 dh, while its persistent state remains FP32.
                 dh = bf(state)
                 dhout[batch,chunk,head] = dh
-                dvstate = bf(mm(x["kg"][ix].float(), dh))
+                dvstate = mm(x["kg"][ix].float(), dh)
                 ds = bf(dvlocal + dvstate)
                 dvscan[ix] = ds
-                qg_scaled = bf(x["qg"][ix].float() * spec["scale"])
-                termq = bf(mm(qg_scaled.T, do))
+                qg_scaled = x["qg"][ix]
+                termq = mm(qg_scaled.T, do)
                 p = mm(x["Akk"][ix][..., :stop-start].float().T, ds)
                 g = x["gk"][ix].float() * math.log(2)
                 bke = x["beta"][ix].float()[:, None] * x["k"][ix].float() * g.exp()
-                termw = bf(mm(bke.T, p))
+                termw = mm(bke.T, p)
                 decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
                 state = state*decay[:,None] + termq - termw
     packed = spec["mode"] == "varlen"
@@ -590,7 +591,7 @@ def cpu_benchmark(inputs, spec):
               rank=3 if packed else 4,norm=spec["with_l2"],
               beta_mode={"plain":0,"sigmoid":1,"two_sigmoid":2}[spec["beta_mode"]],
               scale=spec["scale"],lower_bound=spec["lower_bound"],output_layout=spec["layout"])
-    result = list(_finalize_reference(data,fs,chunks,False))
+    result = list(_finalize_benchmark(data, fs, chunks))
     result[0] = result[0].float()
     result[1] = result[1].float()
     return (*result[:5],None,result[5],result[6] if x["dt_bias"] is not None else None)
@@ -605,23 +606,16 @@ def round_bfloat16(value):
     rounded = torch.ldexp(torch.ldexp(value, -step).round(), step)
     return rounded.bfloat16()
 
-def _finalize_reference(data, spec, chunks, high_precision=True):
-    """FP64 mathematical golden / FP32 benchmark with documented BF16 handoffs.
+def _finalize_benchmark(data, spec, chunks):
+    """Use eight-row tiles to bound the FP32 exponential factors."""
+    dtype = torch.float32
 
-    The exponential difference is factored per CPU output tile. FP64 can
-    handle an entire chunk; FP32 uses eight rows to keep positive exponents
-    bounded. There is no BF16 residual split or device intermediate reuse.
-    """
-    dtype = torch.float64 if high_precision else torch.float32
     def mm(a, b):
-        if high_precision:
-            return a @ b
-        return a.to(torch.bfloat16).to(dtype) @ b.to(torch.bfloat16).to(dtype)
+        return a.bfloat16().float() @ b.bfloat16().float()
+
     variable = spec['lengths'] is not None
     heads = spec['H']
     shape = data['q'].shape
-    # Round the FP64 golden directly to the interface dtype. An intervening
-    # FP32 store can turn a near-midpoint value into a BF16 tie.
     out = {n: torch.empty(shape, dtype=torch.bfloat16) for n in ('dq', 'dk', 'dv')}
     out['dg'] = torch.empty(shape, dtype=torch.float32)
     out['db'] = torch.empty(shape[:-1], dtype=data['beta'].dtype)
@@ -652,7 +646,7 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
             dg[-1] += (k * state).sum(0) + torch.exp2(g[-1]) * (hh * dh).sum(-1)
             aq_lower = aq[:, :rows].tril(-1)
             local_q, left, right = (torch.empty_like(k) for _ in range(3))
-            width = rows if high_precision else 8
+            width = 8
             for start in range(0, rows, width):
                 end = min(start + width, rows)
                 center = (g[start] + g[end - 1]) * .5
@@ -679,8 +673,7 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
             if spec['beta_mode']:
                 db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
             for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*p, db, dg)):
-                out[n][region] = (round_bfloat16(value) if high_precision and out[n].dtype == torch.bfloat16
-                                   else value.to(out[n].dtype))
+                out[n][region] = value.to(out[n].dtype)
             da[head] += (dg * x).sum()
             bias[head] += dg.sum(0)
     for n in ('dq', 'dk', 'dv'):
