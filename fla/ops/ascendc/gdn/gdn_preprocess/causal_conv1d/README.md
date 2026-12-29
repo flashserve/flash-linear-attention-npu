@@ -52,7 +52,7 @@ token `x[t-(W-1)]`。该索引方向与 `fla/ops/triton/triton_core/causal_conv1
 | `*Cpu` | Optional INT64 aclIntArray | Host-array metadata 输入；FN/UPDATE 保留该形式且不产生 warning。 |
 | `activation` | string | `"none"`、`"silu"` 或 `"swish"`。 |
 | `padSlotId` | int64 | FN padding 索引；raw 默认 `-1`。 |
-| `nullBlockId` | int64 | 保留空状态块；算子属性默认 `0`，负值禁用。 |
+| `nullBlockId` | int64 | 默认 `0`；非负值指定要跳过的状态块，任意负值均禁用空块过滤并由 Host tiling 记录 warning。 |
 | `runMode` | int64 | `0` 为 FN，`1` 为 UPDATE。 |
 | `headNum` | int64 | FN 输出分头；`0` 保持扁平输出。 |
 | `maxQueryLen` | int64 | UPDATE 变长模式的最大分段长度上界；其他模式为 `-1`。 |
@@ -103,7 +103,7 @@ FN 的 `head_num` 默认为 `0`，表示输出保持 flat dim-last；正值要�
 
 UPDATE 传入 `query_start_loc` 或 `query_start_loc_cpu` 时，必须同时提供非负的 `max_query_len`。它只声明最大分段长度上界；每个序列的实际范围仍由所传序列边界 metadata 决定。`validate_data=True` 时会拒绝小于实际最长分段的值。
 
-高层 FN 默认 `pad_slot_id=-1`、`null_block_id=0`；高层 UPDATE 不公开 pad sentinel，默认 `null_block_id=0`。`null_block_id=None` 可禁用 null block 过滤。保留在签名中的 APC/block scheduling 参数当前不支持，传入非默认值会抛出 `NotImplementedError`。
+高层 FN 默认 `pad_slot_id=-1`、`null_block_id=0`；高层 UPDATE 不公开 pad sentinel，默认 `null_block_id=0`。任意负的 `null_block_id` 都会禁用空块过滤，并由 Host tiling 记录包含该值的 warning；高层传 `None` 等同于传 `-1`。UPDATE 不把 `cacheIndices` 中的 `-1` 视为 padding。保留在签名中的 APC/block scheduling 参数当前不支持，传入非默认值会抛出 `NotImplementedError`；`metadata` 调度复用对象当前也不支持，传入非 `None` 会抛出 `NotImplementedError`。
 
 `causal_conv1d` Python 接口作为废弃兼容入口保留，调用时会发出 `FutureWarning`，并将在 2027年1月15日（v26.12.0）移除；新代码应使用 FN/UPDATE 接口。该入口保持原有签名以及 prefill 场景的 autograd 绑定行为。
 
