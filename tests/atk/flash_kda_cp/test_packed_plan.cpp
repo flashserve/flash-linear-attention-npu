@@ -184,7 +184,11 @@ void Run(const char *label, int world, int w, int heads, const Edges &e)
             if (!zig && !save && !protocol) {
                 Plan plain{};
                 CHECK(PlanSegments(t, shape, nullptr, plain, g, owned));
-                CHECK(plain.dynamic && owned == x.cuts && plain.meta[2] == x.size());
+                const bool fast = !baseline && (hv >= g || (!anyLinked && width <= 64)) &&
+                    std::all_of(all.begin(), all.end(), [](const auto &r) { return r.size() <= 64; });
+                CHECK(plain.dynamic != fast && plain.meta[2] == x.size());
+                if (fast) { CHECK(owned.empty()); continue; }
+                CHECK(owned == x.cuts);
                 CheckTasks(plain, x);
             }
         }
