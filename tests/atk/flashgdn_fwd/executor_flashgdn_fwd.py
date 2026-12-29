@@ -43,10 +43,15 @@ def run_npu(values):
 
 @register("executor_flashgdn_fwd")
 class FunctionApi(BaseApi):
+    def init_by_input_data(self, input_data):
+        # ATK removes non_param fields before calling the API. Retain only
+        # the case metadata here, so the tensors still come from this call.
+        self._case_spec = input_data.kwargs["case_spec"]
+
     def __call__(self, input_data, with_output=False):
         if self.device not in ("cpu", "npu"):
             raise RuntimeError(f"unsupported FlashGdnFwd node: {self.device}")
-        values = build_inputs(input_data.kwargs, self.device)
+        values = build_inputs({**input_data.kwargs, "case_spec": self._case_spec}, self.device)
         outputs = run_cpu(values) if self.device == "cpu" else run_npu(values)
         save = values["disable_recompute"]
         norm = values["use_qk_l2norm_in_kernel"]
