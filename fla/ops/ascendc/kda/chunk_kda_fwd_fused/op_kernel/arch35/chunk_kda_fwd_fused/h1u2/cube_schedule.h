@@ -257,11 +257,15 @@ public:
         }
         if constexpr (phase != Drain) {
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+        }
+        // Prefetch KD and QD for the previous chunk before waiting for the second new QD tile.
+        AscendC::Mutex::Lock<PIPE_MTE1>(qd_h1);
+        AscendC::Mutex::Lock<PIPE_MTE1>(kd_h1);
+        if constexpr (phase != Fill) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(kds_qds2_a_h1);
+            prefetch_d2(kds_qds2_a_h1, kd_h1, qd_h1);
+        }
+        if constexpr (phase != Drain) {
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(qd_h0);
@@ -271,7 +275,8 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(qd2_h0);
         AscendC::Mutex::Lock<PIPE_MTE1>(ki_h0);
         if constexpr (phase != Drain) {
-            l1_to_l0ab_dki(qdki_a_h0, qdki_b_h0, qd_h0, qd2_h0, ki_h0);
+            // The three waits inside the helper cover KD, KD2 and KI before loading KI.
+            l1_to_l0ab_dki<true>(qdki_a_h0, qdki_b_h0, qd_h0, qd2_h0, ki_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h0);
         AscendC::Mutex::Unlock<PIPE_MTE1>(qd_h0);
@@ -279,30 +284,23 @@ public:
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds1_h0);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(qdki_a_h0);
-        }
-        if constexpr (phase != Fill) {
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-        }
-        if constexpr (phase == Steady) {
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-        }
-        if constexpr (phase != Drain) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(qdki_a_h0);
-        }
-        AscendC::Mutex::Lock<PIPE_MTE1>(qd_h1);
-        if constexpr (phase != Drain) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(qdki_c_h0);
-        }
-        AscendC::Mutex::Lock<PIPE_MTE1>(kd_h1);
-        if constexpr (phase != Fill) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(kds_qds2_a_h1);
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(s2_h1);
         if constexpr (phase != Drain) {
             matmul_dki(qdki_c_h0, qdki_a_h0, qdki_b_h0);
         }
+        // Steady consumes KR, gamma, beta and state here. Drain only consumes state.
         if constexpr (phase != Fill) {
-            prefetch_d2(kds_qds2_a_h1, kd_h1, qd_h1);
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+        }
+        if constexpr (phase == Steady) {
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+        }
+        if constexpr (phase != Fill) {
             load_state_l0b(kds_qds2_b_h1, s2_h1);
         }
         if constexpr (phase != Drain) {
@@ -327,6 +325,9 @@ public:
             Wait<PIPE_MTE1, MTE3toMTE1_UBRelease>();
         }
         if constexpr (phase == Fill) {
+            // Fill has no previous state transfer, but must consume the other three events.
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(gamma_h0);
@@ -641,11 +642,12 @@ public:
             syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3_h0);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(s1_delta_c3_h0);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+        }
+        AscendC::Mutex::Lock<PIPE_MTE1>(kd_h0);
+        AscendC::Mutex::Lock<PIPE_MTE1>(qd_h0);
+        if constexpr (phase != Drain) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(kds_qds2_a_h0);
+            prefetch_d2(kds_qds2_a_h0, kd_h0, qd_h0);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(qd_h1);
@@ -655,7 +657,7 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(ki_h1);
         if constexpr (phase != Drain) {
-            l1_to_l0ab_dki(qdki_a_h1, qdki_b_h1, qd_h1, qd2_h1, ki_h1);
+            l1_to_l0ab_dki<true>(qdki_a_h1, qdki_b_h1, qd_h1, qd2_h1, ki_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(qd_h1);
         if constexpr (phase != Drain) {
@@ -667,19 +669,15 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h1);
         if constexpr (phase != Drain) {
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-        }
-        AscendC::Mutex::Lock<PIPE_MTE1>(kd_h0);
-        if constexpr (phase != Drain) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(qdki_c_h1);
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(s2_h0);
-        AscendC::Mutex::Lock<PIPE_MTE1>(qd_h0);
         if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(kds_qds2_a_h0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(qdki_a_h1);
-            prefetch_d2(kds_qds2_a_h0, kd_h0, qd_h0);
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
+            Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             load_state_l0b(kds_qds2_b_h0, s2_h0);
             matmul_dki(qdki_c_h1, qdki_a_h1, qdki_b_h1);
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(s1_h1);
