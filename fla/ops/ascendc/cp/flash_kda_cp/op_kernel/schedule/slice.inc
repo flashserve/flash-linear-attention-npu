@@ -35,6 +35,9 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto& g = banks[worker];
     const int ticket = (epoch-1)*128 + h+1;
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
+#ifdef FLA_CP_IO
+    uint64_t firstChunk = 0;
+#endif
     for (int i=0; i<view.segments; ++i) {
         const auto& d = view.parts[i];
         Segment s{d.start,d.stop,d.from,d.to,d.part};
@@ -53,7 +56,17 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             );
 #ifdef FLA_CP_EXTENDED
         FinishExtended(g,dst,view.heads*K,span,tiles,s.to == -2 && sub+1 == pt,
-                       sub+1 == pt ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK);
+                       sub+1 == pt ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK
+#ifdef FLA_CP_IO
+                       , inputs.io, (firstChunk + (begin-s.start)/BT)*view.heads+h,
+                       uint64_t(h)*view.tokens+begin,
+                       !sub && (inputs.io->segmented || !i) ? int64_t(i)*view.heads+h : -1
+#endif
+                       );
+#ifdef FLA_CP_IO
+        // All internal cuts are aligned to two C64 tiles.
+        firstChunk += (s.stop-s.start+BT-1)/BT;
+#endif
 #else
         Finish(g,dst,view.heads*K,span,tiles,false);
 #endif
