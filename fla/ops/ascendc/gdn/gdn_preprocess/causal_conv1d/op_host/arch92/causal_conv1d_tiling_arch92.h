@@ -95,17 +95,14 @@ inline DimTileChoice ChooseDimCoSplitBalancedByWork(int64_t dim, int64_t cuSeqle
     const int64_t maxCnt = std::min<int64_t>(static_cast<int64_t>(coreNum), dim / DIM_ALIGN_ELEMS);
     int64_t bestWork = std::numeric_limits<int64_t>::max();
     int64_t bestGrid = 0;
-    const int64_t minBaseDim = (cuSeqlen < static_cast<int64_t>(coreNum))
-        ? static_cast<int64_t>(256)
-        : (maxBaseDim / 2);
     for (int64_t cnt = 1; cnt <= maxCnt; ++cnt) {
         if (dim % cnt != 0) {
             continue;
         }
         const int64_t baseDim = dim / cnt;
-        // When cuSeqlen < coreNum (e.g. short prefill on 64-core A6), allow
-        // splitting dim down to 256 so all cores participate instead of sitting idle.
-        if (baseDim <= 0 || (baseDim % DIM_ALIGN_ELEMS != 0) || baseDim > maxBaseDim || baseDim < minBaseDim) {
+        // Reject tiles narrower than half the UB-limited width: they only add
+        // per-task Scalar prologue on already launch-bound shapes.
+        if (baseDim <= 0 || (baseDim % DIM_ALIGN_ELEMS != 0) || baseDim > maxBaseDim || 2 * baseDim < maxBaseDim) {
             continue;
         }
         int64_t grid = 0;

@@ -338,8 +338,6 @@ __aicore__ inline void ComputeFnRollingTokenPairRegbase(
         RegTensor<float> state0F;
         RegTensor<float> state1F;
         RegTensor<float> state2F;
-        RegTensor<float> outputAF;
-        RegTensor<float> outputBF;
         RegTensor<float> biasRegF;
         RegTensor<float> siluAF;
         RegTensor<float> siluBF;
@@ -371,91 +369,79 @@ __aicore__ inline void ComputeFnRollingTokenPairRegbase(
             LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, ringBAddr + colOff);
             Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenBF, tokenT, pregLoop);
 
-            // Token A pre-activation output via MulAddDst.
-            Adds(outputAF, state0F, 0.0f, pregLoop);
+            // In-place MulAddDst avoids extra register copies:
+            // state0F becomes outputA; state1F becomes Token A's new state0 (then outputB).
             if constexpr (kTemplateWidth == 2) {
-                MulAddDst(outputAF, tokenAF, weight1F, pregLoop);
+                MulAddDst(state0F, tokenAF, weight1F, pregLoop);
             } else if constexpr (kTemplateWidth == 3) {
-                MulAddDst(outputAF, tokenAF, weight2F, pregLoop);
+                MulAddDst(state0F, tokenAF, weight2F, pregLoop);
             } else if constexpr (kTemplateWidth == 4) {
-                MulAddDst(outputAF, tokenAF, weight3F, pregLoop);
+                MulAddDst(state0F, tokenAF, weight3F, pregLoop);
             }
             if constexpr (hasBias) {
-                Add(outputAF, outputAF, biasRegF, pregLoop);
+                Add(state0F, state0F, biasRegF, pregLoop);
             }
             if constexpr (hasActivation) {
-                Muls(siluAF, outputAF, -1.0f, pregLoop);
+                Muls(siluAF, state0F, -1.0f, pregLoop);
                 Exp(siluAF, siluAF, pregLoop);
             }
 
             // Overlap Token A state update + Token B pre-activation output with Exp(siluAF).
             if constexpr (kTemplateWidth == 2) {
-                Mul(state0F, tokenAF, weight0F, pregLoop);
-            } else if constexpr (kTemplateWidth == 3) {
-                Adds(state0F, state1F, 0.0f, pregLoop);
-                MulAddDst(state0F, tokenAF, weight1F, pregLoop);
                 Mul(state1F, tokenAF, weight0F, pregLoop);
-            } else if constexpr (kTemplateWidth == 4) {
-                Adds(state0F, state1F, 0.0f, pregLoop);
-                MulAddDst(state0F, tokenAF, weight2F, pregLoop);
-                Adds(state1F, state2F, 0.0f, pregLoop);
+                MulAddDst(state1F, tokenBF, weight1F, pregLoop);
+            } else if constexpr (kTemplateWidth == 3) {
                 MulAddDst(state1F, tokenAF, weight1F, pregLoop);
                 Mul(state2F, tokenAF, weight0F, pregLoop);
-            }
-
-            Adds(outputBF, state0F, 0.0f, pregLoop);
-            if constexpr (kTemplateWidth == 2) {
-                MulAddDst(outputBF, tokenBF, weight1F, pregLoop);
-            } else if constexpr (kTemplateWidth == 3) {
-                MulAddDst(outputBF, tokenBF, weight2F, pregLoop);
+                MulAddDst(state1F, tokenBF, weight2F, pregLoop);
             } else if constexpr (kTemplateWidth == 4) {
-                MulAddDst(outputBF, tokenBF, weight3F, pregLoop);
+                MulAddDst(state1F, tokenAF, weight2F, pregLoop);
+                MulAddDst(state2F, tokenAF, weight1F, pregLoop);
+                Mul(tokenAF, tokenAF, weight0F, pregLoop);
+                MulAddDst(state1F, tokenBF, weight3F, pregLoop);
             }
             if constexpr (hasBias) {
-                Add(outputBF, outputBF, biasRegF, pregLoop);
+                Add(state1F, state1F, biasRegF, pregLoop);
             }
             if constexpr (hasActivation) {
-                Muls(siluBF, outputBF, -1.0f, pregLoop);
+                Muls(siluBF, state1F, -1.0f, pregLoop);
                 Exp(siluBF, siluBF, pregLoop);
                 Adds(siluAF, siluAF, 1.0f, pregLoop);
-                Div(outputAF, outputAF, siluAF, pregLoop);
+                Div(state0F, state0F, siluAF, pregLoop);
             }
 
-            // Overlap Token B state update with Exp(siluBF) and Div(outputAF).
+            // Overlap Token B state update with Exp(siluBF) and Div(state0F).
             if constexpr (kTemplateWidth == 2) {
-                Mul(state0F, tokenBF, weight0F, pregLoop);
-            } else if constexpr (kTemplateWidth == 3) {
-                Adds(state0F, state1F, 0.0f, pregLoop);
-                MulAddDst(state0F, tokenBF, weight1F, pregLoop);
-                Mul(state1F, tokenBF, weight0F, pregLoop);
-            } else if constexpr (kTemplateWidth == 4) {
-                Adds(state0F, state1F, 0.0f, pregLoop);
-                MulAddDst(state0F, tokenBF, weight2F, pregLoop);
-                Adds(state1F, state2F, 0.0f, pregLoop);
-                MulAddDst(state1F, tokenBF, weight1F, pregLoop);
                 Mul(state2F, tokenBF, weight0F, pregLoop);
+            } else if constexpr (kTemplateWidth == 3) {
+                MulAddDst(state2F, tokenBF, weight1F, pregLoop);
+                Mul(tokenAF, tokenBF, weight0F, pregLoop);
+            } else if constexpr (kTemplateWidth == 4) {
+                MulAddDst(state2F, tokenBF, weight2F, pregLoop);
+                MulAddDst(tokenAF, tokenBF, weight1F, pregLoop);
+                Mul(tokenBF, tokenBF, weight0F, pregLoop);
             }
 
             if constexpr (hasActivation) {
                 Adds(siluBF, siluBF, 1.0f, pregLoop);
-                Div(outputBF, outputBF, siluBF, pregLoop);
+                Div(state1F, state1F, siluBF, pregLoop);
             }
 
             if constexpr (IsSameType<T, float>::value) {
-                StoreAlign<float>(outAAddr + colOff, outputAF, pregLoop);
-                StoreAlign<float>(outBAddr + colOff, outputBF, pregLoop);
+                StoreAlign<float>(outAAddr + colOff, state0F, pregLoop);
+                StoreAlign<float>(outBAddr + colOff, state1F, pregLoop);
             } else {
-                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, outputAF, pregLoop);
+                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, state0F, pregLoop);
                 StoreAlign<T, StoreDist::DIST_PACK_B32>(outAAddr + colOff, tokenT, pregLoop);
-                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, outputBF, pregLoop);
+                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, state1F, pregLoop);
                 StoreAlign<T, StoreDist::DIST_PACK_B32>(outBAddr + colOff, tokenT, pregLoop);
             }
-            StoreAlign<float>(state0Addr + colOff, state0F, pregLoop);
+            StoreAlign<float>(state0Addr + colOff, state2F, pregLoop);
             if constexpr (kTemplateWidth >= 3) {
-                StoreAlign<float>(state1Addr + colOff, state1F, pregLoop);
+                StoreAlign<float>(state1Addr + colOff, tokenAF, pregLoop);
             }
             if constexpr (kTemplateWidth >= 4) {
-                StoreAlign<float>(state2Addr + colOff, state2F, pregLoop);
+                StoreAlign<float>(state2Addr + colOff, tokenBF, pregLoop);
             }
         }
     }
