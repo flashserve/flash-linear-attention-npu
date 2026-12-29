@@ -36,7 +36,7 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 - `op_host/op_api/chunk_kda_fwd_fused.cpp`：`l0op::KdaChunkForwardFused`
   （Exp(a_log) 预处理 + cu_seqlens 转 tensor + 发射）。
 - `op_kernel/chunk_kda_fwd_fused.cpp`：薄入口；实现位于
-  `op_kernel/arch35/chunk_kda_fwd_fused/`（AIC/AIV 双角色单 kernel）。
+  `op_kernel/arch35/`（AIC/AIV 双角色单 kernel）。
 
 调用链：`aclnnChunkKdaFwdV2`（chunk_size=32 分支，见
 `fla/ops/ascendc/kda/chunk_kda_fwd/op_host/op_api/aclnn_chunk_kda_fwd.cpp`）

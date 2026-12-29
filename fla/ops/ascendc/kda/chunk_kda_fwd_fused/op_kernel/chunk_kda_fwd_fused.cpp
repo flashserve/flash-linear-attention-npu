@@ -3,7 +3,7 @@
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #define KDA_COMPILE_CHUNK32_FUSED 1
-#include "arch35/chunk_kda_fwd_fused/chunk_kda_fwd_32.h"
+#include "arch35/chunk_kda_fwd_32.h"
 #else
 #define KDA_COMPILE_CHUNK32_FUSED 0
 #endif

@@ -221,7 +221,7 @@ NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 ### AIC/AIV Stage 职责
 
 `chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录
-`op_kernel/arch35/chunk_kda_fwd_fused/`，分别按 CUBE/VEC pass 编译实现。
+`op_kernel/arch35/`，分别按 CUBE/VEC pass 编译实现。
 H1U2 和 H2U1 共用计算与搬运函数，各自的 `cube_schedule.h` 和 `vector_schedule.h`
 决定执行顺序。下表按数据依赖列出主要操作，独立的操作可以重叠执行。
 
