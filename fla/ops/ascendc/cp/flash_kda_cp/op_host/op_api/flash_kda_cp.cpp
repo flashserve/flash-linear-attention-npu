@@ -383,8 +383,6 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
 int FlashKdaCp::Host::RunForward(aclrtStream stream, const ForwardArgs &x)
 {
     if (!stream || stream != session.stream) return -1;
-    if (session.protocol >= FLASH_KDA_CP_DOUBLING && (x.mode & FlashKdaCp::Contract::WithCheckpoints))
-        return -1;
     const int rc = BindContext(stream, x);
     if (rc) return rc;
     return Submit(x.q, x.k, x.v, x.g, x.beta, x.alpha, x.out, x.hv / x.h, x.mode, x.scale, x.bound, x.bias, x.initial, x.final,

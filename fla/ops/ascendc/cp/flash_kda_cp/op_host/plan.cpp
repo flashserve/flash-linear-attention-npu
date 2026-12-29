@@ -250,6 +250,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     }
     if (pos + 1 != b.length) return false;
     // A single owner sees every true entry, including the local turn.
+    if (b.saves == Contract::Saves::Intermediate && b.protocol == FLASH_KDA_CP_DOUBLING) return true;
     if (b.saves != Contract::Saves::None || b.protocol == FLASH_KDA_CP_RELAY) {
         plan.route = FLASH_KDA_CP_ZIGZAG_C1;
         plan.words = HeaderWords;

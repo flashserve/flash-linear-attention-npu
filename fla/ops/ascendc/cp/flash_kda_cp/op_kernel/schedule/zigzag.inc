@@ -93,6 +93,9 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
             }
             continue;
         }
+#ifdef FLA_CP_IO
+        uint64_t firstChunk = 0;
+#endif
         for (int i = 0; i < view.segments; ++i) {
             const auto& d = view.parts[i];
             Segment s{d.start, d.stop, d.from, d.to, d.part};
@@ -138,7 +141,14 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_EXTENDED
                     FinishExtended(g,output+RowBytes(pos,view.heads,h),view.heads*K,span,tiles,
                                    pos+span < s.stop || s.to == -2,
-                                   pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK);
+                                   pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK
+#ifdef FLA_CP_IO
+                                   , inputs.io, firstChunk * view.heads + h
+#endif
+                                   );
+#ifdef FLA_CP_IO
+                    firstChunk += tiles; // Output pass only, rounded afresh per segment.
+#endif
 #else
                     Finish(g, output + RowBytes(pos, view.heads, h), view.heads * K, span,
                            tiles, pos + span < s.stop);
