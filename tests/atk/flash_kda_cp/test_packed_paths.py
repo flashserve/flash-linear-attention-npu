@@ -278,7 +278,7 @@ def run(s, pe, stream, suite):
                 args[0].requires_grad_(mode in ("recompute", "both", "full"))
                 key = f"{suite}_{p}_{r}_{part}_{case}_{hv}_{mode}"
                 info = dict(id=key, suite=suite, step=sequence, pe=pe, rank=r, cp=p, case=case, partition=part,
-                            hv=hv, h=max(1, hv//2), t=len(idx), mode=mode, layout=layout, vk=vk, strided=strided,
+                            hv=hv, h=raw[0].shape[1], t=len(idx), mode=mode, layout=layout, vk=vk, strided=strided,
                             segments=len(spans), chunks=m.num_chunks, input_digest=checksum,
                             protocol=s._protocol, seeded="initial_state" in opts)
                 torch.npu.synchronize()

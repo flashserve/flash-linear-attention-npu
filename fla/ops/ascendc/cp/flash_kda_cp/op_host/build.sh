@@ -62,6 +62,10 @@ compile_variant -DFLA_CP_EXTENDED -DFLA_CP_IO -DFLA_CP_SEGMENTS -DFLA_CP_ZIGZAG 
     -DFLA_CP_SEPARATE_VARIANTS "$here/launch_extended.cpp" -o segments.o &
 objects+=(segments.o)
 pids+=("$!")
+compile_variant -DFLA_CP_EXTENDED -DFLA_CP_IO -DFLA_CP_PACKED -DFLA_CP_ZIGZAG -DFLA_CP_GROUP_POLL -DFLA_CP_OUTLINE_PREPARE \
+    -DFLA_CP_SEPARATE_VARIANTS "$here/launch_extended.cpp" -o packed.o &
+objects+=(packed.o)
+pids+=("$!")
 compile_variant -DFLA_CP_SEPARATE_VARIANTS "$here/launch.cpp" -o launch.o &
 pids+=("$!")
 failed=0

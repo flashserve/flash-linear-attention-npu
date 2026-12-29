@@ -255,7 +255,9 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         args.channelLevels = session.levels;
         args.extension = arena + session.DirectedBase();
     }
-    if (extended == 3) {
+    if (extended == 3 && scan != FLASH_KDA_CP_ZIGZAG_C1) {
+        if (!LaunchPacked(key, args, bias, initial, final)) return -1;
+    } else if (extended == 3) {
         if (!LaunchSegments(key, args, bias, initial, final)) return -1;
     } else if (extended == 2) {
         if (!LaunchIO(key, args, bias, initial, final)) return -1;

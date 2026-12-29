@@ -16,7 +16,12 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     util_set_ffts_config(ffts);
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
     const auto* links = reinterpret_cast<__gm__ Links*>(meta + sizeof(View));
-    const auto* policy = reinterpret_cast<const __gm__ int32_t*>(links + view.segments);
+#ifdef FLA_CP_PACKED
+    const int count = WireCount(meta);
+#else
+    const int count = view.segments;
+#endif
+    const auto* policy = reinterpret_cast<const __gm__ int32_t*>(links + count);
     const int pt = policy[0];
     int worker = GetBlockIdx();
     if ASCEND_IS_AIV { worker /= GetSubBlockNum(); }
@@ -27,7 +32,9 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
 #ifdef FLA_CP_IO
-    inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+    if (Extended != 3 || (view.mode & Contract::WithIO)) {
+        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+    }
 #endif
 #endif
     const int h = worker / pt;
@@ -38,10 +45,18 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #ifdef FLA_CP_IO
     uint64_t firstChunk = 0;
 #endif
-    for (int i=0; i<view.segments; ++i) {
+    for (int slot=0; slot<count; ++slot) {
+#ifdef FLA_CP_PACKED
+        const auto* piece = WirePiece(meta,slot);
+        const int i = piece[5];
+        firstChunk = piece[6];
+        Segment s{piece[0],piece[1],piece[2],piece[3],piece[4]};
+#else
+        const int i = slot;
         const auto& d = view.parts[i];
         Segment s{d.start,d.stop,d.from,d.to,d.part};
-        const int stamp = (i & 1) ? -ticket : ticket;
+#endif
+        const int stamp = (slot & 1) ? -ticket : ticket;
         const int pairs = (s.stop-s.start)/(2*BT);
         const int begin = s.start + (pairs*sub/pt)*2*BT;
         const int end = sub+1 == pt ? s.stop : s.start + (pairs*(sub+1)/pt)*2*BT;
@@ -49,7 +64,7 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         GM_ADDR dst = output + RowBytes(begin,view.heads,h);
         PrepareBatch<Gate>(g,inputs,h,begin,span,0,nullptr,nullptr,nullptr);
         if (s.to >= 0 || sub+1 < pt) AdvanceSummary(g,seed,0,tiles,span);
-        SlicePrefix(banks+h*pt, sub, pt, seed, links[i], s, channels, ticket, stamp
+        SlicePrefix(banks+h*pt, sub, pt, seed, links[slot], s, channels, ticket, stamp
 #ifdef FLA_CP_EXTENDED
             , StateRow(initial,i,view.heads,h),view.mode & Contract::StateVK
 #endif
@@ -60,7 +75,7 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #ifdef FLA_CP_IO
                        , inputs.io, (firstChunk + (begin-s.start)/BT)*view.heads+h,
                        uint64_t(h)*view.tokens+begin,
-                       !sub && (inputs.io->segmented || !i) ? int64_t(i)*view.heads+h : -1
+                       !sub && (!i || (inputs.io && inputs.io->segmented)) ? int64_t(i)*view.heads+h : -1
 #endif
                        );
 #ifdef FLA_CP_IO
@@ -71,4 +86,7 @@ __global__ __mix__(1,2) void KdaCpSlice(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         Finish(g,dst,view.heads*K,span,tiles,false);
 #endif
     }
+#ifdef FLA_CP_PACKED
+    PackedPrivate<Gate>(g,seed,inputs,worker,groups,meta,initial,final,output);
+#endif
 }

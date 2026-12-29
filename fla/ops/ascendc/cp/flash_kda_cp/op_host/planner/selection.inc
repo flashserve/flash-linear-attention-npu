@@ -13,7 +13,7 @@ struct Slice {
 
 // Each rank can derive the same smallest legal split from the global
 // boundaries. Only a folded turn can join two adjacent logical shards.
-Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
+Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded, bool linkedOnly = false)
 {
     const int budget = groups / s.heads;
     if (budget < 2) return {};
@@ -23,6 +23,10 @@ Slice SlicePlan(const FlashKdaCpShape &s, int groups, bool folded)
     int64_t a = 0;
     for (int j = 1; j < s.boundaryCount; ++j) {
         const int64_t stop = s.cuSeqlens[j];
+        if (linkedOnly && a/width == (stop-1)/width) {
+            a = stop;
+            continue;
+        }
         while (a < stop) {
             const int64_t b = std::min(stop, (a/width + 1)*width);
             const int length = static_cast<int>(b-a);

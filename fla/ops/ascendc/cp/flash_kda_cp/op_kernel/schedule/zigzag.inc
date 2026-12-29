@@ -26,7 +26,9 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_EXTENDED
     inputs.bias = bias;
 #ifdef FLA_CP_IO
-    inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+    if (Extended != 3 || (view.mode & Contract::WithIO)) {
+        inputs.io = reinterpret_cast<const __gm__ Contract::ForwardIO*>(meta + Contract::IoWord * 4);
+    }
 #endif
 #endif
     auto channels = wire + worker * (1 + levels) * Contract::DirectionLanes * LANE_BYTES;
@@ -35,11 +37,17 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
         const int ticket = (epoch - 1) * 128 + h + 1;
         if constexpr (Roots) {
             namespace M = MultiRootLayout;
+#ifdef FLA_CP_PACKED
+            const auto* spec = reinterpret_cast<const __gm__ int32_t*>(links + WireCount(meta));
+#else
             const auto* spec = StripePlan(view);
+#endif
 #ifdef FLA_CP_EXTENDED
             const int directions = *spec < 0 ? 1 : 2;
             const bool crossing = *spec > 0;
+#ifndef FLA_CP_PACKED
             const int width = view.tokens / directions;
+#endif
 #else
             constexpr int directions = 2;
             const bool crossing = *spec != 0;
@@ -58,7 +66,16 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                 const bool root = !m[M::Rank];
                 const bool last = m[M::Rank] + 1 == m[M::Stripes] * M::Width;
                 const bool turn = crossing && side && root;
+#ifdef FLA_CP_PACKED
+                const auto* piece = WirePiece(meta,side);
+                const int begin = piece[0], width = piece[1]-begin;
+                const int ordinal = piece[5];
+                const uint64_t chunk = piece[6];
+#else
                 const int begin = side * width;
+                const int ordinal = side;
+                const uint64_t chunk = uint64_t(side)*((width+BT-1)/BT);
+#endif
                 const int tiles = (width + BT - 1) / BT;
                 auto origin = Bytes(seed.b);
                 PrepareBatch<Gate>(bank, inputs, h, begin, width);
@@ -67,7 +84,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                     if (turn) Combine<true, true>(bank, bank.right, g.left);
 #ifdef FLA_CP_EXTENDED
                     else if (initial && root) {
-                        origin = StateEntry(bank,StateRow(initial,side,view.heads,h),view.mode & Contract::StateVK);
+                        origin = StateEntry(bank,StateRow(initial,ordinal,view.heads,h),view.mode & Contract::StateVK);
                         CloseOrigin(bank,origin);
                     }
 #endif
@@ -82,12 +99,13 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                 }
 #ifdef FLA_CP_EXTENDED
                 FinishExtended(bank,output+RowBytes(begin,view.heads,h),view.heads*K,width,tiles,
-                               crossing && !side && last,StateRow(final,side,view.heads,h),view.mode & Contract::StateVK
+                               crossing && !side && last,StateRow(final,ordinal,view.heads,h),view.mode & Contract::StateVK
 #ifdef FLA_CP_IO
                                // MR has one logical piece per side, including a split turn.
                                // The stripe traversal order need not match the tensor order.
-                               , inputs.io, uint64_t(side)*tiles*view.heads+h,
-                               uint64_t(h)*view.tokens+begin, int64_t(side)*view.heads+h
+                               , inputs.io, chunk*view.heads+h,
+                               uint64_t(h)*view.tokens+begin,
+                               !ordinal || (inputs.io && inputs.io->segmented) ? int64_t(ordinal)*view.heads+h : -1
 #endif
                                );
 #else
@@ -103,9 +121,18 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
 #ifdef FLA_CP_IO
         uint64_t firstChunk = 0;
 #endif
+#ifdef FLA_CP_PACKED
+        for (int slot = 0; slot < WireCount(meta); ++slot) {
+            const auto* piece = WirePiece(meta,slot);
+            const int i = piece[5];
+            firstChunk = piece[6];
+            Segment s{piece[0],piece[1],piece[2],piece[3],piece[4]};
+#else
         for (int i = 0; i < view.segments; ++i) {
+            const int slot = i;
             const auto& d = view.parts[i];
             Segment s{d.start, d.stop, d.from, d.to, d.part};
+#endif
             const bool turn = s.part == 2;
             const int side = s.part != 0;
             const bool publish = s.to >= 0;
@@ -144,7 +171,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                         }
                         if (publish) {
                             auto mail = side ? channels + 4 * LANE_BYTES : Bytes(g.cache.slots);
-                            MatrixPrefix<true>(g, Bytes(seed.b), links[i], s, side ? -ticket : ticket, mail);
+                            MatrixPrefix<true>(g, Bytes(seed.b), links[slot], s, side ? -ticket : ticket, mail);
                         }
                         if (!turn || publish) {
                             ZigzagShift(g, channels, origin, turn ? -1 : s.from, s.to, side, ticket, turn);
@@ -156,7 +183,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                                    pos+span == s.stop ? StateRow(final,i,view.heads,h) : nullptr,view.mode & Contract::StateVK
 #ifdef FLA_CP_IO
                                    , inputs.io, firstChunk * view.heads + h, uint64_t(h) * view.tokens + pos,
-                                   pos == s.start && (inputs.io->segmented || !i) ? int64_t(i)*view.heads+h : -1
+                                   pos == s.start && (!i || (inputs.io && inputs.io->segmented)) ? int64_t(i)*view.heads+h : -1
 #endif
                                    );
 #ifdef FLA_CP_IO
@@ -170,4 +197,7 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
             }
         }
     }
+#ifdef FLA_CP_PACKED
+    PackedPrivate<Gate>(g,seed,inputs,worker,groups,meta,initial,final,output);
+#endif
 }

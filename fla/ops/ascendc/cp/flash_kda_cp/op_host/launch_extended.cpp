@@ -30,6 +30,9 @@ static void Dispatch(const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint
 #ifdef FLA_CP_SEGMENTS
 constexpr unsigned Family = 3;
 bool LaunchSegments(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
+#elif defined(FLA_CP_PACKED)
+constexpr unsigned Family = 3;
+bool LaunchPacked(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
 #elif defined(FLA_CP_IO)
 constexpr unsigned Family = 2;
 bool LaunchIO(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *initial, uint8_t *final)
@@ -40,7 +43,14 @@ bool LaunchExtended(uint64_t key, const ForwardArgs &a, uint8_t *bias, uint8_t *
 {
     return VisitVariant<Family>(key, [&](auto spec) {
         using V = decltype(spec);
-        Dispatch<V::route, V::roots, V::extended>(a, bias, initial, final);
+#if defined(FLA_CP_PACKED)
+        if constexpr (V::route != FLASH_KDA_CP_ZIGZAG_C1)
+#elif defined(FLA_CP_SEGMENTS)
+        if constexpr (V::route == FLASH_KDA_CP_ZIGZAG_C1)
+#endif
+        {
+            Dispatch<V::route, V::roots, V::extended>(a, bias, initial, final);
+        }
     });
 }
 } // namespace FlashKdaCp

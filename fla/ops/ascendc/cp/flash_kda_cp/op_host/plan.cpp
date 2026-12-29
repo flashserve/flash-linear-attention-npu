@@ -78,6 +78,29 @@ bool ValidTopology(const FlashKdaCpTopology &t, int &hosts)
     return true;
 }
 
+static bool BindStripes(const FlashKdaCpTopology &t, int heads, int w, bool folded,
+                        bool crossing, Plan &plan)
+{
+    auto *m = plan.meta;
+    // Cross-midpoint dependency is wholly local to the last rank.
+    // In the two-request case either direction can start immediately.
+    int64_t bounds[] = {0, int64_t(t.world) * w};
+    FlashKdaCpShape half{heads, w, 2, bounds};
+    Partition partition;
+    if (!PartitionSequences(t.world, half, partition)) return false;
+    StripeEdges chain{};
+    std::fill_n(chain.send.begin(), t.world - 1, true);
+    if (plan.words + 2 * MultiRootLayout::Words + 1 > MaxWords) return false;
+    m[plan.words++] = folded ? int(crossing) : -1;
+    PlanMultiRoot(t, partition, chain, plan);
+    if (!folded) return true;
+    int32_t mirror[MaxRanks];
+    std::reverse_copy(t.rankToPe, t.rankToPe+t.world, mirror);
+    FlashKdaCpTopology rev{t.world, t.world-1-t.rank, mirror, t.hostByPe};
+    PlanMultiRoot(rev, partition, chain, plan);
+    return true;
+}
+
 #include "planner/dynamic.inc"
 
 bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &out, int Groups)
@@ -305,22 +328,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
     const bool separate = folded && n == 3 && e[1] == int64_t(t.world) * w;
     if (s.heads % MultiRootLayout::Width == 0 && groups % MultiRootLayout::Width == 0 && t.world % MultiRootLayout::Width == 0 &&
         w <= DirectTiles * Chunk && (singleChain || separate)) {
-        // Cross-midpoint dependency is wholly local to the last rank.
-        // In the two-request case either direction can start immediately.
-        int64_t bounds[] = {0, int64_t(t.world) * w};
-        FlashKdaCpShape half{s.heads, w, 2, bounds};
-        Partition partition;
-        if (!PartitionSequences(t.world, half, partition)) return false;
-        StripeEdges chain{};
-        std::fill_n(chain.send.begin(), t.world - 1, true);
-        if (plan.words + 2 * MultiRootLayout::Words + 1 > MaxWords) return false;
-        m[plan.words++] = folded ? int(singleChain) : -1;
-        PlanMultiRoot(t, partition, chain, plan);
-        if (!folded) return true;
-        int32_t mirror[MaxRanks];
-        std::reverse_copy(t.rankToPe, t.rankToPe+t.world, mirror);
-        FlashKdaCpTopology rev{t.world, t.world-1-t.rank, mirror, t.hostByPe};
-        PlanMultiRoot(rev, partition, chain, plan);
+        return BindStripes(t, s.heads, w, folded, singleChain, plan);
     }
     return true;
 }

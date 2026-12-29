@@ -23,6 +23,13 @@ static_assert(LocalEdgesWord % 2 == 0 && LocalEdgesWord >= 3 + 2 * 5);
 constexpr int Levels = 7;
 // Segment descriptors (and single-segment MR words) keep their offsets.
 constexpr int QkGroupWord = 3 + 5 * MaxSegments;
+// Indexed plans retain the two shard ranges. At most the first and
+// last piece of either shard can participate in the communication DAG.
+constexpr int WireCountWord = 20;
+constexpr int WireBase = WireCountWord + 1;
+constexpr int WireWords = 7; // start, stop, from, to, direction, ordinal, C64 prefix
+constexpr int WireLimit = 4;
+static_assert(DependentCountWord < WireCountWord && WireBase + WireLimit * WireWords <= QkGroupWord);
 constexpr int ModeWord = QkGroupWord + 1;
 constexpr int ScaleWord = ModeWord + 1;
 constexpr int BoundWord = ScaleWord + 1;

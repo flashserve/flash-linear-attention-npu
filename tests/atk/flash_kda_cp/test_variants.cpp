@@ -30,6 +30,6 @@ int main()
         assert(VisitVariant<0>(key,check) == !e);
         assert(calls == 1);
     }
-    assert(seen.size() == 27 && rejected == 1161);
-    std::puts("27 unique CANN keys, 1161 rejected, one dispatch per legal key");
+    assert(seen.size() == 30 && rejected == 1158);
+    std::puts("30 unique CANN keys, 1158 rejected, one dispatch per legal key");
 }

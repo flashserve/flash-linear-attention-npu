@@ -1,5 +1,56 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Included inside FlashKdaCp::Host by plan.cpp.
+// Select the communication protocol independently of task storage.
+// Never inspect rank-local lengths, local allocation results or PE numbers
+// here. Every peer computes the same width, stripe count and ticket order.
+static bool RoutePacked(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const ShardBinding *b,
+                        int groups, int hosts, int longestPath, Plan &plan)
+{
+    const int protocol = b ? b->protocol : 0;
+    const bool folded = b && b->front;
+    const int w = s.tokens / (folded ? 2 : 1);
+    if (protocol == FLASH_KDA_CP_RELAY) return true;
+    Slice slice{};
+    if (!protocol) {
+        if (longestPath < 2) return true;
+        slice = SlicePlan(s, groups, folded, true);
+        const auto saves = b ? b->saves : Contract::Saves::None;
+        const int waves = (s.heads + groups - 1) / groups;
+        const int startup = saves == Contract::Saves::Intermediate ? 2 : 1;
+        const int replay = w <= DirectTiles*Chunk ? 0 : saves == Contract::Saves::Full ? 3 : 2;
+        // Cross-host wait adds a second unit to the serial chain. A slice
+        // can amortize its prefix with intra-rank work even for short chains.
+        if (slice.Width() == 1 && longestPath <= waves + startup + replay + (hosts == 1)) return true;
+    }
+    plan.words += plan.meta[Contract::WireCountWord] * 2 * Levels;
+    if (slice.Width() > 1) {
+        slice.Bind(plan);
+        return true;
+    }
+    plan.route = FLASH_KDA_CP_ZIGZAG;
+    plan.primary = plan.launch = std::min(groups, s.heads);
+    constexpr int stripe = MultiRootLayout::Width;
+    if (protocol == FLASH_KDA_CP_DOUBLING || s.heads % stripe || plan.primary % stripe ||
+        t.world % stripe || w > DirectTiles*Chunk) return true;
+    // A stripe represents one chain across the entire direction. Short
+    // private fragments at its ends do not participate in the prefix.
+    auto *e = s.cuSeqlens;
+    const int64_t mid = int64_t(t.world)*w;
+    bool crossing = false;
+    for (int side = 0; side <= int(folded); ++side) {
+        const int64_t base = side*mid;
+        auto last = std::lower_bound(e, e+s.boundaryCount, base+w);
+        if (*last <= base+mid-w) return true;
+        if (!side && folded) {
+            crossing = *last > mid;
+            // A separate turn touching only the final rank needs DB.
+            if (!crossing && !std::binary_search(last, e+s.boundaryCount, mid)) return true;
+        }
+        if (side && crossing && *(last-1) >= mid) return true;
+    }
+    return BindStripes(t, s.heads, w, folded, crossing, plan);
+}
+
 bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const ShardBinding *b,
                   Plan &plan, int groups, std::vector<int32_t> &owned)
 {
@@ -17,10 +68,14 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     // No rank-local decision, even when just one remote shard overflows.
     // Inline storage capacity and independent work are different properties.
     // Count private pieces globally. A single piece may touch both edges.
-    bool overflow = false, packed = false;
+    bool overflow = false, packed = false, hasPrivate = false;
+    int longestPath = 1;
     constexpr int MinPrivate = 8;
-    if (n > MinPrivate) {
-        for (int i = 1; i < n; ++i) if (edges[i] <= edges[i-1]) return false;
+    if (n > 2) {
+        for (int i = 1; i < n; ++i) {
+            if (edges[i] <= edges[i-1]) return false;
+            longestPath = std::max(longestPath, 1 + int((edges[i]-1)/w - edges[i-1]/w));
+        }
         int counts[MaxRanks]{}, independent[MaxRanks]{};
         for (int j = 0; j < total; ++j) {
             const int64_t a = int64_t(j)*w, z = a+w;
@@ -29,10 +84,14 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
             const int r = owner(j), count = int(end-begin);
             overflow |= (counts[r] += count) > MaxSegments;
             const int linked = std::min(count, int(*begin < a) + int(*end > z));
+            hasPrivate |= count > linked;
             packed |= (independent[r] += count-linked) >= MinPrivate;
         }
     }
-    if (!overflow && (!packed || (b && b->protocol))) return b ? BuildZigzag(t, s, *b, plan, groups) : BuildPlan(t, s, plan, groups);
+    // Keep the established inline paths for dense and lightly fragmented
+    // requests. A short fringe must not veto a time split on a long chain.
+    if (!overflow && !packed && !(hasPrivate && longestPath >= 2 && w >= 8*Chunk))
+        return b ? BuildZigzag(t, s, *b, plan, groups) : BuildPlan(t, s, plan, groups);
     if (b && (!b->local || b->length <= parts || b->length > s.tokens+1 ||
               b->local[0] || b->front < 0 || b->front >= b->length-1)) return false;
 
@@ -51,7 +110,7 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
     auto peer = [&](int j) {
         return owner(j) == t.rank ? Contract::LocalTurn : t.rankToPe[owner(j)];
     };
-    int pos = 0, prev = 0;
+    int pos = 0, prev = 0, chunks = 0;
     for (int side = 0; side < parts; ++side) {
         const int j = side ? total-1-t.rank : t.rank;
         const int64_t base = int64_t(j)*w, stop = base+w;
@@ -66,6 +125,29 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
         d[4] = side;
         for (auto q = first; q < last; ++q) {
             const int end = side*w + int(std::min(q[1],stop)-base);
+            const int from = q == first ? d[2] : Contract::Boundary;
+            const int to = q+1 == last ? d[3] : Contract::Boundary;
+            if (from != Contract::Boundary || to != Contract::Boundary) {
+                int slot = m[Contract::WireCountWord]++;
+                if (slot >= Contract::WireLimit) return false;
+                auto *p = m + Contract::WireBase + slot*Contract::WireWords;
+                p[0] = prev;
+                p[1] = end;
+                p[2] = from;
+                p[3] = to;
+                p[4] = from == Contract::LocalTurn ? Contract::FoldedPart : side;
+                p[5] = pos;
+                p[6] = chunks;
+                const int origin = std::max(side*t.world, int(*q/w));
+                const int final = std::min((side+1)*t.world-1, int((q[1]-1)/w));
+                auto *links = m + HeaderWords + slot*2*Levels;
+                for (int level = 0; level < Levels; ++level) {
+                    const int delta = 1 << level;
+                    links[level] = j < final && j-delta >= origin ? peer(j-delta) : -1;
+                    links[Levels+level] = j+delta < final ? peer(j+delta) : -1;
+                }
+            }
+            chunks += (end-prev+Chunk-1)/Chunk;
             ++pos;
             if (b && (pos >= b->length || b->local[pos] != end)) return false;
             if (!b) owned.push_back(end);
@@ -76,7 +158,8 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
         if (folded && !side && pos != b->front) return false;
     }
     m[2] = pos;
-    return !b || pos == b->length-1;
+    if (b && pos != b->length-1) return false;
+    return RoutePacked(t, s, b, groups, hosts, longestPath, plan);
 }
 
 std::vector<Contract::SegmentTask> SegmentOrder(const Plan &plan, const int32_t *local, int &dependent)

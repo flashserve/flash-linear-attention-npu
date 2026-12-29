@@ -19,6 +19,7 @@ struct ForwardArgs {
 bool LaunchExtended(uint64_t key, const ForwardArgs &args, uint8_t *bias, uint8_t *initial, uint8_t *final);
 bool LaunchIO(uint64_t key, const ForwardArgs &args, uint8_t *bias, uint8_t *initial, uint8_t *final);
 bool LaunchSegments(uint64_t key, const ForwardArgs &args, uint8_t *bias, uint8_t *initial, uint8_t *final);
+bool LaunchPacked(uint64_t key, const ForwardArgs &args, uint8_t *bias, uint8_t *initial, uint8_t *final);
 
 template<int RouteId, bool Assisted, bool UseMultiRoot = false, bool Ragged = false>
 void LaunchVariant(const ForwardArgs &a)

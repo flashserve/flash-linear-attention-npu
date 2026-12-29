@@ -23,7 +23,7 @@ def variants():
         row = tuple(map(int, (routes[name], aux, mr, ragged, ("BASE", "EXT", "IO", "SEG").index(kind))))
         rows.append((row, name))
     keys = {r for r, _ in rows}
-    if len(keys) != len(rows) or [sum(r[-1] == i for r in keys) for i in range(4)] != [18, 4, 4, 1]:
+    if len(keys) != len(rows) or [sum(r[-1] == i for r in keys) for i in range(4)] != [18, 4, 4, 4]:
         raise ValueError("expected exactly 18 original, 4 extended, 4 strided/cache and 1 dynamic specializations")
 
     # The Ascend C frontend must see literal DECL/SEL calls in its input.
@@ -50,7 +50,7 @@ def variants():
 if __name__ == "__main__":
     rows = variants()
     if sys.argv[1:] == ["--check"]:
-        print("27 variants match the CANN declaration")
+        print("30 variants match the CANN declaration")
     else:
         for (_, aux, mr, ragged, ext), name in rows:
             if not ext:
