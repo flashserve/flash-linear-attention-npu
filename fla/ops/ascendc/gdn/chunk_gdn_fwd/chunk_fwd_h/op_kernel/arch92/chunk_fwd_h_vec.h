@@ -225,7 +225,8 @@ __simd_vf__ inline void FwdHStage3Arch92Vf(__ubuf__ bfloat16_t *stateBf16,
                                            __ubuf__ float *d,
                                            __ubuf__ GateT *gkLast,
                                            __ubuf__ float *alpha,
-                                           __ubuf__ bfloat16_t *hNext)
+                                           __ubuf__ bfloat16_t *hNext,
+                                           __ubuf__ float *gkExpBuf)
 {
     // Stage3:
     //   g-only: R_next = alpha * R + D，alpha=E(g_last)；
@@ -245,10 +246,10 @@ __simd_vf__ inline void FwdHStage3Arch92Vf(__ubuf__ bfloat16_t *stateBf16,
 
     if constexpr (SCALAR_G) {
         LoadIn<float, true>(gate0, alpha);
-        Adds(gate1, gate0, 0.0f, mask32);
-    } else if constexpr (STATE_V_FIRST) {
-        // 物理 [V,K] 布局的 128 列恰好由一对 FP32 寄存器覆盖。
-        // 所有 V 行使用同一份 E(gk_last)，只计算一次并跨行复用。
+    } else {
+        // Compute all 128 E(gk_last) once via 2 vector Exp instructions for both
+        // STATE_V_FIRST=true (reused across V rows) and STATE_V_FIRST=false
+        // (stored to gkExpBuf and broadcast per K row via DIST_BRC_B32).
         if constexpr (std::is_same<GateT, float>::value) {
             FwdHLoadFloatPair(gate0, gate1, gkLast);
         } else {
@@ -260,10 +261,17 @@ __simd_vf__ inline void FwdHStage3Arch92Vf(__ubuf__ bfloat16_t *stateBf16,
         }
         Exp(gate0, gate0, mask32);
         Exp(gate1, gate1, mask32);
+        if constexpr (!STATE_V_FIRST) {
+            FwdHStoreFloatPair(gkExpBuf, gate0, gate1, mask32);
+            LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        }
     }
 
     #pragma unroll 2
     for (uint16_t row = 0; row < ROWS; ++row) {
+        if constexpr (!SCALAR_G && !STATE_V_FIRST) {
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(gate0, gkExpBuf + row);
+        }
         for (uint16_t col = 0; col < FWD_H_V; col += BF16_PER_REG) {
             const uint32_t bf16Offset = static_cast<uint32_t>(row) * FWD_H_V + col;
             const uint32_t fp32Offset = static_cast<uint32_t>(row) * FWD_H_V + col;
@@ -279,18 +287,12 @@ __simd_vf__ inline void FwdHStage3Arch92Vf(__ubuf__ bfloat16_t *stateBf16,
             }
             FwdHLoadFloatPair(d0, d1, d + fp32Offset);
 
-            if constexpr (!SCALAR_G) {
-                if constexpr (!STATE_V_FIRST) {
-                    FwdHLoadScalar<GateT>(gate0, gkLast + row, mask16, mask32);
-                    if constexpr (USE_EXP2) {
-                        Muls(gate0, gate0, FWD_H_LN2, mask32);
-                    }
-                    Exp(gate0, gate0, mask32);
-                    Adds(gate1, gate0, 0.0f, mask32);
-                }
-            }
             Mul(state0, state0, gate0, mask32);
-            Mul(state1, state1, gate1, mask32);
+            if constexpr (!SCALAR_G && STATE_V_FIRST) {
+                Mul(state1, state1, gate1, mask32);
+            } else {
+                Mul(state1, state1, gate0, mask32);
+            }
             Add(state0, state0, d0, mask32);
             Add(state1, state1, d1, mask32);
 
@@ -437,9 +439,19 @@ private:
         return UbAt<float>(FwdHArch92::ALPHA_BASE + FwdHArch92::BankSlot(chunk, slot) * 32);
     }
 
+    __aicore__ inline AscendC::LocalTensor<float> GkExpSlot()
+    {
+        return UbAt<float>(FwdHArch92::GK_EXP_BASE);
+    }
+
     // Event numbers are local to each direction. MTE3_V 0/1 protects right,
     // 2/3 protects state; MTE3_MTE2 0/1 protects initialization, 2/3 U/vNew.
+    // KEY_GK double-buffers GateSlot by chunk parity using V_MTE2 0..3.
     static constexpr uint32_t WORK_EVENT_BASE = 2;
+    static constexpr uint32_t V_MTE2_EVENT_COUNT =
+        (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK)
+            ? (FwdHArch92::BANKS * FwdHArch92::HEADS)
+            : FwdHArch92::HEADS;
 
     __aicore__ inline void InitLocalEvents()
     {
@@ -447,8 +459,10 @@ private:
             const auto ioEvent = static_cast<AscendC::TEventID>(slot);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ioEvent);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(static_cast<AscendC::TEventID>(WORK_EVENT_BASE + slot));
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ioEvent);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ioEvent);
+        }
+        for (uint32_t idx = 0; idx < V_MTE2_EVENT_COUNT; ++idx) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(static_cast<AscendC::TEventID>(idx));
         }
     }
 
@@ -458,8 +472,10 @@ private:
             const auto ioEvent = static_cast<AscendC::TEventID>(slot);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ioEvent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(static_cast<AscendC::TEventID>(WORK_EVENT_BASE + slot));
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ioEvent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ioEvent);
+        }
+        for (uint32_t idx = 0; idx < V_MTE2_EVENT_COUNT; ++idx) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<AscendC::TEventID>(idx));
         }
     }
 
@@ -598,9 +614,12 @@ private:
         for (uint32_t coreHeadId = 0; coreHeadId < unit.headRound.activeHeadCount; ++coreHeadId) {
             const auto workEvent = static_cast<AscendC::TEventID>(WORK_EVENT_BASE + coreHeadId);
             const FwdHHeadBinding &head = unit.headRound.heads[coreHeadId];
+            const uint32_t gateSlotIdx = (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK)
+                ? FwdHArch92::BankSlot(chunk.chunk, head.localSlot)
+                : head.localSlot;
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(workEvent);
             if (NeedsStage3(chunk)) {
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<AscendC::TEventID>(coreHeadId));
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<AscendC::TEventID>(gateSlotIdx));
             }
             AscendC::GlobalTensor<bfloat16_t> u;
             u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
@@ -609,7 +628,7 @@ private:
                                                      chunk.tokenBegin, FWD_H_V);
             AscendC::DataCopy(WorkBf16Slot(coreHeadId), u[offset], chunk.validTokens * FWD_H_V);
             if (NeedsStage3(chunk)) {
-                CopyGateToUb(unit, chunk, head, head.localSlot);
+                CopyGateToUb(unit, chunk, head, gateSlotIdx);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(workEvent);
         }
@@ -618,10 +637,10 @@ private:
     __aicore__ inline void PrepareGateForAllHeads(const FwdHWorkUnit &unit,
                                                   const FwdHChunkSpan &chunk)
     {
-        for (uint32_t coreHeadId = 0; coreHeadId < unit.headRound.activeHeadCount; ++coreHeadId) {
-            const auto workEvent = static_cast<AscendC::TEventID>(WORK_EVENT_BASE + coreHeadId);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(workEvent);
-            if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
+            for (uint32_t coreHeadId = 0; coreHeadId < unit.headRound.activeHeadCount; ++coreHeadId) {
+                const auto workEvent = static_cast<AscendC::TEventID>(WORK_EVENT_BASE + coreHeadId);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(workEvent);
                 if (NeedsStage3(chunk)) {
                     AscendC::VF_CALL<FwdHPrepareScalarGateArch92Vf<CompilePolicy::USE_EXP2, GateT>>(
                         reinterpret_cast<__ubuf__ float *>(GateScaleSlot(coreHeadId).GetPhyAddr()),
@@ -630,8 +649,8 @@ private:
                         static_cast<uint16_t>(chunk.validTokens));
                 }
             }
+            AscendC::PipeBarrier<PIPE_V>();
         }
-        AscendC::PipeBarrier<PIPE_V>();
     }
 
     template <bool HAS_P, bool WRITE_RIGHT>
@@ -643,18 +662,24 @@ private:
         const auto workEvent = static_cast<AscendC::TEventID>(WORK_EVENT_BASE + slot);
         const auto ioEvent = static_cast<AscendC::TEventID>(slot);
         using PType = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
+        constexpr bool isScalarG = CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G;
+        constexpr bool writeRightBuf = WRITE_RIGHT && isScalarG;
+        if constexpr (!isScalarG) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(workEvent);
+        }
         if constexpr (HAS_P) {
             AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(FwdHArch92::P_FLAG + slot);
         }
-        if constexpr (WRITE_RIGHT) {
+        if constexpr (writeRightBuf) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ioEvent);
+        }
+        if constexpr (WRITE_RIGHT) {
             if (chunk.chunk >= FwdHArch92::BANKS) {
                 AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(
                     FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, slot));
             }
         }
-        AscendC::VF_CALL<FwdHStage1Arch92Vf<HAS_P, CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G,
-                                          WRITE_RIGHT, false, PType>>(
+        AscendC::VF_CALL<FwdHStage1Arch92Vf<HAS_P, isScalarG, writeRightBuf, false, PType>>(
             reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(slot).GetPhyAddr()),
             reinterpret_cast<__ubuf__ PType *>(PdSlot(slot).GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(GateScaleSlot(slot).GetPhyAddr()),
@@ -664,7 +689,7 @@ private:
         if constexpr (HAS_P) {
             AscendC::CrossCoreSetFlag<0x4, PIPE_V>(FwdHArch92::P_FLAG + slot);
         }
-        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G && WRITE_RIGHT) {
+        if constexpr (isScalarG && WRITE_RIGHT) {
             // alpha is separate; only rawGate/scale may be overwritten by c+1 now.
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ioEvent);
         }
@@ -674,16 +699,26 @@ private:
         vNew.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew));
         const uint64_t offset = FwdHInputOffset(args_.tiling, unit.sequence.physicalBatch, head.hv,
                                                  chunk.tokenBegin, FWD_H_V);
-        AscendC::DataCopy(vNew[offset], WorkBf16Slot(slot), chunk.validTokens * FWD_H_V);
-        if constexpr (WRITE_RIGHT) {
-            AscendC::GlobalTensor<bfloat16_t> rightGm;
-            rightGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
-                args_.workspace + args_.tiling.vUpdateWorkspaceOffset));
-            AscendC::DataCopy(rightGm[FwdHArch92::RightOffset(coreIdx_, chunk.chunk, slot)], RightSlot(slot),
-                              chunk.validTokens * FWD_H_V);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
-                FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, slot));
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ioEvent);
+        if constexpr (isScalarG) {
+            // Emit critical-path rightGm before vNew so AIC Stage2 starts sooner.
+            if constexpr (WRITE_RIGHT) {
+                AscendC::GlobalTensor<bfloat16_t> rightGm;
+                rightGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+                    args_.workspace + args_.tiling.vUpdateWorkspaceOffset));
+                AscendC::DataCopy(rightGm[FwdHArch92::RightOffset(coreIdx_, chunk.chunk, slot)],
+                                  RightSlot(slot), chunk.validTokens * FWD_H_V);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
+                    FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, slot));
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ioEvent);
+            }
+            AscendC::DataCopy(vNew[offset], WorkBf16Slot(slot), chunk.validTokens * FWD_H_V);
+        } else {
+            // In KEY_GK, right is bit-identical to vNew; AIC LoadRight reads args_.vNew directly.
+            AscendC::DataCopy(vNew[offset], WorkBf16Slot(slot), chunk.validTokens * FWD_H_V);
+            if constexpr (WRITE_RIGHT) {
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
+                    FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, slot));
+            }
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(workEvent);
     }
@@ -722,6 +757,9 @@ private:
         if constexpr (CompilePolicy::STATE_FP32) {
             hLocal = PdSlot(slot).template ReinterpretCast<bfloat16_t>();
         }
+        const uint32_t gateSlotIdx = (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK)
+            ? FwdHArch92::BankSlot(chunk.chunk, slot)
+            : slot;
         // The existing VF reads D in increasing address order before compressing H
         // into the already-consumed low half. Preserve its Mul/Add and cast order.
         AscendC::VF_CALL<FwdHStage3Arch92Vf<CompilePolicy::STATE_FP32,
@@ -730,12 +768,13 @@ private:
             reinterpret_cast<__ubuf__ bfloat16_t *>(StateBf16Slot(slot).GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(StateFp32(slot).GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(PdSlot(slot).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ GateT *>(GateSlot(slot).GetPhyAddr()),
+            reinterpret_cast<__ubuf__ GateT *>(GateSlot(gateSlotIdx).GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(AlphaSlot(chunk.chunk, slot).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(hLocal.GetPhyAddr()));
+            reinterpret_cast<__ubuf__ bfloat16_t *>(hLocal.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(GkExpSlot().GetPhyAddr()));
         if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
-            // gk_last is consumed by S3, so it cannot be prefetched at the scalar-g point.
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ioEvent);
+            // Release this parity bank of GateSlot so chunk+2 can prefetch into it.
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(static_cast<AscendC::TEventID>(gateSlotIdx));
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ioEvent);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ioEvent);
@@ -791,22 +830,13 @@ private:
         for (uint32_t chunkId = 0; chunkId < unit.sequence.chunkCount; ++chunkId) {
             const FwdHChunkSpan chunk = FwdHBuildChunk(unit.sequence, chunkId);
             RunStage1(unit, chunk);
-            if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-                if (!chunk.last) {
-                    const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunkId + 1);
-                    PrefetchInputs(unit, next);
-                    PrepareGateForAllHeads(unit, next);
-                }
+            if (!chunk.last) {
+                const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunkId + 1);
+                PrefetchInputs(unit, next);
+                PrepareGateForAllHeads(unit, next);
             }
             if (NeedsStage3(chunk)) {
                 RunStage3(unit, chunk);
-            }
-            if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
-                if (!chunk.last) {
-                    const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunkId + 1);
-                    PrefetchInputs(unit, next);
-                    PrepareGateForAllHeads(unit, next);
-                }
             }
         }
         const uint32_t updates = unit.sequence.chunkCount - (args_.tiling.storeFinalState ? 0 : 1);

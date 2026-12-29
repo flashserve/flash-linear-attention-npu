@@ -378,7 +378,8 @@ private:
     }
 
     __aicore__ inline void LoadRight(
-        const FwdHChunkSpan &chunk, const FwdHHeadBinding &head, uint32_t hSlot)
+        const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk, const FwdHHeadBinding &head,
+        uint32_t hSlot)
     {
         // The right slot is separate from H, and its ready belongs to this bank/head.
         AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(
@@ -388,9 +389,16 @@ private:
             ClearL1(l1Right, FWD_H_TOKEN_MATRIX_BF16_BYTES);
         }
         AscendC::GlobalTensor<bfloat16_t> gmRight;
-        const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
-            FwdHArch92::RightOffset(coreIdx_, chunk.chunk, head.localSlot);
-        gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
+            // In KEY_GK, right is bit-identical to vNew; read directly from args_.vNew.
+            const uint64_t offset = FwdHInputOffset(args_.tiling, unit.sequence.physicalBatch,
+                                                    head.hv, chunk.tokenBegin, FWD_H_V);
+            gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew) + offset);
+        } else {
+            const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
+                FwdHArch92::RightOffset(coreIdx_, chunk.chunk, head.localSlot);
+            gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+        }
         if constexpr (!STATE_V_FIRST) {
             auto gmLayout = tla::MakeLayout<bfloat16_t, LayoutRightS2>(chunk.validTokens, FWD_H_V);
             auto tensorGm = tla::MakeTensor(gmRight, gmLayout, Catlass::Arch::PositionGM{});
@@ -523,7 +531,7 @@ private:
     {
         for (uint32_t roundHead = 0; roundHead < unit.headRound.activeHeadCount; ++roundHead) {
             const FwdHHeadBinding &head = unit.headRound.heads[roundHead];
-            LoadRight(chunk, head, FwdHArch92::BankSlot(chunk.chunk, roundHead));
+            LoadRight(unit, chunk, head, FwdHArch92::BankSlot(chunk.chunk, roundHead));
             if (roundHead > 0) {
                 const FwdHHeadBinding &previous = unit.headRound.heads[roundHead - 1];
                 const FwdHKgBinding binding =
