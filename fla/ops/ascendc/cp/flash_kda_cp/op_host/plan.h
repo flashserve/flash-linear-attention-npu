@@ -58,6 +58,7 @@ struct Plan {
     PrepPolicy split = PrepPolicy::None;
 
     bool dynamic = false;
+    bool sendFirst = false;
     bool tree = false;
     bool UsesMultiRoot() const { return tree; }
 

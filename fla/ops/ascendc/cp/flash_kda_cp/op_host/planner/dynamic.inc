@@ -38,6 +38,7 @@ bool PlanSegments(const FlashKdaCpTopology &t, const FlashKdaCpShape &s, const S
 
     plan = {};
     plan.dynamic = true;
+    plan.sendFirst = t.rank % 2;
     plan.route = FLASH_KDA_CP_ZIGZAG_C1;
     // Wire owners depend only on the negotiated budget, even on ranks with
     // no private work or when optional scheduling storage is unavailable.
@@ -92,6 +93,17 @@ std::vector<Contract::SegmentTask> SegmentOrder(const Plan &plan, const int32_t 
                             (i+1 == d[1] && d[3] != Contract::Boundary);
         order[linked ? dependent++ : --end] = {i, chunks};
         chunks += (local[i+1]-local[i]+63)/64;
+    }
+    // Match disjoint remote edges first. On the reverse shard physical
+    // parity also alternates. Never separate a local turn or move an
+    // outbound piece with its own inbound dependency.
+    if (plan.sendFirst) {
+        for (int i = 1; i < dependent; ++i) {
+            const auto *d = m + Contract::SegmentBase;
+            if (order[i].segment >= d[1]) d += Contract::SegmentWords;
+            if (d[2] >= 0 && d[3] >= 0 && order[i-1].segment == d[0] && order[i].segment == d[1]-1)
+                std::swap(order[i-1], order[i]);
+        }
     }
     // C64 cost dominates. Break ties by useful rows, then by natural index.
     auto length = [&](int i) { return local[i+1] - local[i]; };
