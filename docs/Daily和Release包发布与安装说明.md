@@ -1,13 +1,13 @@
 # Daily 和 Release 包发布与安装说明
 
-Daily 将 A2、A3、A5 的 ARM 和 x86 包上传到 staging 桶。下游同步后，可从 [DevCloud 构建目录](https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/) 下载。原[华为云镜像](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/)保留版本分支的最新构建和通过回归的历史包。
+Daily 将 A2、A3、A5 的 ARM 和 x86 包上传到 staging 桶。下游同步后，可从 [DevCloud 构建目录](https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/) 下载。原[华为云镜像](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/)保留 `main` 和版本分支的最新构建，以及版本分支通过回归的历史包。
 
 ## 1. 发布渠道与流程
 
 | 渠道 | 写入条件 | 目录 |
 | --- | --- | --- |
 | Daily 构建 | 每个 wheel 编译和 CPU 安装验证通过 | staging 桶的 `nightly/flash-linear-attention-npu/`，所有分支和机型平铺 |
-| Daily 最新构建 | 版本分支的每个 wheel 编译和 CPU 安装验证通过 | 原镜像 `nightly/<项目>/latest/` |
+| Daily 最新构建 | `main` 和入选版本分支的每个 wheel 编译和 CPU 安装验证通过 | 原镜像 `nightly/<项目>/latest/` |
 | Daily 历史归档 | 版本分支安排了 ATK，同组包齐全且计划内回归通过 | 原镜像 `nightly/<项目>/`，即 `latest/` 的父目录 |
 | Release | 指定版本并开启发布开关后手动触发 | GitHub Releases 和[镜像正式目录](https://mirrors.huaweicloud.com/ascend/repos/pypi/) |
 
@@ -21,13 +21,15 @@ ARM 和 x86 各自处理发布计划中的分支。Daily 只选 `main` 和尚未
 
 Daily 和 Release 都在生成计划时锁定 CANN 9.3.0 的最新快照。各架构使用同一个镜像完成本次编包、CPU 安装验证和真机回归。快照未变化时可复用已验证的镜像，详见 [CANN 环境](../ci/publish/README.md#cann-环境)。
 
-每台机器优先为各分支编译回归用包，ARM 先编 A2，x86 先编 A5。每个 wheel 通过版本、架构、CPU 安装和 SHA-256 校验后立即进入 OBS 上传队列。回归用包同时进入本机的回归队列，直接安装已校验的本地文件，无需等待其他包、另一台机器、OBS 上传或镜像同步。
+Daily 的两台机器独立执行。入选 `v26.12.0` 时，ARM 先编译该分支的 A2 包，x86 先编译该分支的 A5 包。每个 wheel 通过版本、架构、CPU 安装和 SHA-256 校验后立即进入上传队列。冒烟直接安装本地包，与上传并行，使用本机所有可用的匹配 NPU。
 
-同机的回归按分支依次用卡，期间继续编译和上传其余档位的包。Daily 按配置的星期执行模型回归，当前仅对入选的 `v26.12.0` 执行全量 ATK。Release 每次都执行模型回归和全量 ATK。模型回归跳过或失败时仍执行计划内的 ATK。
+每台机器在本机冒烟结束时单独输出结果，立即编译该分支的另外两个包，再编译 `main` 的三个包。无需等待镜像上传、报告上传或另一台机器。首包构建或冒烟失败时仍继续其余包。镜像上传失败计入最终状态，保留独立的冒烟结论。未选中冒烟分支时直接执行常规编包。
+
+Daily 按配置的星期执行模型回归，当前仅对入选的 `v26.12.0` 执行全量 ATK。Release 每次都执行模型回归和全量 ATK，回归期间继续编译其余包。模型回归跳过或失败时仍执行计划内的 ATK。
 
 Daily 先查询新站已发布的同名包。文件大小和 ETag 均匹配时复用，否则按原文件名上传到 staging 桶。工作流校验源端对象，公开下载取决于下游同步。
 
-Daily 的两路上传和本地回归独立执行。单路上传失败会导致工作流报错，其他队列继续执行。`main` 只上传到 staging 桶。版本分支的 `latest/` 无需等待回归，冒烟失败时仍保留已更新的包。
+Daily 的两路上传和本地回归独立执行。单路上传失败会导致工作流报错，其他队列继续执行。`main` 和入选的版本分支（如 `v26.12.0`）分别更新 `latest/`，无需等待回归。冒烟失败时仍保留已更新的包。`main` 不写入历史目录。
 
 历史归档按分支分为两组。A2 ARM 通过后放行 A2、A3 双架构共四个包。A5 x86 通过后放行 A5 双架构共两个包。如果某组缺包、缺少报告，或计划内的模型回归、ATK 有一项失败，则跳过该组的历史归档。另一组可独立归档。
 
@@ -39,10 +41,16 @@ flowchart TD
     C -->|是| V["记录构建清单和 SHA-256"]
     V -->|Daily 全部分支| D["上传 staging 桶的平铺目录"]
     D -->|下游同步| DC["DevCloud 构建目录"]
-    V -->|Daily 版本分支| L["更新原镜像 latest"]
+    V -->|Daily 全部分支| L["更新原镜像 latest"]
     V -->|Release| R["上传正式目录"]
     V -->|需要回归的 A2 ARM 或 A5 x86| H["安装本机 wheel，按计划执行回归"]
-    H -->|Daily 有 ATK 的版本分支| G{"该组构建完整且回归通过？"}
+    H -->|Daily 有 ATK 的版本分支| S["本机冒烟结束，独立输出结果"]
+    S --> T["Actions 上传本机冒烟报告"]
+    S -->|成功或失败都继续| B["本机编译其余版本包和 main，逐包验证并上传"]
+    B --> J["汇总全部构建和两路上传状态"]
+    D --> J
+    L --> J
+    J --> G{"该组构建完整且回归通过？"}
     G -->|通过| KEEP["两台构建机核对本地包，上传到 latest 的父目录"]
     G -->|失败或缺少报告| SKIP["跳过该组历史归档，保留已更新的 latest"]
 ```
@@ -92,9 +100,9 @@ python -m pip install --upgrade --no-deps --no-index --find-links "$BUILDS" \
 
 指定 `.dev日期` 时 pip 会接受开发版本，并匹配该日期下的本地版本（`+` 后的部分），无需写完整提交号。同一天有多次不同提交构建时，pip 按版本号排序，SHA 不代表构建时间先后。复现特定构建时请指定完整版本号。
 
-### 3.3 从 latest 安装 Daily 版本分支包
+### 3.3 从 latest 安装 Daily 构建包
 
-`latest/` 提供通过编译和 CPU 安装验证的版本分支包，可能尚未通过真机冒烟。需要回归通过的包时使用下一节的历史目录。以 A2 的 `v26.12.0` 为例。
+`latest/` 提供通过编译和 CPU 安装验证的 `main` 和版本分支包，可能尚未通过真机冒烟。需要回归通过的版本分支包时使用下一节的历史目录。以下以 A2 为例，安装 `main` 时使用 `==0.*`，安装 `v26.12.0` 时使用 `==26.12.0.*`。
 
 ```sh
 python -m pip install --pre --force-reinstall --no-cache-dir --no-deps --no-index \
@@ -176,4 +184,4 @@ pypi/
         └── latest/
 ```
 
-DevCloud 平铺存放各项目的 wheel。原镜像按项目存放，每个版本分支、每种架构分别更新 `latest/`。同名同内容直接复用，同名不同内容直接覆盖。确认新包大小和 ETag 后才清理对应旧日期的包。若存在更晚日期或同日不同提交的包，任务会报错并保留原包。镜像同步可能有延迟。
+DevCloud 平铺存放各项目的 wheel。原镜像按项目存放，每个分支、每种架构分别更新 `latest/`。同名同内容直接复用，同名不同内容直接覆盖。确认新包大小和 ETag 后才清理对应旧日期的包。若存在更晚日期或同日不同提交的包，任务会报错并保留原包。镜像同步可能有延迟。

@@ -24,7 +24,7 @@ DAILY_CUTOFF = dt.time(1, 45)  # Asia/Shanghai, 15 minutes before the scheduled 
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
 DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
 DEFAULT_RUNNERS = {
-    "arm": "fla-npu-a2-179-176-3-3",
+    "arm": "fla-npu-a2-179-183-5-2",
     "x86": "fla-npu-a5-179-228-2-2",
 }
 

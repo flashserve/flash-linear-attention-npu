@@ -133,12 +133,30 @@ class DailySmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No enabled cases"):
             regression.enabled_groups(SimpleNamespace(load_catalog=lambda: ({}, [])), "A5")
 
+    def test_each_group_runs_once_across_all_selected_devices(self):
+        groups = [(dict(op="op", group=str(i)), [{}]) for i in range(19)]
+        meta = dict(target="A5", version="v", runner="runner", sha="a"*40, tests="b"*40,
+                    wheel="package.whl", sha256="hash")
+
+        def execute(smoke, group, device, reports):
+            return dict(group[0], device=device, cases=1, dut=1, error="")
+
+        with patch.object(regression, "enabled_groups", return_value=groups), \
+                patch.object(regression, "execute", side_effect=execute):
+            self.assertEqual(regression.run(None, meta, self.root, 8), 0)
+        results = json.loads((self.root / "results.json").read_bytes())["results"]
+        self.assertCountEqual([r["group"] for r in results], [str(i) for i in range(19)])
+        self.assertEqual({r["device"] for r in results}, set(range(8)))
+
     @unittest.skipUnless(sys.platform == "linux", "Linux runner device policy")
-    def test_both_platforms_accept_idle_warning_cards_and_keep_runner_limits(self):
+    def test_both_platforms_lock_all_usable_cards_and_skip_failed_rechecks(self):
+        import fcntl
+
         (self.root / "ci").mkdir()
         (self.root / "ci/atk_release.py").touch()
         (self.root / "ci/detect_npu.sh").write_text("""\
-if [[ $1 == --candidates ]]; then echo '0 1 2 3 4 5'; exit; fi
+if [[ $1 == --candidates ]]; then echo '0 1 2 3 4 5 6 7 8'; exit; fi
+if [[ $2 == 7 ]]; then exit 2; fi
 if [[ $2 == 1 ]]; then echo NPU_SOC=other
 elif [[ $DAILY_ARCH == arm ]]; then echo NPU_SOC=ascend910b
 else echo NPU_SOC=ascend950; fi
@@ -154,16 +172,22 @@ esac
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
-        for host, arch, expected in (("fla-npu-a2-179-176-3-3", "arm", ["3"]),
-                                     ("fla-npu-a5-179-228-2-2", "x86", ["2", "3"])):
-            env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH=arch, GITHUB_RUN_ID="1",
+        for host, arch, atk in (("fla-npu-a2-179-183-5-2", "arm", "1"),
+                                ("fla-npu-a5-179-228-2-2", "x86", "1"),
+                                ("fla-npu-a5-179-228-2-2", "x86", "0")):
+            expected = ["2", "3", "5", "8"] if atk == "1" else ["2"]
+            env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH=arch, GITHUB_RUN_ID="1", RUN_ATK=atk,
                        REPORTS=str(self.root / host), CI_CACHE_ROOT=str(self.root),
                        CI_NPU_LOCK_DIR=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
             script = (Path(__file__).resolve().parents[1] / "run_regression.sh")
-            subprocess.run(["bash", script], cwd=self.root, env=env, check=True, timeout=10)
+            with (self.root / "fla-npu-ci-npu-6.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                subprocess.run(["bash", script], cwd=self.root, env=env, check=True, timeout=10)
             args = (self.root / "devices").read_text().splitlines()
+            (self.root / "devices").unlink()
             self.assertEqual([p for p in args if p.startswith("/dev/davinci") and p[-1].isdigit()],
                              ["/dev/davinci" + id_ for id_ in expected])
+            self.assertEqual(args[args.index("inside") + 1], str(len(expected)))
             self.assertNotIn("--privileged", args)
             self.assertEqual(args[args.index("--network")+1], "none")
 
@@ -231,7 +255,7 @@ esac
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body)
             stub.chmod(0o755)
-        env = dict(os.environ, DAILY_ARCH="arm", RUNNER_NAME="fla-npu-a2-179-176-3-3",
+        env = dict(os.environ, DAILY_ARCH="arm", RUNNER_NAME="fla-npu-a2-179-183-5-2",
                    REPORTS=str(self.root / "report"), CI_NPU_LOCK_DIR=str(self.root),
                    GITHUB_RUN_ID="1", PATH=f"{self.root}:{os.environ['PATH']}")
         result = subprocess.run(["bash", (Path(__file__).resolve().parents[1] / "run_regression.sh")],
