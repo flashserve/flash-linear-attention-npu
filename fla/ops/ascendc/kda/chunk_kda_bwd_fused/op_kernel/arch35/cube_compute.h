@@ -1,5 +1,4 @@
 #pragma once
-#include "c_api/asc_cube.h"
 #include "../common_headers.h"
 
 #include "cube_sync.h"

@@ -1,20 +1,10 @@
-#include "kernel_operator.h"
-#include "lib/matmul_intf.h"
-#include "chunk_kda_bwd_fused_tiling.h"
+#include "common_headers.h"
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-#define KDA_BWD_FUSED_COMPILE 1
-#ifndef CATLASS_ARCH
-#define CATLASS_ARCH 3510
-#endif
+#if KDA_BWD_FUSED_COMPILE
 #include "arch35/sequence.h"
 #include "arch35/cube_schedule.h"
 #include "arch35/vector_schedule.h"
-#else
-#define KDA_BWD_FUSED_COMPILE 0
-#endif
 
-#if KDA_BWD_FUSED_COMPILE
 namespace {
 using namespace KdaBackward;
 
