@@ -104,9 +104,13 @@ public:
         auto layoutW = MakeLayoutFromTag(tagW);
 
         const uint64_t hv = (Hv_ == 0) ? 1 : Hv_;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
         const uint64_t wuTotalBytes = 2ULL * static_cast<uint64_t>(B_) * Hv_ * T_ *
                                       static_cast<uint64_t>(K_) * sizeof(QkType);
         const bool keepWuInL2 = (chunkSize_ == 32 && wuTotalBytes <= KdaBwdRecomputeArch35::kL2SizeBytes);
+#else
+        const bool keepWuInL2 = false;
+#endif
         const uint64_t totalTasks = chunkNum_ * hv;
         uint64_t taskBegin = 0;
         uint64_t taskEnd = 0;

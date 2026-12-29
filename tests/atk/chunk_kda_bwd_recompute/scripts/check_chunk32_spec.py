@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Host CheckSpec positive/negative checks for standalone ChunkKdaBwdRecompute chunk_size.
+"""Host L2 CheckChunkSpec + L0 CheckSpec positive/negative checks for standalone ChunkKdaBwdRecompute.
 
 Runs on the target device selected by ASCEND_RT_VISIBLE_DEVICES (logical npu:0).
-Verifies:
-  1) chunk_size=32 with A [B,HV,T,32] passes CPU golden max_abs limits;
-  2) chunk_size=16 is rejected by host CheckSpec;
-  3) chunk_size=32 with A [B,HV,T,64] is rejected (A shape mismatch);
-  4) HV % HK != 0 is rejected by host CheckSpec.
+Negative checks strictly require RuntimeError containing ACLNN_ERR_PARAM_INVALID (161002)
+and the expected host validation reason string:
+  1) positive chunk_size=32 with A [B,HV,T,32] and chunk_size=64 smoke pass CPU golden limits;
+  2) chunk_size=16 rejected with 161002 + "chunkSize must be 64 (or 32 on Ascend950)";
+  3) chunk_size=32 with A [B,HV,T,64] rejected with 161002 + "A shape mismatch";
+  4) HV % HK != 0 rejected with 161002 + "Hv must be positive and divisible by Hk";
+  5) chunk_size=64 with A last dim != 64 rejected with 161002 + "A shape mismatch".
 """
 
 from __future__ import annotations
@@ -38,7 +40,10 @@ def main() -> int:
     rc64 = _run_one(1, 8, 8, 1024, 20260818, 64)
     report["positive_c64_smoke"] = {"pass": rc64 == 0, "exit_code": rc64}
 
-    def expect_reject(name: str, C: int, hk: int, hv: int, a_last: int):
+    # ACLNN_ERR_PARAM_INVALID == 161002 (CANN op_errno.h). Expect L2 pre-check to reject before tiling.
+    PARAM_INVALID_CODE = "161002"
+
+    def expect_reject(name: str, C: int, hk: int, hv: int, a_last: int, expected_reason: str):
         B, T = 1, 256
         d = torch.bfloat16
         dev = torch.device("npu:0")
@@ -53,16 +58,27 @@ def main() -> int:
         try:
             out = fn(q, k, v, g, beta, a, C, A_log=al, dt_bias=dt, use_gate_in_kernel=True, use_exp2=True, lower_bound=-5.0)
             torch.npu.synchronize()
-            report[name] = {"pass": False, "reason": "call unexpectedly succeeded", "out_shapes": [None if t is None else list(t.shape) for t in out]}
-        except Exception as exc:  # expected host parameter validation error
+        except RuntimeError as exc:
             msg = str(exc)
-            report[name] = {"pass": True, "exc_type": type(exc).__name__, "message_tail": msg[-400:]}
+            # Assert exact return code AND specific host CheckSpec reason; any mismatch fails loudly.
+            has_code = f"failed: {PARAM_INVALID_CODE}" in msg or PARAM_INVALID_CODE in msg
+            has_reason = expected_reason in msg
+            assert has_code and has_reason, (
+                f"{name}: negative check mismatch: code_match={has_code}, reason_match={has_reason}, "
+                f"expected_reason={expected_reason!r}, msg={msg!r}"
+            )
+            report[name] = {
+                "pass": True, "exc_type": "RuntimeError", "expected_return_code": int(PARAM_INVALID_CODE),
+                "return_code_name": "ACLNN_ERR_PARAM_INVALID",
+                "expected_reason": expected_reason, "code_matched": has_code, "reason_matched": has_reason,
+            }
+            return
+        raise AssertionError(f"{name}: call unexpectedly succeeded and was not rejected")
 
-    expect_reject("negative_chunk_size_16", 16, 4, 4, 16)
-    expect_reject("negative_c32_wrong_A_shape", 32, 4, 4, 64)
-    expect_reject("negative_hv_not_divisible", 32, 3, 4, 32)
-    # also chunk_size=64 with wrong A last dim must still be rejected by tightened A shape check
-    expect_reject("negative_c64_wrong_A_shape", 64, 4, 4, 32)
+    expect_reject("negative_chunk_size_16", 16, 4, 4, 16, "Reason: chunkSize must be 64 (or 32 on Ascend950)")
+    expect_reject("negative_c32_wrong_A_shape", 32, 4, 4, 64, "A shape mismatch")
+    expect_reject("negative_hv_not_divisible", 32, 3, 4, 32, "Reason: Hv must be positive and divisible by Hk")
+    expect_reject("negative_c64_wrong_A_shape", 64, 4, 4, 32, "A shape mismatch")
 
     ok = all(v["pass"] for v in report.values())
     report["overall_pass"] = ok

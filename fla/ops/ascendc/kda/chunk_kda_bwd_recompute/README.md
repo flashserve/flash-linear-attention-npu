@@ -113,7 +113,7 @@ Python 固定返回五元组：
   A6 (`ascend960dt`)。当前 ATK 与性能验收以 A5 为主；A6 由本 PR 接入 arch92，
   仍需在 A6 环境完成正式精度、确定性和性能验收。
 - `K = V = 128`；`chunk_size = 64`（全部注册 SoC），或在 **Ascend950（A5，arch35）** 上的 `chunk_size = 32`；`HV % HK == 0`。
-- `A` 形状须为 `[B, HV, T, chunk_size]`；`chunk_size=32` 在 A2/A3/A6 上不支持。
+- `A` 形状须为 `[B, HV, T, chunk_size]`；`chunk_size=32` 仅在 Ascend950（`isAscend950` 判据 `GetCurNpuArch() == NpuArch::DAV_3510`）支持，在 A2/A3/A6 上不支持。L2 `aclnn` `CheckChunkSpec` 对非法 `chunk_size`、`A` 形状和 `HV % HK != 0` 直接返回 `ACLNN_ERR_PARAM_INVALID`（`161002`）；`chunk_kda_bwd` / `chunk_kda_bwd_v2` 总接口仍在各自 L2 入口拦截非 `64` `chunk_size` 并返回 `ACLNN_ERR_PARAM_INVALID`（详见 `docs/api.md`）。
 - 整体 `chunk_kda_bwd` 总接口的 `chunk_size` 限制（`64`）**不受本改动影响**，仍是 `64`。
 - 独立入口输入布局固定为 dense BNSD（或总层给出的等价 rank-4 视图）；
   拒绝 `BSND` / `TND` 作为 `input_layout`。

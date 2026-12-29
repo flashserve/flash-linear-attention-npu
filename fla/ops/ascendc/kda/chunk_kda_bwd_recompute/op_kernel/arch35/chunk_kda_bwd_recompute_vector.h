@@ -38,7 +38,12 @@ public:
         vTensor_.SetGlobalBuffer((__gm__ QkType *)v_);
         gTensor_.SetGlobalBuffer((__gm__ GateType *)g_);
         betaTensor_.SetGlobalBuffer((__gm__ BetaType *)beta_);
-        if (tiling_->chunkSize == 32 && tiling_->hvPerHk > 1) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        const bool persistQkInL2 = (tiling_->chunkSize == 32 && tiling_->hvPerHk > 1);
+#else
+        const bool persistQkInL2 = false;
+#endif
+        if (persistQkInL2) {
             // GQA: q/k heads are shared by hvPerHk value heads; keep them resident in L2.
             qTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_PERSISTENT);
             kTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_PERSISTENT);

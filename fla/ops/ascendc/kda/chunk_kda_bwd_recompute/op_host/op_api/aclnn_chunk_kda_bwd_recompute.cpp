@@ -8,6 +8,7 @@
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
+#include "opdev/platform.h"
 #include "opdev/op_log.h"
 
 using namespace op;
@@ -137,6 +138,45 @@ static aclnnStatus ParamsDataContiguous(ChunkKdaBwdRecomputeParams &params, aclO
     return ACLNN_SUCCESS;
 }
 
+// Pre-validate chunkSize / A shape / head ratio at L2 so contract violations return ACLNN_ERR_PARAM_INVALID
+// (161002) with a structured reason, matching docs/api.md. Tiling CheckSpec remains as defense in depth.
+static aclnnStatus CheckChunkSpec(const ChunkKdaBwdRecomputeParams &params)
+{
+    const bool isAscend950 = (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510);
+    if (params.chunkSize != 64 && !(isAscend950 && params.chunkSize == 32)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize),
+            "chunkSize must be 64 (or 32 on Ascend950)");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const auto qShape = params.q->GetViewShape();
+    const auto vShape = params.v->GetViewShape();
+    const auto aShape = params.a->GetViewShape();
+    if (qShape.GetDimNum() != 4 || vShape.GetDimNum() != 4 || aShape.GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "q/v/A", "q, v and A must be rank-4 BNSD");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t hv = vShape.GetDim(1);
+    const int64_t hk = qShape.GetDim(1);
+    if (hv <= 0 || hk <= 0 || hv % hk != 0) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "Hv/Hk", std::to_string(hv) + "/" + std::to_string(hk),
+            "Hv must be positive and divisible by Hk");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (aShape.GetDim(0) != qShape.GetDim(0) || aShape.GetDim(1) != hv ||
+        aShape.GetDim(2) != qShape.GetDim(2) || aShape.GetDim(3) != params.chunkSize) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "A",
+            "shape must be [B,Hv,T,chunkSize]=" + std::to_string(qShape.GetDim(0)) + "," +
+                std::to_string(hv) + "," + std::to_string(qShape.GetDim(2)) + "," +
+                std::to_string(params.chunkSize) + "; A shape mismatch");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    return ACLNN_SUCCESS;
+}
+
 } // namespace
 
 aclnnStatus aclnnChunkKdaBwdRecomputeGetWorkspaceSize(
@@ -175,6 +215,10 @@ aclnnStatus aclnnChunkKdaBwdRecomputeGetWorkspaceSize(
     if (executor == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
         return ACLNN_ERR_PARAM_NULLPTR;
+    }
+
+    if (CheckChunkSpec(params) != ACLNN_SUCCESS) {
+        return ACLNN_ERR_PARAM_INVALID;
     }
 
     auto uniqueExecutor = CREATE_EXECUTOR();

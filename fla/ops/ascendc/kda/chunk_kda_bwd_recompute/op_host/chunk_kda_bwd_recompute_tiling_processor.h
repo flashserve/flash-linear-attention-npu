@@ -108,9 +108,10 @@ private:
             return ge::GRAPH_FAILED;
         }
         if (ctx_.qShape->GetStorageShape().GetDimNum() != 4) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "q", std::to_string(ctx_.qShape->GetStorageShape().GetDimNum()), "q must be rank-4 BNSD");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "q",
+                std::to_string(ctx_.qShape->GetStorageShape().GetDimNum()), "q must be rank-4 BNSD");
+            return ge::GRAPH_FAILED;
+        }
         const gert::Shape q = ctx_.qShape->GetStorageShape();
         const gert::Shape k = ctx_.kShape->GetStorageShape();
         const gert::Shape v = ctx_.vShape->GetStorageShape();
@@ -118,36 +119,37 @@ private:
         const gert::Shape beta = ctx_.betaShape->GetStorageShape();
         const gert::Shape a = ctx_.aShape->GetStorageShape();
         if (q.GetDim(3) != 128 || k.GetDim(3) != 128 || v.GetDim(3) != 128) {
-        OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(ctx_.nodeName, "K/V",
-            std::to_string(q.GetDim(3)) + "," + std::to_string(v.GetDim(3)),
-            "K and V must be 128");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(ctx_.nodeName, "K/V",
+                std::to_string(q.GetDim(3)) + "," + std::to_string(v.GetDim(3)),
+                "K and V must be 128");
+            return ge::GRAPH_FAILED;
+        }
         if (g.GetDim(3) != 128) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
-            ctx_.nodeName, "g", std::to_string(g.GetDim(3)), "g head dim must be 128");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "g",
+                std::to_string(g.GetDim(3)), "g head dim must be 128");
+            return ge::GRAPH_FAILED;
+        }
         if (ctx_.gateDtype != ge::DT_BF16 && ctx_.gateDtype != ge::DT_FLOAT) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "g",
-            ge::TypeUtils::DataTypeToSerialString(ctx_.gateDtype),
-            "g dtype must be BF16 or FP32");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "g",
+                ge::TypeUtils::DataTypeToSerialString(ctx_.gateDtype),
+                "g dtype must be BF16 or FP32");
+            return ge::GRAPH_FAILED;
+        }
         if (ctx_.betaDtype != ge::DT_BF16 && ctx_.betaDtype != ge::DT_FLOAT) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "beta",
-            ge::TypeUtils::DataTypeToSerialString(ctx_.betaDtype),
-            "beta dtype must be BF16 or FP32");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "beta",
+                ge::TypeUtils::DataTypeToSerialString(ctx_.betaDtype),
+                "beta dtype must be BF16 or FP32");
+            return ge::GRAPH_FAILED;
+        }
         tiling_.B = q.GetDim(0);
         tiling_.Hk = k.GetDim(1);
         tiling_.Hv = v.GetDim(1);
         if (tiling_.Hv <= 0 || tiling_.Hk <= 0 || tiling_.Hv % tiling_.Hk != 0) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "Hv/Hk", std::to_string(tiling_.Hv) + "/" + std::to_string(tiling_.Hk),
-            "Hv must be positive and divisible by Hk");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "Hv/Hk",
+                std::to_string(tiling_.Hv) + "/" + std::to_string(tiling_.Hk),
+                "Hv must be positive and divisible by Hk");
+            return ge::GRAPH_FAILED;
+        }
         tiling_.hvPerHk = tiling_.Hv / tiling_.Hk;
         tiling_.T = q.GetDim(2);
         tiling_.K = 128;
@@ -163,30 +165,26 @@ private:
         tiling_.lowerBoundBits = static_cast<int64_t>(lowerBoundBits);
         tiling_.isVariable = ctx_.cuSeqlensShape != nullptr ? 1 : 0;
         chunkSize_ = static_cast<uint64_t>(ctx_.chunkSize);
-        if (ctx_.useGateInKernel && ctx_.aLogShape != nullptr) {
-            const float *aLogData = reinterpret_cast<const float *>(
-                ctx_.aLogShape != nullptr ? ctx_.aLogShape : nullptr);
-            (void)aLogData;
-        }
         if (v.GetDim(0) != q.GetDim(0) || v.GetDim(2) != q.GetDim(2)) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "v",
-            std::to_string(v.GetDim(0)) + "," + std::to_string(v.GetDim(2)) + "," +
-                std::to_string(q.GetDim(0)) + "," + std::to_string(q.GetDim(2)),
-            "q/k/v batch and T must match");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "v",
+                std::to_string(v.GetDim(0)) + "," + std::to_string(v.GetDim(2)) + "," +
+                    std::to_string(q.GetDim(0)) + "," + std::to_string(q.GetDim(2)),
+                "q/k/v batch and T must match");
+            return ge::GRAPH_FAILED;
+        }
         if (g.GetDim(0) != v.GetDim(0) || g.GetDim(1) != v.GetDim(1) || g.GetDim(2) != v.GetDim(2)) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "g",
-            std::to_string(g.GetDim(0)) + "," + std::to_string(g.GetDim(1)) + "," +
-                std::to_string(g.GetDim(2)) + "," + std::to_string(v.GetDim(0)) + "," +
-                std::to_string(v.GetDim(1)) + "," + std::to_string(v.GetDim(2)),
-            "g shape must match v on B/H/T");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "g",
+                std::to_string(g.GetDim(0)) + "," + std::to_string(g.GetDim(1)) + "," +
+                    std::to_string(g.GetDim(2)) + "," + std::to_string(v.GetDim(0)) + "," +
+                    std::to_string(v.GetDim(1)) + "," + std::to_string(v.GetDim(2)),
+                "g shape must match v on B/H/T");
+            return ge::GRAPH_FAILED;
+        }
         if (beta.GetDimNum() != 3) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "beta", std::to_string(beta.GetDimNum()), "beta must be rank-3 BHT");
-        return ge::GRAPH_FAILED;
-    }
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "beta",
+                std::to_string(beta.GetDimNum()), "beta must be rank-3 BHT");
+            return ge::GRAPH_FAILED;
+        }
         if (a.GetDimNum() != 4 || a.GetDim(0) != q.GetDim(0) || a.GetDim(1) != tiling_.Hv ||
             a.GetDim(2) != tiling_.T || a.GetDim(3) != ctx_.chunkSize) {
             OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "A",

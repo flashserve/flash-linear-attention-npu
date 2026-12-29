@@ -68,7 +68,7 @@ def _fused_ref(q, k, v, g, beta, a, a_log, dt_bias, chunk_size: int):
 def _run_one(batch: int, hk: int, hv: int, tokens: int, seed: int, chunk_size: int = 64) -> int:
     import torch
     import torch_npu  # noqa: F401
-    from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute as chunk_kda_bwd_recompute
+    from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute
 
     torch.npu.set_device(0)
     d = torch.bfloat16
@@ -83,7 +83,7 @@ def _run_one(batch: int, hk: int, hv: int, tokens: int, seed: int, chunk_size: i
     ref = _fused_ref(q, k, v, g, beta, a, a_log, dt_bias, chunk_size)
 
     def launch():
-        return chunk_kda_bwd_recompute(
+        return npu_chunk_kda_bwd_recompute(
             q.npu(), k.npu(), v.npu(), g.npu(), beta.npu(), a.npu(), chunk_size,
             A_log=a_log.npu(), dt_bias=dt_bias.npu(),
             use_gate_in_kernel=True, use_exp2=True, lower_bound=-5.0,

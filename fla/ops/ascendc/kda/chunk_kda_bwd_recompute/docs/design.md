@@ -176,7 +176,12 @@ AIV 在重用 slot 前等待 free，退出时回收最后一次发布对应的 f
 
 - **变更**：独立 `ChunkKdaBwdRecompute`（Python / Stable ABI / aclnn / L0/L2）在 Ascend950 上新增 `chunk_size=32`。
   Host `CheckSpec` 改为放行 `chunkSize == 64` 或 `(isAscend950 && chunkSize == 32)`；`TilingContext` 新增 `isAscend950`
-  布尔字段并由 tiling 传入。`A` 的 host 校验由只检查第 1 维改为完整检查四维 `[B, Hv, T, chunkSize]`（对 `64` 的既有合法输入等价）。
+  布尔字段并由 tiling 传入，其来源为 `ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510`（与 kernel `__NPU_ARCH__ == 3510`、
+  L2 `aclnn` `GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510` 一致，非 SoC 名称字符串匹配）。
+  `A` 的 host 校验由只检查第 1 维改为完整检查四维 `[B, Hv, T, chunkSize]`（对 `64` 的既有合法输入等价；kernel GM 步长本就硬编码 `chunkSize_`）。
+  L2 `aclnn` `CheckChunkSpec` 在 `ParamsDataContiguous` 与 L0 调用前预检 `chunkSize`/`A` 形状/`HV % HK` 并直接返回
+  `ACLNN_ERR_PARAM_INVALID`（`161002`），避免 L0 tiling 拒绝后被 L0 空指针返回包装成 `ACLNN_ERR_INNER_NULLPTR`（`561103`）；`CheckSpec` 保留作纵深防御。
+  L2 缓存策略（`w/u` L2 NORMAL 与 GQA `q/k` `CACHE_MODE_PERSISTENT`）在 kernel 头文件内加显式 `#if __NPU_ARCH__ == 3510` 编译期保护，非 3510 回退 `BypassL2`。
 - **不变**：公开参数/返回顺序/默认值/ABI 不变；TilingKey 模板参数（`D_T_G × D_T_BETA × K_DIM`）不变；
   `chunk_size=64` 的 kernel 实现路径、VF/MMA/FIX 与 L2 策略完全不变；整体 `chunk_kda_bwd` 接口仍限制 `chunk_size=64`。
 - **分核与流水映射**：分核仍按 `totalTasks = chunkNum * HV`（`chunkNum` 为 chunk 数）经 `CoreTaskRange` 连续切分；

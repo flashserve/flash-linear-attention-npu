@@ -284,7 +284,7 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -sco
 
 ### 1. 版本、环境与不变范围
 
-- 代码：分支 `feat/kda-recompute-chunk32`（基线 commit `2fe7beec` 上的工作树改动，未做 git commit）。CPU 标杆
+- 代码：分支 `feat/kda-recompute-chunk32`（PR #1803，基于 main `90070048` 提交后的完整源码构建产物）。CPU 标杆
   `executor_chunk_kda_bwd_recompute.py` 中的 `build_inputs` / `_fused_ref` **完全未改动**。
 - 目标硬件：Ascend950PR_9589（A5，`arch35` / `__NPU_ARCH__=3510`，Mix 1 AIC : 2 AIV，L2 128 MiB），目标 Ascend950 测试卡（验收未设置 `ASCEND_RT_VISIBLE_DEVICES`，通过 `-npu_device_id=<目标物理卡号>` 传 ATK `--devices`）。
 - 软件：CANN 9.2.1，ATK `26.9.24.dev20261106`（`>= 26.8.8` 版本门槛校验通过），
@@ -357,7 +357,12 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -sco
 说明：精度 JSON 覆盖正常、尾块（`T=16`、`T=1000`、`T=1025`、非 32 倍数 `T=257`）、多 batch（`B=2`）、多 head/奇数 `HV`（`HV=3`）、
 GQA ratio 1/2/4/6/8、4 种 `g/beta` dtype、无 `dt_bias`、`lower_bound=-1`、非 fast 模式的 `use_exp2=false` 与 `use_gate=false` 分支，
 以及单头/多核任务回绕（`HV=16, T=2048`，每核多轮次）。host 异常场景（非法 `chunk_size=16`、chunk32 配错 `A` 末维 `64`、chunk64 配错 `A` 末维、`HV % HK != 0`）
-由独立脚本 `scripts/check_chunk32_spec.py` 调用公开 `npu_chunk_kda_bwd_recompute` 验证 host 拒绝与返回错误（结果见第 5 节补充记录）。
+由独立脚本 `scripts/check_chunk32_spec.py` 调用公开 `npu_chunk_kda_bwd_recompute` 验证 host 拒绝：脚本仅捕获 `RuntimeError`，断言错误信息包含 `161002`（`ACLNN_ERR_PARAM_INVALID`）及对应 `Reason:` 子串，任一不符即抛 `AssertionError`（非宽泛吞异常）（结果见第 5 节补充记录）。
+此外，纯 CPU（无需 NPU）的 C++ host tiling 契约单测 `host/tiling_contract_test.cpp`（运行方式：`python3 tests/atk/chunk_kda_bwd_recompute/scripts/run_host_contract_test.py`，依赖 CANN 头文件/库，默认读取 `ASCEND_HOME_PATH`）直接显式传入 `isAscend950=true`（对应 `GetCurNpuArch() == NpuArch::DAV_3510`，即 A5）与 `isAscend950=false`（非 A5）两个分支，断言：
+- `isAscend950=true`：`chunk_size=32`（含 `T=16` 尾块、`T=1000` 尾块）与 `chunk_size=64` 均 `Process() == ge::GRAPH_SUCCESS`；
+- `isAscend950=false`：`chunk_size=32` 全部拒绝（`ge::GRAPH_FAILED`，即使 `A` 为 `[B,Hv,T,32]`），`chunk_size=64` 正常放行；
+- 两种平台下 `chunk_size=16/128` 均拒绝，`A` 末维/批/头/T 不匹配或 `A` 非四维均拒绝，`HV % HK != 0` 均拒绝。
+
 
 #### 3.2 用户模型 case → 性能 case id（`atk_chunk_kda_bwd_recompute_perf.json`）
 
@@ -382,7 +387,7 @@ ATK_PYTHON=<带torch_npu的python路径> bash tests/atk/chunk_kda_bwd_recompute/
 # warm 模式只需把 cold 换成 warm（内部为 5 warmup + 30 计时 launch）
 ```
 
-逐 case 结论汇总（上表数值全部来自最终源码重新构建的 `opp_final_source` 与基线 `opp_baseline` 在同轮背靠背实测）：5 个 chunk32 模型 case 中 4 个在冷 L2 下优于基线
+逐 case 结论汇总（上表数值全部来自最终源码重新构建的 最终源码构建 与基线 基线构建 在同轮背靠背实测）：5 个 chunk32 模型 case 中 4 个在冷 L2 下优于基线
 （`H16,T4096` 快约 20.19%、`H32,T4096` 快约 15.61%、`H96,T2048` 快约 11.64%、`GQA HK16,HV96,T8192` 快约 6.70%），1 个 HBM 带宽极限的超大形状 `H96,T8192`（MHA，`w+u` 384 MiB 超 L2）保持原 `BypassL2` 策略、实测与基线持平。chunk64 看护 case 代码路径未改动并通过全部精度/确定性回归。
 
 #### 3.3 TilingKey 与运行时分支覆盖
@@ -432,7 +437,18 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=<目�
 - 补充脚本与测试（在正式验收后同一构建产物上执行，结果记录于本节末尾）：
   - `tests/atk/chunk_kda_bwd_recompute/scripts/check_chunk32_spec.py`：chunk32/chunk64 正例冒烟 + 4 个 host 拒绝异常场景。
   - `torch_custom/fla_npu/test/test_npu_chunk_kda_bwd_recompute.py`：扩展覆盖 `(chunk_size=64,T=128)`、`(32,128)`、`(32,1000)`（调用公开 `npu_chunk_kda_bwd_recompute`）。
-  - 上述最终构建补充实测（全部在最终源码 `opp_final_source` 上执行）：`check_chunk32_spec.py` 退出码 0、`overall_pass=true`（正例 chunk32/64 与 4 个 host 拒绝用例全符合预期）；`test_npu_chunk_kda_bwd_recompute.py` 输出 `PASS`（退出码 0，最大误差 `gk ≤ 0.00012`、`w ≤ 0.03125`、`u ≤ 0.03125`）；`check_npu_accuracy.py --chunk-size 32` 两组（MHA `T=1024` 与 GQA `HK4,HV16,T=1000`）均 `PASS` 且 `launch_diff=0`；`check_repo_accuracy.py` 20 项 `OVERALL PASS: True` 且全部 chunk64 用例 `bitwise_eq_baseline: True`。
+  - 上述最终构建补充实测（全部在 PR 最终提交源码重新构建的产物上执行）：`check_chunk32_spec.py` 退出码 0、`overall_pass=true`（正例 chunk32/64 通过，4 个负向用例均严格断言 `RuntimeError` + 返回码 `161002`（`ACLNN_ERR_PARAM_INVALID`）+ 对应 `Reason` 子串全部命中）；`test_npu_chunk_kda_bwd_recompute.py` 输出 `PASS`（退出码 0，最大误差 `gk ≤ 0.00012`、`w ≤ 0.03125`、`u ≤ 0.03125`）；`check_npu_accuracy.py --chunk-size 32` 两组（MHA `T=1024` 与 GQA `HK4,HV16,T=1000`）均 `PASS` 且 `launch_diff=0`；`check_repo_accuracy.py` 20 项 `OVERALL PASS: True` 且全部 chunk64 用例 `bitwise_eq_baseline: True`。
   - CI 纯 Python 单测：`ci.tests.test_atk_smoke_selection`、`ci.tests.test_atk_smoke_paths`、`ci.tests.test_model_selection_cache` 共 13 项全部通过（13/13 OK）。
 - 明确限制：未验证 A2/A3 与 A6 上的 chunk32（host `CheckSpec` 在非 Ascend950 拒绝 `32`，代码改动保证 `isAscend950` 才放行）；A6 `arch92` 原有的 camodel 退出码 139 历史记录保持原样，与本次 A5 改动无关；
   变长（`cu_seqlens`）入口契约未改动，本轮正式 JSON 与原有主路径一致采用定长 dense BNSD。
+
+## ATK 占位参数迁移计划（§6.1 存量约定登记）
+
+依据工程规范 §6.1：「用例的 `inputs/attr/outputs` 必须是算子真实签名：禁止用 `low_precision_marker`、`fp32_marker`、`case_spec` 之类的占位参数承载参数空间……**存量算子的占位写法按各自 README 登记迁移计划，迁移前不要与新写法混用。**」
+
+现状说明：本算子 ATK 资产在本 PR 之前即采用存量占位写法（`executor_chunk_kda_bwd_recompute.py` 通过公共 `_case_spec` 解析 `case_spec` 占位参数构造 `q/k/v/g/beta/A/...`，`low_precision_marker`/`fp32_marker` 由公共输入构造与设备选择逻辑消费）。本 PR 新增及修改的 `atk_chunk_kda_bwd_recompute.json`、`atk_chunk_kda_bwd_recompute_perf.json`、`atk_chunk_kda_bwd_recompute_mss.json` 以及 `gen_chunk_kda_bwd_recompute.py`、`chunk_kda_bwd_recompute.yaml` 全部统一沿用这一存量写法，未在同一执行器内混用新写法。
+
+迁移计划（在后续独立测试工程 PR 中完成，不夹带在本性能优化 PR 内）：
+1. **统一迁移范围**：一次性把三份 JSON（精度、`_perf`、`_mss`）的 `inputs`/`attr`/`outputs` 改为公开 Python 入口 `npu_chunk_kda_bwd_recompute` 的真实参数名（`q, k, v, g, beta, A, chunk_size, A_log, dt_bias, use_gate_in_kernel, use_exp2, lower_bound` 及返回五元组 `(gk, w, u, qg, kg)` 对应输出），删除 `case_spec`/`low_precision_marker`/`fp32_marker` 占位参数，同步重写 `executor_chunk_kda_bwd_recompute.py` 的入参/属性组装与 `gen_chunk_kda_bwd_recompute.py`、`chunk_kda_bwd_recompute.yaml`。
+2. **输入生成与值域重校准**：真实签名下用 `attr` 显式表达 `use_gate_in_kernel`/`use_exp2`/`lower_bound`/`has_dt_bias`/精度档位等开关，重新做全量输入生成 `值域校准`，确保尾块（`T=16/257/1000/1025`）、`T=8192` 大 shape 与 `use_exp2=False`、`use_gate=False` 分支的输入幅度仍处于与融合 CPU 标杆一致的合理区间。
+3. **重验收与回退预案**：迁移后在 Ascend950 NPU 上重跑 `check_atk_result.py` 对应的 `-scope=all`（精度双标杆 V2、50 次确定性 `accuracy_dc`、`mssanitizer memcheck`、`performance_device`），全部达标后方可替换；`case_spec` 分支不保留在最终代码中，避免长期双轨混用。
