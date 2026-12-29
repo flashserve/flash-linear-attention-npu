@@ -61,34 +61,30 @@ Prepare 返回的 groups 是实际发射宽度，可能小于会话预算。新�
 import torch
 from fla_npu.cp import create_flash_kda_cp_session, build_flash_kda_cp_context, flash_kda_cp
 
-session = create_flash_kda_cp_session(
+with create_flash_kda_cp_session(
     cp_group=group, num_heads=128, local_world_size=local_size, strict_agree=True,
-)
-try:
+) as session:
     ctx = build_flash_kda_cp_context(cu_seqlens, session=session, tokens_per_rank=t)
     result = flash_kda_cp(
         q, k, v, g, beta, cp_context=ctx, layout="BNSD", A_log=a_log,
         use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
         use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=-5.0,
     )
-    torch.npu.synchronize()
     session.check_completion()
     out = result.out
-finally:
-    session.close()
 ```
 
-- Dense 传 `cu_seqlens=None` 和每卡长度。Packed 传全局边界，可用 `cu_seqlens_cpu` 提供 CPU 镜像。默认按各 rank 输入一致的契约执行，`strict_agree=True` 开启跨 rank 校验。
+- Dense 可省略 `cu_seqlens`，传 `session` 和每卡长度。Packed 传全局边界，可用 `cu_seqlens_cpu` 提供 CPU 镜像。默认按各 rank 输入一致的契约执行，`strict_agree=True` 开启跨 rank 校验。
 - 从 Q 和 V 分别推导 H、HV。Q/K 的头维是 H，V、g、beta、A_log 和输出的头维是 HV。要求 `1 <= H <= HV`、`HV % H == 0`，HV 不超过 Session 容量和 128。第 h 个值头使用第 `h // (HV // H)` 个 Q/K 头。所有路由都直接读原始 Q/K。
-- 支持 BSND（默认）、BNSD、TND、NTD。beta 省略最后一维。输出固定为 BSND 或 TND。视图可能产生连续化拷贝，序列优先布局根据分区方式由 ACLNN 或框架转置。返回与 A5 顺序相同的 16 字段 `FlashKdaCpFwdResult`，返回 out 和可选的 final_state，其他字段为空。
+- 支持 BSND（默认）、BNSD、TND、NTD。beta 省略最后一维。输出固定为 BSND 或 TND。五个输入支持正步长切片和转置。按步长从小到大排序时，每个非单例轴的步长必须覆盖前面所有轴的存储跨度。拒绝广播重叠、负步长和不满足上述约束的视图。
 - 默认传入对数域 g 和有效 beta，不执行归一化。三个变换参数独立控制归一化、门控和 sigmoid。原始门控提供负下界时采用 Safe Gate，下界在 [-5, 0) 内，省略 A_log 等价于零。未指定下界时使用 Softplus，须给出 A_log。默认缩放为 `128**-0.5`。
-- Q/K/V 为 BF16，g 和 beta 可分别选择 BF16 或 FP32。支持可选的初末状态。暂不支持训练缓存、负特征值模式、图捕获和 A5 特有的调度选项。内存估计仅涵盖 A3 会话工作区和对称堆，不含调用方张量、转置和连续化开销。
+- Q/K/V 为 BF16，g 和 beta 可分别选择 BF16 或 FP32。支持可选的初末状态。可保存前向缓存。尚未提供 CP 反向、负特征值模式和图捕获。
 
 ### ACLNN 两阶段调用
 
 使用 [与 A5 同签名的头文件](../op_host/op_api/aclnn_flash_kda_cp_fwd.h)。先用原有 `FlashKdaCpOpen` 在绑定流建立 A3 会话，再调用 `aclnnFlashKdaCpFwdGetWorkspaceSize`，按返回字节数分配工作区，调用 `aclnnFlashKdaCpFwd`。完成检查和关闭会话同上。A3、A5 需各自构造通信上下文，不可跨平台传递内部数据。
 
-A3 的 `commContext` 为连续设备 INT64 全局边界向量，`localCuSeqlens` 为连续设备 INT32 本地边界向量。pre/post 各为长度 1 的 aclIntArray，指定首段向前、末段向后跨越的 rank 数。使用连续分区时 partitionLayout、frontNumSeqs 置零，未传初态时 globalSeqStart 置零，epoch 为正 INT32 值，exchangeMode 使用 0、2、5 或 6，实际路径由 A3 计划决定。除 out 和可选的 finalState，其他输出置空。
+A3 的 `commContext` 为连续设备 INT64 全局边界向量，`localCuSeqlens` 为连续设备 INT32 本地边界向量。pre/post 各为长度 1 的 aclIntArray，指定首段向前、末段向后跨越的 rank 数。使用连续分区时 partitionLayout、frontNumSeqs 置零，未传初态时 globalSeqStart 置零，epoch 为正 INT32 值，exchangeMode 使用 0、2、5 或 6，实际路径由 A3 计划决定。普通推理除 out 和可选的 finalState 外，其余输出置空。其他模式按下表传连续设备张量。
 
 首次绑定或更换边界时同步绑定流，校验边界并建立全局计划。同一对边界缓冲区按只读对象复用。**直接调用 ACLNN 时，在下一对边界成功绑定、显式 Prepare 或 Close 之前，须持有当前两块缓冲区，禁止原地改值或释放后复用地址。** Python 自动持有当前绑定。提交后仍需遵循流上的输入输出生命周期。切换扩展模板或状态分段方式会重新绑定计划。H、缩放和激活参数随发射更新。
 
@@ -107,10 +103,7 @@ out = flash_kda_cp(q, k, v, g, beta, cp_context=ctx, layout="NTD", **options).ou
 
 ACLNN 将 partitionLayout 设为 1，frontNumSeqs 为前半段的段数，localCuSeqlens 只包含一次本地半段切点。pre 和 post 各为长度 2 的数组，以 2P 个逻辑分片为单位，分别记录两半的前驱和后继跨度。默认 partitionLayout=0 保留连续分片语义。旧版 C 形状接口只处理连续分片。
 
-公开 Python Session 仍使用默认 Rank 顺序。测试中的非顺序映射通过原生 FlashKdaCpOpen 拓扑传入。图捕获和训练仍不支持。直接调用 ACLNN 的 TND 或 BSND 需要 Transpose 算子及其依赖。
-
-
-Contiguous 的 Python 入口优先保留 ACLNN 的布局转换。仅当序列优先布局在获取工作区阶段返回 ACLNN_ERR_INNER 且尚未生成执行器时，才尝试框架转换。成功后在本 Session 内复用该选择。不会重试已经提交的任务。Zigzag 的 Python 入口在当前 Session 流上将 TND、BSND 通过框架连续化为 NTD、BNSD，然后调用同一 ACLNN。该转换只改变物理轴顺序，不改变 token 归属。若输入本来就具有所需的连续步幅，框架可直接使用视图。否则需要额外的设备复制和临时存储，未计入算子本体的性能数字。优先直接提供 NTD 或 BNSD 可免去此转换。直接调用 ACLNN 的 TND 和 BSND 仍依赖环境中的 Transpose 实现。
+折返点保留两个独立的计块起点。普通推理可以融合相邻计算。请求初态、末态或缓存时，必须保留所需的逻辑段边界。
 
 ## 扩展张量输入与状态
 
@@ -144,4 +137,65 @@ output_final_state=True 时返回 FP32 final_state，第一维按 local_seg_seq_
 
 每个状态矩阵为 64 KiB。请求末态时另需 S×HV×64 KiB 的输出，S 为本地逻辑段数。
 掩码或分片位置需要重新对齐时，Python 可能临时申请同等大小的缓冲区。
-例如 S=64、HV=128 时每份 512 MiB。会话估算不含这些张量。
+例如 S=64、HV=128 时每份 512 MiB。会话基础估算不含这些张量，末态另列。
+
+## C64 与前向缓存
+
+每个本地逻辑段独立按 64 行向上取整。T 表示本卡 token 数，S 为本地段数，C 为各段块数之和。
+例如 33 与 31 两段共有两块。Zigzag 两半各 65 行时共有四块。两种分区均要求 S ≤ 64，Zigzag 两半合计。
+A5 仍按 C32 计数，两端的块缓存不可直接交换。
+
+返回值固定为 16 字段。普通推理的 14 个缓存字段为 `None`。推理时可以单独传
+`return_intermediate_states=True` 获取 h。训练前向要求启用梯度、未进入推理模式，
+且 Q、K、V、g、beta 或实际生效的 A_log、dt_bias 至少一项需要梯度。Session 的
+`enable_training` 不强制打开保存。训练默认采用重计算模式，允许额外请求 h。
+`disable_recompute=True` 仅在训练前向生效，其他情况报错。所有输出与计算图分离。
+
+| 条件 | 字段 | 类型与形状 |
+|---|---|---|
+| 中间态或全量缓存 | h | BF16 [C,HV,128,128]，本地段内按块升序，更新前的入口 |
+| 训练 | H0 | FP32 [N,HV,128,128]，含续段从前驱收到的状态 |
+| 训练 | aqk、akk | BF16 [1,HV,T,64]，因果打分和单位下三角逆，尾列补零 |
+| 训练且执行归一化 | q_hat、k_hat | BF16 [1,H,T,128] |
+| 同上 | q_rstd、k_rstd | FP32 [1,H,T] |
+| 训练且执行 sigmoid | beta_eff | FP32 [1,HV,T] |
+| 全量缓存 | gk | FP32 [1,HV,T,128]，块内累计的对数衰减 |
+| 全量缓存 | w、qg、kg、v_new | BF16 [1,HV,T,128]，正号 W、缩放后 Q、相对块末的 K、校正后 V |
+
+Contiguous 无初态时 N=1，其他段从零开始。显式提供初态或使用 Zigzag 时 N=S，
+以保留前后两半可能不同的续段入口。H0 和 h 与末态使用相同的 KV/VK 约定。
+ACLNN 以 H0 是否存在区分训练，独立检查所有可选指针、类型、形状与本地分块数。
+输入、输出和不同输出间不得别名写入。原 C 裸指针入口仍只用于普通推理。
+
+## Session 选项和资源
+
+`fla_npu.cp` 与 `fla_npu.ops.ascendc` 提供相同的 Python 主入口。A3 使用独立的
+SHMEM 库，打开会话时核对 ABI、库摘要与各 Rank 参数。仅支持 eager 和同一创建流。
+`session.check_completion()` 会同步绑定流再检查状态，裸 C 的 `FlashKdaCpCheck` 仍仅轮询。
+使用 `with` 可在正常或异常退出时关闭会话，重复关闭安全。跨 Rank 调用顺序必须相同。
+
+省略 `local_world_size` 时按主机标识和可见设备序号排列 PE，逻辑 Rank 顺序不变。
+容器无法正确反映物理主机时，按主机连续排列 Rank 并显式传入每机规模。底层 C 接口可指定完整映射。
+这一步不探测链路带宽。重复构造 Context 复用最近一对相同的全局与本地只读边界。
+不得原地改写返回的边界。不同 Rank 应保持一致的布局、步长路径、激活、缓存和状态选项，
+推荐启用 `strict_agree=True` 在提交前检查。
+
+`config=FlashKdaCpSessionConfig(...)` 与同名独立参数二选一。engine 接受 None、auto、shmem。
+不具备 A3 等价实现的 A5 专用控制参数会报错。
+
+| exchange_mode | A3 行为 |
+|---|---|
+| None 或 auto | 原有自动规划。请求 h 或训练缓存时使用 C1 逐段接力，以获取真实入口 |
+| intra_direct_relay | 单机 C1 接力，允许保存缓存 |
+| ptp_scan_em | 倍增扫描，不允许显式要求保存缓存 |
+| hierarchical_scan | 条件满足时用多根树，否则倍增，不允许显式要求保存缓存 |
+
+`multiroot=True/False` 在 auto 下分别选择分层扫描或倍增，不能和相矛盾的协议同时传入。
+`max_cache_mb` 为 64 至 8192 的整数，限制可选的扫描额外缓存，超出时保留有界重算。
+该参数不限制必要的工作区和调用方要求保存的输出。
+`estimate_flash_kda_cp_memory_bytes` 按 `enable_training`、`disable_recompute`、
+`return_intermediate_states`、归一化与 sigmoid 选项分别计算 `out_bytes`、
+`final_state_bytes` 和 `cache_bytes`。建议传入实际 `qk_heads`、`num_segments`、
+`num_chunks`、`partition_layout`、`has_initial_state` 和 `output_final_state`。
+缺少分段信息时给出保守估计。`total_with_outputs_bytes` 包含会话增长峰值及一份结果，
+不含用户输入、框架分配对齐、临时掩码对齐、其他在途结果和运行时开销。

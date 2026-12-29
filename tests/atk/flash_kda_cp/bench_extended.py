@@ -29,6 +29,8 @@ def run_case(session, barrier, stream, pe, world, tokens, h, hv, partition):
     seed = torch.zeros(1, hv, 128, 128, device="npu")
     control = None
     for index, option in enumerate(("original", "g32", "beta32", "both32", "bias", "seed", "finalKV", "finalVK")):
+        if sys.argv[1] == "small" and option not in ("original", "beta32", "seed", "finalKV", "finalVK"):
+            continue
         # Cumulative from both32, with zero bias and zero seed to preserve the mathematical workload.
         options = dict(cp_context=ctx, layout="BNSD", A_log=alpha, use_qk_l2norm_in_kernel=True,
                        use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True, safe_gate=True,
@@ -77,7 +79,8 @@ def main():
         barrier = session._lib.aclshmemx_barrier_all_on_stream
         barrier.argtypes = [ctypes.c_void_p]
         barrier.restype = None
-        for tokens, h, hv in [(2048, 1, 2), (2048, 2, 8), (2048, 8, 32), (8192, 4, 24)]:
+        shapes = [(2048, 1, 2), (2048, 2, 8), (2048, 8, 32), (8192, 4, 24)]
+        for tokens, h, hv in (shapes[:1] if sys.argv[1] == "small" else shapes):
             for partition in ("contiguous", "zigzag"):
                 run_case(session, barrier, stream, pe, world, tokens, h, hv, partition)
     finally:

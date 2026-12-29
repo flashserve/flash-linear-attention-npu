@@ -8,7 +8,7 @@
 | 依赖边 | 不变量 |
 |---|---|
 | Python → ACLNN | 类型、轴序、可选初末态、布局、掩码在所有参与者上语义一致 |
-| ACLNN → 会话 | 初态按段对齐，可选第二输出。绑定缓存区分分区、扩展路径和折返点 |
+| ACLNN → 会话 | 初态按段对齐，按需注册末态及 14 个缓存。绑定缓存区分分区、扩展路径和折返点 |
 | 会话 → 规划器 | 先协商可用组上限，清零借用的 B 矩阵，所有 Rank 使用同一全局边界 |
 | 规划器 → Kernel | 元数据按字编码，方向相关分片和常规私有段角色分别解释 |
 | 发射 → 工作区 | 模板选择与编译对象一一核验，通道地址跨轮次稳定 |
@@ -48,7 +48,7 @@ flowchart TD
 | 怎样选路 | `op_host/plan.cpp`、`planner/` | 同一全局边界和拓扑决定选路。直接递推、前缀通信、拓扑和 MR 分开计价，单位是工作量 |
 | 分片如何跨端传递 | `op_host/planner/segments.inc`、`op_kernel/metadata.h` | 字段偏移由编译期断言锁定，非对齐长度保留真实边界 |
 | 申请了哪些内存 | `op_host/workspace.h` | 分开统计本地工作区、对称堆和额外缓存。可选扩展失败时保留有界重算 |
-| 为什么命中某个内核 | `op_host/variants.def`、`variant_traits.h`、`launch.cpp`、`launch_extended.cpp` | 五维模板，18 个普通实例与 4 个扩展实例，后者共用一个目标文件 |
+| 为什么命中某个内核 | `op_host/variants.def`、`variant_traits.h`、`launch.cpp`、`launch_extended.cpp` | 五维模板，18 个普通实例、4 个扩展实例与 4 个视图或缓存实例，后两类分别编译 |
 | 谁消费了哪个槽位 | `op_kernel/state_channel.h`、`communication/` | 票号、发布、消费、归还和重用必须闭合 |
 | 数学计算在哪里 | `op_kernel/compute/`、`op_kernel/prepare/arch22/` | 类型化 Prepare、摘要与合并、逐段输出和末态写回 |
 | 怎样看执行顺序 | `op_kernel/schedule/` | 从 scan、columns、zigzag 或 slice 入口跟到相应计算和通信调用 |
