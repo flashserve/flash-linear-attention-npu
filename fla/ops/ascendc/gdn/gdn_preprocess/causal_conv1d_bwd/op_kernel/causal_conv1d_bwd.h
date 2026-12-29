@@ -2260,6 +2260,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::ReducePartialDwDbSta
             WaitFlag<HardEvent::MTE2_V>(mte2ToV);
             for (uint32_t k = 1U; k < n; k++) {
                 Add(stage, stage, stage[k * wBdCount_], wBdCount_);
+                PipeBarrier<PIPE_V>();
             }
             Add(dwLocal, dwLocal, stage, wBdCount_);
             PipeBarrier<PIPE_V>();
@@ -2288,6 +2289,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::ReducePartialDwDbSta
             WaitFlag<HardEvent::MTE2_V>(mte2ToV);
             for (uint32_t k = 1U; k < n; k++) {
                 Add(stage, stage, stage[k * BD_], BD_);
+                PipeBarrier<PIPE_V>();
             }
             Add(dbLocal, dbLocal, stage, BD_);
             PipeBarrier<PIPE_V>();
