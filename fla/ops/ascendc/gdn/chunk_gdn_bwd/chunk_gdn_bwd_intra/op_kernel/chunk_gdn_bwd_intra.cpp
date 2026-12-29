@@ -106,9 +106,28 @@ __aicore__ inline void DispatchKernel(
 #endif
 }
 
+__aicore__ inline void LoadChunkGdnBwdIntraTiling(GM_ADDR tiling, ChunkGdnBwdIntraTilingData &out)
+{
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(ChunkGdnBwdIntraTilingData) / 4;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4, &w, 4);
+    }
+    if constexpr (sizeof(ChunkGdnBwdIntraTilingData) % 4 != 0) {
+        AscendC::GlobalTensor<uint8_t> tail;
+        tail.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(tiling) + words * 4);
+        for (uint32_t i = 0; i < sizeof(ChunkGdnBwdIntraTilingData) % 4; ++i) {
+            dst[words * 4 + i] = tail.GetValue(i);
+        }
+    }
+}
+
 } // namespace GDN
 
-#ifndef TORCH_MODE
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
 template <uint32_t STRATEGY_KEY, uint32_t G_KEY,
           uint32_t MAIN_KEY, uint32_t GATE_KEY, uint32_t BETA_KEY>
 __global__ __aicore__ void chunk_gdn_bwd_intra(

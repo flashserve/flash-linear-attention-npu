@@ -65,7 +65,21 @@ __aicore__ inline void ChunkKdaBwdRecomputeKernelImpl(
 
 } // namespace KDA
 
-#ifndef TORCH_MODE
+namespace KDA {
+__aicore__ inline void CopyTilingFromGm(
+    const __gm__ ChunkKdaBwdRecomputeTilingData *src, ChunkKdaBwdRecomputeTilingData &dst)
+{
+    dst.B = src->B; dst.Hk = src->Hk; dst.Hv = src->Hv; dst.hvPerHk = src->hvPerHk;
+    dst.T = src->T; dst.K = src->K; dst.V = src->V; dst.chunkNum = src->chunkNum;
+    dst.chunkSize = src->chunkSize; dst.isVariable = src->isVariable;
+    dst.useGateInKernel = src->useGateInKernel; dst.useExp2 = src->useExp2;
+    dst.hasALog = src->hasALog; dst.hasDtBias = src->hasDtBias;
+    dst.lowerBoundBits = src->lowerBoundBits; dst.vecRow = src->vecRow;
+    dst.usedAic = src->usedAic; dst.reserved = src->reserved;
+}
+} // namespace KDA
+
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
 using namespace AscendC;
 
 __aicore__ inline void CopyTilingFromGm(

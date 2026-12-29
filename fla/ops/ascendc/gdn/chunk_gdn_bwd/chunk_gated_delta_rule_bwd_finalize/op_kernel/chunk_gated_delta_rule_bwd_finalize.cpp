@@ -75,10 +75,125 @@ __aicore__ inline void RunArch92Finalize(
 
 } // namespace GDN
 
-#ifndef TORCH_MODE
+namespace GDN {
+template <typename T>
+__aicore__ inline T LoadGdnBwdFinalizeTilingFromGm(GM_ADDR tiling)
+{
+    T out{};
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(T) / 4U;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4U, &w, 4U);
+    }
+    return out;
+}
+
+template <int D_T_Q, int D_T_G, bool USE_QK_L2NORM, bool USE_BETA_SIGMOID, bool USE_EXP2,
+          bool ENABLE_MHA_OWNER = false>
+__aicore__ inline void ChunkGatedDeltaRuleBwdFinalizeDispatch(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR v_new, GM_ADDR dO, GM_ADDR du,
+    GM_ADDR g, GM_ADDR beta, GM_ADDR h, GM_ADDR dh, GM_ADDR A,
+    GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR beta_raw,
+    GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
+    GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR dbeta, GM_ADDR dg,
+    GM_ADDR userWorkspace, GM_ADDR tiling)
+{
+    using QType = typename DTypeTraits<D_T_Q>::type;
+    using GType = typename DTypeTraits<D_T_G>::type;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    const auto tilingData = LoadGdnBwdFinalizeTilingFromGm<ChunkGatedDeltaRuleBwdFinalizeTilingData>(tiling);
+    if constexpr (ENABLE_MHA_OWNER) {
+        A2FinalizeDispatch<QType, GType, 128, 64, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, true>(
+            q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+            cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+    } else {
+        if (tilingData.chunkSize == 64) {
+            if (tilingData.V == 128) {
+                A2FinalizeDispatch<QType, GType, 128, 64, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, false>(
+                    q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+                    cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+            } else {
+                A2FinalizeDispatch<QType, GType, 256, 64, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, false>(
+                    q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+                    cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+            }
+        } else {
+            if (tilingData.V == 128) {
+                A2FinalizeDispatch<QType, GType, 128, 128, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, false>(
+                    q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+                    cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+            } else {
+                A2FinalizeDispatch<QType, GType, 256, 128, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, false>(
+                    q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+                    cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+            }
+        }
+    }
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    const auto tilingData = LoadGdnBwdFinalizeTilingFromGm<FinalizeArch92::ChunkGatedDeltaRuleBwdFinalizeTilingData>(tiling);
+    if (tilingData.taskGroupSize == 1) {
+        RunArch92Finalize<1, QType, GType, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2>(
+            q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+            cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+    } else if (tilingData.taskGroupSize == 2) {
+        RunArch92Finalize<2, QType, GType, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2>(
+            q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+            cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+    } else {
+        RunArch92Finalize<3, QType, GType, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2>(
+            q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
+            cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
+    }
+#else
+    const auto tilingData = LoadGdnBwdFinalizeTilingFromGm<ChunkGatedDeltaRuleBwdFinalizeTilingData>(tiling);
+    constexpr int64_t workspaceBufferCount = WORKSPACE_BUFFER_COUNT_8;
+    constexpr int64_t workspaceVectorElems = WORKSPACE_VECTOR_ELEMS;
+    constexpr int64_t gvaAccCoreBytes = GVA_ACC_CORE_BYTES;
+    const int64_t workspaceRegionBytes = static_cast<int64_t>(AscendC::GetBlockNum()) *
+        workspaceBufferCount * workspaceVectorElems * sizeof(QType);
+    GM_ADDR kbgDoGWorkspace = userWorkspace;
+    GM_ADDR vbDkbWorkspace = userWorkspace + workspaceRegionBytes;
+    GM_ADDR dqStage12Workspace = userWorkspace + 2 * workspaceRegionBytes;
+    GM_ADDR dvbDkbTWorkspace = userWorkspace + 3 * workspaceRegionBytes;
+    GM_ADDR dA0Workspace = userWorkspace + 4 * workspaceRegionBytes;
+    GM_ADDR dk0Workspace = userWorkspace + 5 * workspaceRegionBytes;
+    GM_ADDR dsWorkspace = userWorkspace + 6 * workspaceRegionBytes;
+    if ASCEND_IS_AIC {
+        ChunkGatedDeltaRuleBwdFinalizeCube<QType> cube;
+        cube.Init(q, k, v_new, dO, du, h, dh, A,
+                  kbgDoGWorkspace, vbDkbWorkspace, dA0Workspace,
+                  dqStage12Workspace, vbDkbWorkspace, dvbDkbTWorkspace,
+                  dsWorkspace, kbgDoGWorkspace, dk0Workspace, dk0Workspace,
+                  cu_seqlens, chunk_indices, &tilingData);
+        cube.Process();
+    } else {
+        AscendC::TPipe pipe;
+        ChunkGatedDeltaRuleBwdFinalizeVector<
+            QType, GType, GType, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2> vec;
+        vec.Init(q, k, v, v_new, dO, g, beta, h, dh,
+                 q_rstd, k_rstd, dq, dk, dg, cu_seqlens, chunk_indices,
+                 kbgDoGWorkspace, vbDkbWorkspace, dvbDkbTWorkspace, dA0Workspace,
+                 vbDkbWorkspace, dvbDkbTWorkspace, kbgDoGWorkspace,
+                 beta_raw, dbeta, dsWorkspace, dqStage12Workspace, dv,
+                 dk0Workspace, dk0Workspace, &tilingData, &pipe);
+        if (tilingData.headRatio > 4) {
+            GM_ADDR ws0 = userWorkspace + 7 * workspaceRegionBytes;
+            GM_ADDR ws1 = ws0 + static_cast<int64_t>(AscendC::GetBlockNum()) * gvaAccCoreBytes;
+            vec.SetGvaAccumulators(ws0, ws1);
+        }
+        vec.Process();
+    }
+#endif
+}
+} // namespace GDN
+
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 template <int D_T_Q, int D_T_G, bool USE_QK_L2NORM, bool USE_BETA_SIGMOID, bool USE_EXP2,
-          bool ENABLE_MHA_OWNER>
+          bool ENABLE_MHA_OWNER = false>
 #else
 template <int D_T_Q, int D_T_G, bool USE_QK_L2NORM, bool USE_BETA_SIGMOID, bool USE_EXP2>
 #endif

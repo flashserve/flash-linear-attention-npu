@@ -8,6 +8,54 @@
 #include "chunk_kda_fwd_finalize_tiling_key.h"
 #include "chunk_kda_fwd_finalize_kernel.h"
 
+namespace KdaFinalize {
+template <typename TilingT>
+__aicore__ inline void UnpackFinalizeArgs(
+    FinalizeArgs &args,
+    GM_ADDR qg_scaled, GM_ADDR aqk, GM_ADDR v_new, GM_ADDR h,
+    GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR attn_out,
+    const TilingT &tilingData)
+{
+    args.qgScaled = qg_scaled;
+    args.aqk = aqk;
+    args.vNew = v_new;
+    args.h = h;
+    args.cuSeqlens = cu_seqlens;
+    args.chunkIndices = chunk_indices;
+    args.attnOut = attn_out;
+    args.tiling.batch = static_cast<uint32_t>(tilingData.batch);
+    args.tiling.seqNum = static_cast<uint32_t>(tilingData.seqNum);
+    args.tiling.seqLen = static_cast<uint32_t>(tilingData.seqLen);
+    args.tiling.valueHeadNum = static_cast<uint32_t>(tilingData.valueHeadNum);
+    args.tiling.totalChunks = static_cast<uint32_t>(tilingData.totalChunks);
+    args.tiling.usedCoreNum = static_cast<uint32_t>(tilingData.usedCoreNum);
+    args.tiling.headsPerPartition = static_cast<uint32_t>(tilingData.headsPerPartition);
+    args.tiling.isVarLen = tilingData.isVarLen;
+    args.tiling.outputSequenceMajor = tilingData.outputSequenceMajor;
+    args.tiling.stateVFirst = tilingData.stateVFirst;
+}
+
+__aicore__ inline void LoadFinalizeTilingFromGm(GM_ADDR tiling, ChunkKdaFwdFinalizeTilingData &out)
+{
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(ChunkKdaFwdFinalizeTilingData) / 4;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4, &w, 4);
+    }
+    if constexpr (sizeof(ChunkKdaFwdFinalizeTilingData) % 4 != 0) {
+        AscendC::GlobalTensor<uint8_t> tail;
+        tail.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(tiling) + words * 4);
+        for (uint32_t i = 0; i < sizeof(ChunkKdaFwdFinalizeTilingData) % 4; ++i) {
+            dst[words * 4 + i] = tail.GetValue(i);
+        }
+    }
+}
+} // namespace KdaFinalize
+
+#ifndef FLA_DIRECT_LAUNCH
 template <bool USE_AIV_INPUT_MOVER>
 __global__ __aicore__ void chunk_kda_fwd_finalize(
     GM_ADDR qg_scaled, GM_ADDR aqk, GM_ADDR v_new, GM_ADDR h,
@@ -46,3 +94,5 @@ __global__ __aicore__ void chunk_kda_fwd_finalize(
 #endif
     KdaFinalize::DispatchFinalize<kUseAivInputMover>(args);
 }
+
+#endif // FLA_DIRECT_LAUNCH

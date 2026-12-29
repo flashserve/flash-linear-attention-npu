@@ -4,24 +4,7 @@
 
 #include "kernel_operator.h"
 
-// 与 op_host/chunk_kda_fwd_fused_tiling.h 的 ChunkKdaFwdFusedTilingData 一致。
-struct KdaFd32TilingData {
-    uint64_t nChunks;
-    uint64_t scaleBf16;
-    uint64_t gateScaleBits;
-    uint64_t headNum;
-    uint64_t seqLen;
-    uint64_t hasInitialState;
-    uint64_t outputFinalState;
-    uint64_t qkGroup;
-    uint64_t taskCount;
-    uint64_t hvNumReal;
-    uint64_t blockNum;
-    uint64_t varlenMode;
-    uint64_t outTokenMajor;
-    uint64_t epsilonBits;
-    uint64_t gateFlags;
-};
+#include "../../chunk_kda_fwd_fused_struct.h"
 
 // C/V 共享形状和地址单位；各侧独有常量仍留在对应实现头。
 constexpr uint32_t key_dim = 128;

@@ -3,14 +3,40 @@
  * Licensed under the BSD 3-Clause License.
  */
 #include "chunk_kda_bwd_prepare_tiling.h"
+#include "../../op_kernel/chunk_kda_bwd_prepare_tiling_key.h"
 
 #include <cmath>
+#include "op_common/log/log.h"
 #include <register/op_impl_registry.h>
 #include "platform/platform_ascendc.h"
+#include "tiling_base/tiling_templates_registry.h"
 
 namespace optiling {
 
 static constexpr const char *OP_NAME = "ChunkKdaBwdPrepare";
+
+namespace {
+bool ToPrepareDims(const gert::StorageShape *src, KdaBwdPrepareDims &dst)
+{
+    if (src == nullptr) {
+        return false;
+    }
+    const gert::Shape &s = src->GetStorageShape();
+    dst.rank = s.GetDimNum();
+    if (dst.rank > 6) {
+        return false;
+    }
+    for (size_t i = 0; i < dst.rank; ++i) {
+        dst.dims[i] = s.GetDim(i);
+    }
+    return true;
+}
+
+KdaBwdPrepareDataType ToPrepareDtype(ge::DataType dtype)
+{
+    return dtype == ge::DT_BF16 ? KdaBwdPrepareDataType::BF16 : KdaBwdPrepareDataType::OTHER;
+}
+} // namespace
 
 ge::graphStatus Tiling4ChunkKdaBwdPrepare(gert::TilingContext *context)
 {
@@ -22,20 +48,8 @@ ge::graphStatus Tiling4ChunkKdaBwdPrepare(gert::TilingContext *context)
     auto *vNewDesc = context->GetInputDesc(KDA_PREPARE_INPUT_V_NEW);
     auto *dODesc = context->GetInputDesc(KDA_PREPARE_INPUT_D_O);
     auto *hDesc = context->GetInputDesc(KDA_PREPARE_INPUT_H);
-    if (aqkDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "aqk");
-        return ge::GRAPH_FAILED;
-    }
-    if (vNewDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "v_new");
-        return ge::GRAPH_FAILED;
-    }
-    if (dODesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "dO");
-        return ge::GRAPH_FAILED;
-    }
-    if (hDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "h");
+    if (!aqkDesc || !vNewDesc || !dODesc || !hDesc) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "required_desc");
         return ge::GRAPH_FAILED;
     }
 
@@ -43,45 +57,60 @@ ge::graphStatus Tiling4ChunkKdaBwdPrepare(gert::TilingContext *context)
     const int64_t *chunkSize = attrs->GetAttrPointer<int64_t>(KDA_PREPARE_ATTR_CHUNK_SIZE);
     const char *layout = attrs->GetStr(KDA_PREPARE_ATTR_LAYOUT);
     const bool *stateVFirst = attrs->GetAttrPointer<bool>(KDA_PREPARE_ATTR_STATE_V_FIRST);
-    if (scale == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "scale");
-        return ge::GRAPH_FAILED;
-    }
-    if (chunkSize == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "chunkSize");
+    if (!scale || !chunkSize) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), !scale ? "scale" : "chunkSize");
         return ge::GRAPH_FAILED;
     }
     if (!std::isfinite(*scale)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "scale", std::to_string(*scale), "scale must be finite");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "scale", std::to_string(*scale), "scale must be finite");
         return ge::GRAPH_FAILED;
     }
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const auto *cuShape = context->GetOptionalInputShape(KDA_PREPARE_INPUT_CU_SEQLENS);
     const auto *indicesShape = context->GetOptionalInputShape(KDA_PREPARE_INPUT_CHUNK_INDICES);
-    // Opaque ACLNN may represent an absent optional input with an empty shape.
     if (cuShape && cuShape->GetStorageShape().GetDimNum() == 0) cuShape = nullptr;
     if (indicesShape && indicesShape->GetStorageShape().GetDimNum() == 0) indicesShape = nullptr;
+
+    KdaBwdPrepareDims aqkDims, vNewDims, dODims, hDims, cuDims, idxDims;
+    const bool hasAqk = ToPrepareDims(context->GetRequiredInputShape(KDA_PREPARE_INPUT_AQK), aqkDims);
+    const bool hasVNew = ToPrepareDims(context->GetRequiredInputShape(KDA_PREPARE_INPUT_V_NEW), vNewDims);
+    const bool hasDO = ToPrepareDims(context->GetRequiredInputShape(KDA_PREPARE_INPUT_D_O), dODims);
+    const bool hasH = ToPrepareDims(context->GetRequiredInputShape(KDA_PREPARE_INPUT_H), hDims);
+    const bool hasCu = ToPrepareDims(cuShape, cuDims);
+    const bool hasIdx = ToPrepareDims(indicesShape, idxDims);
+
     ChunkKdaBwdPrepareTilingContext ctx{
         context->GetNodeName(),
-        context->GetRequiredInputShape(KDA_PREPARE_INPUT_AQK),
-        context->GetRequiredInputShape(KDA_PREPARE_INPUT_V_NEW),
-        context->GetRequiredInputShape(KDA_PREPARE_INPUT_D_O),
-        context->GetRequiredInputShape(KDA_PREPARE_INPUT_H),
-        cuShape, indicesShape,
-        aqkDesc->GetDataType(), vNewDesc->GetDataType(), dODesc->GetDataType(), hDesc->GetDataType(),
+        hasAqk ? &aqkDims : nullptr,
+        hasVNew ? &vNewDims : nullptr,
+        hasDO ? &dODims : nullptr,
+        hasH ? &hDims : nullptr,
+        hasCu ? &cuDims : nullptr,
+        hasIdx ? &idxDims : nullptr,
+        ToPrepareDtype(aqkDesc->GetDataType()),
+        ToPrepareDtype(vNewDesc->GetDataType()),
+        ToPrepareDtype(dODesc->GetDataType()),
+        ToPrepareDtype(hDesc->GetDataType()),
         *scale, *chunkSize, stateVFirst != nullptr && *stateVFirst,
         layout, static_cast<uint32_t>(platform.GetCoreNumAic()),
         static_cast<size_t>(platform.GetLibApiWorkSpaceSize()),
         platform.GetCurNpuArch() == NpuArch::DAV_3510,
+        false,
+        platform.GetCurNpuArch() == NpuArch::DAV_9201,
     };
-    ctx.isA6 = platform.GetCurNpuArch() == NpuArch::DAV_9201;
+
     ChunkKdaBwdPrepareTilingProcessor processor(ctx, *tiling);
-    if (processor.Process() != ge::GRAPH_SUCCESS) {
+    if (!processor.Process()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "ChunkKdaBwdPrepare", processor.GetErrorMessage().c_str());
         return ge::GRAPH_FAILED;
     }
-    context->SetTilingKey(processor.GetTilingKey());
+
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(
+        tiling->inputLayout, tiling->isVariable,
+        static_cast<uint64_t>(processor.GetDoTokenMajor() ? 1 : 0));
+    context->SetTilingKey(tilingKey);
     context->SetBlockDim(processor.GetBlockDim());
     context->GetWorkspaceSizes(1)[0] = processor.GetWorkspaceSize();
     context->SetScheduleMode(1);

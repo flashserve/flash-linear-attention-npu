@@ -9,25 +9,19 @@
 
 /*!
  * \file chunk_gated_delta_rule_bwd_dhu_tiling_processor.h
- * \brief Tiling processor shared by aclnn tiling and fast kernel launch.
+ * \brief Pure C++ zero-GE tiling processor shared by aclnn and <<<>>> direct launch.
  */
 
 #ifndef CHUNK_GATED_DELTA_RULE_BWD_DHU_TILING_PROCESSOR_H
 #define CHUNK_GATED_DELTA_RULE_BWD_DHU_TILING_PROCESSOR_H
 
-#include "op_common/log/log.h"
-#include "graph/utils/type_utils.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-
-#include <exe_graph/runtime/storage_shape.h>
-#include <register/op_impl_registry.h>
-#include "tiling_base/tiling_templates_registry.h"
+#include <string>
 
 #include "../../op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h"
-#include <string>
 
 using GDN::ChunkGatedDeltaRuleBwdDhuTilingData;
 
@@ -70,32 +64,58 @@ static constexpr const char *const CGDR_BWD_DHU_INPUT_GK_NAME = "gk";
 static constexpr const char *const CGDR_BWD_DHU_INPUT_SEQLENS_NAME = "cu_seqlens";
 static constexpr const char *const CGDR_BWD_DHU_INPUT_CHUNK_INDICES_NAME = "chunk_indices";
 
+enum class DhuDataType : int32_t {
+    FP16 = 0,
+    BF16 = 1,
+    FP32 = 2,
+    OTHER = 99,
+};
+
+struct DhuShapeDims {
+    size_t rank = 0;
+    int64_t dims[6] = {0, 0, 0, 0, 0, 0};
+
+    size_t GetDimNum() const { return rank; }
+    int64_t GetDim(size_t idx) const { return idx < rank ? dims[idx] : 0; }
+    void SetDim(size_t idx, int64_t val) { if (idx < 6) { dims[idx] = val; } }
+
+    static DhuShapeDims Make1D(int64_t d0) { return DhuShapeDims{1, {d0, 0, 0, 0, 0, 0}}; }
+    static DhuShapeDims Make3D(int64_t d0, int64_t d1, int64_t d2)
+    {
+        return DhuShapeDims{3, {d0, d1, d2, 0, 0, 0}};
+    }
+    static DhuShapeDims Make4D(int64_t d0, int64_t d1, int64_t d2, int64_t d3)
+    {
+        return DhuShapeDims{4, {d0, d1, d2, d3, 0, 0}};
+    }
+};
+
 struct ChunkGatedDeltaRuleBwdDhuTilingContext {
-    const char *nodeName;
-    const gert::StorageShape *qShape;
-    const gert::StorageShape *kShape;
-    const gert::StorageShape *wShape;
-    const gert::StorageShape *dOShape;
-    const gert::StorageShape *dvShape;
-    const gert::StorageShape *gShape;
-    const gert::StorageShape *gkShape;
-    const gert::StorageShape *cuSeqlensShape;
-    const gert::StorageShape *chunkIndicesShape;
-    ge::DataType qDataType;
-    ge::DataType gDataType;
-    bool hasG;
-    bool hasGk;
-    bool useExp2;
-    bool stateVFirst;
-    int64_t layout;
-    bool hasDh0;
-    bool isArch35;
-    bool stage0Debug;
-    double scale;
-    int32_t chunkSize;
-    uint64_t ubSize;
-    uint32_t aicCoreNum;
-    size_t sysWorkspaceSize;
+    const char *nodeName = "ChunkGatedDeltaRuleBwdDhu";
+    const DhuShapeDims *qShape = nullptr;
+    const DhuShapeDims *kShape = nullptr;
+    const DhuShapeDims *wShape = nullptr;
+    const DhuShapeDims *dOShape = nullptr;
+    const DhuShapeDims *dvShape = nullptr;
+    const DhuShapeDims *gShape = nullptr;
+    const DhuShapeDims *gkShape = nullptr;
+    const DhuShapeDims *cuSeqlensShape = nullptr;
+    const DhuShapeDims *chunkIndicesShape = nullptr;
+    DhuDataType qDataType = DhuDataType::BF16;
+    DhuDataType gDataType = DhuDataType::FP32;
+    bool hasG = true;
+    bool hasGk = false;
+    bool useExp2 = false;
+    bool stateVFirst = false;
+    int64_t layout = GDN::DhuLayout::BNSD;
+    bool hasDh0 = false;
+    bool isArch35 = false;
+    bool stage0Debug = true;
+    double scale = 1.0;
+    int32_t chunkSize = 64;
+    uint64_t ubSize = 0;
+    uint32_t aicCoreNum = 0;
+    size_t sysWorkspaceSize = 0;
     bool isArch92 = false;
 };
 
@@ -107,124 +127,89 @@ public:
     {
     }
 
-    size_t GetWorkspaceSize() const
-    {
-        return workspaceSize_;
-    }
-
-    uint32_t GetBlockDim() const
-    {
-        return blockDim_;
-    }
-
-    uint32_t GetTilingKey() const
-    {
-        return tilingKey_;
-    }
+    size_t GetWorkspaceSize() const { return workspaceSize_; }
+    uint32_t GetBlockDim() const { return blockDim_; }
+    bool GetDoTokenMajor() const { return doTokenMajor_; }
+    int GetQDataTypeKey() const { return DtypeKey(ctx_.qDataType); }
+    int GetGDataTypeKey() const { return DtypeKey(ctx_.gDataType); }
+    const std::string &GetErrorMessage() const { return errorMsg_; }
 
     bool IsVariableLength() const
     {
         return ctx_.cuSeqlensShape != nullptr || ctx_.chunkIndicesShape != nullptr;
     }
 
-    ge::graphStatus Process()
+    bool Process()
     {
-        if (PreCheck() != ge::GRAPH_SUCCESS) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                ctx_.nodeName, "ChunkGatedDeltaRuleBwdDhu PreCheck",
-                "internal stage execution failed");
-
-            return ge::GRAPH_FAILED;
+        if (!PreCheck()) {
+            return false;
         }
-        if (CommonTiling() != ge::GRAPH_SUCCESS) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                ctx_.nodeName, "tiling",
-                "ChunkGatedDeltaRuleBwdDhu CommonTiling failed");
-
-            return ge::GRAPH_FAILED;
+        if (!CommonTiling()) {
+            return false;
         }
         if (IsVariableLength()) {
-            if (VariableLenTiling() != ge::GRAPH_SUCCESS) {
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    ctx_.nodeName, "tiling",
-                    "ChunkGatedDeltaRuleBwdDhu VariableLenTiling failed");
-
-                return ge::GRAPH_FAILED;
+            if (!VariableLenTiling()) {
+                return false;
             }
             tiling_.isVariable = 1;
         } else {
-            tiling_.chunkNumForT = CeilDiv(tiling_.T, tiling_.chunkSize);
-            tiling_.totalChunkNum = tiling_.chunkNumForT;
-            tiling_.chunkTaskNum = tiling_.B * tiling_.chunkNumForT;
-            tiling_.seqNum = tiling_.B;
             tiling_.isVariable = 0;
+            tiling_.seqNum = tiling_.B;
+            tiling_.chunkNumForT = CeilDiv(tiling_.T, tiling_.chunkSize);
+            tiling_.totalChunkNum = tiling_.B * tiling_.chunkNumForT;
+            tiling_.chunkTaskNum = tiling_.totalChunkNum;
         }
-        if (WorkspaceTiling() != ge::GRAPH_SUCCESS) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                ctx_.nodeName, "tiling",
-                "ChunkGatedDeltaRuleBwdDhu WorkspaceTiling failed");
-
-            return ge::GRAPH_FAILED;
+        if (!WorkspaceTiling()) {
+            return false;
         }
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
 private:
-    ge::graphStatus RequiredInputDimNumCheck(const gert::StorageShape *curShape, size_t validDimNum,
-                                             const char *inputName)
+    bool Fail(const std::string &msg)
+    {
+        errorMsg_ = msg;
+        return false;
+    }
+
+    bool RequiredInputDimNumCheck(const DhuShapeDims *curShape, size_t validDimNum, const char *inputName)
     {
         if (curShape == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                ctx_.nodeName, inputName, "required input must not be nullptr");
-            return ge::GRAPH_FAILED;
+            return Fail(std::string(inputName) + " must not be nullptr");
         }
-        const gert::Shape storageShape = curShape->GetStorageShape();
-        size_t dimNum = storageShape.GetDimNum();
+        size_t dimNum = curShape->GetDimNum();
         if (dimNum != validDimNum) {
-            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
-                ctx_.nodeName, inputName, std::to_string(dimNum),
-                "rank must be " + std::to_string(validDimNum));
-            return ge::GRAPH_FAILED;
+            return Fail(std::string(inputName) + " rank mismatch");
         }
         for (size_t dimIndex = 0; dimIndex < dimNum; ++dimIndex) {
-            if (storageShape.GetDim(dimIndex) == 0) {
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-                    ctx_.nodeName,
-                    (std::string(inputName) + ".dim[" + std::to_string(dimIndex) + "]").c_str(),
-                    "0", "shape dimensions must be non-zero");
-                return ge::GRAPH_FAILED;
+            if (curShape->GetDim(dimIndex) <= 0) {
+                return Fail(std::string(inputName) + " dim must be positive");
             }
         }
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
-    ge::graphStatus CompareDim(const gert::Shape &shape1, const gert::Shape &shape2, const char *inputName1,
-                               const char *inputName2, size_t dimIndex)
+    bool CompareDim(const DhuShapeDims &shape1, const DhuShapeDims &shape2, const char *inputName1,
+                    const char *inputName2, size_t dimIndex)
     {
-        const size_t dim1 = shape1.GetDim(dimIndex);
-        const size_t dim2 = shape2.GetDim(dimIndex);
-        if (dim1 != dim2) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                ctx_.nodeName, (std::string(inputName1) + "," + inputName2).c_str(),
-                std::to_string(dim1) + "," + std::to_string(dim2),
-                "dim " + std::to_string(dimIndex) + " should be same");
-            return ge::GRAPH_FAILED;
+        if (shape1.GetDim(dimIndex) != shape2.GetDim(dimIndex)) {
+            return Fail(std::string(inputName1) + " vs " + inputName2 + " dim mismatch");
         }
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
-    ge::graphStatus CompareShape(const gert::Shape &shape1, const gert::Shape &shape2, const char *inputName1,
-                                 const char *inputName2, size_t compareDimNum)
+    bool CompareShape(const DhuShapeDims &shape1, const DhuShapeDims &shape2, const char *inputName1,
+                      const char *inputName2, size_t compareDimNum)
     {
         for (size_t dimIndex = 0; dimIndex < compareDimNum; ++dimIndex) {
-            if (CompareDim(shape1, shape2, inputName1, inputName2, dimIndex) != ge::GRAPH_SUCCESS) {
-                return ge::GRAPH_FAILED;
+            if (!CompareDim(shape1, shape2, inputName1, inputName2, dimIndex)) {
+                return false;
             }
         }
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
-    int64_t CeilDiv(int64_t a, int64_t b) const
+    static int64_t CeilDiv(int64_t a, int64_t b)
     {
         if (b == 0) {
             return 0;
@@ -232,31 +217,29 @@ private:
         return (a + b - 1) / b;
     }
 
-    uint64_t DtypeSize(ge::DataType dtype) const
+    static uint64_t DtypeSize(DhuDataType dtype)
     {
-        return dtype == ge::DT_FLOAT ? DTYPE_SIZE_FLOAT : DTYPE_SIZE_HALF;
+        return dtype == DhuDataType::FP32 ? DTYPE_SIZE_FLOAT : DTYPE_SIZE_HALF;
     }
 
-    uint64_t Align32(uint64_t bytes) const
+    static uint64_t Align32(uint64_t bytes)
     {
         return (bytes + ALIGN_BYTES_32 - 1) / ALIGN_BYTES_32 * ALIGN_BYTES_32;
     }
 
-    uint64_t AlignDown(uint64_t bytes, uint64_t align) const
+    static uint64_t AlignDown(uint64_t bytes, uint64_t align)
     {
         return align == 0 ? bytes : bytes / align * align;
     }
 
     uint64_t VectorTileBytes(uint64_t row, uint64_t maxDim, uint64_t qSize, uint64_t slots) const
     {
-        // The output slots also hold the 16-row state transpose tiles.
         const uint64_t outputRows = std::max<uint64_t>(row, 16UL);
         uint64_t bytes = slots * Align32(row * maxDim * qSize) +
                          slots * Align32(outputRows * maxDim * qSize) +
                          2 * Align32(row * maxDim * DTYPE_SIZE_FLOAT);
-        if (ctx_.qDataType == ge::DT_BF16) {
+        if (ctx_.qDataType == DhuDataType::BF16) {
             bytes += slots * Align32(row * static_cast<uint64_t>(tiling_.V) * qSize);
-            // Single-head A6 uses the last CV slot for a full K x V termQ instead of one row tile.
             if (ctx_.isArch92 && tiling_.headsPerTask == 1 && row == CHUNK_SIZE_64) {
                 bytes += Align32((tiling_.K - row) * static_cast<uint64_t>(tiling_.V) * qSize);
             }
@@ -287,7 +270,6 @@ private:
         const uint64_t fixedBytes = slots * Align32(gateElems * gateSize) +
             gateFactorResidentCount * Align32(gateHeads * gateElems * DTYPE_SIZE_FLOAT);
         stateResident = false;
-        // FillFloatRegbase accepts a uint16 element count. A6 also supports V-first resident state.
         const bool allowResident = (ctx_.isArch35 || ctx_.isArch92) &&
             (!ctx_.stateVFirst || ctx_.isArch92) &&
             maxRows * static_cast<uint64_t>(tiling_.V) <= 65535UL;
@@ -322,71 +304,49 @@ private:
         return 8;
     }
 
-    int DtypeKey(ge::DataType dtype) const
+    static int DtypeKey(DhuDataType dtype)
     {
-        if (dtype == ge::DT_BF16) {
+        if (dtype == DhuDataType::BF16) {
             return TPL_BF16;
         }
-        if (dtype == ge::DT_FLOAT) {
+        if (dtype == DhuDataType::FP32) {
             return TPL_FP32;
         }
         return TPL_FP16;
     }
 
-    ge::graphStatus PreCheck()
+    bool PreCheck()
     {
-        if (RequiredInputDimNumCheck(ctx_.qShape, DIM_NUM_4,
-                                     CGDR_BWD_DHU_INPUT_Q_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (RequiredInputDimNumCheck(ctx_.kShape, DIM_NUM_4,
-                                     CGDR_BWD_DHU_INPUT_K_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (RequiredInputDimNumCheck(ctx_.wShape, DIM_NUM_4,
-                                     CGDR_BWD_DHU_INPUT_W_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (RequiredInputDimNumCheck(ctx_.dOShape, DIM_NUM_4,
-                                     CGDR_BWD_DHU_INPUT_DO_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (RequiredInputDimNumCheck(ctx_.dvShape, DIM_NUM_4,
-                                     CGDR_BWD_DHU_INPUT_DV_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
+        if (!RequiredInputDimNumCheck(ctx_.qShape, DIM_NUM_4, CGDR_BWD_DHU_INPUT_Q_NAME) ||
+            !RequiredInputDimNumCheck(ctx_.kShape, DIM_NUM_4, CGDR_BWD_DHU_INPUT_K_NAME) ||
+            !RequiredInputDimNumCheck(ctx_.wShape, DIM_NUM_4, CGDR_BWD_DHU_INPUT_W_NAME) ||
+            !RequiredInputDimNumCheck(ctx_.dOShape, DIM_NUM_4, CGDR_BWD_DHU_INPUT_DO_NAME) ||
+            !RequiredInputDimNumCheck(ctx_.dvShape, DIM_NUM_4, CGDR_BWD_DHU_INPUT_DV_NAME)) {
+            return false;
         }
         if (ctx_.hasG == ctx_.hasGk) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                ctx_.nodeName, "g,gk",
-                std::string("hasG=") + (ctx_.hasG ? "1" : "0") + ",hasGk=" + (ctx_.hasGk ? "1" : "0"),
-                "exactly one of g and gk must be provided");
-            return ge::GRAPH_FAILED;
+            return Fail("exactly one of g and gk must be provided");
         }
-        if (ctx_.gDataType != ge::DT_FLOAT && ctx_.gDataType != ctx_.qDataType) {
-            OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
-                ctx_.nodeName, "g/gk", ge::TypeUtils::DataTypeToSerialString(ctx_.gDataType),
-                "the dtype of g or gk must be float32 or match q and k");
-            return ge::GRAPH_FAILED;
+        if (ctx_.gDataType != DhuDataType::FP32 && ctx_.gDataType != ctx_.qDataType) {
+            return Fail("dtype of g or gk must be float32 or match q and k");
         }
         if (ctx_.hasG) {
-            if (RequiredInputDimNumCheck(ctx_.gShape, DIM_NUM_3,
-                                         CGDR_BWD_DHU_INPUT_G_NAME) != ge::GRAPH_SUCCESS) {
-                return ge::GRAPH_FAILED;
+            if (!RequiredInputDimNumCheck(ctx_.gShape, DIM_NUM_3, CGDR_BWD_DHU_INPUT_G_NAME)) {
+                return false;
             }
         } else {
-            if (RequiredInputDimNumCheck(ctx_.gkShape, DIM_NUM_4,
-                                         CGDR_BWD_DHU_INPUT_GK_NAME) != ge::GRAPH_SUCCESS) {
-                return ge::GRAPH_FAILED;
+            if (!RequiredInputDimNumCheck(ctx_.gkShape, DIM_NUM_4, CGDR_BWD_DHU_INPUT_GK_NAME)) {
+                return false;
             }
         }
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
-    ge::graphStatus CommonTiling()
+    bool CommonTiling()
     {
-        gert::Shape qShape = ctx_.qShape->GetStorageShape();
-        gert::Shape kShape = ctx_.kShape->GetStorageShape();
-        if ((ctx_.layout == GDN::DhuLayout::BSND)) {
+        DhuShapeDims qShape = *ctx_.qShape;
+        DhuShapeDims kShape = *ctx_.kShape;
+        if (ctx_.layout == GDN::DhuLayout::BSND) {
             const int64_t tokens = qShape.GetDim(DIM_1);
             qShape.SetDim(DIM_1, qShape.GetDim(DIM_2));
             qShape.SetDim(DIM_2, tokens);
@@ -394,9 +354,9 @@ private:
             kShape.SetDim(DIM_1, kShape.GetDim(DIM_2));
             kShape.SetDim(DIM_2, kTokens);
         }
-        const gert::Shape wShape = ctx_.wShape->GetStorageShape();
-        gert::Shape dOShape = ctx_.dOShape->GetStorageShape();
-        const gert::Shape dvShape = ctx_.dvShape->GetStorageShape();
+        const DhuShapeDims wShape = *ctx_.wShape;
+        DhuShapeDims dOShape = *ctx_.dOShape;
+        const DhuShapeDims dvShape = *ctx_.dvShape;
         const bool tokenMajorLayout = dOShape.GetDimNum() == DIM_NUM_4 &&
             dvShape.GetDimNum() == DIM_NUM_4 &&
             dOShape.GetDim(DIM_0) == dvShape.GetDim(DIM_0) &&
@@ -405,164 +365,108 @@ private:
             dOShape.GetDim(DIM_3) == dvShape.GetDim(DIM_3) &&
             dvShape.GetDim(DIM_1) != dvShape.GetDim(DIM_2);
         if (ctx_.isArch92 && tokenMajorLayout) {
-            const std::string actualLayout =
-                "dO=[" + std::to_string(dOShape.GetDim(DIM_0)) + "," +
-                std::to_string(dOShape.GetDim(DIM_1)) + "," +
-                std::to_string(dOShape.GetDim(DIM_2)) + "," +
-                std::to_string(dOShape.GetDim(DIM_3)) + "],dv=[" +
-                std::to_string(dvShape.GetDim(DIM_0)) + "," +
-                std::to_string(dvShape.GetDim(DIM_1)) + "," +
-                std::to_string(dvShape.GetDim(DIM_2)) + "," +
-                std::to_string(dvShape.GetDim(DIM_3)) + "]";
-            OP_LOGE_FOR_INVALID_FORMATS_WITH_REASON(
-                ctx_.nodeName, "dO,dv", actualLayout.c_str(),
-                "Ascend960DT requires matching non-token-major [B,HV,T,V] layouts");
-            return ge::GRAPH_FAILED;
+            return Fail("Ascend960DT requires matching non-token-major [B,HV,T,V] layouts");
         }
         doTokenMajor_ = ctx_.isArch35 && tokenMajorLayout;
         if (doTokenMajor_) {
             dOShape = dvShape;
         }
 
-        if (CompareShape(qShape, kShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                         CGDR_BWD_DHU_INPUT_K_NAME, DIM_NUM_4) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (CompareShape(dOShape, dvShape, CGDR_BWD_DHU_INPUT_DO_NAME,
-                         CGDR_BWD_DHU_INPUT_DV_NAME, DIM_NUM_4) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
+        if (!CompareShape(qShape, kShape, CGDR_BWD_DHU_INPUT_Q_NAME, CGDR_BWD_DHU_INPUT_K_NAME, DIM_NUM_4) ||
+            !CompareShape(dOShape, dvShape, CGDR_BWD_DHU_INPUT_DO_NAME, CGDR_BWD_DHU_INPUT_DV_NAME, DIM_NUM_4)) {
+            return false;
         }
 
         tiling_.layout = ctx_.layout;
-        tiling_.B = static_cast<int64_t>(qShape.GetDim(DIM_0));
-        tiling_.HK = static_cast<int64_t>(qShape.GetDim(DIM_1));
-        tiling_.T = static_cast<int64_t>(qShape.GetDim(DIM_2));
-        tiling_.K = static_cast<int64_t>(qShape.GetDim(DIM_3));
-        tiling_.HV = static_cast<int64_t>(dvShape.GetDim(DIM_1));
-        tiling_.V = static_cast<int64_t>(dvShape.GetDim(DIM_3));
+        tiling_.B = qShape.GetDim(DIM_0);
+        tiling_.HK = qShape.GetDim(DIM_1);
+        tiling_.T = qShape.GetDim(DIM_2);
+        tiling_.K = qShape.GetDim(DIM_3);
+        tiling_.HV = dvShape.GetDim(DIM_1);
+        tiling_.V = dvShape.GetDim(DIM_3);
         tiling_.scale = static_cast<float>(ctx_.scale);
         if (doTokenMajor_ && tiling_.V > 0 &&
-            tiling_.HV > std::numeric_limits<uint32_t>::max() / tiling_.V) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                ctx_.nodeName, "HV,V",
-                std::to_string(tiling_.HV) + "," + std::to_string(tiling_.V),
-                "token-major row stride must fit in uint32_t (HV*V)");
-            return ge::GRAPH_FAILED;
+            tiling_.HV > static_cast<int64_t>(std::numeric_limits<uint32_t>::max() / tiling_.V)) {
+            return Fail("token-major row stride must fit in uint32_t (HV*V)");
         }
 
-        if (CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                       CGDR_BWD_DHU_INPUT_W_NAME, DIM_0) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                       CGDR_BWD_DHU_INPUT_W_NAME, DIM_2) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                       CGDR_BWD_DHU_INPUT_W_NAME, DIM_3) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (static_cast<int64_t>(wShape.GetDim(DIM_1)) != tiling_.HV) {
-            return ge::GRAPH_FAILED;
-        }
-        if (CompareDim(qShape, dOShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                       CGDR_BWD_DHU_INPUT_DO_NAME, DIM_0) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-        if (CompareDim(qShape, dOShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                       CGDR_BWD_DHU_INPUT_DO_NAME, DIM_2) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
+        if (!CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME, CGDR_BWD_DHU_INPUT_W_NAME, DIM_0) ||
+            !CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME, CGDR_BWD_DHU_INPUT_W_NAME, DIM_2) ||
+            !CompareDim(qShape, wShape, CGDR_BWD_DHU_INPUT_Q_NAME, CGDR_BWD_DHU_INPUT_W_NAME, DIM_3) ||
+            wShape.GetDim(DIM_1) != tiling_.HV ||
+            !CompareDim(qShape, dOShape, CGDR_BWD_DHU_INPUT_Q_NAME, CGDR_BWD_DHU_INPUT_DO_NAME, DIM_0) ||
+            !CompareDim(qShape, dOShape, CGDR_BWD_DHU_INPUT_Q_NAME, CGDR_BWD_DHU_INPUT_DO_NAME, DIM_2)) {
+            return Fail("input shapes mismatch");
         }
         if (ctx_.hasG) {
-            const gert::Shape gShape = ctx_.gShape->GetStorageShape();
-            if (CompareShape(dOShape, gShape, CGDR_BWD_DHU_INPUT_DO_NAME,
-                             CGDR_BWD_DHU_INPUT_G_NAME, DIM_NUM_3) != ge::GRAPH_SUCCESS) {
-                return ge::GRAPH_FAILED;
+            if (!CompareShape(dOShape, *ctx_.gShape, CGDR_BWD_DHU_INPUT_DO_NAME,
+                              CGDR_BWD_DHU_INPUT_G_NAME, DIM_NUM_3)) {
+                return false;
             }
         } else {
-            const gert::Shape gkShape = ctx_.gkShape->GetStorageShape();
-            if (CompareShape(dOShape, gkShape, CGDR_BWD_DHU_INPUT_DO_NAME,
-                             CGDR_BWD_DHU_INPUT_GK_NAME, DIM_NUM_3) != ge::GRAPH_SUCCESS) {
-                return ge::GRAPH_FAILED;
-            }
-            if (CompareDim(qShape, gkShape, CGDR_BWD_DHU_INPUT_Q_NAME,
-                           CGDR_BWD_DHU_INPUT_GK_NAME, DIM_3) != ge::GRAPH_SUCCESS) {
-                return ge::GRAPH_FAILED;
+            if (!CompareShape(dOShape, *ctx_.gkShape, CGDR_BWD_DHU_INPUT_DO_NAME,
+                              CGDR_BWD_DHU_INPUT_GK_NAME, DIM_NUM_3) ||
+                !CompareDim(qShape, *ctx_.gkShape, CGDR_BWD_DHU_INPUT_Q_NAME,
+                            CGDR_BWD_DHU_INPUT_GK_NAME, DIM_3)) {
+                return false;
             }
         }
 
         if (tiling_.HV % tiling_.HK != 0) {
-            return ge::GRAPH_FAILED;
+            return Fail("HV must be divisible by HK");
         }
         tiling_.HRatio = tiling_.HV / tiling_.HK;
         tiling_.hasDh0 = ctx_.hasDh0 ? 1 : 0;
         tiling_.hasGk = ctx_.hasGk ? 1 : 0;
         if (ctx_.hasGk && !ctx_.useExp2) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                ctx_.nodeName, "gk,useExp2", "gk present, useExp2=false",
-                "use_exp2 must be true when gk is provided");
-            return ge::GRAPH_FAILED;
+            return Fail("use_exp2 must be true when gk is provided");
         }
         tiling_.useExp2 = ctx_.useExp2 ? 1 : 0;
         tiling_.stateVFirst = ctx_.stateVFirst ? 1 : 0;
 
         if (tiling_.K != K_SIZE_128) {
-            return ge::GRAPH_FAILED;
+            return Fail("K must be 128");
         }
         if (ctx_.isArch92 && tiling_.V != GDN::DhuArch92::VALUE_DIM) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-                ctx_.nodeName, "V", std::to_string(tiling_.V),
-                "128 on Ascend960DT (DAV_9201)");
-            return ge::GRAPH_FAILED;
+            return Fail("V must be 128 on DAV_9201");
         }
         if (tiling_.V != V_SIZE_128 && tiling_.V != V_SIZE_256) {
-            return ge::GRAPH_FAILED;
+            return Fail("V must be 128 or 256");
         }
 
         const int64_t chunkSize = static_cast<int64_t>(ctx_.chunkSize);
         if (chunkSize != CHUNK_SIZE_64 && chunkSize != CHUNK_SIZE_128) {
-            return ge::GRAPH_FAILED;
+            return Fail("chunkSize must be 64 or 128");
         }
         tiling_.chunkSize = chunkSize;
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
-    ge::graphStatus VariableLenTiling()
+    bool VariableLenTiling()
     {
         if (ctx_.cuSeqlensShape == nullptr || ctx_.chunkIndicesShape == nullptr) {
-            return ge::GRAPH_FAILED;
+            return Fail("varlen requires cu_seqlens and chunk_indices");
         }
         if (tiling_.B != VAR_LEN_B) {
-            return ge::GRAPH_FAILED;
+            return Fail("varlen requires B=1");
         }
-        if (RequiredInputDimNumCheck(ctx_.cuSeqlensShape, DIM_NUM_1,
-                                     CGDR_BWD_DHU_INPUT_SEQLENS_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
+        if (!RequiredInputDimNumCheck(ctx_.cuSeqlensShape, DIM_NUM_1, CGDR_BWD_DHU_INPUT_SEQLENS_NAME) ||
+            !RequiredInputDimNumCheck(ctx_.chunkIndicesShape, DIM_NUM_1, CGDR_BWD_DHU_INPUT_CHUNK_INDICES_NAME)) {
+            return false;
         }
-        if (RequiredInputDimNumCheck(ctx_.chunkIndicesShape, DIM_NUM_1,
-                                     CGDR_BWD_DHU_INPUT_CHUNK_INDICES_NAME) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-
-        const gert::Shape cuSeqlensShape = ctx_.cuSeqlensShape->GetStorageShape();
-        const gert::Shape chunkIndicesShape = ctx_.chunkIndicesShape->GetStorageShape();
-        const int64_t cuDim0 = static_cast<int64_t>(cuSeqlensShape.GetDim(DIM_0));
-        const int64_t chunkIndicesDim0 =
-            static_cast<int64_t>(chunkIndicesShape.GetDim(DIM_0));
-        if (cuDim0 < 2) {
-            return ge::GRAPH_FAILED;
-        }
-        if (chunkIndicesDim0 % CHUNK_INDICES_PAIR != 0) {
-            return ge::GRAPH_FAILED;
+        const int64_t cuDim0 = ctx_.cuSeqlensShape->GetDim(DIM_0);
+        const int64_t chunkIndicesDim0 = ctx_.chunkIndicesShape->GetDim(DIM_0);
+        if (cuDim0 < 2 || chunkIndicesDim0 % CHUNK_INDICES_PAIR != 0) {
+            return Fail("invalid varlen metadata shape");
         }
         tiling_.seqNum = cuDim0 - 1;
         tiling_.chunkNumForT = CeilDiv(tiling_.T, tiling_.chunkSize);
         tiling_.totalChunkNum = chunkIndicesDim0 / CHUNK_INDICES_PAIR;
         tiling_.chunkTaskNum = tiling_.totalChunkNum;
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
-    ge::graphStatus WorkspaceTiling()
+    bool WorkspaceTiling()
     {
         const uint32_t maxBlockDim = ctx_.aicCoreNum == 0 ? 1U : ctx_.aicCoreNum;
         const int64_t maxHeadsPerTask = ctx_.isArch92 ? GDN::DhuArch92::HEADS_PER_TASK : HEADS_PER_TASK;
@@ -587,18 +491,16 @@ private:
         tiling_.vecRow = GetVecRow(qSize, stateResident);
         tiling_.stateResident = stateResident ? 1 : 0;
 
-        // chunkTaskNum counts all batches for dense inputs and all packed chunks for varlen inputs.
         constexpr int64_t VALUE_SPLITS = 2;
         constexpr int64_t MIN_CHUNKS_PER_SEQUENCE = 16;
-        const bool localTermQ = ctx_.isArch92 && ctx_.qDataType == ge::DT_BF16 && stateResident &&
+        const bool localTermQ = ctx_.isArch92 && ctx_.qDataType == DhuDataType::BF16 && stateResident &&
             tiling_.headsPerTask == 1 && tiling_.vecRow == CHUNK_SIZE_64;
         if (localTermQ && tiling_.chunkSize == CHUNK_SIZE_64 &&
-            tiling_.taskNum <= maxBlockDim / VALUE_SPLITS &&
+            tiling_.taskNum <= static_cast<int64_t>(maxBlockDim / VALUE_SPLITS) &&
             tiling_.chunkTaskNum >= MIN_CHUNKS_PER_SEQUENCE * tiling_.seqNum) {
             tiling_.taskNum *= VALUE_SPLITS;
         }
-        blockDim_ = static_cast<uint32_t>(
-            std::min<int64_t>(maxBlockDim, tiling_.taskNum));
+        blockDim_ = static_cast<uint32_t>(std::min<int64_t>(maxBlockDim, tiling_.taskNum));
 
         tiling_.dh0ClearCoreNum = 0;
         tiling_.dh0ClearElemsPerCore = 0;
@@ -629,7 +531,6 @@ private:
                 tiling_.dh0ClearTailElems = static_cast<int64_t>(clearTailBytes / qSize);
             }
         }
-        // With resident state and all three BF16 GEMM results in UB, no GM scratch is accessed.
         const int64_t matrixElems = localTermQ ? 0 : tiling_.K * tiling_.V;
         tiling_.qgWorkspaceElems = localTermQ ? 0 : tiling_.chunkSize * tiling_.K;
         tiling_.stateWorkspaceElems = static_cast<int64_t>(
@@ -655,29 +556,87 @@ private:
         offset += tiling_.termWWorkspaceElems;
         tiling_.workspaceElemsPerSubBlock = offset;
 
-        const uint64_t workspaceSlotNum =
-            static_cast<uint64_t>(blockDim_) * WORKSPACE_BUFFER_COUNT;
-        // The entry point still requires a non-null user workspace.
+        const uint64_t workspaceSlotNum = static_cast<uint64_t>(blockDim_) * WORKSPACE_BUFFER_COUNT;
         const uint64_t userWorkspaceBytes = localTermQ ? ALIGN_BYTES_512 :
-            workspaceSlotNum *
-            static_cast<uint64_t>(tiling_.workspaceElemsPerSubBlock) * qSize;
+            workspaceSlotNum * static_cast<uint64_t>(tiling_.workspaceElemsPerSubBlock) * qSize;
         workspaceSize_ = ctx_.sysWorkspaceSize + static_cast<size_t>(userWorkspaceBytes);
-
-        using namespace GDN;
-        tilingKey_ = GET_TPL_TILING_KEY(
-            static_cast<uint64_t>(DtypeKey(ctx_.qDataType)), static_cast<uint64_t>(DtypeKey(ctx_.gDataType)),
-            static_cast<uint64_t>(tiling_.V), static_cast<uint64_t>(ctx_.hasGk ? 1 : 0),
-            static_cast<uint64_t>(doTokenMajor_ ? 1 : 0));
-        return ge::GRAPH_SUCCESS;
+        return true;
     }
 
     ChunkGatedDeltaRuleBwdDhuTilingContext &ctx_;
     ChunkGatedDeltaRuleBwdDhuTilingData &tiling_;
     size_t workspaceSize_ = 0;
     uint32_t blockDim_ = 1;
-    uint32_t tilingKey_ = 1U;
     bool doTokenMajor_ = false;
+    std::string errorMsg_;
 };
+
+struct ChunkGatedDeltaRuleBwdDhuPlan {
+    ChunkGatedDeltaRuleBwdDhuTilingData tiling{};
+    uint32_t blockDim = 0;
+    size_t workspaceSize = 0;
+    bool doTokenMajor = false;
+};
+
+inline bool BuildChunkGatedDeltaRuleBwdDhuPlan(
+    int64_t B, int64_t HK, int64_t HV, int64_t T, int64_t K, int64_t V,
+    DhuDataType qDataType, DhuDataType gDataType,
+    bool hasGk, bool useExp2, bool stateVFirst, int64_t layout, bool hasDh0,
+    double scale, int32_t chunkSize,
+    bool isVariable, int64_t cuSeqlensLen, int64_t chunkIndicesLen,
+    uint64_t ubSize, uint32_t aicCoreNum, size_t sysWorkspaceSize,
+    bool isArch35, bool isArch92,
+    ChunkGatedDeltaRuleBwdDhuPlan &plan,
+    bool doTokenMajorInput = false)
+{
+    DhuShapeDims qDims = (layout == GDN::DhuLayout::BSND)
+        ? DhuShapeDims::Make4D(B, T, HK, K) : DhuShapeDims::Make4D(B, HK, T, K);
+    DhuShapeDims kDims = qDims;
+    DhuShapeDims wDims = DhuShapeDims::Make4D(B, HV, T, K);
+    DhuShapeDims dvDims = DhuShapeDims::Make4D(B, HV, T, V);
+    DhuShapeDims dODims = doTokenMajorInput
+        ? DhuShapeDims::Make4D(B, T, HV, V) : DhuShapeDims::Make4D(B, HV, T, V);
+    DhuShapeDims gDims = DhuShapeDims::Make3D(B, HV, T);
+    DhuShapeDims gkDims = DhuShapeDims::Make4D(B, HV, T, K);
+    DhuShapeDims cuDims = DhuShapeDims::Make1D(cuSeqlensLen);
+    DhuShapeDims idxDims = DhuShapeDims::Make1D(chunkIndicesLen);
+
+    ChunkGatedDeltaRuleBwdDhuTilingContext ctx{};
+    ctx.qShape = &qDims;
+    ctx.kShape = &kDims;
+    ctx.wShape = &wDims;
+    ctx.dOShape = &dODims;
+    ctx.dvShape = &dvDims;
+    ctx.gShape = hasGk ? nullptr : &gDims;
+    ctx.gkShape = hasGk ? &gkDims : nullptr;
+    ctx.cuSeqlensShape = isVariable ? &cuDims : nullptr;
+    ctx.chunkIndicesShape = isVariable ? &idxDims : nullptr;
+    ctx.qDataType = qDataType;
+    ctx.gDataType = gDataType;
+    ctx.hasG = !hasGk;
+    ctx.hasGk = hasGk;
+    ctx.useExp2 = useExp2;
+    ctx.stateVFirst = stateVFirst;
+    ctx.layout = layout;
+    ctx.hasDh0 = hasDh0;
+    ctx.isArch35 = isArch35;
+    ctx.isArch92 = isArch92;
+    ctx.scale = scale;
+    ctx.chunkSize = chunkSize;
+    ctx.ubSize = ubSize;
+    ctx.aicCoreNum = aicCoreNum;
+    ctx.sysWorkspaceSize = sysWorkspaceSize;
+
+    plan = {};
+    ChunkGatedDeltaRuleBwdDhuTilingProcessor proc(ctx, plan.tiling);
+    if (!proc.Process()) {
+        return false;
+    }
+    plan.blockDim = proc.GetBlockDim();
+    plan.workspaceSize = proc.GetWorkspaceSize();
+    plan.doTokenMajor = proc.GetDoTokenMajor();
+    return true;
+}
 
 } // namespace optiling
 

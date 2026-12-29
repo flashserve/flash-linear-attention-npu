@@ -9,7 +9,10 @@
 
 #include <type_traits>
 
+#include <cstdint>
+#if defined(__NPU_ARCH__)
 #include "kernel_operator.h"
+#endif
 
 namespace KdaFinalize {
 
@@ -54,6 +57,7 @@ struct FinalizeChunk {
     uint32_t validRows = 0;
 };
 
+#if defined(__NPU_ARCH__)
 struct FinalizeArgs {
     GM_ADDR qgScaled = nullptr;
     GM_ADDR aqk = nullptr;
@@ -202,6 +206,7 @@ __aicore__ inline uint64_t OutputOffset(const FinalizeArgs &args, const Finalize
     return InputOffset(args, chunk, valueHead, Shape::kHeadDim) + row * Shape::kHeadDim;
 }
 
+#endif // defined(__NPU_ARCH__)
 } // namespace KdaFinalize
 
 #endif // CHUNK_KDA_FWD_FINALIZE_STRUCT_H

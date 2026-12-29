@@ -1,4 +1,5 @@
 #include "chunk_kda_fwd_fused_tiling.h"
+#include "chunk_kda_fwd_fused_tiling_processor.h"
 
 #include <cstdint>
 #include <cstring>
@@ -26,23 +27,7 @@ constexpr size_t ATTR_LAYOUT_IDX = 0;
 constexpr size_t ATTR_SCALE_IDX = 1;
 constexpr size_t ATTR_LOWER_BOUND_IDX = 2;
 
-constexpr uint64_t KDA_FD32_CHUNK_TOKENS = 128;
-constexpr uint64_t KDA_FD32_HEAD_DIM = 128;
-constexpr float KDA_FD32_EPSILON = 1.0e-6F;
 
-uint64_t Fp32BitsToBf16Pattern(float value)
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return static_cast<uint64_t>(bits >> 16);
-}
-
-uint64_t Fp32Bits(float value)
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return static_cast<uint64_t>(bits);
-}
 } // namespace
 
 ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
@@ -166,35 +151,38 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
 
-    // 每个 block 只处理一个 task；超出物理核数的 block 由 runtime 调度，
-    // 避免软件多 task 共享同步状态时发生死锁。
-    const uint64_t blockNum = taskCount;
-    context->SetBlockDim(static_cast<uint32_t>(blockNum));
+    const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
+    const bool gIsFp32 = context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT;
+    const bool betaIsFp32 = context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT;
+    ChunkKdaFwdFusedPlan plan{};
+    if (!BuildChunkKdaFwdFusedPlan(
+            headNum, hvNum, hvReal, seqLen, scale, lowerBound,
+            hasInitialState, outputFinalState, isVarlen, nSeq,
+            headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, plan)) {
+        OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "tiling", "invalid", "valid chunk_kda_fwd_fused plan");
+        return ge::GRAPH_FAILED;
+    }
+    context->SetBlockDim(plan.blockDim);
     if (context->GetWorkspaceSizes(1) != nullptr) {
-        context->GetWorkspaceSizes(1)[0] = 0;
+        context->GetWorkspaceSizes(1)[0] = plan.workspaceSize;
     }
 
     ChunkKdaFwdFusedTilingData tiling;
-    tiling.set_nChunks((seqLen + KDA_FD32_CHUNK_TOKENS - 1) / KDA_FD32_CHUNK_TOKENS);
-    tiling.set_scaleBf16(Fp32BitsToBf16Pattern(scale));
-    tiling.set_gateScaleBits(Fp32Bits(lowerBound));
-    tiling.set_headNum(headNum);
-    tiling.set_seqLen(seqLen);
-    tiling.set_hasInitialState(hasInitialState ? 1 : 0);
-    tiling.set_outputFinalState(outputFinalState ? 1 : 0);
-    tiling.set_qkGroup(hvNum / headNum);
-    tiling.set_taskCount(taskCount);
-    tiling.set_hvNumReal(hvReal);
-    tiling.set_blockNum(blockNum);
-    tiling.set_varlenMode(headMajorVarlen ? 2 : (isVarlen ? 1 : 0));
-    tiling.set_outTokenMajor(!isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0 ? 1 : 0);
-    tiling.set_epsilonBits(Fp32Bits(KDA_FD32_EPSILON));
-    const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
-                               (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
-    tiling.set_gateFlags(gateFlags);
-    if (isVarlen) {
-        tiling.set_nChunks(0);
-    }
+    tiling.set_nChunks(plan.tiling.nChunks);
+    tiling.set_scaleBf16(plan.tiling.scaleBf16);
+    tiling.set_gateScaleBits(plan.tiling.gateScaleBits);
+    tiling.set_headNum(plan.tiling.headNum);
+    tiling.set_seqLen(plan.tiling.seqLen);
+    tiling.set_hasInitialState(plan.tiling.hasInitialState);
+    tiling.set_outputFinalState(plan.tiling.outputFinalState);
+    tiling.set_qkGroup(plan.tiling.qkGroup);
+    tiling.set_taskCount(plan.tiling.taskCount);
+    tiling.set_hvNumReal(plan.tiling.hvNumReal);
+    tiling.set_blockNum(plan.tiling.blockNum);
+    tiling.set_varlenMode(plan.tiling.varlenMode);
+    tiling.set_outTokenMajor(plan.tiling.outTokenMajor);
+    tiling.set_epsilonBits(plan.tiling.epsilonBits);
+    tiling.set_gateFlags(plan.tiling.gateFlags);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
