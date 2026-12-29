@@ -16,22 +16,24 @@ constexpr int64_t CHUNK_FWD_O_A6_BT = 64;
 constexpr int64_t CHUNK_FWD_O_A6_K = 128;
 constexpr int64_t CHUNK_FWD_O_A6_V = 128;
 
-// Single AIV, three independent head slots. Byte intervals follow docs/design.md.
+// Single AIV, up to four head slots (single-slot gateA + ping-pong aPrimeBf16 fits 354.5 KiB <= 376 KiB UB).
 constexpr uint32_t CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT = CHUNK_FWD_O_A6_HEAD_COUNT;
+constexpr uint32_t CHUNK_FWD_O_UB_APRIME_PINGPONG = 2U;
 constexpr uint32_t CHUNK_FWD_O_UB_GATE_BASE = 0U;
 constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_GATE_O_SLOT_BYTES = 256U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_GATE_A_BASE = 768U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_GATE_A_SLOT_BYTES = 16U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_G_SCRATCH_BASE = 49920U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_G_SCRATCH_BASE = 1024U;
 constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_G_SCRATCH_SLOT_BYTES = 256U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OSPRIME_BASE = 50688U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OSPRIME_SLOT_BYTES = 32U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_ARAW_BASE = 148992U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_ARAW_SLOT_BYTES = 16U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OL_BASE = 198144U;
-constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OL_SLOT_BYTES = 32U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_UB_APRIME_BF16_OFFSET = 296448U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_G_CLEAN_BASE = 2048U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_GATE_A_BASE = 2560U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_GATE_A_SLOT_BYTES = 16U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_UB_APRIME_BF16_OFFSET = 18944U;
 constexpr uint32_t CHUNK_FWD_O_UB_APRIME_BF16_SLOT_BYTES = 8U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_ARAW_BASE = 35328U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_ARAW_SLOT_BYTES = 16U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OSPRIME_BASE = 100864U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OSPRIME_SLOT_BYTES = 32U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OL_BASE = 231936U;
+constexpr uint32_t CHUNK_FWD_O_UB_LAYOUT_OL_SLOT_BYTES = 32U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_UB_TOTAL_BYTES = AscendC::TOTAL_UB_SIZE;
 
 __aicore__ inline uint32_t ChunkFwdOGateOOffset(uint32_t slot)
@@ -41,7 +43,13 @@ __aicore__ inline uint32_t ChunkFwdOGateOOffset(uint32_t slot)
 
 __aicore__ inline uint32_t ChunkFwdOGateAOffset(uint32_t slot)
 {
-    return CHUNK_FWD_O_UB_LAYOUT_GATE_A_BASE + slot * CHUNK_FWD_O_UB_LAYOUT_GATE_A_SLOT_BYTES;
+    (void)slot;
+    return CHUNK_FWD_O_UB_LAYOUT_GATE_A_BASE;
+}
+
+__aicore__ inline uint32_t ChunkFwdOGCleanOffset()
+{
+    return CHUNK_FWD_O_UB_LAYOUT_G_CLEAN_BASE;
 }
 
 __aicore__ inline uint32_t ChunkFwdOGScratchOffset(uint32_t streamSlot)
@@ -83,14 +91,14 @@ __aicore__ inline uint32_t ChunkFwdOHeadGroupNum(const ChunkFwdOTilingData &tili
 
 constexpr uint32_t CHUNK_FWD_O_L1_TOTAL_BYTES = AscendC::TOTAL_L1_SIZE;
 constexpr uint32_t CHUNK_FWD_O_L1_Q_BASE = 0U;
-constexpr uint32_t CHUNK_FWD_O_L1_K_BASE = 48U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_L1_H_BASE = 96U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_L1_K_BASE = 64U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_L1_H_BASE = 128U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_Q_SLOT_BYTES = 16U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_K_SLOT_BYTES = 16U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_H_SLOT_BYTES = 32U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_L1_APRIME_BASE = 192U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_L1_APRIME_BASE = 256U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_APRIME_SLOT_BYTES = 8U * 1024U;
-constexpr uint32_t CHUNK_FWD_O_L1_V_BASE = 216U * 1024U;
+constexpr uint32_t CHUNK_FWD_O_L1_V_BASE = 288U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_V_SLOT_BYTES = 16U * 1024U;
 
 constexpr uint32_t CHUNK_FWD_O_L0_BUFFER_COUNT = 2U;
@@ -138,12 +146,14 @@ __aicore__ inline uint32_t ChunkFwdOL0COffset(uint32_t slot)
     return slot * CHUNK_FWD_O_L0_C_BYTES;
 }
 
-// Each ready is scoped to one head slot; ROUND_DONE protects cross-round UB reuse.
+// Each ready is scoped to one head slot (0..15). ROUND_DONE safely reuses
+// APRIME_READY + 0 because Stage 5 only runs after OL_READY (which follows AIC's
+// wait on APRIME_READY), and the next group's APRIME_READY follows ROUND_DONE.
 constexpr uint16_t CHUNK_FWD_O_ARAW_READY = 0U;
-constexpr uint16_t CHUNK_FWD_O_OSRAW_READY = 3U;
-constexpr uint16_t CHUNK_FWD_O_APRIME_READY = 6U;
-constexpr uint16_t CHUNK_FWD_O_OL_READY = 9U;
-constexpr uint16_t CHUNK_FWD_O_ROUND_DONE = 12U;
+constexpr uint16_t CHUNK_FWD_O_OSRAW_READY = 4U;
+constexpr uint16_t CHUNK_FWD_O_APRIME_READY = 8U;
+constexpr uint16_t CHUNK_FWD_O_OL_READY = 12U;
+constexpr uint16_t CHUNK_FWD_O_ROUND_DONE = 8U;
 
 struct ChunkFwdOChunkLoc {
     uint32_t batchIdx;

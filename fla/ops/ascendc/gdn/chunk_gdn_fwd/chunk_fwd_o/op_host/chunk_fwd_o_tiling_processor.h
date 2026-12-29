@@ -467,7 +467,7 @@ public:
         if (OptimizedChunkTiling() != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
-        tiling_.taskGroupSize = GDN::CHUNK_FWD_O_A6_HEAD_COUNT;
+        tiling_.taskGroupSize = tiling_.hvPerHk == 3 ? 3 : GDN::CHUNK_FWD_O_A6_HEAD_COUNT;
         return ge::GRAPH_SUCCESS;
     }
 

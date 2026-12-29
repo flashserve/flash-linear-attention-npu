@@ -71,8 +71,8 @@ public:
         kGm_.SetGlobalBuffer((__gm__ Element *)k_);
         vGm_.SetGlobalBuffer((__gm__ Element *)v_);
         hGm_.SetGlobalBuffer((__gm__ Element *)h_);
-        qGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        kGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        // Keep Q and K cacheable in L2 (reused across GVA siblings and fresh from Prepare);
+        // disable L2 allocation only on large streaming H/V tensors.
         vGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         hGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         if ASCEND_IS_AIC {
@@ -379,75 +379,76 @@ private:
             WaitCrossCoreFlag<PIPE_S>(CHUNK_FWD_O_ROUND_DONE);
         }
 
-        if (loadQK) {
-            WaitFlag<HardEvent::MTE2_MTE1>(qkEvent);
-        }
-
-        // Move Q/K from L1 to L0 and launch Q @ K^T.
-        const uint32_t qktASlot = l0ASlot_;
-        const uint32_t qktBSlot = l0BSlot_;
-        const uint32_t qktCSlot = l0CSlot_;
-        l0ASlot_ ^= 1U;
-        l0BSlot_ ^= 1U;
-        l0CSlot_ ^= 1U;
-        using LayoutTagQkL1A = typename TileCopyQK::LayoutTagL1A;
-        using LayoutTagQkL1B = typename TileCopyQK::LayoutTagL1B;
-        using LayoutTagQkL0A = typename TileCopyQK::LayoutTagL0A;
-        using LayoutTagQkL0B = typename TileCopyQK::LayoutTagL0B;
-        using CopyQkL1ToL0A = typename TileCopyQK::CopyL1ToL0A;
-        using CopyQkL1ToL0B = typename TileCopyQK::CopyL1ToL0B;
-        using QkTileMmad = Catlass::Gemm::Tile::TileMmadTla<ArchTag, Element, LayoutTagQkL1A>;
         LocalTensor<Element> l1Q =
             resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1QOffset(qkL1Slot));
-        LocalTensor<Element> l1K =
-            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1KOffset(qkL1Slot));
-        LocalTensor<Element> qktL0A =
-            resource_.l0ABuf.template GetBufferByByte<Element>(ChunkFwdOL0AOffset(qktASlot));
-        LocalTensor<Element> qktL0B =
-            resource_.l0BBuf.template GetBufferByByte<Element>(ChunkFwdOL0BOffset(qktBSlot));
-        LocalTensor<float> qktL0C =
-            resource_.l0CBuf.template GetBufferByByte<float>(ChunkFwdOL0COffset(qktCSlot));
-        auto layoutL1Q = tla::MakeLayout<Element, LayoutTagQkL1A>(m, kK);
-        auto layoutL1K = tla::MakeLayout<Element, LayoutTagQkL1B>(kK, m);
-        auto layoutQktL0A = tla::MakeLayout<Element, LayoutTagQkL0A>(m, kK);
-        auto layoutQktL0B = tla::MakeLayout<Element, LayoutTagQkL0B>(kK, m);
-        auto layoutQktL0C = tla::MakeLayoutL0C(m, m);
-        auto tensorL1Q = tla::MakeTensor(l1Q, layoutL1Q, Catlass::Arch::PositionL1{});
-        auto tensorL1K = tla::MakeTensor(l1K, layoutL1K, Catlass::Arch::PositionL1{});
-        auto tensorQktL0A = tla::MakeTensor(qktL0A, layoutQktL0A, Catlass::Arch::PositionL0A{});
-        auto tensorQktL0B = tla::MakeTensor(qktL0B, layoutQktL0B, Catlass::Arch::PositionL0B{});
-        auto tensorQktL0C = tla::MakeTensor(qktL0C, layoutQktL0C, Catlass::Arch::PositionL0C{});
-        auto tileL1Q = GetTile(tensorL1Q, tla::MakeCoord(0, 0), tla::MakeShape(m, kK));
-        auto tileL1K = GetTile(tensorL1K, tla::MakeCoord(0, 0), tla::MakeShape(kK, m));
-        auto tileQktL0A = GetTile(tensorQktL0A, tla::MakeCoord(0, 0), tla::MakeShape(m, kK));
-        auto tileQktL0B = GetTile(tensorQktL0B, tla::MakeCoord(0, 0), tla::MakeShape(kK, m));
-        auto tileQktL0C = GetTile(tensorQktL0C, tla::MakeCoord(0, 0), tla::MakeShape(m, m));
-        WaitFlag<HardEvent::M_MTE1>(L0AEvent(qktASlot));
-        WaitFlag<HardEvent::M_MTE1>(L0BEvent(qktBSlot));
-        WaitFlag<HardEvent::FIX_M>(qktCSlot);
-        CopyQkL1ToL0A{}(tileQktL0A, tileL1Q);
-        CopyQkL1ToL0B{}(tileQktL0B, tileL1K);
-        SetFlag<HardEvent::MTE1_M>(qktCSlot);
-        WaitFlag<HardEvent::MTE1_M>(qktCSlot);
-        QkTileMmad{}(tileQktL0C, tileQktL0A, tileQktL0B, m, m, kK, true, 0);
-        SetFlag<HardEvent::M_MTE1>(L0AEvent(qktASlot));
-        SetFlag<HardEvent::M_MTE1>(L0BEvent(qktBSlot));
+        if (loadQK) {
+            WaitFlag<HardEvent::MTE2_MTE1>(qkEvent);
 
-        // Publish Q @ K^T from L0C to the paired AIV's A_raw UB slot.
-        auto qktLayout = tla::MakeLayoutL0C(m, m);
-        auto qktTensor = tla::MakeTensor(qktL0C, qktLayout, Catlass::Arch::PositionL0C{});
-        auto qktTile = GetTile(qktTensor, tla::MakeCoord(0, 0), tla::MakeShape(m, m));
-        auto layoutARawUb = tla::MakeLayout<float, LayoutRM>(m, m);
-        auto tensorARawUb = tla::MakeTensor(
-            resource_.ubBuf.template GetBufferByByte<float>(ChunkFwdOARawOffset(localSlot)), layoutARawUb,
-            Catlass::Arch::PositionUB{});
-        using CopyQktToUb = typename DirectTileCopyCC::template CopyL0CToDst<decltype(tensorARawUb)>;
-        CopyQktToUb copyQktToUb;
-        SetFlag<HardEvent::M_FIX>(qktCSlot);
-        WaitFlag<HardEvent::M_FIX>(qktCSlot);
-        copyQktToUb(tensorARawUb, qktTile);
-        SetFlag<HardEvent::FIX_M>(qktCSlot);
-        SetCrossCoreFlag<PIPE_FIX>(CHUNK_FWD_O_ARAW_READY + localSlot);
+            // Compute Q @ K^T once per unique hk in this group and share A_raw[qkL1Slot]
+            // across all GVA sibling value heads in the group.
+            const uint32_t qktASlot = l0ASlot_;
+            const uint32_t qktBSlot = l0BSlot_;
+            const uint32_t qktCSlot = l0CSlot_;
+            l0ASlot_ ^= 1U;
+            l0BSlot_ ^= 1U;
+            l0CSlot_ ^= 1U;
+            using LayoutTagQkL1A = typename TileCopyQK::LayoutTagL1A;
+            using LayoutTagQkL1B = typename TileCopyQK::LayoutTagL1B;
+            using LayoutTagQkL0A = typename TileCopyQK::LayoutTagL0A;
+            using LayoutTagQkL0B = typename TileCopyQK::LayoutTagL0B;
+            using CopyQkL1ToL0A = typename TileCopyQK::CopyL1ToL0A;
+            using CopyQkL1ToL0B = typename TileCopyQK::CopyL1ToL0B;
+            using QkTileMmad = Catlass::Gemm::Tile::TileMmadTla<ArchTag, Element, LayoutTagQkL1A>;
+            LocalTensor<Element> l1K =
+                resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1KOffset(qkL1Slot));
+            LocalTensor<Element> qktL0A =
+                resource_.l0ABuf.template GetBufferByByte<Element>(ChunkFwdOL0AOffset(qktASlot));
+            LocalTensor<Element> qktL0B =
+                resource_.l0BBuf.template GetBufferByByte<Element>(ChunkFwdOL0BOffset(qktBSlot));
+            LocalTensor<float> qktL0C =
+                resource_.l0CBuf.template GetBufferByByte<float>(ChunkFwdOL0COffset(qktCSlot));
+            auto layoutL1Q = tla::MakeLayout<Element, LayoutTagQkL1A>(m, kK);
+            auto layoutL1K = tla::MakeLayout<Element, LayoutTagQkL1B>(kK, m);
+            auto layoutQktL0A = tla::MakeLayout<Element, LayoutTagQkL0A>(m, kK);
+            auto layoutQktL0B = tla::MakeLayout<Element, LayoutTagQkL0B>(kK, m);
+            auto layoutQktL0C = tla::MakeLayoutL0C(m, m);
+            auto tensorL1Q = tla::MakeTensor(l1Q, layoutL1Q, Catlass::Arch::PositionL1{});
+            auto tensorL1K = tla::MakeTensor(l1K, layoutL1K, Catlass::Arch::PositionL1{});
+            auto tensorQktL0A = tla::MakeTensor(qktL0A, layoutQktL0A, Catlass::Arch::PositionL0A{});
+            auto tensorQktL0B = tla::MakeTensor(qktL0B, layoutQktL0B, Catlass::Arch::PositionL0B{});
+            auto tensorQktL0C = tla::MakeTensor(qktL0C, layoutQktL0C, Catlass::Arch::PositionL0C{});
+            auto tileL1Q = GetTile(tensorL1Q, tla::MakeCoord(0, 0), tla::MakeShape(m, kK));
+            auto tileL1K = GetTile(tensorL1K, tla::MakeCoord(0, 0), tla::MakeShape(kK, m));
+            auto tileQktL0A = GetTile(tensorQktL0A, tla::MakeCoord(0, 0), tla::MakeShape(m, kK));
+            auto tileQktL0B = GetTile(tensorQktL0B, tla::MakeCoord(0, 0), tla::MakeShape(kK, m));
+            auto tileQktL0C = GetTile(tensorQktL0C, tla::MakeCoord(0, 0), tla::MakeShape(m, m));
+            WaitFlag<HardEvent::M_MTE1>(L0AEvent(qktASlot));
+            WaitFlag<HardEvent::M_MTE1>(L0BEvent(qktBSlot));
+            WaitFlag<HardEvent::FIX_M>(qktCSlot);
+            CopyQkL1ToL0A{}(tileQktL0A, tileL1Q);
+            CopyQkL1ToL0B{}(tileQktL0B, tileL1K);
+            SetFlag<HardEvent::MTE1_M>(qktCSlot);
+            WaitFlag<HardEvent::MTE1_M>(qktCSlot);
+            QkTileMmad{}(tileQktL0C, tileQktL0A, tileQktL0B, m, m, kK, true, 0);
+            SetFlag<HardEvent::M_MTE1>(L0AEvent(qktASlot));
+            SetFlag<HardEvent::M_MTE1>(L0BEvent(qktBSlot));
+
+            // Publish Q @ K^T from L0C to the paired AIV's shared A_raw[qkL1Slot] UB slot.
+            auto qktLayout = tla::MakeLayoutL0C(m, m);
+            auto qktTensor = tla::MakeTensor(qktL0C, qktLayout, Catlass::Arch::PositionL0C{});
+            auto qktTile = GetTile(qktTensor, tla::MakeCoord(0, 0), tla::MakeShape(m, m));
+            auto layoutARawUb = tla::MakeLayout<float, LayoutRM>(m, m);
+            auto tensorARawUb = tla::MakeTensor(
+                resource_.ubBuf.template GetBufferByByte<float>(ChunkFwdOARawOffset(qkL1Slot)), layoutARawUb,
+                Catlass::Arch::PositionUB{});
+            using CopyQktToUb = typename DirectTileCopyCC::template CopyL0CToDst<decltype(tensorARawUb)>;
+            CopyQktToUb copyQktToUb;
+            SetFlag<HardEvent::M_FIX>(qktCSlot);
+            WaitFlag<HardEvent::M_FIX>(qktCSlot);
+            copyQktToUb(tensorARawUb, qktTile);
+            SetFlag<HardEvent::FIX_M>(qktCSlot);
+            SetCrossCoreFlag<PIPE_FIX>(CHUNK_FWD_O_ARAW_READY + qkL1Slot);
+        }
         WaitFlag<HardEvent::MTE2_MTE1>(hEvent);
 
         // Move Q/H from L1 to L0 and compute Q @ H.

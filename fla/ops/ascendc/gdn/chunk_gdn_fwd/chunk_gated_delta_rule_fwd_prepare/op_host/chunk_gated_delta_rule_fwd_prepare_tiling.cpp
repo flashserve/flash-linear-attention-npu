@@ -19,7 +19,7 @@ static constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwdPrepare";
 
 namespace {
 
-constexpr int64_t PREPARE_A6_TASK_SLOTS = 3;
+constexpr int64_t PREPARE_A6_TASK_SLOTS = 4;
 constexpr int64_t PREPARE_A5_TASK_SLOTS = 4;
 
 bool HasTensor(const gert::StorageShape *shape)
