@@ -38,8 +38,19 @@ public:
         vTensor_.SetGlobalBuffer((__gm__ QkType *)v_);
         gTensor_.SetGlobalBuffer((__gm__ GateType *)g_);
         betaTensor_.SetGlobalBuffer((__gm__ BetaType *)beta_);
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        // GQA reuses q/k across hvPerHk value heads on short L2 windows; L2 NORMAL beats BypassL2.
+        if (tiling_->hvPerHk > 1) {
+            qTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+            kTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+        } else {
+            KdaBwdRecomputeArch35::BypassL2(qTensor_);
+            KdaBwdRecomputeArch35::BypassL2(kTensor_);
+        }
+#else
         KdaBwdRecomputeArch35::BypassL2(qTensor_);
         KdaBwdRecomputeArch35::BypassL2(kTensor_);
+#endif
         KdaBwdRecomputeArch35::BypassL2(vTensor_);
         KdaBwdRecomputeArch35::BypassL2(gTensor_);
         KdaBwdRecomputeArch35::BypassL2(betaTensor_);

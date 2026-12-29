@@ -141,10 +141,18 @@ public:
                     gmA.SetGlobalBuffer((__gm__ QkType *)a_ + (h * T_ + bos) * chunkSize_);
                     gmU.SetGlobalBuffer((__gm__ QkType *)u_ + (h * T_ + bos) * V_);
                     gmW.SetGlobalBuffer((__gm__ QkType *)w_ + (h * T_ + bos) * K_);
-                    // A is 8KiB ND→NZ; keep L2 NORMAL. DISABLE made AIC MTE2 the wall
-                    // (~2.5 GB/s). w/u stay streaming writes.
+                    // A keep L2 NORMAL. w/u stay in L2 NORMAL when w+u fits L2 (<=128 MiB)
+                    // to offload AIC Fixpipe HBM writes; otherwise keep streaming BypassL2.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+                    const uint64_t wuTotalBytes = 2ULL * B_ * Hv_ * T_ * K_ * sizeof(QkType);
+                    if (wuTotalBytes > KdaBwdRecomputeArch35::kL2SizeBytes) {
+                        KdaBwdRecomputeArch35::BypassL2(gmU);
+                        KdaBwdRecomputeArch35::BypassL2(gmW);
+                    }
+#else
                     KdaBwdRecomputeArch35::BypassL2(gmU);
                     KdaBwdRecomputeArch35::BypassL2(gmW);
+#endif
 
                     auto tensorAGm = tla::MakeTensor(gmA, layoutA, Arch::PositionGM{});
                     auto tensorUGm = tla::MakeTensor(gmU, layoutU, Arch::PositionGM{});

@@ -68,7 +68,7 @@ u    = A @ vb
 
 `q/k/v/A` 固定为 BF16，`K=V=128`，`chunk_size=64`。`g/beta` 支持 BF16
 或 FP32；`A_log` / `dt_bias` 为 FP32。张量须为非私有 ND 排布；L2 会对
-非连续输入做连续化。
+非连续输入做连续化。 A5（`arch35`）上内部 L2 cache hint 策略：`w+u ≤ 128 MiB` 时 `w/u` 驻留 L2 NORMAL，GQA（`HV/HK > 1`）时 `q/k` 使用 L2 NORMAL；仅影响缓存驻留，不改变接口、数值或精度（详见 `docs/design.md`）。
 
 | 输入 | dense shape | 说明 |
 | --- | --- | --- |

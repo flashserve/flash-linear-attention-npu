@@ -10,6 +10,8 @@
 namespace KdaBwdRecomputeArch35 {
 
 constexpr uint32_t kBt = 64;
+// Ascend950 L2 capacity (128 MiB); upper bound of w+u working set kept in L2 NORMAL.
+constexpr uint64_t kL2SizeBytes = 128ULL * 1024ULL * 1024ULL;
 constexpr uint32_t kK = 128;
 constexpr uint32_t kV = 128;
 // Mix-core software pipeline: 2 AIV × 2-deep UB = 4 heads in flight.

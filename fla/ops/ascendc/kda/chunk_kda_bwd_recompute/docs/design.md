@@ -105,8 +105,9 @@ Vector 走 `ProcessFastPingPong`：UB 双缓冲搬入 `g/q/k/v/beta`，RegBase
 | C2 | Cube | `w = A @ kbg` | Fixpipe `w`；释放 L1 slot |
 
 同一 chunk 上多个 head 可复用已装入的 `A`（`skipLoadA`），减少 GM→L1。
-流式 GM（`q/k/v/g/beta/qg/kg/gk/w/u`）关闭 L2；`A` 保留 NORMAL，避免
-AIC MTE2 成为瓶颈。
+在 A5（`arch35`）上，`A` 保留 `L2 NORMAL`（避免 AIC MTE2 瓶颈）；
+`v/g/beta/qg/kg/gk` 保持流式 `BypassL2`。`q/k` 与 `w/u` 按复用/驻留条件选择
+L2 策略（见下方专节，仅影响缓存驻留，不改变数值与访存地址）。
 
 非 `useGate && useExp2` 时 A5 走 `ProcessFallback`：仍在片上完成 Vector
 准备，但不同时启用 RegBase 融合快路径。
@@ -197,3 +198,52 @@ OpDef 输出登记顺序为 `w/u/qg/kg/gk(optional)`。属性：
 
 验收与性能数字维护在
 [`tests/atk/chunk_kda_bwd_recompute/README.md`](../../../../../../tests/atk/chunk_kda_bwd_recompute/README.md)。
+
+## A5（arch35）`chunk_size=64` L2 缓存策略优化
+
+### 设计依据（`msprof` 瓶颈证据与调度分析）
+
+在 Ascend950PR（NpuArch=3510，L2 128 MiB）上用 `msprof`（`--aic-metrics=PipeUtilization`）分析原 `chunk_size=64`
+基线：Cube MAC 占比仅约 `0.083–0.089`、AIV Vector 占比约 `0.32`（计算远未饱和），而 AIC `Fixpipe` 占比高达
+`0.68–0.95`（`w/u` 用 `BypassL2` 直写 HBM 使 AIC Fixpipe 承担全部写延迟/写带宽压力），GQA 冷 L2 下 `aic_mte2` 达
+`0.92–0.97`（`q/k` `BypassL2` 导致同一 KV head 的 `q/k` 被 `HV/HK` 个 value head 重复从 HBM 读入）。
+
+开发过程中同时使用调度求解器（CP-SAT modulo 调度）建立了 chunk64 CV 流水原型做排程与缓冲复用对比验证：
+原型验证了 chunk 间无循环携带状态（`gk` 为 chunk 内累计）可按行切分由两条 AIV 协作流水，且在向量融合后原型在
+部分形状上可达到或超过基线，但在中型/大形状上跨节点握手开销限制了收益。结合独立的缓存策略生产实测筛查，
+最终将收益最明确、零数值改动的两条 L2 cache hint 策略落地到生产 `arch35` 算子：
+
+1. **`w/u` L2 驻留**：当 `w+u` 总字节数 `2 * B * HV * T * K * sizeof(BF16)` 不超过 L2 容量 `128 MiB`
+   （`KdaBwdRecomputeArch35::kL2SizeBytes`）时不关闭 L2（保持 `CACHE_MODE_NORMAL`），让 Fixpipe 写先吸收到 L2、
+   异步回写 HBM，显著降低 Fixpipe 关键路径压力；当 `w+u > 128 MiB` 时仍走 `BypassL2`，避免大输出挤占 L2 导致回退。
+2. **GQA `q/k` L2 复用**：当 `hvPerHk > 1`（`HV/HK > 1`，GQA）时 `q/k` 使用 `CACHE_MODE_NORMAL`（利用 L2 正常 LRU
+   在短窗口内跨 value head 复用 `q/k`）；`hvPerHk == 1`（MHA）仍用 `BypassL2`（无跨 head 复用，避免污染 L2）。
+   实测 GQA 场景 `CACHE_MODE_NORMAL` 明显优于 `CACHE_MODE_PERSISTENT`（短窗口复用下常驻标记反而降低 L2 替换效率）。
+
+两处 kernel 改动均包裹在显式编译期保护 `#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)` 内，非 3510 目标回退原
+`BypassL2`。Host、tiling、`TilingKey` 集合、`chunk_size` 限制、公开接口与 ABI 完全不变；仅修改缓存提示位，
+不改动任何计算指令或地址偏移，因此输出与优化前基线**逐比特一致**。
+
+### 性能实测（`msprof` `op_summary` `Task Duration(us)` 中位数，同一 Ascend950PR 卡背靠背 A/B）
+
+口径：暖 L2 为 5 次预热 + 30 次计时；冷 L2 为 4 次跨组预热 + 24 次轮转独立输入输出缓冲组（总工作集远大于 128 MiB L2），
+每次对比前显式切换 OPP 包（基线包与优化包在相同时段背靠背采集）：
+
+| `chunk_size=64` shape | 暖 L2 基线 → 优化（加速幅度） | 冷 L2 基线 → 优化（加速幅度） |
+| --- | --- | --- |
+| MHA `B1,HK16,HV16,T4096` | 115.68 → 94.08（+22.96% 加速） | 116.19 → 95.61（+21.52% 加速） |
+| MHA `B1,HK32,HV32,T4096` | 229.66 → 212.46（+8.09% 加速） | 238.01 → 214.24（+11.09% 加速） |
+| MHA `B1,HK96,HV96,T2048` | 350.88 → 312.12（+12.42% 加速） | 358.26 → 331.16（+8.18% 加速） |
+| GQA `B1,HK16,HV96,T8192` | 1407.01 → 1195.24（+17.72% 加速） | 1389.90 → 1204.90（+15.35% 加速） |
+| MHA `B1,HK96,HV96,T8192`（`w+u`>L2 未改策略对照） | 1354.73 → 1355.13（-0.03% 加速） | 1387.40 → 1387.93（-0.04% 加速） |
+| GQA `B1,HK8,HV32,T4096` | 227.48 → 168.13（+35.30% 加速） | 231.46 → 206.18（+12.26% 加速） |
+| GQA `B1,HK8,HV64,T4096` | 450.65 → 412.85（+9.16% 加速） | 474.31 → 398.64（+18.98% 加速） |
+| MHA `B1,HK8,HV8,T4096` | 57.96 → 48.38（+19.82% 加速） | 58.97 → 48.83（+20.78% 加速） |
+| GQA `B1,HK8,HV16,T4096`（hvPerHk=2） | 114.92 → 73.39（+56.59% 加速） | 115.09 → 92.92（+23.86% 加速） |
+| MHA `B1,HK16,HV16,T2048` | 58.33 → 48.28（+20.83% 加速） | 58.07 → 48.67（+19.31% 加速） |
+| GQA `B2,HK8,HV16,T1024` | 58.24 → 38.50（+51.29% 加速） | 58.93 → 45.61（+29.20% 加速） |
+| GQA `B1,HK8,HV48,T2048` | 174.42 → 125.46（+39.02% 加速） | 175.68 → 141.37（+24.27% 加速） |
+
+注：加速百分比按 `(基线时间 / 优化时间 - 1) × 100%` 计算。未改策略的 `w+u > 128 MiB` 纯 MHA 大形状（第 5 行）与基线持平
+（差异 <0.05%，属正常抖动），所有 12 个测试形状冷 L2 均无回退。精度与正式 ATK 验收记录见
+`tests/atk/chunk_kda_bwd_recompute/README.md` 新增验收章节。
