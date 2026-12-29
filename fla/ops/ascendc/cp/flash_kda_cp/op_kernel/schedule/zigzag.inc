@@ -82,7 +82,14 @@ __global__ __mix__(1, 2) void KdaCpZigzag(uint64_t ffts, GM_ADDR arena, GM_ADDR 
                 }
 #ifdef FLA_CP_EXTENDED
                 FinishExtended(bank,output+RowBytes(begin,view.heads,h),view.heads*K,width,tiles,
-                               crossing && !side && last,StateRow(final,side,view.heads,h),view.mode & Contract::StateVK);
+                               crossing && !side && last,StateRow(final,side,view.heads,h),view.mode & Contract::StateVK
+#ifdef FLA_CP_IO
+                               // MR has one logical piece per side, including a split turn.
+                               // The stripe traversal order need not match the tensor order.
+                               , inputs.io, uint64_t(side)*tiles*view.heads+h,
+                               uint64_t(h)*view.tokens+begin, int64_t(side)*view.heads+h
+#endif
+                               );
 #else
                 Finish(bank, output + RowBytes(begin, view.heads, h), view.heads * K, width,
                        tiles, crossing && !side && last);

@@ -255,7 +255,7 @@ bool BuildZigzag(const FlashKdaCpTopology &t, const FlashKdaCpShape &s,
         slice.Bind(plan);
         return true;
     }
-    if (b.saves != Contract::Saves::None || b.protocol == FLASH_KDA_CP_RELAY) {
+    if ((b.saves != Contract::Saves::None && !b.protocol) || b.protocol == FLASH_KDA_CP_RELAY) {
         plan.route = FLASH_KDA_CP_ZIGZAG_C1;
         plan.words = HeaderWords;
         return true;
