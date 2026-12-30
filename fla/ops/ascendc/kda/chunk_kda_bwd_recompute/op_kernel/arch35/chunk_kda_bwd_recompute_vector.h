@@ -159,7 +159,11 @@ private:
     static constexpr uint32_t kRhsElems = KdaBwdRecomputeArch35::kUbPitch * KdaBwdRecomputeArch35::kPairN;
     static constexpr uint32_t kRhsBytes = kRhsElems * sizeof(QkType);
     static constexpr uint32_t kLogOffset = kRhsBytes + 2 * kSlotBytes;
-    static_assert(kLogOffset + kLogCacheHeads * sizeof(float) <= 248 * 1024);
+    // Physical AIV UB is 253952 B (248 KiB). Fast-path fixed layout uses
+    // 32.5 KiB RHS + 2 * 97 KiB slots + 1 KiB A_log = 227.5 KiB (232960 B),
+    // leaving 20.5 KiB (20992 B) free above kLogEnd for stack/metadata.
+    static constexpr uint32_t kFastUbBudgetBytes = 248 * 1024;
+    static_assert(kLogOffset + kLogCacheHeads * sizeof(float) + 20 * 1024 <= kFastUbBudgetBytes);
 
     // This path owns UB and the local events exclusively. Only the fallback
     // uses TPipe allocation. Offsets here are bytes, lengths are elements.
@@ -561,6 +565,7 @@ private:
         PipeBarrier<PIPE_V>();
 
         if (hasALog_) {
+            // h >= kLogCacheHeads reads coherent GM A_log directly (host H2D input, no MTE2->UB cache).
             const float logA = h < kLogCacheHeads ? aLogAll.GetValue(h) : aLogTensor_.GetValue(h);
             Duplicate(expAVec, logA, K_);
             PipeBarrier<PIPE_V>();

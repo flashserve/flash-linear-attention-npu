@@ -1092,7 +1092,7 @@
   {
     "id": 5,
     "default_seed": 20260817,
-    "name": "chunk_kda_bwd_recompute_0000_c64_model_mha_h16_t4096",
+    "name": "chunk_kda_bwd_recompute_0000_BSND_noGVA_V128_T512",
     "aclnn_name": "",
     "version": "v2.1",
     "api": "pytorch",
@@ -1140,7 +1140,7 @@
         "required": true,
         "dtype": "non_param",
         "shape": null,
-        "range_values": "{\"dtype\":\"bf16\",\"K\":128,\"V\":128,\"g_dtype\":\"bf16\",\"beta_dtype\":\"bf16\",\"use_gate\":true,\"use_exp2\":true,\"has_dt_bias\":true,\"lower_bound\":-5.0,\"B\":1,\"HK\":16,\"HV\":16,\"T\":4096,\"chunk_size\":64,\"name\":\"c64_model_mha_h16_t4096\",\"op\":\"chunk_kda_bwd_recompute\",\"case_id\":5,\"seed\":20260817,\"route\":\"ascendc\",\"soc\":\"ascend950\"}",
+        "range_values": "{\"name\":\"BSND_noGVA_V128_T512\",\"dtype\":\"bf16\",\"B\":1,\"HK\":4,\"HV\":4,\"T\":512,\"K\":128,\"V\":128,\"chunk_size\":64,\"g_dtype\":\"bf16\",\"beta_dtype\":\"bf16\",\"use_gate\":true,\"use_exp2\":true,\"has_dt_bias\":true,\"lower_bound\":-5.0,\"op\":\"chunk_kda_bwd_recompute\",\"case_id\":5,\"seed\":20260817,\"route\":\"ascendc\",\"soc\":\"ascend950\"}",
         "backward": false
       },
       {
@@ -1167,7 +1167,7 @@
         "required": true,
         "dtype": "int",
         "shape": null,
-        "range_values": 16,
+        "range_values": 4,
         "backward": false
       },
       {
@@ -1176,7 +1176,7 @@
         "required": true,
         "dtype": "int",
         "shape": null,
-        "range_values": 16,
+        "range_values": 4,
         "backward": false
       },
       {
@@ -1185,7 +1185,7 @@
         "required": true,
         "dtype": "int",
         "shape": null,
-        "range_values": 4096,
+        "range_values": 512,
         "backward": false
       },
       {
