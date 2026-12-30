@@ -473,6 +473,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         tilingData_.vStep = RGDR_REQUIRED_DIM;
         tilingData_.stateOutBufferNum = 1;
         tilingData_.attnOutBufferNum = 1;
+        tilingData_.tokenTile = static_cast<uint32_t>(tokenTile);
         return ge::GRAPH_SUCCESS;
     }
     if (compileInfo_.isA6) {
@@ -548,6 +549,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         tilingData_.vStep = selectedVStep;
         tilingData_.stateOutBufferNum = 1;
         tilingData_.attnOutBufferNum = 1;
+        tilingData_.tokenTile = static_cast<uint32_t>(tokenTile);
         return ge::GRAPH_SUCCESS;
     }
     constexpr uint32_t fixedUbBytes = 162240;
@@ -559,6 +561,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
     tilingData_.vStep = RGDR_REQUIRED_DIM;
     tilingData_.stateOutBufferNum = 2;
     tilingData_.attnOutBufferNum = 2;
+    tilingData_.tokenTile = 8U;
     return ge::GRAPH_SUCCESS;
 }
 

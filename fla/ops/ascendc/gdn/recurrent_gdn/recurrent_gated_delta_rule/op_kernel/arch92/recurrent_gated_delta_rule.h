@@ -448,7 +448,8 @@ public:
         cachedDtBias_ = 0.0f;
         B_ = tilingData->b;
         T_ = tilingData->t;
-        tokenTile_ = RecurrentGatedDeltaRule::SelectA6TokenTile(T_, B_);
+        tokenTile_ = (tilingData->tokenTile == SHORT_TOKEN_TILE) ?
+                     SHORT_TOKEN_TILE : MAX_TOKEN_TILE;
         NK_ = tilingData->nk;
         NV_ = tilingData->nv;
         vStep_ = static_cast<uint16_t>(
@@ -509,14 +510,6 @@ public:
         acceptedInt32Gm_.SetGlobalBuffer((__gm__ int32_t *)params.numAcceptedTokens);
         attnOutGm_.SetGlobalBuffer((__gm__ outType *)params.attnOut);
         finalStateGm_.SetGlobalBuffer((__gm__ stateType *)params.finalState);
-        queryAligned_ = (reinterpret_cast<uintptr_t>(params.query) & (DATA_BLOCK_BYTES - 1U)) == 0U;
-        keyAligned_ = (reinterpret_cast<uintptr_t>(params.key) & (DATA_BLOCK_BYTES - 1U)) == 0U;
-        valueAligned_ = (reinterpret_cast<uintptr_t>(params.value) & (DATA_BLOCK_BYTES - 1U)) == 0U;
-        initStateAligned_ = (stateInStride2_ == REQUIRED_DIM) &&
-                            ((reinterpret_cast<uintptr_t>(params.initState) & (DATA_BLOCK_BYTES - 1U)) == 0U);
-        finalStateAligned_ = (stateOutStride2_ == REQUIRED_DIM) &&
-                             ((reinterpret_cast<uintptr_t>(params.finalState) & (DATA_BLOCK_BYTES - 1U)) == 0U);
-        attnOutAligned_ = (reinterpret_cast<uintptr_t>(params.attnOut) & (DATA_BLOCK_BYTES - 1U)) == 0U;
         InitBuffers();
     }
 
@@ -627,8 +620,6 @@ private:
         uint32_t initialBank = 0;
         uint32_t bufferPhase = 0;
         uint32_t stateIoPhase = 0;
-        uint64_t prevSlot0 = INVALID_STATE_SLOT;
-        uint64_t prevSlot1 = INVALID_STATE_SLOT;
         // Launch both initial-state and first-input MTE2 DMAs for task 0 before
         // scanning task 1 metadata so task 0 incurs zero scalar lookahead bubble.
         CopyInitialState(task, initialBank);
@@ -641,11 +632,11 @@ private:
             if (task.seq1 - task.seq0 == 1) {
                 ProcessSingleTokenHead<HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE>(
                     task, initialBank, nextTask, nextInitialBank, hasNextTask,
-                    bufferPhase, stateIoPhase, prevSlot0, prevSlot1);
+                    bufferPhase, stateIoPhase);
             } else {
                 ProcessMultiTokenHead<HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE>(
                     task, initialBank, nextTask, nextInitialBank, hasNextTask,
-                    bufferPhase, stateIoPhase, prevSlot0, prevSlot1);
+                    bufferPhase, stateIoPhase);
             }
             if (!hasNextTask) {
                 return;
@@ -754,17 +745,12 @@ private:
                                      stateInStride1_ * task.head +
                                      stateInStride2_ * task.vOffset;
         LocalTensor<stateType> stateInput = stateBanks_[bank].template ReinterpretCast<stateType>();
+        const DataCopyExtParams params{
+            vStep_, REQUIRED_DIM * sizeof(stateType),
+            static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
+        const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
         Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[bank]);
-        if (initStateAligned_ && ((stateOffset * sizeof(stateType)) & (DATA_BLOCK_BYTES - 1U)) == 0U) {
-            DataCopy(stateInput, initStateGm_[stateOffset],
-                     static_cast<uint32_t>(vStep_) * REQUIRED_DIM);
-        } else {
-            const DataCopyExtParams params{
-                vStep_, REQUIRED_DIM * sizeof(stateType),
-                static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
-            const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
-            DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
-        }
+        DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
         Mutex::Unlock<PIPE_MTE2>(STATE_MUTEX[bank]);
     }
 
@@ -809,23 +795,9 @@ private:
         const DataCopyExtParams vParams{1, vBytes, 0, 0, 0};
         const DataCopyPadExtParams<inType> qkvPad{false, 0, 0, static_cast<inType>(0)};
         Mutex::Lock<PIPE_MTE2>(INPUT_MUTEX[buffer]);
-        if (queryAligned_ && ((qOffset * sizeof(inType)) & (DATA_BLOCK_BYTES - 1U)) == 0U) {
-            DataCopy(qTile_[buffer], queryGm_[qOffset], REQUIRED_DIM);
-        } else {
-            DataCopyPad(qTile_[buffer], queryGm_[qOffset], qkParams, qkvPad);
-        }
-        if (keyAligned_ && ((kOffset * sizeof(inType)) & (DATA_BLOCK_BYTES - 1U)) == 0U) {
-            DataCopy(kTile_[buffer], keyGm_[kOffset], REQUIRED_DIM);
-        } else {
-            DataCopyPad(kTile_[buffer], keyGm_[kOffset], qkParams, qkvPad);
-        }
-        if (valueAligned_ &&
-            ((vGmOffset * sizeof(inType)) & (DATA_BLOCK_BYTES - 1U)) == 0U &&
-            (vBytes & (DATA_BLOCK_BYTES - 1U)) == 0U) {
-            DataCopy(vTile_[buffer], valueGm_[vGmOffset], vStep_);
-        } else {
-            DataCopyPad(vTile_[buffer], valueGm_[vGmOffset], vParams, qkvPad);
-        }
+        DataCopyPad(qTile_[buffer], queryGm_[qOffset], qkParams, qkvPad);
+        DataCopyPad(kTile_[buffer], keyGm_[kOffset], qkParams, qkvPad);
+        DataCopyPad(vTile_[buffer], valueGm_[vGmOffset], vParams, qkvPad);
         const uint64_t scalarOffset = start * NV_ + task.head;
         if constexpr (HAS_G) {
             constexpr uint32_t scalarRow = DATA_BLOCK_BYTES / sizeof(gType);
@@ -948,15 +920,6 @@ private:
         const uint64_t offset = stateOutStride0_ * stateSlot +
                                 stateOutStride1_ * head +
                                 stateOutStride2_ * vOffset;
-        if (finalStateAligned_ && ((offset * sizeof(stateType)) & (DATA_BLOCK_BYTES - 1U)) == 0U) {
-            const uint32_t count = static_cast<uint32_t>(vStep_) * REQUIRED_DIM;
-            if constexpr (std::is_same<stateType, float>::value) {
-                DataCopy(finalStateGm_[offset], stateBanks_[bank], count);
-            } else {
-                DataCopy(finalStateGm_[offset], stateIo_[stateIoBuffer], count);
-            }
-            return;
-        }
         const DataCopyExtParams params{
             vStep_, REQUIRED_DIM * sizeof(stateType), 0,
             static_cast<uint32_t>((stateOutStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0};
@@ -971,15 +934,8 @@ private:
                                                   uint64_t head, uint16_t vOffset)
     {
         const uint64_t offset = (static_cast<uint64_t>(seq0) * NV_ + head) * REQUIRED_DIM + vOffset;
-        const uint32_t outBytes = static_cast<uint32_t>(vStep_) * sizeof(outType);
-        if (attnOutAligned_ &&
-            ((offset * sizeof(outType)) & (DATA_BLOCK_BYTES - 1U)) == 0U &&
-            (outBytes & (DATA_BLOCK_BYTES - 1U)) == 0U) {
-            DataCopy(attnOutGm_[offset], attnTileOut_[buffer], vStep_);
-        } else {
-            const DataCopyExtParams params{1, outBytes, 0, 0, 0};
-            DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
-        }
+        const DataCopyExtParams params{1, static_cast<uint32_t>(vStep_) * sizeof(outType), 0, 0, 0};
+        DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
     }
 
     __aicore__ inline void CopyAttnOut(uint32_t buffer, int64_t start, uint16_t rows,
@@ -993,17 +949,18 @@ private:
         DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
     }
 
-    // Dedicated single-token decode fast path: bypasses 32-token tile loops,
-    // checkpoint run pre-scanning, and secondary state-bank locking, while
-    // launching PIPE_V compute ahead of next-task MTE2 prefetch to avoid
-    // task-0 startup bubbles.
+    // Dedicated single-token decode fast path: bypasses 32-token tile loops and
+    // checkpoint run pre-scanning, while launching PIPE_V compute ahead of
+    // next-task MTE2 prefetch to avoid task-0 startup bubbles. FP32 keeps
+    // src/dst banks separate so PIPE_V and PIPE_MTE3 stay decoupled; BF16 writes
+    // directly to the double-buffered stateIo_ staging slot.
     template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
               bool BETA_SIGMOID, bool ALLOW_NEGATIVE>
     __aicore__ inline void ProcessSingleTokenHead(
         const TaskInfo &task, uint32_t bank,
         const TaskInfo &nextTask, uint32_t &nextInitialBank,
         bool hasNextTask, uint32_t &bufferPhase,
-        uint32_t &stateIoPhase, uint64_t &prevSlot0, uint64_t &prevSlot1)
+        uint32_t &stateIoPhase)
     {
         const uint32_t buf = bufferPhase;
         bufferPhase = buf ^ 1U;
@@ -1018,11 +975,16 @@ private:
         Mutex::Lock<PIPE_V>(INPUT_MUTEX[buf]);
         Mutex::Lock<PIPE_V>(OUTPUT_MUTEX[buf]);
         Mutex::Lock<PIPE_V>(STATE_MUTEX[bank]);
+        uint32_t outBank = bank;
         if constexpr (std::is_same<stateType, float>::value) {
+            const uint32_t dstBank = (bank + 1U) % STATE_BANKS;
+            outBank = dstBank;
+            Mutex::Lock<PIPE_V>(STATE_MUTEX[dstBank]);
             ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
                        BETA_SIGMOID, ALLOW_NEGATIVE,
                        false, true, false>(
-                buf, buf, 0, bank, bank, stateIoBuffer, aLog, dtBias);
+                buf, buf, 0, bank, dstBank, stateIoBuffer, aLog, dtBias);
+            Mutex::Unlock<PIPE_V>(STATE_MUTEX[dstBank]);
         } else {
             if (storeCheckpoint) {
                 Mutex::Lock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
@@ -1045,35 +1007,27 @@ private:
         // Overlap next-task MTE2 initial-state + single-token input DMA with
         // the ~2500-cycle VF execution just queued onto PIPE_V.
         if (hasNextTask) {
-            nextInitialBank = (bank + 1U) % STATE_BANKS;
+            if constexpr (std::is_same<stateType, float>::value) {
+                nextInitialBank = (bank + 2U) % STATE_BANKS;
+            } else {
+                nextInitialBank = (bank + 1U) % STATE_BANKS;
+            }
             CopyInitialState(nextTask, nextInitialBank);
             CopyFirstInput<HAS_G>(nextTask, bufferPhase);
         }
 
         if constexpr (!std::is_same<stateType, float>::value) {
-            (void)prevSlot0;
-            (void)prevSlot1;
             if (storeCheckpoint) {
                 Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
-                CopyStateOut(bank, stateIoBuffer, outputSlot, task.head, task.vOffset);
+                CopyStateOut(outBank, stateIoBuffer, outputSlot, task.head, task.vOffset);
                 Mutex::Unlock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
                 stateIoPhase ^= 1U;
             }
         } else {
             if (storeCheckpoint) {
-                if (outputSlot == prevSlot0 || outputSlot == prevSlot1) {
-                    PipeBarrier<PIPE_MTE3>();
-                    prevSlot1 = INVALID_STATE_SLOT;
-                } else {
-                    prevSlot1 = prevSlot0;
-                }
-                prevSlot0 = outputSlot;
-                Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[bank]);
-                CopyStateOut(bank, stateIoBuffer, outputSlot, task.head, task.vOffset);
-                Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[bank]);
-            } else {
-                prevSlot1 = prevSlot0;
-                prevSlot0 = INVALID_STATE_SLOT;
+                Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[outBank]);
+                CopyStateOut(outBank, stateIoBuffer, outputSlot, task.head, task.vOffset);
+                Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[outBank]);
             }
         }
 
@@ -1088,7 +1042,7 @@ private:
         const TaskInfo &task, uint32_t initialBank,
         const TaskInfo &nextTask, uint32_t &nextInitialBank,
         bool hasNextTask, uint32_t &bufferPhase,
-        uint32_t &stateIoPhase, uint64_t &prevSlot0, uint64_t &prevSlot1)
+        uint32_t &stateIoPhase)
     {
         float aLog = 0.0f;
         float dtBias = 0.0f;
@@ -1097,6 +1051,8 @@ private:
         const int64_t tileSpan = static_cast<int64_t>(tokenTile_);
         uint32_t currentBank = initialBank;
         uint32_t tileIndex = 0;
+        uint64_t prevSlot0 = INVALID_STATE_SLOT;
+        uint64_t prevSlot1 = INVALID_STATE_SLOT;
         uint64_t curSlot = hasAcceptedTokens_ ?
             LoadStateSlotAt(baseMetaOffset) : task.stateSlot;
         for (int64_t start = task.seq0; start < task.seq1; start += tileSpan, ++tileIndex) {
@@ -1137,18 +1093,38 @@ private:
                 }
 
                 const uint32_t stateIoBuffer = stateIoPhase;
+                const uint32_t srcBank = currentBank;
                 uint32_t liveBank = currentBank;
 
                 if constexpr (std::is_same<stateType, float>::value) {
+                    liveBank = (currentBank + 1U) % STATE_BANKS;
+                    // Only lock srcBank on PIPE_V for the initial MTE2-loaded bank.
+                    // Subsequent runs only read srcBank while writing rotated liveBank,
+                    // keeping PIPE_V concurrent with PIPE_MTE3 CopyStateOut(srcBank).
+                    const bool lockSrcBank = (tileIndex == 0U && runStart == 0U);
+                    if (lockSrcBank) {
+                        Mutex::Lock<PIPE_V>(STATE_MUTEX[srcBank]);
+                    }
                     Mutex::Lock<PIPE_V>(STATE_MUTEX[liveBank]);
-                    ComputeMidRun<HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE>(
-                        inputBuffer, outputBuffer, runStart,
-                        static_cast<uint16_t>(runEnd - runStart + 1U),
-                        liveBank, aLog, dtBias);
+                    ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                               BETA_SIGMOID, ALLOW_NEGATIVE,
+                               false, true, false>(
+                        inputBuffer, outputBuffer, runStart, srcBank, liveBank,
+                        stateIoBuffer, aLog, dtBias);
+                    if (runEnd > runStart) {
+                        PipeBarrier<PIPE_V>();
+                        ComputeMidRun<HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE>(
+                            inputBuffer, outputBuffer,
+                            static_cast<uint16_t>(runStart + 1U),
+                            static_cast<uint16_t>(runEnd - runStart),
+                            liveBank, aLog, dtBias);
+                    }
                     Mutex::Unlock<PIPE_V>(STATE_MUTEX[liveBank]);
+                    if (lockSrcBank) {
+                        Mutex::Unlock<PIPE_V>(STATE_MUTEX[srcBank]);
+                    }
                 } else {
                     const bool isInitialRun = (tileIndex == 0U && runStart == 0U);
-                    const uint32_t srcBank = currentBank;
                     liveBank = isInitialRun ? ((currentBank + 1U) % STATE_BANKS) : currentBank;
                     Mutex::Lock<PIPE_V>(STATE_MUTEX[srcBank]);
                     if (isInitialRun) {
@@ -1229,7 +1205,15 @@ private:
                 }
 
                 if (hasNextTask && isLastToken) {
-                    nextInitialBank = (liveBank + 1U) % STATE_BANKS;
+                    uint32_t candidate = (liveBank + 1U) % STATE_BANKS;
+                    if (candidate == srcBank) {
+                        candidate = (candidate + 1U) % STATE_BANKS;
+                    }
+                    nextInitialBank = candidate;
+                    // Drain any prior PIPE_V reader / PIPE_MTE3 writer on nextInitialBank
+                    // before MTE2 prefetches nextTask into it.
+                    Mutex::Lock<PIPE_V>(STATE_MUTEX[nextInitialBank]);
+                    Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextInitialBank]);
                     CopyInitialState(nextTask, nextInitialBank);
                 }
                 if constexpr (!std::is_same<stateType, float>::value) {
@@ -1334,12 +1318,6 @@ private:
     bool useGateInKernel_;
     bool useBetaSigmoid_;
     bool allowNegEigval_;
-    bool queryAligned_;
-    bool keyAligned_;
-    bool valueAligned_;
-    bool initStateAligned_;
-    bool finalStateAligned_;
-    bool attnOutAligned_;
     float scale_;
     uint64_t blockIdx_;
 };

@@ -331,9 +331,11 @@ inline aclnnStatus CheckParams(const Params &p, CheckedMeta &meta)
             }
         }
     }
+    constexpr size_t kOutIndex = 3;
+    constexpr size_t kStateIndex = 4;
     for (size_t i = 0; i < kTensorCount; ++i) {
         const auto &input = tensors[i];
-        if (!input.second || std::string(input.first) == "state" || std::string(input.first) == "out") continue;
+        if (!input.second || i == kOutIndex || i == kStateIndex) continue;
         const bool overlapsState = HasTensorOverlapWithRanges(
             p.state, stateRange, stateContiguous, input.second, ranges[i]);
         if (overlapsState || HasTensorOverlapWithRanges(
@@ -427,6 +429,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
             return nullptr;
         }
         if (op::IsContiguous(tensor) && tensor->GetViewOffset() == 0 &&
+            tensor->GetStorageShape() == tensor->GetViewShape() &&
             tensor->GetViewFormat() == op::Format::FORMAT_ND &&
             tensor->GetStorageFormat() == op::Format::FORMAT_ND) {
             return tensor;
