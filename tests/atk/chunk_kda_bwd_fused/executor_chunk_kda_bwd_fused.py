@@ -547,12 +547,14 @@ def cpu_benchmark(inputs, spec):
         return a.bfloat16().float() @ b.bfloat16().float()
     daqk = torch.zeros_like(x["Aqk"], dtype=torch.float32)
     dqraw = torch.zeros_like(x["q"], dtype=torch.float32)
-    dvscan = torch.zeros_like(x["v"], dtype=torch.bfloat16)
+    products = torch.zeros_like(x["v"], dtype=torch.float32)
     dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
     chunks = []
     for batch, begin, end, chunk_begin in sequences(spec):
         spans = list(enumerate(range(begin, end, 32), chunk_begin))
-        chunks.extend((batch, local, start, min(32, end-start)) for local, (_, start) in enumerate(spans))
+        # Reverse each sequence independently, retaining the packed H cache index.
+        for chunk, start in reversed(spans):
+            chunks.append((batch, chunk, start, min(32, end - start), chunk == chunk_begin))
         for head in range(spec["H"]):
             state = torch.zeros((128,128), dtype=torch.float32)
             for chunk, start in reversed(spans):
@@ -568,12 +570,12 @@ def cpu_benchmark(inputs, spec):
                 dhout[batch,chunk,head] = dh
                 dvstate = mm(x["kg"][ix].float(), dh)
                 ds = bf(dvlocal + dvstate)
-                dvscan[ix] = ds
                 qg_scaled = x["qg"][ix]
                 termq = mm(qg_scaled.T, do)
                 p = mm(x["Akk"][ix][..., :stop-start].float().T, ds)
+                products[ix] = p
                 g = x["gk"][ix].float() * math.log(2)
-                bke = x["beta"][ix].float()[:, None] * x["k"][ix].float() * g.exp()
+                bke = x["k"][ix].float() * g.exp() * x["beta"][ix].float()[:, None]
                 termw = mm(bke.T, p)
                 decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
                 state = state*decay[:,None] + termq - termw
@@ -581,11 +583,10 @@ def cpu_benchmark(inputs, spec):
     data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
             for k,v in x.items() if v is not None}
     data["a_log"] = data.pop("A_log").float()
-    data["akk"] = data.pop("Akk")
     data["beta"] = data["beta"].float()
     data["raw_g"] = data["raw_g"].float()
     data.setdefault("dt_bias", torch.zeros((spec["H"],128),dtype=torch.float32))
-    for key,value in (("dAqk",daqk),("dq_raw",dqraw),("dh",dhout),("dv_scan",dvscan)):
+    for key,value in (("dAqk",daqk),("dq_raw",dqraw),("dh",dhout),("p",products)):
         data[key] = value.squeeze(0) if packed else value
     fs = dict(B=spec["B"],H=spec["H"],T=spec["T"],lengths=spec.get("seqlens") if packed else None,
               rank=3 if packed else 4,norm=spec["with_l2"],
@@ -606,12 +607,40 @@ def round_bfloat16(value):
     rounded = torch.ldexp(torch.ldexp(value, -step).round(), step)
     return rounded.bfloat16()
 
-def _finalize_benchmark(data, spec, chunks):
-    """Use eight-row tiles to bound the FP32 exponential factors."""
-    dtype = torch.float32
+def _paired_mm(a, b, *, split_rhs=True):
+    """BF16 products with FP32 accumulation, omitting the low-by-low term."""
+    ah = a.bfloat16().float()
+    al = (a - ah).bfloat16().float()
+    if not split_rhs:
+        # H and v_new are already BF16 caches.
+        return ah @ b + al @ b
+    bh = b.bfloat16().float()
+    bl = (b - bh).bfloat16().float()
+    return ah @ bl + al @ bh + ah @ bh
 
-    def mm(a, b):
-        return a.bfloat16().float() @ b.bfloat16().float()
+
+def _gate_benchmark(dg, raw, log_a, lower_bound):
+    # The second 16-row band supplies the initial suffix for the first band.
+    suffix = torch.zeros_like(dg[0])
+    scan = torch.empty_like(dg)
+    for row in reversed(range(len(dg))):
+        suffix = suffix + dg[row]
+        scan[row] = suffix
+
+    # Split exp(log_a) across two factors to avoid FP32 overflow.
+    half_scale = (log_a * 0.5).exp()
+    u = -raw.abs() * half_scale * half_scale
+    r = ((log_a + u) * 0.5).exp() / (1 + u.exp())
+    return scan * r * r * lower_bound
+
+
+def _finalize_benchmark(data, spec, chunks):
+    """Model the fused 16-row Intra tiles and per-AIV gate partials."""
+    dtype = torch.float32
+    width = 16
+
+    def exp2(value):
+        return (value * math.log(2)).exp()
 
     variable = spec['lengths'] is not None
     heads = spec['H']
@@ -622,51 +651,46 @@ def _finalize_benchmark(data, spec, chunks):
     da = torch.zeros(heads, dtype=dtype)
     bias = torch.zeros(heads, 128, dtype=dtype)
 
-    # The arch22 Finalize WY path introduced by #1190 keeps these intermediates in FP32.
-
-    for ci, (seq, local, first, rows) in enumerate(chunks):
+    partial_a = torch.zeros(heads, 2, dtype=dtype)
+    partial_bias = torch.zeros(heads, 2, 128, dtype=dtype)
+    for seq, chunk, first, rows, last_in_scan in chunks:
         for head in range(heads):
             region = (head, slice(first, first+rows)) if variable else (seq, head, slice(first, first+rows))
-            q, k, v, vn, ds, g, beta, aq, qr = [data[n][region].to(dtype) for n in
-                ('q', 'k', 'v', 'v_new', 'dv_scan', 'gk', 'beta', 'dAqk', 'dq_raw')]
-            a = data['akk'][region][:, :rows].to(dtype)
-            hh = (data['h'][ci, head] if variable else data['h'][seq, local, head]).to(dtype)
-            dh = (data['dh'][ci, head] if variable else data['dh'][seq, local, head]).to(dtype)
-            e = torch.exp2(g)
-            dw = mm(ds, hh.T)
-            ke = k * e
-            p = mm(a.T, ds)
-            dkg = mm(a.T, dw)
-            ak = -mm(p, vn.T).tril(-1)
-            state = mm(vn, dh.T) * torch.exp2(g[-1] - g)
+            q, k, v, vn, p, g, beta, aq, qr = [data[n][region].to(dtype) for n in
+                ('q', 'k', 'v', 'v_new', 'p', 'gk', 'beta', 'dAqk', 'dq_raw')]
+            hh = (data['h'][chunk, head] if variable else data['h'][seq, chunk, head]).to(dtype)
+            dh = (data['dh'][chunk, head] if variable else data['dh'][seq, chunk, head]).to(dtype)
+            e = exp2(g)
+            dkg = _paired_mm(p, hh.T, split_rhs=False)
+            ak = -_paired_mm(p, vn.T, split_rhs=False).tril(-1)
+            state = (vn @ dh.T) * exp2(g[-1] - g)
             dq = spec['scale'] * qr * e
-            dk = state - beta[:, None] * e * dkg
-            db = (v * p).sum(-1) - (k * e * dkg).sum(-1)
-            dg = q * dq - k * state - beta[:, None] * k * e * dkg
-            dg[-1] += (k * state).sum(0) + torch.exp2(g[-1]) * (hh * dh).sum(-1)
+            dk = state - dkg * e * beta[:, None]
+            db = (v * p).sum(-1) - (dkg * e * k).sum(-1)
+            dg = -k * state - dkg * e * k * beta[:, None]
+            dg[-1] += (k * state).sum(0) + e[-1] * (hh * dh).sum(-1)
+            dg += q * dq
             aq_lower = aq[:, :rows].tril(-1)
             local_q, left, right = (torch.empty_like(k) for _ in range(3))
-            width = 8
             for start in range(0, rows, width):
                 end = min(start + width, rows)
                 center = (g[start] + g[end - 1]) * .5
-                factor = torch.exp2(g[start:end] - center)
-                neg = k[:end] * torch.exp2(center - g[:end])
-                pos = torch.exp2(g[start:] - center)
-                local_q[start:end] = mm(aq_lower[start:end, :end], neg) * factor
-                left[start:end] = mm(ak[start:end, :end], neg) * factor
-                right[start:end] = (mm(aq_lower[start:, start:end].T, q[start:] * pos) +
-                                    mm(ak[start:, start:end].T, beta[start:, None] * k[start:] * pos)) / factor
+                factor = exp2(g[start:end] - center)
+                neg = k[:end] * exp2(center - g[:end])
+                pos = exp2(g[start:] - center)
+                local_q[start:end] = _paired_mm(aq_lower[start:end, :end], neg) * factor
+                left[start:end] = _paired_mm(ak[start:end, :end], neg) * factor
+                right[start:end] = (
+                    _paired_mm(aq_lower[start:, start:end].T, q[start:] * pos)
+                    + _paired_mm(ak[start:, start:end].T, k[start:] * pos * beta[start:, None])
+                ) / factor
             diag = aq[:, :rows].diag()[:, None]
             dq = dq + local_q + diag * k
             dk = dk + beta[:, None] * left + right + diag * q
             db = db + (left * k).sum(-1)
-            dg = dg + q * local_q + k * (beta[:, None] * left - right)
-            scan = dg.flip(0).cumsum(0).flip(0)
+            dg = dg + q * local_q + k * (beta[:, None] * left) - k * right
             x = data['raw_g'][region].to(dtype) + data['dt_bias'][head].to(dtype)
-            ea = data['a_log'][head].to(dtype).exp()
-            z = (-(x * ea).abs()).exp()
-            dg = scan * (spec['lower_bound'] * ea * z / (1 + z).square())
+            dg = _gate_benchmark(dg, x, data['a_log'][head], spec['lower_bound'])
             if spec['norm']:
                 dq = (dq - q * (dq * q).sum(-1, keepdim=True)) * data['q_rstd'][region].to(dtype)[:, None]
                 dk = (dk - k * (dk * k).sum(-1, keepdim=True)) * data['k_rstd'][region].to(dtype)[:, None]
@@ -674,8 +698,23 @@ def _finalize_benchmark(data, spec, chunks):
                 db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
             for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*p, db, dg)):
                 out[n][region] = value.to(out[n].dtype)
-            da[head] += (dg * x).sum()
-            bias[head] += dg.sum(0)
+            # Each AIV reduces its own rows before accumulating across chunks.
+            for lane, start in enumerate(range(0, rows, width)):
+                acc = torch.zeros(64, dtype=dtype)
+                dbias = torch.zeros(128, dtype=dtype)
+                for row in reversed(range(start, min(start + width, rows))):
+                    dbias += dg[row]
+                    product = dg[row] * x[row]
+                    acc += product[::2]
+                    acc += product[1::2]
+                partial_a[head, lane] += acc.sum()
+                partial_bias[head, lane] += dbias
+        if last_in_scan:
+            for lane in range(2):
+                da += partial_a[:, lane]
+                bias += partial_bias[:, lane]
+            partial_a.zero_()
+            partial_bias.zero_()
     for n in ('dq', 'dk', 'dv'):
         if spec['output_layout'] in ('BSND', 'TND'):
             out[n] = out[n].transpose(-3, -2).contiguous()
