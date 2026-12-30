@@ -125,9 +125,15 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
 
     auto *attrPtr = context->GetAttrs();
     OP_CHECK_NULL_WITH_CONTEXT(context, attrPtr);
-    const bool forward = *(attrPtr->GetAttrPointer<bool>(ATTR_FORWARD));
-    const int64_t rank = *(attrPtr->GetAttrPointer<int64_t>(ATTR_RANK));
-    const int64_t N = *(attrPtr->GetAttrPointer<int64_t>(ATTR_N));
+    const bool *forwardPtr = attrPtr->GetAttrPointer<bool>(ATTR_FORWARD);
+    const int64_t *rankPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_RANK);
+    const int64_t *nPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_N);
+    OP_CHECK_NULL_WITH_CONTEXT(context, forwardPtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, rankPtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, nPtr);
+    const bool forward = *forwardPtr;
+    const int64_t rank = *rankPtr;
+    const int64_t N = *nPtr;
     const bool *stateVFirstPtr = attrPtr->GetAttrPointer<bool>(ATTR_STATE_V_FIRST);
     const bool stateVFirst = stateVFirstPtr != nullptr && *stateVFirstPtr;
     if (N < 1 || N > S) {
@@ -169,6 +175,7 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
     tiling->forward = forward ? 1 : 0;
     tiling->stateVFirst = stateVFirst ? 1 : 0;
 
+    OP_CHECK_NULL_WITH_CONTEXT(context, context->GetPlatformInfo());
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const bool isA6 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();

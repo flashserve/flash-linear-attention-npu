@@ -489,9 +489,13 @@ private:
 #else
         for (int32_t r = subIdx_ * H_UB_ROWS; r < (subIdx_ + 1) * H_UB_ROWS; ++r) {
             Adds(row0F_, row1F_, -static_cast<float>(r), cb_);   // k - r
+            PipeBarrier<PIPE_V>();
             Abs(row0F_, row0F_, cb_);
+            PipeBarrier<PIPE_V>();
             Mins(row0F_, row0F_, 1.0f, cb_);
+            PipeBarrier<PIPE_V>();
             Sub(row0F_, row2F_, row0F_, cb_);                    // 1 - min(|k-r|,1)
+            PipeBarrier<PIPE_V>();
             Cast(row0Bf_, row0F_, RoundMode::CAST_RINT, cb_);
             PipeBarrier<PIPE_ALL>();
             Muls(mUb_[(r - subIdx_ * H_UB_ROWS) * cb_], row0F_, 1.0f, cb_);   // 精确搬移
@@ -505,9 +509,13 @@ private:
 #else
         for (int32_t r = subIdx_; r < CV_K; r += subNum_) {
             Adds(row0F_, row1F_, -static_cast<float>(r), cb_);   // k - r
+            PipeBarrier<PIPE_V>();
             Abs(row0F_, row0F_, cb_);
+            PipeBarrier<PIPE_V>();
             Mins(row0F_, row0F_, 1.0f, cb_);
+            PipeBarrier<PIPE_V>();
             Sub(row0F_, row2F_, row0F_, cb_);                    // 1 - min(|k-r|,1)
+            PipeBarrier<PIPE_V>();
             Cast(row0Bf_, row0F_, RoundMode::CAST_RINT, cb_);
             PipeBarrier<PIPE_ALL>();
             DataCopy(mF32_[r * cb_], row0F_, cb_);
@@ -1136,11 +1144,12 @@ private:
             } else {
                 // KDA：逐行 decay 与 +dH 合成一趟 RegBase（省一整趟遍历 + 一次 V 栅栏）
                 ApplyRowScaleAddInplaceRegbase<false>(
-                    RowScalePtr(hUb_, lo),
+                    RowScalePtr(hUb_, lo * cb_),
                     usePrevDecay ? RowScalePtr(decayPrevF_, rb) : RowScalePtr(decayF_, rb),
-                    RowScalePtr(dHUb, lo),
+                    RowScalePtr(dHUb, lo * cb_),
                     static_cast<uint16_t>(RB), static_cast<uint16_t>(cb_));
             }
+            PipeBarrier<PIPE_V>();
 #else
 #endif  // PPFM_STATE_FUSE
             AIV_SET_MTE3_V();

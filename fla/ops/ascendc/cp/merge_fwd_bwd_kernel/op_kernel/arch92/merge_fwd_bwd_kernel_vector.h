@@ -112,7 +112,9 @@ public:
                         static_cast<uint32_t>(i & 1));
                     VecSetVc(subIdx);
                 }
-                VecSetCUbFree(subIdx);
+                if (i + 1 < n_ || h + 1 < hEnd) {
+                    VecSetCUbFree(subIdx);
+                }
             }
         }
         PipeBarrier<PIPE_ALL>();
@@ -154,6 +156,7 @@ private:
             SetFlag<HardEvent::MTE2_V>(mte2ToV_);
             WaitFlag<HardEvent::MTE2_V>(mte2ToV_);
             Cast(dst, src, RoundMode::CAST_NONE, kKvElems);
+            PipeBarrier<PIPE_V>();
         }
     }
 
@@ -172,6 +175,7 @@ private:
         WaitFlag<HardEvent::MTE2_V>(mte2ToV_);
         if constexpr (!std::is_same<T, float>::value) {
             Cast(hmmBuf_.Get<float>(), bf16Buf_.Get<T>(), RoundMode::CAST_NONE, kKvElems);
+            PipeBarrier<PIPE_V>();
         }
     }
 

@@ -254,6 +254,7 @@ public:
         constexpr uint64_t numFracs = kWsSide32 / 16;
         constexpr int32_t chunkElems = static_cast<int32_t>(kWsElems32);
         Duplicate(ub_mbh_I, (InDtype)0, chunkElems);
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t stripIdx = 0; stripIdx < numFracs * 2; stripIdx++) {
             uint64_t fracsIdx = stripIdx / 2;
             uint64_t oldEvenIdx = stripIdx % 2;
@@ -264,14 +265,19 @@ public:
             uint64_t off = fracsIdx * (kWsSide32 + 16) * 16 + oldEvenIdx * 8 * 16;
             Duplicate(ub_mbh_I[off], (InDtype)1.0f, diagMask, 1, 1, 1);
         }
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_mbh_I_fp32_blk16, ub_mbh_I, AscendC::RoundMode::CAST_NONE, chunkElems);
+        AscendC::PipeBarrier<PIPE_V>();
         NzFp32Blk16ToBlk8(ub_mbh_I_fp32_blk8, ub_mbh_I_fp32_blk16, kWsSide32);
 
         AscendC::DataCopy(ub_vcs_I, ub_mbh_I, AscendC::DataCopyParams(16, 1, 0, 3));
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t i = 1; i < numFracs; i++) {
             AscendC::DataCopy(ub_vcs_I[i * 16], ub_vcs_I, AscendC::DataCopyParams(16, 1, 3, 3));
         }
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_vcs_I_fp32, ub_vcs_I, AscendC::RoundMode::CAST_NONE, kPacked32);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Duplicate(ub_idx_b32, (uint32_t)0, 4);
         SetFlag<AscendC::HardEvent::V_S>(0);
         WaitFlag<AscendC::HardEvent::V_S>(0);
@@ -302,28 +308,30 @@ public:
     __aicore__ inline void RunVcsPacked(uint64_t numValidLeaves)
     {
         AscendC::DataCopy(ub_vcs_res_fp32_T, ub_vcs_I_fp32, AscendC::DataCopyParams(1, 128, 0, 0));
+        AscendC::PipeBarrier<PIPE_V>();
         __ubuf__ float *src0Addr = reinterpret_cast<__ubuf__ float *>(ub_vcs_A_fp32.GetPhyAddr());
         __ubuf__ float *src1Addr = reinterpret_cast<__ubuf__ float *>(ub_vcs_res_fp32_T.GetPhyAddr());
         __ubuf__ float *dstAddr = reinterpret_cast<__ubuf__ float *>(ub_vcs_res_fp32_T.GetPhyAddr());
         __ubuf__ uint32_t *idxAddr = reinterpret_cast<__ubuf__ uint32_t *>(ub_idx_b32.GetPhyAddr());
         (void)numValidLeaves;
         MulReduceScatterVF(dstAddr, src0Addr, src1Addr, idxAddr, 4, 64);
+        AscendC::PipeBarrier<PIPE_V>();
         TransposeB32(ub_vcs_res_fp32, ub_vcs_res_fp32_T, kWsSide32);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void ExpandLeavesToWsNz(uint64_t numCurFracs)
     {
         AscendC::Duplicate(ub_leafInvNz16, (float)0, static_cast<int32_t>(kWsElems32));
-        SetFlag<AscendC::HardEvent::V_MTE3>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t i = 0; i < numCurFracs; i++) {
             uint64_t dstOffset = i * ((uint64_t)kWsSide32 * 16 + kFracLen);
             AscendC::DataCopy(ub_leafInvNz16[dstOffset], ub_vcs_res_fp32[i * kFracLen],
                               AscendC::DataCopyParams(1, kFracLen / 8, 0, 0));
         }
+        AscendC::PipeBarrier<PIPE_V>();
         NzFp32Blk16ToBlk8(ub_leafInvNz8, ub_leafInvNz16, kWsSide32);
-        SetFlag<AscendC::HardEvent::MTE3_V>(0);
-        WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void LoadNegAToWs(int64_t x_gm_offset, int64_t row_stride, int64_t actual_size)
@@ -344,13 +352,12 @@ public:
         SetFlag<AscendC::HardEvent::MTE2_V>(0);
         WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::Muls(ub_FullA, ub_FullA, (InDtype)(-1.0f), static_cast<int32_t>(kWsElems32));
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_FullA_fp32_blk16, ub_FullA, AscendC::RoundMode::CAST_NONE,
                       static_cast<int32_t>(kWsElems32));
-        SetFlag<AscendC::HardEvent::V_MTE3>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+        AscendC::PipeBarrier<PIPE_V>();
         NzFp32Blk16ToBlk8(ub_FullA_fp32_blk8, ub_FullA_fp32_blk16, kWsSide32);
-        SetFlag<AscendC::HardEvent::MTE3_V>(0);
-        WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     // 单 tile：最多 2 个 16×16 叶子，放在 16×64 打包的前半
@@ -374,7 +381,9 @@ public:
         SetFlag<AscendC::HardEvent::MTE2_V>(0);
         WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::Muls(ub_vcs_A, ub_vcs_A, (InDtype)(-1.0f), kPacked32);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_vcs_A_fp32, ub_vcs_A, AscendC::RoundMode::CAST_NONE, kPacked32);
+        AscendC::PipeBarrier<PIPE_V>();
         RunVcsPacked(num_valid_fracs);
         ExpandLeavesToWsNz(static_cast<uint64_t>(cur / 16));
         if (cur > 16) {
@@ -408,7 +417,9 @@ public:
         SetFlag<AscendC::HardEvent::MTE2_V>(0);
         WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::Muls(ub_vcs_A, ub_vcs_A, (InDtype)(-1.0f), kPacked32);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_vcs_A_fp32, ub_vcs_A, AscendC::RoundMode::CAST_NONE, kPacked32);
+        AscendC::PipeBarrier<PIPE_V>();
         RunVcsPacked(4);
         ExpandLeavesToWsNz(4);
 
@@ -431,13 +442,12 @@ public:
         SetFlag<AscendC::HardEvent::MTE2_V>(0);
         WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::Muls(ub_FullA, ub_FullA, (InDtype)(-1.0f), static_cast<int32_t>(kWsElems32));
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_FullA_fp32_blk16, ub_FullA, AscendC::RoundMode::CAST_NONE,
                       static_cast<int32_t>(kWsElems32));
-        SetFlag<AscendC::HardEvent::V_MTE3>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+        AscendC::PipeBarrier<PIPE_V>();
         NzFp32Blk16ToBlk8(ub_FullA_fp32_blk8, ub_FullA_fp32_blk16, kWsSide32);
-        SetFlag<AscendC::HardEvent::MTE3_V>(0);
-        WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void ExtractFromUB(AscendC::LocalTensor<float> l1Slot,

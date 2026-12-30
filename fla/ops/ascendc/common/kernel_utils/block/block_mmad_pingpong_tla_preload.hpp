@@ -170,11 +170,19 @@ public:
     static_assert(L0_TILE_K * SizeOfBits<ElementB>::value % _32B == 0, "L0TileShape::K must be 32B aligned.");
 #endif
 
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 9201)
+    static_assert((!HAS_BIAS && (L1A_STAGES + L1B_STAGES) <= 6) || (HAS_BIAS && (L1A_STAGES + L1B_STAGES) <= 5),
+        "L1 Buffer overflow: Exceeds the supported range of EVENT(0~5) on Ascend960DT");
+
+    static_assert((!HAS_BIAS && (L0A_STAGES + L0B_STAGES) <= 6) || (HAS_BIAS && (L0A_STAGES + L0B_STAGES) <= 5),
+        "L0 Buffer overflow: Exceeds the supported range of EVENT_ID(0~5) on Ascend960DT");
+#else
     static_assert((!HAS_BIAS && (L1A_STAGES + L1B_STAGES) <= 8) || (HAS_BIAS && (L1A_STAGES + L1B_STAGES) <= 7), 
         "L1 Buffer overflow: Exceeds the supported range of EVENT(0~7)");
 
     static_assert((!HAS_BIAS && (L0A_STAGES + L0B_STAGES) <= 8) || (HAS_BIAS && (L0A_STAGES + L0B_STAGES) <= 7), 
         "L0 Buffer overflow: Exceeds the supported range of EVENT_ID(0~7)");
+#endif
 
     static constexpr auto L1A_LAYOUT =
         tla::MakeLayout<ElementA, LayoutTagL1A>(tla::Int<L1_TILE_M>{}, tla::Int<L1_TILE_K>{});

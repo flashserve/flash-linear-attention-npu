@@ -560,12 +560,12 @@ private:
     static_assert(L0C_TILE_BYTES * L0C_BUFFER_COUNT <= ArchTag::L0C_SIZE,
                   "chunk_gated_delta_rule_bwd_dhu cube L0C usage exceeds arch L0C size.");
 
-    static constexpr int32_t EVENT_L1B_SCRATCH_PING = 2;
-    static constexpr int32_t EVENT_L1B_SCRATCH_PONG = 3;
-    static constexpr int32_t EVENT_K_RESIDENT_PING = 4;
-    static constexpr int32_t EVENT_K_RESIDENT_PONG = 5;
-    static constexpr int32_t EVENT_W_RESIDENT_PING = 6;
-    static constexpr int32_t EVENT_W_RESIDENT_PONG = 7;
+    static constexpr int32_t EVENT_L1B_SCRATCH_PING = 0;
+    static constexpr int32_t EVENT_L1B_SCRATCH_PONG = 1;
+    static constexpr int32_t EVENT_K_RESIDENT_PING = 2;
+    static constexpr int32_t EVENT_K_RESIDENT_PONG = 3;
+    static constexpr int32_t EVENT_W_RESIDENT_PING = 4;
+    static constexpr int32_t EVENT_W_RESIDENT_PONG = 5;
     static constexpr int32_t EVENT_L0A_PING = 0;
     static constexpr int32_t EVENT_L0B_PING = 1;
     static constexpr int32_t EVENT_L0A_PONG = 2;

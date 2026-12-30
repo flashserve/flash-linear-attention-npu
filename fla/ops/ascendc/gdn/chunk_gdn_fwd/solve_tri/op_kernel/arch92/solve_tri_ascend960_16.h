@@ -138,6 +138,7 @@ public:
     __aicore__ inline void GenLocalVcsAux()
     {
         AscendC::Duplicate(ub_gen, (InDtype)0, kFracLen);
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t stripIdx = 0; stripIdx < 2; stripIdx++) {
             uint64_t oldEvenIdx = stripIdx % 2;
             uint64_t diagMask[2] = {
@@ -147,11 +148,15 @@ public:
             uint64_t off = oldEvenIdx * 8 * 16;
             Duplicate(ub_gen[off], (InDtype)1.0f, diagMask, 1, 1, 1);
         }
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::DataCopy(ub_vcs_I, ub_gen, AscendC::DataCopyParams(16, 1, 0, 3));
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t i = 1; i < kLeavesPerVec; i++) {
             AscendC::DataCopy(ub_vcs_I[i * 16], ub_vcs_I, AscendC::DataCopyParams(16, 1, 3, 3));
         }
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_vcs_I_fp32, ub_vcs_I, AscendC::RoundMode::CAST_NONE, kVcsPackedElems);
+        AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::Duplicate(ub_idx_b32, (uint32_t)0, 4);
         SetFlag<AscendC::HardEvent::V_S>(0);
@@ -201,16 +206,20 @@ public:
     {
         AscendC::DataCopy(ub_res_fp32[slot], ub_vcs_I_fp32, AscendC::DataCopyParams(1, 128, 0, 0));
         AscendC::Muls(ub_A[slot], ub_A[slot], (InDtype)(-1.0f), kVcsPackedElems);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_A_fp32[slot], ub_A[slot], AscendC::RoundMode::CAST_NONE, kVcsPackedElems);
         // InDtype A 此后不再使用，允许下一轮 MTE2 覆盖
         SetFlag<AscendC::HardEvent::V_MTE2>(slot);
+        AscendC::PipeBarrier<PIPE_V>();
 
         __ubuf__ float *src0Addr = reinterpret_cast<__ubuf__ float *>(ub_A_fp32[slot].GetPhyAddr());
         __ubuf__ float *src1Addr = reinterpret_cast<__ubuf__ float *>(ub_res_fp32[slot].GetPhyAddr());
         __ubuf__ float *dstAddr = reinterpret_cast<__ubuf__ float *>(ub_res_fp32[slot].GetPhyAddr());
         __ubuf__ uint32_t *idxAddr = reinterpret_cast<__ubuf__ uint32_t *>(ub_idx_b32.GetPhyAddr());
         MulReduceScatterVF(dstAddr, src0Addr, src1Addr, idxAddr, 4, 64);
+        AscendC::PipeBarrier<PIPE_V>();
         TransposeB32(ub_nz_fp32[slot], ub_res_fp32[slot], kVcsPack);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_out[slot], ub_nz_fp32[slot], AscendC::RoundMode::CAST_RINT, kVcsPackedElems);
     }
 
@@ -281,6 +290,10 @@ public:
                 WaitFlag<AscendC::HardEvent::V_MTE3>(slot);
                 CopyOutPackedLeaves(slot, row_stride);
                 SetFlag<AscendC::HardEvent::MTE3_V>(slot);
+            }
+            WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<uint32_t>((myBatches - 1) % 2));
+            if (myBatches >= 2) {
+                WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<uint32_t>((myBatches - 2) % 2));
             }
             WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<uint32_t>((myBatches - 1) % 2));
             if (myBatches >= 2) {

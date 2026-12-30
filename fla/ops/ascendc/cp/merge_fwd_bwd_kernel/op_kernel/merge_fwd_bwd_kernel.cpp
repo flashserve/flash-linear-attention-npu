@@ -74,8 +74,10 @@ __global__ __aicore__ void merge_fwd_bwd_kernel(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #endif
     REGISTER_TILING_DEFAULT(MergeFwBwd::MergeFwdBwdKernelTilingData);
-    MergeFwBwd::MergeFwdBwdKernelTilingData tilingData;
-    CopyTilingFromGm(reinterpret_cast<__gm__ MergeFwBwd::MergeFwdBwdKernelTilingData *>(tiling), tilingData);
+    GET_TILING_DATA_WITH_STRUCT(MergeFwBwd::MergeFwdBwdKernelTilingData, tilingData, tiling);
+    if (workspace == nullptr) {
+        return;
+    }
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     // 3510 GetUserWorkspace() uses __get_kfc_workspace_addr() and is not shared
     // AIC/AIV. Adding sysWorkspaceSize here OOBs because `workspace` is already

@@ -273,6 +273,7 @@ public:
     {
         constexpr int32_t chunkElems = static_cast<int32_t>(kWsElems64);
         Duplicate(ub_inDtypeScratch, (InDtype)0, chunkElems);
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t stripIdx = 0; stripIdx < static_cast<uint64_t>(kNumFracs64) * 2; stripIdx++) {
             uint64_t fracsIdx = stripIdx / 2;
             uint64_t oldEvenIdx = stripIdx % 2;
@@ -283,8 +284,11 @@ public:
             uint64_t off = fracsIdx * (kChunk64 + 16) * 16 + oldEvenIdx * 8 * 16;
             Duplicate(ub_inDtypeScratch[off], (InDtype)1.0f, diagMask, 1, 1, 1);
         }
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_fp32Nz16, ub_inDtypeScratch, AscendC::RoundMode::CAST_NONE, chunkElems);
+        AscendC::PipeBarrier<PIPE_V>();
         NzFp32Blk16ToBlk8(ub_fp32Nz8, ub_fp32Nz16, kChunk64);
+        AscendC::PipeBarrier<PIPE_V>();
 
         SetFlag<AscendC::HardEvent::V_MTE3>(0);
         WaitFlag<AscendC::HardEvent::V_MTE3>(0);
@@ -336,15 +340,19 @@ public:
         SetFlag<AscendC::HardEvent::MTE2_V>(0);
         WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::Muls(ub_vcs_A, ub_vcs_A, (InDtype)(-1.0f), kVcsPackedElems32);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_vcs_A_fp32, ub_vcs_A, AscendC::RoundMode::CAST_NONE, kVcsPackedElems32);
+        AscendC::PipeBarrier<PIPE_V>();
 
         __ubuf__ float *src0Addr = reinterpret_cast<__ubuf__ float *>(ub_vcs_A_fp32.GetPhyAddr());
         __ubuf__ float *src1Addr = reinterpret_cast<__ubuf__ float *>(ub_vcs_res_fp32.GetPhyAddr());
         __ubuf__ float *dstAddr = reinterpret_cast<__ubuf__ float *>(ub_vcs_res_fp32.GetPhyAddr());
         __ubuf__ uint32_t *idxAddr = reinterpret_cast<__ubuf__ uint32_t *>(ub_idx_b32.GetPhyAddr());
         MulReduceScatterVF32(dstAddr, src0Addr, src1Addr, idxAddr, kLeavesPerVec32, kVcsPack32);
+        AscendC::PipeBarrier<PIPE_V>();
 
         TransposeB32Vcs32(ub_vcs_res_nz, ub_vcs_res_fp32, ub_fp32Nz16);
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint64_t li = 0; li < kLeavesPerVec32; li++) {
             if (li >= numCurLeaves) {
                 break;
@@ -352,6 +360,7 @@ public:
             uint32_t off = static_cast<uint32_t>(li * kVcs32NzElems);
             NzFp32Blk16ToBlk8(ub_fp32Nz8[off], ub_vcs_res_nz[off], kVcs32);
         }
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void AivPrepFullA(int64_t x_gm_offset, int64_t row_stride, int64_t actual_size)
@@ -375,8 +384,11 @@ public:
         SetFlag<AscendC::HardEvent::MTE2_V>(0);
         WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::Muls(ub_FullA, ub_FullA, (InDtype)(-1.0f), chunkElems);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(ub_FullA_fp32_blk16, ub_FullA, AscendC::RoundMode::CAST_NONE, chunkElems);
+        AscendC::PipeBarrier<PIPE_V>();
         NzFp32Blk16ToBlk8(ub_FullA_fp32_blk8, ub_FullA_fp32_blk16, kChunk64);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     // cur<=32：Transpose 后的 32×32 NZ 16×16 按 16×16 瓦片写 GM

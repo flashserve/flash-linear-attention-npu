@@ -52,7 +52,8 @@ size_t Rank(const aclTensor *tensor)
 // view shape 对齐，否则后续子算子的 tiling 会按退化的一维 storage shape 校验失败。
 void NormalizeTensorMeta(const aclTensor *tensor)
 {
-    if (tensor == nullptr) {
+    if (tensor == nullptr || tensor->GetViewOffset() != 0 ||
+        tensor->GetStorageShape().GetShapeSize() != tensor->GetViewShape().GetShapeSize()) {
         return;
     }
     auto *mutableTensor = const_cast<aclTensor *>(tensor);
@@ -87,8 +88,9 @@ aclnnStatus CopyToOutput(const aclTensor *src, const aclTensor *dst, aclOpExecut
 const aclTensor *ReuseOrAlloc(const aclTensor *publicOut, const op::Shape &shape, DataType dtype,
                               aclOpExecutor *executor)
 {
-    if (publicOut != nullptr && IsContiguous(publicOut) && publicOut->GetViewShape() == shape &&
-        publicOut->GetDataType() == dtype) {
+    if (publicOut != nullptr && IsContiguous(publicOut) && publicOut->GetViewOffset() == 0 &&
+        publicOut->GetStorageShape().GetShapeSize() == publicOut->GetViewShape().GetShapeSize() &&
+        publicOut->GetViewShape() == shape && publicOut->GetDataType() == dtype) {
         NormalizeTensorMeta(publicOut);
         return publicOut;
     }
@@ -347,39 +349,36 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         }
     }
     if (args.vNewOut != nullptr && vNewCompute != args.vNewOut) {
-        const aclTensor *vNewDst = args.vNewOut;
-        if (packed && Rank(vNewDst) == 3) {
-            vNewDst = l0op::Reshape(
-                vNewDst, MakeShape({1, valueHeads, args.seqLen, args.vDim}), executor);
-            if (!(vNewDst != nullptr)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "vNew",
-            "intermediate tensor conversion failed");
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
+        const aclTensor *vNewSrc = vNewCompute;
+        if (packed && Rank(args.vNewOut) == 3) {
+            vNewSrc = l0op::Reshape(
+                vNewCompute, MakeShape({valueHeads, args.seqLen, args.vDim}), executor);
+            if (!(vNewSrc != nullptr)) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "vNew",
+                    "intermediate tensor conversion failed");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
         }
-        if (!(CopyToOutput(vNewCompute, vNewDst, executor) == ACLNN_SUCCESS)) {
+        if (!(CopyToOutput(vNewSrc, args.vNewOut, executor) == ACLNN_SUCCESS)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "CopyToOutput(vNew)",
                 "internal stage execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
-    if (args.hOut != nullptr) {
+    if (args.hOut != nullptr && hCompute != args.hOut) {
         const aclTensor *hSrc = hCompute;
-        const aclTensor *hDst = args.hOut;
-        if (Rank(hDst) == 4) {
-            hDst = l0op::Reshape(
-                hDst, MakeShape({args.batch, args.totalChunks, valueHeads, args.kDim, args.vDim}),
-                executor);
-            if (!(hDst != nullptr)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "h",
-            "intermediate tensor conversion failed");
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
+        if (Rank(args.hOut) == 4) {
+            hSrc = l0op::Reshape(hCompute, args.hOut->GetViewShape(), executor);
+            if (!(hSrc != nullptr)) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "h",
+                    "intermediate tensor conversion failed");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
         }
-        if (!(CopyToOutput(hSrc, hDst, executor) == ACLNN_SUCCESS)) {
+        if (!(CopyToOutput(hSrc, args.hOut, executor) == ACLNN_SUCCESS)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "CopyToOutput(h)",
                 "internal stage execution failed");

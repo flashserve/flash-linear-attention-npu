@@ -40,20 +40,20 @@ CATLASS_DEVICE T Max(T a, T b) {
 namespace Catlass::Gemm::Block {
 
 struct GDNFwdHOffsets {
-    uint32_t hSrcOffset;
-    uint32_t hDstOffset;
-    uint32_t uvOffset;
-    uint32_t wkOffset;
-    uint32_t wOffset;
-    uint32_t gOffset;
-    uint32_t gkOffset;
-    uint32_t hWorkOffset;
-    uint32_t vWorkOffset;
-    uint32_t kDecayWorkOffset;
+    uint64_t hSrcOffset;
+    uint64_t hDstOffset;
+    uint64_t uvOffset;
+    uint64_t wkOffset;
+    uint64_t wOffset;
+    uint64_t gOffset;
+    uint64_t gkOffset;
+    uint64_t hWorkOffset;
+    uint64_t vWorkOffset;
+    uint64_t kDecayWorkOffset;
     uint32_t vBlockOffset;
     uint32_t vBlockDim;
-    uint32_t initialStateOffset;
-    uint32_t finalStateOffset;
+    uint64_t initialStateOffset;
+    uint64_t finalStateOffset;
     bool isInitialState;
     bool isFinalState;
     uint32_t blockTokens;
@@ -320,21 +320,47 @@ struct BlockSchedulerGdnFwdH {
         offset.isFinalState = stream.chunkIdx == (stream.batchChunks - 1);
         uint32_t vBlockOffset = 0;
         uint32_t vBlockDim = vBlockSize;
-        offset.initialStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
-        offset.finalStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
-        offset.hSrcOffset = ((stream.shapeBatchIdx * totalChunks + stream.chunkOffset + stream.chunkIdx) * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
-        offset.hDstOffset = offset.hSrcOffset + vNumHead * kHeadDim * vHeadDim;
+        const uint64_t vNumHead64 = static_cast<uint64_t>(vNumHead);
+        const uint64_t kNumHead64 = static_cast<uint64_t>(kNumHead);
+        const uint64_t kHeadDim64 = static_cast<uint64_t>(kHeadDim);
+        const uint64_t vHeadDim64 = static_cast<uint64_t>(vHeadDim);
+        const uint64_t totalTokens64 = static_cast<uint64_t>(totalTokens);
+        const uint64_t totalChunks64 = static_cast<uint64_t>(totalChunks);
+        const uint64_t stateElems64 = kHeadDim64 * vHeadDim64;
+        const uint64_t vTokenPos =
+            static_cast<uint64_t>(stream.shapeBatchIdx) * vNumHead64 * totalTokens64 +
+            static_cast<uint64_t>(stream.vHeadIdx) * totalTokens64 +
+            static_cast<uint64_t>(stream.tokenOffset) +
+            static_cast<uint64_t>(stream.chunkIdx) * static_cast<uint64_t>(chunkSize);
+        const uint64_t kTokenPos =
+            static_cast<uint64_t>(stream.shapeBatchIdx) * kNumHead64 * totalTokens64 +
+            static_cast<uint64_t>(stream.kHeadIdx) * totalTokens64 +
+            static_cast<uint64_t>(stream.tokenOffset) +
+            static_cast<uint64_t>(stream.chunkIdx) * static_cast<uint64_t>(chunkSize);
+        offset.initialStateOffset =
+            (static_cast<uint64_t>(stream.batchIdx) * vNumHead64 + stream.vHeadIdx) * stateElems64 + vBlockOffset;
+        offset.finalStateOffset = offset.initialStateOffset;
+        offset.hSrcOffset =
+            ((static_cast<uint64_t>(stream.shapeBatchIdx) * totalChunks64 + stream.chunkOffset + stream.chunkIdx) *
+                 vNumHead64 +
+             stream.vHeadIdx) *
+                stateElems64 +
+            vBlockOffset;
+        offset.hDstOffset = offset.hSrcOffset + vNumHead64 * stateElems64;
         if (storeFinalState && offset.isFinalState) {
             offset.hDstOffset = offset.hSrcOffset;
         }
-        offset.uvOffset = (stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * vHeadDim + vBlockOffset;
-        offset.wkOffset = (stream.shapeBatchIdx * kNumHead * totalTokens + stream.kHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * kHeadDim;
-        offset.wOffset = (stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * kHeadDim;
-        offset.gOffset = stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize;
-        offset.gkOffset = (stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * kHeadDim;
-        offset.hWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * kHeadDim * vBlockSize;
-        offset.vWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * vBlockSize;
-        offset.kDecayWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * kHeadDim;
+        offset.uvOffset = vTokenPos * vHeadDim64 + vBlockOffset;
+        offset.wkOffset = kTokenPos * kHeadDim64;
+        offset.wOffset = vTokenPos * kHeadDim64;
+        offset.gOffset = vTokenPos;
+        offset.gkOffset = vTokenPos * kHeadDim64;
+        offset.hWorkOffset =
+            static_cast<uint64_t>(cubeCoreIdx * PING_PONG_STAGES + streamId) * kHeadDim64 * vBlockSize;
+        offset.vWorkOffset =
+            static_cast<uint64_t>(cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * vBlockSize;
+        offset.kDecayWorkOffset =
+            static_cast<uint64_t>(cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * kHeadDim64;
         offset.vBlockOffset = vBlockOffset;
         offset.vBlockDim = vBlockDim;
         offset.blockTokens = offset.isFinalState ? (stream.batchTokens - stream.chunkIdx * chunkSize) : chunkSize;

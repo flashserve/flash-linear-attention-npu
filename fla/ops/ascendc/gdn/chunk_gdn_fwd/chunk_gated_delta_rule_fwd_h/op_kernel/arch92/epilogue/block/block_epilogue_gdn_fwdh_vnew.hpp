@@ -443,7 +443,9 @@ public:
             AscendC::GlobalTensor<VElementOutput> vnewOutputThisTile = vnewOutput[rowStart * inputStride];
             AscendC::GlobalTensor<UElementInput> uInputThisTile = uInput[rowStart * inputStride];
             AscendC::GlobalTensor<float> wsInputThisTile = wsInput[rowStart * nvActual];
-            AscendC::LocalTensor<float> wsUbTensorThisTile = wsUbTensor[localRowStart * nvActual];
+            // A6 MIX_AIC_1_1 owns up to 128 rows on a single AIV; wsUbTensor is a 64 KiB
+            // staging slot and each ROW_TILE=16 tile needs only 16 KiB, so reuse base offset 0.
+            AscendC::LocalTensor<float> wsUbTensorThisTile = wsUbTensor;
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
             CopyGmToUb(uUbTensor, uInputThisTile, rowsThisTile, nvActual, inputStride);

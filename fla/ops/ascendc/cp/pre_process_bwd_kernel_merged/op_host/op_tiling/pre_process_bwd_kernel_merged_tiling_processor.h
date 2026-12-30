@@ -133,6 +133,16 @@ public:
         const gert::Shape wShape = ctx_.wShape->GetStorageShape();
         const gert::Shape doShape = ctx_.doShape->GetStorageShape();
         const gert::Shape dvShape = ctx_.dvShape->GetStorageShape();
+        if (qShape.GetDimNum() != 4 || kShape.GetDimNum() != 4 || wShape.GetDimNum() != 4 ||
+            doShape.GetDimNum() != 4 || dvShape.GetDimNum() != 4) {
+            OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(
+                ctx_.nodeName, "q,k,w,d_o,dv",
+                std::to_string(qShape.GetDimNum()) + "," + std::to_string(kShape.GetDimNum()) + "," +
+                    std::to_string(wShape.GetDimNum()) + "," + std::to_string(doShape.GetDimNum()) + "," +
+                    std::to_string(dvShape.GetDimNum()),
+                "q, k, w, d_o and dv must all be rank-4 tensors");
+            return ge::GRAPH_FAILED;
+        }
 
         B_ = static_cast<uint64_t>(qShape.GetDim(CDHP_DIM_0));
         Hk_ = static_cast<uint64_t>(qShape.GetDim(CDHP_DIM_1));
@@ -413,7 +423,7 @@ public:
         const uint64_t aOperWsBytes = AlignUp(
             wg * win * (2 * chunkSize_ * K_ + K_ * K_) * CDHP_MODEL_DTYPE_SIZE, CDHP_WS_ALIGN);
         const uint64_t bOperWsBytes = AlignUp(
-            wg * win * (2 * chunkSize_ + mz * K_) * (V_ + mz * K_) * CDHP_MODEL_DTYPE_SIZE, CDHP_WS_ALIGN);
+            wg * win * (2 * chunkSize_ + K_) * (V_ + mz * K_) * CDHP_MODEL_DTYPE_SIZE, CDHP_WS_ALIGN);
         const uint64_t pcWsBytes = 0;  // v3 起不再需要独立的 P_c 平面
         const uint64_t pWsBytes = AlignUp(wg * 2 * K_ * K_ * CDHP_FP32_DTYPE_SIZE, CDHP_WS_ALIGN);
         const uint64_t pBfWsBytes =

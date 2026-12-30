@@ -785,25 +785,28 @@ private:
                 }
                 LoadTileF32(dvF, dvAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim * sizeof(DT),
                             validRows, vDim, vDim);
+                PipeBarrier<PIPE_V>();
                 if (useG != 0) {
                     CDHP_V0GateScaleVF(UbPtr(qF), UbPtr(kF), gateFirst + r0, gateFirst + (rows - 1),
                                        static_cast<uint16_t>(validRows), static_cast<uint16_t>(kDim), scale_);
                 } else {
                     AscendC::Muls(qF, qF, scale_, validRows * kDim);
                 }
-            }
-            // v3：K̄ 落盘取负（Cube 侧 T1 = Wᵀ@(-K̄) 即为 -T1），dv 落盘取负（AB 直接正累加）
-            AscendC::Muls(kF, kF, -1.0f, validRows * kDim);
-            AscendC::Muls(dvF, dvF, -1.0f, validRows * vDim);
-            StoreTileModel(qF, slotQ + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
-            StoreTileModel(kF, slotK + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
-            if (wdNeedF32) {
-                StoreTileModel(wF, slotW + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
-                StoreTileModel(doF, slotDo + static_cast<uint64_t>(r0) * bStride * sizeof(DT), validRows, vDim,
+                PipeBarrier<PIPE_V>();
+                // v3：K̄ 落盘取负（Cube 侧 T1 = Wᵀ@(-K̄) 即为 -T1），dv 落盘取负（AB 直接正累加）
+                AscendC::Muls(kF, kF, -1.0f, validRows * kDim);
+                AscendC::Muls(dvF, dvF, -1.0f, validRows * vDim);
+                PipeBarrier<PIPE_V>();
+                StoreTileModel(qF, slotQ + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
+                StoreTileModel(kF, slotK + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
+                if (wdNeedF32) {
+                    StoreTileModel(wF, slotW + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
+                    StoreTileModel(doF, slotDo + static_cast<uint64_t>(r0) * bStride * sizeof(DT), validRows, vDim,
+                                   bStride);
+                }
+                StoreTileModel(dvF, slotNegDv + static_cast<uint64_t>(r0) * bStride * sizeof(DT), validRows, vDim,
                                bStride);
             }
-            StoreTileModel(dvF, slotNegDv + static_cast<uint64_t>(r0) * bStride * sizeof(DT), validRows, vDim,
-                           bStride);
         }
         StoreScalarF32(decayF, slotDecay, kDim);
     }
@@ -827,6 +830,17 @@ private:
         LocalTensor<float> dhState = dhStateF32_.Get<float>();
         Duplicate(dhState, 0.0f, kDim * vDim);
         PipeBarrier<PIPE_V>();
+        if (chunkNum == 0) {
+            LocalTensor<float> pState = pStateF32_.Get<float>();
+            for (uint32_t r0 = PR0(); r0 < PR0() + PRows(); r0 += CDHP_VEC_TILE) {
+                const uint32_t tileRows = MinV(CDHP_VEC_TILE, PR0() + PRows() - r0);
+                const uint32_t pLocal = r0 - PR0();
+                CDHP_InitIdentityVF(UbPtr(pState) + static_cast<uint64_t>(pLocal) * kDim,
+                                    static_cast<uint16_t>(r0), static_cast<uint16_t>(tileRows),
+                                    static_cast<uint16_t>(kDim));
+            }
+            PipeBarrier<PIPE_V>();
+        }
         // v18（照 arch22 的 v14 平移过来）：两份操作数平面（aOper / bOper）与 slot 里的 -K̄ 在**每个 head
         // 开始时**整体清 0（一个 head 只做一轮，代价可忽略）。之后 StageV0 只写有效行：一个 head 里第一个
         // 被处理的 chunk 是索引最大的那个（也就是唯一可能不满一个 chunk 的尾块），它读到的无效行正是这里
@@ -913,6 +927,7 @@ private:
                 if (r0 >= PR0() && r0 < PR0() + PRows()) {
                     CDHP_InitIdentityVF(UbPtr(pF), static_cast<uint16_t>(r0), static_cast<uint16_t>(tileRows),
                                         static_cast<uint16_t>(kDim));
+                    PipeBarrier<PIPE_V>();
                     // v20：合并后 Cube 读的是**本 window** 的 P 段（与 dH_bf 同一"进入本 chunk 的状态"约定）；
                     // 未合并时 Cube 用独立的 ZP GEMM 读另一个 window 的 PBf 平面。
                     const uint32_t pWin = this->MergeZp() ? window : prevWin;
@@ -979,10 +994,12 @@ private:
                     CDHP_InitIdentityVF(UbPtr(pState) + static_cast<uint64_t>(pLocal) * kDim,
                                         static_cast<uint16_t>(r0), static_cast<uint16_t>(tileRows),
                                         static_cast<uint16_t>(kDim));
+                    PipeBarrier<PIPE_V>();
                 }
                 CDHP_V3AccumVF(UbPtr(pState) + static_cast<uint64_t>(pLocal) * kDim, UbPtr(zpF), UbPtr(decayF),
                                static_cast<uint16_t>(r0), static_cast<uint16_t>(tileRows),
                                static_cast<uint16_t>(kDim));
+                PipeBarrier<PIPE_V>();
                 // v20：合并后把"更新后的 P"写进**另一个** window 的 P 段（它就是下一个 chunk 的进入状态）。
                 const uint32_t pWin = this->MergeZp() ? (window ^ 1u) : window;
                 const uint32_t pStride = this->PBfRowStride();

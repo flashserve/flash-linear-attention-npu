@@ -40,11 +40,16 @@ ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::init
 }
 
 // GE 可能省略连续视图的步长，仅在这种情况下推导连续步长。
-ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch)
+ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch, size_t layer = 0)
 {
-    const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
+    const auto *shapePtr = context->GetDynamicInputShape(input, layer);
+    if (shapePtr == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], "Missing dynamic input shape.");
+        return ge::GRAPH_FAILED;
+    }
+    const auto &shape = shapePtr->GetOriginShape();
     const auto rank = shape.GetDimNum();
-    const auto *strides = context->GetDynamicInputStride(input, 0);
+    const auto *strides = context->GetDynamicInputStride(input, layer);
     const bool dense = strides == nullptr || strides->GetDimNum() == 0;
     if (!dense && strides->GetDimNum() != rank) {
         const std::string reason = "Expected representable non-negative element strides for " +
@@ -135,11 +140,19 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const auto &batch = context->GetDynamicInputShape(StateIndicesInput, 0)->GetOriginShape();
     for (size_t group = 0; group < StateIndicesInput; ++group) {
         const auto firstType = context->GetDynamicInputDesc(group, 0)->GetDataType();
+        const auto &firstShape = context->GetDynamicInputShape(group, 0)->GetOriginShape();
         for (size_t layer = 1; layer < layers; ++layer) {
             const auto *desc = context->GetDynamicInputDesc(group, layer);
             if (!desc || desc->GetDataType() != firstType) {
                 const std::string reason = "Layer " + std::to_string(layer) +
                     " must have the same dtype as layer 0.";
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+                return ge::GRAPH_FAILED;
+            }
+            const auto *layerShapePtr = context->GetDynamicInputShape(group, layer);
+            if (!layerShapePtr || layerShapePtr->GetOriginShape() != firstShape) {
+                const std::string reason = "Layer " + std::to_string(layer) +
+                    " must have the same shape as layer 0.";
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
                 return ge::GRAPH_FAILED;
             }
@@ -207,8 +220,23 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     uint64_t *pitch[] = {tiling.stride.state, tiling.stride.correction, tiling.stride.conv,
                          tiling.stride.key, tiling.stride.decay};
     for (size_t group = 0; group < StateIndicesInput; ++group) {
-        if (ReadStrides(context, group, pitch[group]) != ge::GRAPH_SUCCESS) {
+        if (ReadStrides(context, group, pitch[group], 0) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
+        }
+        const size_t rank = context->GetDynamicInputShape(group, 0)->GetOriginShape().GetDimNum();
+        for (size_t layer = 1; layer < layers; ++layer) {
+            uint64_t layerPitch[PageRank] = {0, 0, 0, 0};
+            if (ReadStrides(context, group, layerPitch, layer) != ge::GRAPH_SUCCESS) {
+                return ge::GRAPH_FAILED;
+            }
+            for (size_t axis = 0; axis < rank; ++axis) {
+                if (layerPitch[axis] != pitch[group][axis]) {
+                    const std::string reason = "Layer " + std::to_string(layer) +
+                        " must have the same strides as layer 0.";
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+                    return ge::GRAPH_FAILED;
+                }
+            }
         }
     }
     tiling.layers = layers;

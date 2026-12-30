@@ -592,6 +592,50 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
         return ACLNN_ERR_PARAM_INVALID;
     }
     }
+    const aclTensor *qkHatOutputs[] = {params.qHatOut, params.kHatOut};
+    for (const aclTensor *output : qkHatOutputs) {
+        if (output == nullptr) {
+            continue;
+        }
+        const bool valid = info.isRank3
+                               ? HasShape(output, {info.hNum, info.seqlen, info.kDim})
+                               : HasShape(output, {info.batch, info.hNum, info.seqlen, info.kDim});
+        if (!(valid && output->GetDataType() == dataType)) {
+            OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+                OP_NAME, "qHat/kHat",
+                ge::TypeUtils::DataTypeToSerialString(output->GetDataType()),
+                "qHat/kHat must match q dtype and use fixed head-major NTD/BNSD layout");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    const aclTensor *rstdOutputs[] = {params.qRstdOut, params.kRstdOut};
+    for (const aclTensor *output : rstdOutputs) {
+        if (output == nullptr) {
+            continue;
+        }
+        const bool valid = info.isRank3
+                               ? HasShape(output, {info.hNum, info.seqlen})
+                               : HasShape(output, {info.batch, info.hNum, info.seqlen});
+        if (!(valid && output->GetDataType() == DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                OP_NAME, "qRstd/kRstd",
+                ge::TypeUtils::DataTypeToSerialString(output->GetDataType()),
+                "qRstd/kRstd must be float32 and use fixed head-major NTD/BNSD layout");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (params.betaEffOut != nullptr) {
+        const bool valid = info.isRank3
+                               ? HasShape(params.betaEffOut, {info.hvNum, info.seqlen})
+                               : HasShape(params.betaEffOut, {info.batch, info.hvNum, info.seqlen});
+        if (!(valid && params.betaEffOut->GetDataType() == DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                OP_NAME, "betaEffOut",
+                ge::TypeUtils::DataTypeToSerialString(params.betaEffOut->GetDataType()),
+                "betaEffOut must be float32 and use fixed head-major NTD/BNSD layout");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     return ACLNN_SUCCESS;
 }
 

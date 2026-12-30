@@ -196,10 +196,11 @@ struct CopyL0CToUBTla<
     }
 
     template <class TensorDst, class TensorSrc>
-    CATLASS_DEVICE void operator()(TensorDst const &dstTensor, TensorSrc const &srcTensor,
-        uint8_t subBlockIdx, uint8_t unitFlag = 0)
+    CATLASS_DEVICE void operator()(TensorDst const &dstTensor, TensorSrc const &srcTensor, uint32_t ubRowNum,
+        uint8_t beginSubBlockIdx, uint8_t sendVecNum, uint8_t unitFlag = 0)
     {
-        (void)subBlockIdx;
+        (void)beginSubBlockIdx;
+        (void)sendVecNum;
         static_assert(
             tla::detail::isRowMajor<typename TensorDst::Layout>::value && TensorSrc::position == AscendC::TPosition::CO1
                 && TensorDst::position == AscendC::TPosition::VECCALC,
@@ -207,8 +208,9 @@ struct CopyL0CToUBTla<
         );
 
         AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> intriParams;
-        intriParams.nSize = tla::get<1>(dstTensor.shape());
-        intriParams.mSize = tla::get<0>(dstTensor.shape());
+        uint32_t dstTensorRowNum = tla::get<0>(dstTensor.originShape());
+        intriParams.nSize = tla::get<1>(dstTensor.originShape());
+        intriParams.mSize = min(dstTensorRowNum, ubRowNum);
         intriParams.srcStride = tla::get<1, 1>(srcTensor.stride()) / tla::get<0, 0>(srcTensor.stride());
         intriParams.dstStride = tla::get<0>(dstTensor.stride());
         intriParams.quantPre = quantPre;
