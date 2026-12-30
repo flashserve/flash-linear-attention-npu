@@ -425,7 +425,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         nc = 0;
         for (size_t seq = 0; seq + 1 < cu->Size(); ++seq) {
             const int64_t begin = (*cu)[seq], end = (*cu)[seq+1];
-            if (begin < 0 || end < begin || (!fused && end == begin) || end > T) {
+            if (!(begin >= 0 && end > begin && end <= T)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "cu_seqlens",
             std::to_string(begin) + "," + std::to_string(end) + "," + std::to_string(T),
             "sequence boundaries are invalid");
@@ -502,12 +502,12 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         }
     }
     if (fused) {
-        const bool supportedFused = disableRecompute && H <= 4096 && qRstdOptional && kRstdOptional &&
+        const bool supportedFused = disableRecompute && qRstdOptional && kRstdOptional &&
             useBetaSigmoidInKernel && betaEffOptional && rawGOptional;
         if (!supportedFused) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "chunk32", "unsupported",
-                "fused chunk32 requires saved caches, H <= 4096, q/k rstd, raw_g and beta sigmoid");
+                "fused chunk32 requires saved caches, q/k rstd, raw_g and beta sigmoid");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -634,7 +634,6 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             for (size_t i = 0; i + 1 < cuSeqlensOptional->Size(); ++i) {
                 const auto begin = (*cuSeqlensOptional)[i];
                 const auto length = (*cuSeqlensOptional)[i + 1] - begin;
-                if (length == 0) continue;
                 entries.insert(entries.end(), {begin, length, first});
                 first += (length + 31) / 32;
             }

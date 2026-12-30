@@ -76,10 +76,10 @@ struct Sequence {
             AscendC::DataCopyPad(buf, src, AscendC::DataCopyExtParams{1, n * uint32_t(sizeof(T)), 0, 0, 0},
                                  AscendC::DataCopyPadExtParams<T>{true, 0, 0, 0});
         } else {
-            const uint16_t blocks = width * sizeof(T) / 32;
-            AscendC::DataCopy(buf, src,
-                              AscendC::DataCopyParams{static_cast<uint16_t>(n), blocks,
-                                                      static_cast<uint16_t>((stride - 1) * blocks), 0});
+            const uint32_t rowBytes = width * sizeof(T);
+            AscendC::DataCopyPad(buf, src, AscendC::DataCopyExtParams{
+                static_cast<uint16_t>(n), rowBytes, (stride - 1) * rowBytes, 0, 0},
+                AscendC::DataCopyPadExtParams<T>{false, 0, 0, 0});
             if (field == G) {
                 for (uint32_t i = n; i < 32; ++i) {
                     AscendC::DataCopy(buf[i * width], src[(n - 1) * width], width);

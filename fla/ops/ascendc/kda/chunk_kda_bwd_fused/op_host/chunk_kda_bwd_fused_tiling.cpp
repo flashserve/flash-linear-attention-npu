@@ -67,7 +67,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     }
     const uint64_t headNum = static_cast<uint64_t>(qShape.GetDim(1));
     const uint64_t seqLen = static_cast<uint64_t>(qShape.GetDim(2));
-    if (headNum == 0 || headNum > 4096 || seqLen == 0) {
+    if (headNum == 0 || seqLen == 0) {
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "H/T");
         return ge::GRAPH_FAILED;
     }
@@ -86,6 +86,9 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     const auto *rawDesc = context->GetInputDesc(RAW_G);
     if (!rawDesc) return ge::GRAPH_FAILED;
     const bool wide = rawDesc->GetDataType() == ge::DT_FLOAT;
+    // DataCopyPad expresses the GM gap between consecutive tokens in bytes.
+    const uint32_t rowBytes = 128 * (wide ? sizeof(float) : sizeof(uint16_t));
+    if (headNum - 1 > std::numeric_limits<uint32_t>::max() / rowBytes) return ge::GRAPH_FAILED;
     context->SetTilingKey(wide ? 1 : 0);
 
     auto checkToken = [&](size_t index, int64_t width) {

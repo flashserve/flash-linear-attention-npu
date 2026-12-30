@@ -3,8 +3,8 @@
 ## A5 V2 单 kernel 融合反向（chunk32）
 
 输入约束见 [反向总接口](api.md)。每个任务处理一条序列的一个 head，
-`blockDim = min(序列数 × H, 物理 AIC 数)`。各 block 按 blockDim 步长领取任务，
-跳过空序列。切换任务前，Cube 与两个 AIV 完成同步，再复用片上存储。
+`blockDim = min(序列数 × H, 物理 AIC 数)`。各 block 按 blockDim 步长领取任务。
+切换任务前，Cube 与两个 AIV 完成同步，再复用片上存储。
 
 - **逆序流水**。H1U2 每轮逆序处理两个 chunk，交错执行 Prepare、Dhu 和 Finalize。
   每条序列的 dH 和门控后缀和从零开始。递推 dH 以 FP32 常驻 UB，Cube 读取 BF16 快照，

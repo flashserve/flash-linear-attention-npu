@@ -460,15 +460,17 @@ public:
         if constexpr (Wide) {
             // The first eight rows reuse FR. The final 8 KiB of UB holds eight extra rows per lane.
             AscendC::GlobalTensor<float> raw;
-            raw.SetGlobalBuffer(ReadTile<float>(rawG_gm, chunk, gate, KdaBackward::RAW) + sub * 16 * stride * 128);
-            const AscendC::DataCopyParams params{8, 16, static_cast<uint16_t>((stride - 1) * 16), 0};
-            AscendC::DataCopy(base[FR].template ReinterpretCast<float>(), raw, params);
-            AscendC::DataCopy(RawHi<LANE>(), raw[8 * stride * 128], params);
+            raw.SetGlobalBuffer(ReadTile<float>(rawG_gm, chunk, gate, KdaBackward::RAW) + sub * 16ULL * stride * 128);
+            const AscendC::DataCopyExtParams params{8, 512, (stride - 1) * 512, 0, 0};
+            const AscendC::DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+            AscendC::DataCopyPad(base[FR].template ReinterpretCast<float>(), raw, params, pad);
+            AscendC::DataCopyPad(RawHi<LANE>(), raw[8ULL * stride * 128], params, pad);
         } else {
             AscendC::GlobalTensor<bfloat16_t> raw;
-            raw.SetGlobalBuffer(ReadTile<bfloat16_t>(rawG_gm, chunk, gate, KdaBackward::RAW) + sub * 16 * stride * 128);
-            AscendC::DataCopy(base[FR].template ReinterpretCast<bfloat16_t>(), raw,
-                              AscendC::DataCopyParams{16, 8, static_cast<uint16_t>((stride - 1) * 8), 0});
+            raw.SetGlobalBuffer(ReadTile<bfloat16_t>(rawG_gm, chunk, gate, KdaBackward::RAW) + sub * 16ULL * stride * 128);
+            AscendC::DataCopyPad(base[FR].template ReinterpretCast<bfloat16_t>(), raw,
+                                 AscendC::DataCopyExtParams{16, 256, (stride - 1) * 256, 0, 0},
+                                 AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
         }
         AscendC::DataCopyPad(base[FA].template ReinterpretCast<float>(), aLog,
                              AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
@@ -1281,9 +1283,9 @@ public:
         auto src = KdaUB<T>(srcId, 16 * 128 * sizeof(T));
         AscendC::GlobalTensor<T> dst;
         dst.SetGlobalBuffer(dstGm + KdaGateOffset(chunk) + KdaSubBlock() * 16 * headNum * 128);
-        AscendC::DataCopy(dst, src,
-                          AscendC::DataCopyParams{static_cast<uint16_t>(rows), uint16_t(4 * sizeof(T)), 0,
-                                                  static_cast<uint16_t>((headNum - 1) * 4 * sizeof(T))});
+        constexpr uint32_t rowBytes = 128 * sizeof(T);
+        AscendC::DataCopyPad(dst, src, AscendC::DataCopyExtParams{
+            static_cast<uint16_t>(rows), rowBytes, 0, static_cast<uint32_t>((headNum - 1) * rowBytes), 0});
     }
 
     template <int LANE>

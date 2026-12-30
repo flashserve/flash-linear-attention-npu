@@ -6,7 +6,7 @@ Ascend 950 上，`aclnnChunkKdaBwdV2` 在 `chunk_size=32` 时调用内部算子
 `ChunkKdaBwdFused`。支持 BNSD/BSND 定长输入、TND/NTD 变长输入和 B=1 的四维变长输入。
 布局和 dtype 见「布局和 dtype」一节，chunk32 额外要求：
 
-- q/k/v 的 head 数相同，`1 <= H <= 4096`，`K=V=128`。启用 `safe_gate`、
+- q/k/v 的 head 数相同，`H >= 1`，`K=V=128`。启用 `safe_gate`、
   `use_gate_in_kernel` 和 `use_exp2`，设置 `state_v_first=False`、`-5 <= lower_bound < 0`。
 - 仅支持 `disable_recompute=True`。传入前向保存的 Aqk、Akk、gk、qg、kg、v_new 和 h。
   `qg` 应为已乘 scale 的 BF16 值，chunk64 仍传未缩放的 qg。`w` 保留参数位置，可传 `None`，计算不读取它。
