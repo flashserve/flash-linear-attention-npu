@@ -298,12 +298,12 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     }
 
     // On Ascend960DT (DAV_9201, MIX_AIC_1_1), each group has 1 AIC + 1 AIV:
-    // - When 4 * chainCount <= aicCoreNum and maxChunks >= 2, route to dedicated
-    //   TilingKey 65 (2P+2C Split-V64: 2 even/odd Producers + 2 V=64 Consumers
-    //   per chain) to halve the serial Consumer state-recurrence critical path.
+    // - When 4 * chainCount <= aicCoreNum and maxChunks >= 2, instantiate the
+    //   kernel template branch SPLIT_V=1 (2P+2C Split-V64: 2 even/odd Producers
+    //   + 2 V=64 Consumers per chain) to halve the Consumer critical path.
     // - When 3 * chainCount <= aicCoreNum < 4 * chainCount and maxChunks >= 2,
-    //   use 2P+1C on TilingKey 64.
-    // - Otherwise use 1P+1C on TilingKey 64.
+    //   use 2P+1C on SPLIT_V=0.
+    // - Otherwise use 1P+1C on SPLIT_V=0.
     const bool isArch92 = platform.GetCurNpuArch() == NpuArch::DAV_9201;
     const bool useArch92SplitV =
         isArch92 && td.maxChunks >= 2U &&
@@ -345,13 +345,13 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                 return ge::GRAPH_FAILED);
     raw->SetDataSize(sizeof(td));
     workspace[0] = static_cast<size_t>(totalWorkspace);
-    const uint64_t route = useArch92SplitV ? static_cast<uint64_t>(65) : static_cast<uint64_t>(64);
-    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, route));
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(64),
+                                             static_cast<uint64_t>(useArch92SplitV ? 1 : 0)));
     context->SetBlockDim(td.launchGroups);
     context->SetScheduleMode(1);
     OP_LOGD(OP_NAME,
-            "Sparse key%lu: B=%ld Hk=%ld Hv=%ld T=%ld chains=%u maxChunks=%u groups=%u.",
-            route, batch, hk, hv, tokens, td.chainCount, td.maxChunks, td.launchGroups);
+            "Sparse key64 (splitV=%d): B=%ld Hk=%ld Hv=%ld T=%ld chains=%u maxChunks=%u groups=%u.",
+            useArch92SplitV ? 1 : 0, batch, hk, hv, tokens, td.chainCount, td.maxChunks, td.launchGroups);
     return ge::GRAPH_SUCCESS;
 }
 } // namespace optiling

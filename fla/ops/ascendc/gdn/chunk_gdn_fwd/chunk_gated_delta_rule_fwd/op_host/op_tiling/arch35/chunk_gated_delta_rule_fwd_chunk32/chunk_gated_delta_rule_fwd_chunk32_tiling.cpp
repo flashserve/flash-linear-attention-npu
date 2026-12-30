@@ -316,7 +316,8 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = workspaceBytes;
-    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(CHUNK_SIZE)));
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(CHUNK_SIZE),
+                                             static_cast<uint64_t>(0)));
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;

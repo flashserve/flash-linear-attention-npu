@@ -2,8 +2,8 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  *
- * Dedicated Ascend960DT (arch92, MIX_AIC_1_1) TilingKey 65 (2P+2C Split-V64)
- * consumer and wave drivers. Each chain is assigned 4 groups:
+ * Dedicated Ascend960DT (arch92, MIX_AIC_1_1) SPLIT_V=1 (2P+2C Split-V64)
+ * kernel template branch. Each chain is assigned 4 groups:
  *   role 0: Producer-Even (chunks 0, 2, 4, ...)
  *   role 1: Producer-Odd  (chunks 1, 3, 5, ...)
  *   role 2: Consumer-Left  (V = 0..63)
@@ -963,7 +963,7 @@ private:
     LocalTensor<float> l0C0_, l0C1_, l0C2_, l0CQS_[2];
 };
 
-// ======================= ROUTE 65 (2P+2C Split-V64) Drivers =======================
+// ======================= SPLIT_V=1 (2P+2C Split-V64) Drivers =======================
 __aicore__ inline void RunChunk64SplitVPipelineAiv(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR rawG, GM_ADDR beta,
                                                    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cuSeqlens,
                                                    GM_ADDR gCumsum, GM_ADDR a, GM_ADDR qHat, GM_ADDR kHat,

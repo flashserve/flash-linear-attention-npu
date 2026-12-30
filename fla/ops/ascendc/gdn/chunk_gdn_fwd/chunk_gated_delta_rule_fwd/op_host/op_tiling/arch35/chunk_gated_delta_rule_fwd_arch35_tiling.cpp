@@ -404,7 +404,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     const uint64_t route = useB30 ? TILING_KEY_B30 :
         (vDim == SUPPORTED_V_DIM_256 ? TILING_KEY_V256 : TILING_KEY_V128);
     const uint64_t qTplDtype = qDesc->GetDataType() == ge::DT_BF16 ? GDN_TPL_BF16 : GDN_TPL_FP16;
-    const uint64_t tilingKey = GET_TPL_TILING_KEY(qTplDtype, route);
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(qTplDtype, route, static_cast<uint64_t>(0));
     context->SetTilingKey(tilingKey);
     context->SetScheduleMode(1);
     OP_LOGD(context->GetNodeName(),

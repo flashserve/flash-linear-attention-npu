@@ -879,7 +879,7 @@ __aicore__ inline void StateMirrorVF(LocalTensor<float> &state,
     }
 }
 
-// ==================== Split-V64 (ROUTE 65) Vector Helpers ====================
+// ==================== Split-V64 (SPLIT_V=1) Vector Helpers ====================
 
 // Half-V 64x64 V_h * beta -> NZ [64, 64] (2x row-unrolled).
 __aicore__ inline void ScaleVb64NzVF(LocalTensor<bfloat16_t> &v,

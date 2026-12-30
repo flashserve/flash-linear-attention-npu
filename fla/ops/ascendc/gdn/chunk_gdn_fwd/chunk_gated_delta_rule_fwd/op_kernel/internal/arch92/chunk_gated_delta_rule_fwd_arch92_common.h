@@ -172,7 +172,7 @@ constexpr uint32_t kCL1TSlotBytes = 8 * kKiB;
 constexpr uint32_t kCL1End = kCL1T + 2 * kCL1TSlotBytes;
 static_assert(kCL1End <= kL1Budget);
 
-// ---------------- Split-V64 (ROUTE 65) Consumer UB Map (262 KiB <= 376 KiB) ----------------
+// ---------------- Split-V64 (SPLIT_V=1) Consumer UB Map (262 KiB <= 376 KiB) ----------------
 // Each Consumer owns half of V (64 cols when !stateVFirst, or 64 rows when stateVFirst).
 // Double-buffered ubO_[2] allows Cube O_h to overlap completely with AIV Right64NzVF.
 constexpr uint32_t kCSvUbStateF = 0;                                   // 32 KiB: [128, 64] or [64, 128] FP32
@@ -200,7 +200,7 @@ constexpr uint32_t kCSvUbEndFinal = kCSvUbO + 2 * kCSvUbOSlotBytes;    // 262 Ki
 static_assert(kCSvUbShift + 6 * 64 * sizeof(uint32_t) <= kCSvUbZero);
 static_assert(kCSvUbEndFinal <= kUbBudget);
 
-// ---------------- Split-V64 (ROUTE 65) Consumer L1 Map (192 KiB <= 512 KiB) ----------------
+// ---------------- Split-V64 (SPLIT_V=1) Consumer L1 Map (192 KiB <= 512 KiB) ----------------
 constexpr uint32_t kCSvL1Slot8 = 8 * kKiB;
 constexpr uint32_t kCSvL1W = 0;                                        // 32 KiB: 2x16 KiB
 constexpr uint32_t kCSvL1U = kCSvL1W + 2 * kCL1Slot16;                 // 16 KiB: 2x8 KiB

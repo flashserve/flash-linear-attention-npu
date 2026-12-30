@@ -475,7 +475,7 @@ __aicore__ inline void RunPhase6(
 } // namespace
 } // namespace GDN
 
-template <int D_T_Q, int ROUTE>
+template <int D_T_Q, int ROUTE, bool SPLIT_V>
 __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR a_storage, GM_ADDR raw_g,
     GM_ADDR gk, GM_ADDR initial_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
