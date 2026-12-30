@@ -227,8 +227,11 @@ result = sum + rest  if isfinite(rest) else sum
 | [类型组合](../tests/test_dtype_matrix.py) | 卷积与状态的四种类型组合，两个原地输出分别跟随对应输入 |
 | [Host Tiling](../tests/run_host_tiling.sh) | 加载 CANN 环境后，在算子目录执行 `bash tests/run_host_tiling.sh <卡号>`。检查格式、元素数与缓冲区边界，并核对原生日志和失败后的缓冲区内容 |
 | [ACLNN 格式与重试](../tests/aclnn_format.cpp) | 沿用 ACLNN 示例的编译参数，连续两次拒绝 NCHW，检查工作区、执行器和原地输入，再用原 ND 描述符提交并验证输出 |
+| [ACLNN 异常释放](../tests/aclnn_lifetime.cpp) | 在空闲设备上连续拒绝 1,000 次非法状态形状，检查执行器、工作区和缓存。合法重试时在流同步前销毁 Host 描述符，同步后检查输出 |
 | [Python 接口](../tests/test_npu.py) 与 [模型用例](../tests/test_issue_models.py) | 普通和对齐计划、空批次、非法参数、版本计数、跨层写回及只读输入保持不变 |
 | [非有限值](../tests/test_nonfinite.py) | 检查 NaN、正负无穷大及后续有限步的传播 |
 | [设备直调](../tests/device.cpp) | 检查长窗口分段、通道尾片、128 层和 128 个头，区分直调和完整接口的测试范围 |
+
+沿用 ACLNN 示例的编译参数编译 `tests/aclnn_lifetime.cpp`，在 Linux 上执行 `./aclnn_lifetime <device-id>`。测试预热后每 50 次查询读取 `/proc/self/smaps_rollup` 的 RSS 和整卡 HBM 用量，采样期间复用设备存储，不提交正常任务。若任一 500 次窗口内的两个半段或两个 500 次窗口的中位斜率均为正，测试报错并保留采样序列。排查 HBM 告警时需核对其他进程的用卡情况。
 
 A2/A3 共用 `arch22` 实现，以 A2 验证。A5 单独验证 `arch35`。卷积窗口、未改写的尾部和闲置块按原始位模式比较。状态用同精度与高精度两套标杆评估，先核对非有限值的位置与类别，再计算有限值误差。
