@@ -89,11 +89,6 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
 #endif
     static_assert(BT == Contract::ScoreChunk);
     a.directScores = !a.tiling.normMode && src.tokens <= Contract::DirectScoreTokens;
-#if defined(FLA_CP_IO)
-    a.directScores = a.directScores && src.io && src.io->aqk;
-#else
-    a.directScores = false;
-#endif
     a.tiling.hasDtBias = src.bias != nullptr;
     if (a.tiling.hasDtBias) a.dtBias = src.bias + uint64_t(h) * K * sizeof(float);
     a.gateFloat = (src.mode & Contract::GateFloat) != 0;

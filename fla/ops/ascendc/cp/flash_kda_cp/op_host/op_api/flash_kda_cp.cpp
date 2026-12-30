@@ -43,9 +43,10 @@ constexpr int Poisoned = -10;
 // retain an executor descriptor or addresses of Q/K/V or other activations.
 // Only bounded gates may use the legacy instantiations. Unbounded
 // input needs the directed family even when its storage is BF16.
-bool NeedsExtended(int mode, float bound)
+bool NeedsExtended(int mode, float bound, int tokens)
 {
-    return (mode & ExtendedMask) || !(mode & RawGate) || bound == 0;
+    return (mode & ExtendedMask) || !(mode & RawGate) || bound == 0 ||
+           (!(mode & FlashKdaCp::Contract::Norm) && tokens <= FlashKdaCp::Contract::DirectScoreTokens);
 }
 
 struct Binding {
@@ -63,7 +64,7 @@ struct Binding {
                hv == x.hv && tokens == x.tokens && count == x.count &&
                length == x.length && pre == x.pre && post == x.post &&
             front == x.front && preBack == x.preBack && postBack == x.postBack &&
-               extended == NeedsExtended(x.mode, x.bound) && splitTurn == bool(x.mode & StateMask) &&
+               extended == NeedsExtended(x.mode, x.bound, x.tokens) && splitTurn == bool(x.mode & StateMask) &&
                saves == x.saves && chunks == x.chunks;
     }
 };
@@ -311,7 +312,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
         if (rc) return session.Fail(rc);
         session.dirty = false;
     }
-    const bool typed = NeedsExtended(mode, bound) || session.binding.partialTurn ||
+    const bool typed = NeedsExtended(mode, bound, session.binding.tokens) || session.binding.partialTurn ||
                        (session.protocol && session.route == FLASH_KDA_CP_ZIGZAG);
     const unsigned family = session.plan.dynamic ? 3u : io ? 2u : unsigned(typed);
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
@@ -390,11 +391,11 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     }
     FlashKdaCpInfo info{};
     FlashKdaCpShape shape{x.hv, x.tokens, x.count, edges};
-    int rc = PreparePlan(&shape, &info, (x.front || session.protocol || NeedsExtended(x.mode, x.bound)) ? &zig : nullptr, x.local);
+    int rc = PreparePlan(&shape, &info, (x.front || session.protocol || NeedsExtended(x.mode, x.bound, x.tokens)) ? &zig : nullptr, x.local);
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
                            x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,
-                           NeedsExtended(x.mode, x.bound), bool(x.mode & StateMask), zig.saves, x.chunks, partialTurn};
+                           NeedsExtended(x.mode, x.bound, x.tokens), bool(x.mode & StateMask), zig.saves, x.chunks, partialTurn};
     }
     return rc;
 }
