@@ -743,6 +743,129 @@ def npu_kda_recoverssm_commit_compact_fused(
     _increment_version()(conv + state)
 
 
+
+
+def npu_recurrent_gdn2(
+    q,
+    k,
+    v,
+    g,
+    b,
+    w,
+    initial_state=None,
+    *,
+    cu_seqlens=None,
+    ssm_state_indices=None,
+    A_log=None,
+    dt_bias=None,
+    num_accepted_tokens=None,
+    scale=None,
+    output_final_state=False,
+    inplace_final_state=False,
+    use_qk_l2norm_in_kernel=False,
+    use_gate_in_kernel=False,
+    use_bw_sigmoid_in_kernel=False,
+    allow_neg_eigval=False,
+    lower_bound=None,
+    state_v_first=False,
+    out=None,
+):
+    """GDN-2 recurrent forward via the Stable-ABI launcher (Ascend 950).
+
+    ``initial_state=None`` passes nullptr to ACLNN so the kernel zero-initializes
+    the state directly in UB with 0 B extra HBM allocation. ``initial_state`` is
+    mutated in place only when ``inplace_final_state`` is true.
+    """
+    import math as _math
+
+    import torch
+
+    if scale is not None and not _math.isfinite(float(scale)):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+    if use_gate_in_kernel:
+        if lower_bound is not None:
+            _lb = float(lower_bound)
+            if _math.isnan(_lb) or not (-5.0 <= _lb < 0.0):
+                raise ValueError(f"lower_bound must be in [-5.0, 0.0), got {lower_bound}")
+        elif A_log is None:
+            raise ValueError(
+                "A_log is required when use_gate_in_kernel=True and lower_bound is None")
+
+    if initial_state is None and inplace_final_state:
+        raise ValueError("initial_state cannot be None when inplace_final_state=True")
+    if initial_state is not None and initial_state.requires_grad:
+        if inplace_final_state:
+            _refuse_grad_state("npu_recurrent_gdn2", initial_state)
+        initial_state = initial_state.detach()
+    if q.ndim == 3 and cu_seqlens is None:
+        raise ValueError("cu_seqlens is required for 3D (TND) input")
+
+    if out is not None:
+        if tuple(out.shape) != tuple(v.shape):
+            raise ValueError(f"out shape must match v shape {tuple(v.shape)}, got {tuple(out.shape)}")
+        if out.dtype != v.dtype:
+            raise ValueError(f"out dtype must match v dtype {v.dtype}, got {out.dtype}")
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
+
+    final_state_prealloc = None
+    if initial_state is None and output_final_state and not inplace_final_state:
+        hv = int(v.shape[-2])
+        if ssm_state_indices is not None:
+            n_state = int(ssm_state_indices.max().item()) + 1
+        elif cu_seqlens is not None:
+            n_state = int(cu_seqlens.numel()) - 1
+        elif q.ndim == 4:
+            n_state = int(q.shape[0])
+        else:
+            raise ValueError("cu_seqlens is required for 3D (TND) input")
+        final_state_prealloc = torch.empty(
+            (n_state, hv, 128, 128), dtype=torch.float32, device=q.device
+        )
+
+    scale_value = (128.0 ** -0.5) if scale is None else float(scale)
+    lower = 0.0 if lower_bound is None else float(lower_bound)
+
+    stream = _current_stream_ptr()
+    op = _OP_CACHE.get("npu_recurrent_gdn2")
+    if op is None:
+        op = _op("npu_recurrent_gdn2")
+    out_tensor, final_state = op(
+        q,
+        k,
+        v,
+        g,
+        b,
+        w,
+        initial_state,
+        cu_seqlens,
+        ssm_state_indices,
+        A_log,
+        dt_bias,
+        num_accepted_tokens,
+        scale_value,
+        bool(output_final_state),
+        bool(inplace_final_state),
+        bool(use_qk_l2norm_in_kernel),
+        bool(use_gate_in_kernel),
+        bool(use_bw_sigmoid_in_kernel),
+        bool(allow_neg_eigval),
+        lower,
+        bool(state_v_first),
+        out,
+        final_state_prealloc,
+        stream,
+    )
+    if inplace_final_state and initial_state is not None:
+        bump = _INC_VERSION
+        if bump is None:
+            bump = _increment_version()
+        bump((initial_state,))
+    if inplace_final_state and output_final_state:
+        final_state = initial_state
+    return out_tensor, final_state
+
+
 # ---------------------------------------------------------------------------
 # Generic plumbing for the generated wrappers.
 # ---------------------------------------------------------------------------
@@ -2426,7 +2549,8 @@ for _contract_op in (
         "npu_causal_conv1d_fn",
         "npu_causal_conv1d_update",
         "npu_recurrent_gated_delta_rule",
-        "npu_recurrent_kda"):
+        "npu_recurrent_kda",
+        "npu_recurrent_gdn2"):
     globals()[_contract_op]._fla_npu_inplace_contract = True
 del _contract_op
 

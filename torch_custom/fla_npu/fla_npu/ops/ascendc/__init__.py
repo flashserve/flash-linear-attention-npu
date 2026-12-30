@@ -68,6 +68,7 @@ _ASCENDC_OPS = (
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
     "npu_kda_recoverssm_commit_compact_fused",
+    "npu_recurrent_gdn2",
 )
 
 BACKWARD_OPS = {
@@ -89,6 +90,7 @@ MUTATED_ARGUMENTS = {
     "npu_causal_conv1d_fn": ("conv_states",),
     "npu_causal_conv1d_update": ("conv_state",),
     "npu_recurrent_kda": ("initial_state",),
+    "npu_recurrent_gdn2": ("initial_state",),
     "npu_kda_recoverssm_commit_compact_fused": ("conv", "state"),
     "kda_recoverssm_commit_compact_fused": ("conv", "state"),
     "recurrent_gated_delta_rule": ("state",),
@@ -107,6 +109,7 @@ MUTATION_FLAGS = {
     # Ascend950/910b: `inplace_final_state=False` makes the operator write into
     # a scratch state and return it, leaving the caller's tensor untouched.
     "npu_recurrent_kda": ("inplace_final_state", True),
+    "npu_recurrent_gdn2": ("inplace_final_state", False),
 }
 
 # Escape hatch for mutation conditions that need more than one argument.
