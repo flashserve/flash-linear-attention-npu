@@ -27,7 +27,7 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_prepare(
 {
     if (TILING_KEY_IS(22)) {
         KERNEL_TASK_TYPE(22, KERNEL_TYPE_MIX_AIC_1_2);
-        const auto *t = reinterpret_cast<const __gm__ GdnUnifiedPrepare::StandaloneTiling *>(tiling);
+        GET_TILING_DATA_PTR_WITH_STRUCT(GdnUnifiedPrepare::StandaloneTiling, t, tiling);
         GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
         GdnUnifiedPrepare::Args args{
             k, v, beta, g, cu_seqlens, chunk_indices,
