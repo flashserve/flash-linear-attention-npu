@@ -106,15 +106,18 @@ struct PrepareVec {
             Adds(pairs, pairs, int32_t{4}, odd, 4, {1, 1, 8, 8});
             PipeBarrier<PIPE_V>();
         }
-        // 每个主元下方的系数补到 8 行，直接供 Brcb 和 MulAddDst 消费。
+        // 各主元下方的行偏移是同一等差序列。一次生成步长 128B 的列，
+        // 每个主元一笔 Adds，避免在每个窗口逐元素做 465 次标量写。
+        auto offsets = Ub<int32_t>(Fp, 32);
+        Muls(offsets, tokenIndex, int32_t{4}, 32);
+        PipeBarrier<PIPE_V>();
         uint32_t first = 0;
-        Fence<HardEvent::V_S>();
         for (uint32_t k = 1; k < 31; ++k) {
-            for (uint32_t row = k + 1; row < 32; ++row)
-                index.SetValue(first + row - k - 1, (row * 32 + k) * sizeof(float));
+            const int32_t base = static_cast<int32_t>(((k + 1) * 32 + k) * sizeof(float));
+            Adds(index.template ReinterpretCast<int32_t>()[first], offsets, base, 31 - k);
             first += (31 - k + 7) & ~7u;
         }
-        Fence<HardEvent::S_V>();
+        PipeBarrier<PIPE_V>();
         for (uint32_t row = 0; row < 32; ++row) {
             uint64_t diag[2] = {uint64_t{1} << row, 0};
             uint64_t lower[2] = {(uint64_t{1} << row) - 1, 0};

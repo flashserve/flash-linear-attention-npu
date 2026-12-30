@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
+#include <type_traits>
 #include "flashgdn_features.h"
 
 namespace FlashGdn::Stream32 {
@@ -233,62 +234,42 @@ struct Plan {
     }
 #endif
 #if defined(__DAV_C220_CUBE__)
-    __aicore__ inline void ProduceScorePair(uint32_t rank)
-    {
-        PairedScoreCube kernel{};
-        // 按状态链消费次序产生 KK/QK。每组共享 K 的第一个 V 头触发一次生产。
-        for (uint64_t first = 0; first < chains; first += states) {
-            uint64_t limit = first + states < chains ? first + states : chains;
-            uint64_t beginKey = (first + ratio - 1) / ratio;
-            uint64_t endKey = (limit + ratio - 1) / ratio;
-            if (beginKey == endKey) continue;
-            uint32_t maxLen = 0;
-            for (uint32_t s = beginKey / hk; s <= (endKey - 1) / hk; ++s) {
-                uint32_t len = Length(s);
-                maxLen = len > maxLen ? len : maxLen;
-            }
-            const uint32_t keys = endKey - beginKey;
-            const uint64_t jobs = ((uint64_t(maxLen) + 63) / 64) * keys;
-            for (uint64_t x = rank; x < jobs; x += scores) {
-                uint32_t idx = beginKey + x % keys;
-                uint32_t c = x / keys;
-                uint32_t s = idx / hk;
-                uint32_t length = Length(s);
-                if (64 * c >= length) continue;
-                const uint32_t rows = length - 64 * c;
-                Job j{};
-                Bind(j, s, (idx % hk) * ratio, Begin(s), length, 2 * c);
-                kernel.Run(j, rows < 64 ? rows : 64, hk);
-            }
-        }
-        // 包括单任务、奇数任务和跨序列最后一个有效块。
-        kernel.Finish();
-    }
+    // 同一轮的 K 头常落在同一段。段首和长度在外层缓存，避免按块访问 cu。
+    template<bool Pair>
     __aicore__ inline void ProduceScores(uint32_t rank)
     {
-        ScoreCube kernel{};
+        using Kernel = typename std::conditional<Pair, PairedScoreCube, ScoreCube>::type;
+        Kernel kernel{};
+        constexpr uint32_t span = Pair ? 64 : 32;
         // 按状态链消费次序产生 KK/QK。每组共享 K 的第一个 V 头触发一次生产。
         for (uint64_t first = 0; first < chains; first += states) {
             uint64_t limit = first + states < chains ? first + states : chains;
             uint64_t beginKey = (first + ratio - 1) / ratio;
             uint64_t endKey = (limit + ratio - 1) / ratio;
             if (beginKey == endKey) continue;
-            uint32_t maxLen = 0;
-            for (uint32_t s = beginKey / hk; s <= (endKey - 1) / hk; ++s) {
+            const uint32_t firstSeq = beginKey / hk, lastSeq = (endKey - 1) / hk;
+            const uint32_t firstRow = Begin(firstSeq), firstLen = Length(firstSeq);
+            uint32_t maxLen = firstLen;
+            for (uint32_t s = firstSeq + 1; s <= lastSeq; ++s) {
                 uint32_t len = Length(s);
                 maxLen = len > maxLen ? len : maxLen;
             }
             const uint32_t keys = endKey - beginKey;
-            const uint64_t jobs = uint64_t((maxLen + 31) / 32) * keys;
+            const uint64_t jobs = ((uint64_t(maxLen) + span - 1) / span) * keys;
             for (uint64_t x = rank; x < jobs; x += scores) {
                 uint32_t idx = beginKey + x % keys;
                 uint32_t c = x / keys;
                 uint32_t s = idx / hk;
-                uint32_t length = Length(s);
-                if (32 * c >= length) continue;
+                const uint32_t length = s == firstSeq ? firstLen : Length(s);
+                if (span * c >= length) continue;
                 Job j{};
-                Bind(j, s, (idx % hk) * ratio, Begin(s), length, c);
-                kernel.Run(j);
+                Bind(j, s, (idx % hk) * ratio, s == firstSeq ? firstRow : Begin(s), length, c * (span / 32));
+                if constexpr (Pair) {
+                    const uint32_t rows = length - span * c;
+                    kernel.Run(j, rows < span ? rows : span, hk);
+                } else {
+                    kernel.Run(j);
+                }
             }
         }
         // 包括单任务、奇数任务和跨序列最后一个有效块。
@@ -509,8 +490,9 @@ struct Plan {
         AscendC::SyncAll<false>();
 #if defined(__DAV_C220_CUBE__)
         if (id < scores) {
-            if (ratio == 1 && (packed ? windowRows : windowRows * static_cast<uint64_t>(seqs)) > 32ULL * seqs && 2ULL * chains > 5ULL * scores * ((chains + states - 1) / states)) ProduceScorePair(id);
-            else ProduceScores(id);
+            if (ratio == 1 && (packed ? windowRows : windowRows * static_cast<uint64_t>(seqs)) > 32ULL * seqs &&
+                2ULL * chains > 5ULL * scores * ((chains + states - 1) / states)) ProduceScores<true>(id);
+            else ProduceScores<false>(id);
         }
         // 单组时先发布全部分数，再由同一个 AIC 依次消费状态链；不需要其他算子的内核。
         if (id >= scores || total == 1) {
