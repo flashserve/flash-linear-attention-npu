@@ -42,6 +42,9 @@ struct AclInputs {
         out.dims.resize(shape.GetDimNum());
         for (size_t i = 0; i < out.dims.size(); ++i) out.dims[i] = shape.GetDim(i);
         out.dtype = tensor->GetDataType();
+        // Preserve the caller's formats before the generated API normalizes descriptors.
+        out.originFormat = static_cast<ge::Format>(tensor->GetViewFormat());
+        out.storageFormat = static_cast<ge::Format>(tensor->GetStorageFormat());
         return true;
     }
 };

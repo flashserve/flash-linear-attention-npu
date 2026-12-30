@@ -33,6 +33,8 @@ flowchart LR
 2. [InferShape](../op_host/gdn_recoverssm_commit_compact_fused_infershape.cpp) 让两组原地输出逐层沿用输入的形状和类型。[Host Tiling](../op_host/gdn_recoverssm_commit_compact_fused_tiling.cpp) 校验元数据，生成分核参数和工作区大小。设备上的计划值由内核按请求读取。
 3. [Kernel 入口](../op_kernel/gdn_recoverssm_commit_compact_fused.cpp) 启动一个 AIV-only Stage。[公共内核](../op_kernel/gdn_commit.h) 逐任务执行计划判断、状态回放和卷积整理。后续算子按同一 stream 的执行顺序读取更新后的缓存，跨 stream 时由调用方建立依赖。
 
+Host Tiling 逐层校验五组 TensorList 和已传入的计划张量，要求原始格式和存储格式均为 ND。ACLNN 查询工作区时，在内部接口转换描述符之前，将视图格式和存储格式传给同一套校验逻辑。格式不符时，报错指出输入名、层号及两个实际格式。元素数上限为 `INT64_MAX / 4`，Tiling 缓冲区至少需要 56 字节。任一校验失败时，在写入 Tiling 数据和设置 Tiling Key 前返回错误。
+
 ## 2. Stage 0 完整详设
 
 ### 2.1 状态递推与窗口选择
@@ -223,6 +225,8 @@ result = sum + rest  if isfinite(rest) else sum
 | --- | --- |
 | [CPU 标杆](../tests/reference.py) 与 [单元测试](../tests/test_reference.py) | 用提交前的源副本计算边界和最终结果，检查源块别名、分组 Key 和误差统计 |
 | [类型组合](../tests/test_dtype_matrix.py) | 卷积与状态的四种类型组合，两个原地输出分别跟随对应输入 |
+| [Host Tiling](../tests/run_host_tiling.sh) | 加载 CANN 环境后，在算子目录执行 `bash tests/run_host_tiling.sh <卡号>`。检查格式、元素数与缓冲区边界，并核对原生日志和失败后的缓冲区内容 |
+| [ACLNN 格式与重试](../tests/aclnn_format.cpp) | 沿用 ACLNN 示例的编译参数，连续两次拒绝 NCHW，检查工作区、执行器和原地输入，再用原 ND 描述符提交并验证输出 |
 | [Python 接口](../tests/test_npu.py) 与 [模型用例](../tests/test_issue_models.py) | 普通和对齐计划、空批次、非法参数、版本计数、跨层写回及只读输入保持不变 |
 | [非有限值](../tests/test_nonfinite.py) | 检查 NaN、正负无穷大及后续有限步的传播 |
 | [设备直调](../tests/device.cpp) | 检查长窗口分段、通道尾片、128 层和 128 个头，区分直调和完整接口的测试范围 |

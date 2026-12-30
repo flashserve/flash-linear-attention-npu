@@ -40,6 +40,17 @@ class InstalledTest(unittest.TestCase):
                 [2, 4, 0] if align else None)
         vectors = [None if v is None else torch.tensor(v, device=device, dtype=torch.int32) for v in plan]
         versions = [x._version for group in groups[:2] for x in group]
+        # A rejected state descriptor must leave the in-place inputs usable for a valid retry.
+        bad_state = groups[1].copy()
+        bad_state[-1] = bad_state[-1][:, :, :127, :].contiguous()
+        before = storage(bad_state[-1]).copy()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "(?s)561002.*state.*127.*128"):
+                commit(groups[0], bad_state, *groups[2:], *vectors, 0, align)
+        np.testing.assert_array_equal(storage(bad_state[-1]), before)
+        for group, initial in zip(groups[:2], pages[:2]):
+            np.testing.assert_array_equal(np.stack([storage(x) for x in group]), initial)
+        self.assertEqual([x._version for group in groups[:2] for x in group], versions)
         self.assertIsNone(commit(*groups, *vectors, 0, align))
         self.assertEqual([x._version for group in groups[:2] for x in group], [v + 1 for v in versions])
         expected, same = reference(pages, plan, 0, align)

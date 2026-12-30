@@ -19,6 +19,8 @@ constexpr const char *INPUT_NAMES[] = {
 struct Tensor {
     std::vector<int64_t> dims;
     ge::DataType dtype{};
+    ge::Format originFormat{};
+    ge::Format storageFormat{};
 };
 
 struct Error {
@@ -39,6 +41,13 @@ inline bool CheckTensor(const Tensor &tensor, size_t group, size_t layer, ge::Da
                         std::initializer_list<int64_t> dims, Error &error)
 {
     const auto *name = INPUT_NAMES[group];
+    if (tensor.originFormat != ge::FORMAT_ND || tensor.storageFormat != ge::FORMAT_ND) {
+        return error.Invalid(name, "layer " + std::to_string(layer) + " origin=" +
+                             std::to_string(static_cast<int>(tensor.originFormat)) + " storage=" +
+                             std::to_string(static_cast<int>(tensor.storageFormat)),
+                             "ND (" + std::to_string(static_cast<int>(ge::FORMAT_ND)) +
+                             ") for both origin and storage formats");
+    }
     if (tensor.dtype != type) {
         return error.Invalid(name, "layer " + std::to_string(layer) + " dtype " + std::to_string(tensor.dtype),
                              "dtype " + std::to_string(type), true);
@@ -47,6 +56,7 @@ inline bool CheckTensor(const Tensor &tensor, size_t group, size_t layer, ge::Da
     if (s.size() != dims.size()) {
         return error.Invalid(name, "rank " + std::to_string(s.size()), "rank " + std::to_string(dims.size()));
     }
+    constexpr int64_t maxElements = INT64_MAX / 4;
     int64_t size = 1;
     size_t axis = 0;
     for (auto d : dims) {
@@ -54,7 +64,10 @@ inline bool CheckTensor(const Tensor &tensor, size_t group, size_t layer, ge::Da
             return error.Invalid(name, "layer " + std::to_string(layer) + " axis " + std::to_string(axis) +
                                  " = " + std::to_string(s[axis]), "extent " + std::to_string(d));
         }
-        if (d != 0 && size > INT64_MAX / 4 / d) return error.Invalid(name, "shape overflow", "addressable tensor");
+        if (d != 0 && size > maxElements / d) {
+            return error.Invalid(name, "layer " + std::to_string(layer) + " element count overflow",
+                                 "element count <= " + std::to_string(maxElements));
+        }
         size *= d;
         ++axis;
     }

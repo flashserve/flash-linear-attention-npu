@@ -35,6 +35,8 @@ struct TilingInputs {
         auto shape = ctx->GetDynamicInputShape(group, layer);
         auto desc = ctx->GetDynamicInputDesc(group, layer);
         if (!shape || !desc) return false;
+        t.originFormat = desc->GetOriginFormat();
+        t.storageFormat = desc->GetStorageFormat();
         const auto &s = shape->GetOriginShape();
         t.dtype = desc->GetDataType();
         t.dims.resize(s.GetDimNum());
@@ -75,8 +77,22 @@ ge::graphStatus TileGdnCommit(gert::TilingContext *ctx)
     auto buf = ctx->GetRawTilingData();
     auto workspace = ctx->GetWorkspaceSizes(1);
     // Platform UB excludes reserved bytes. Match the VECCALC allocation in GdnCommit::Process.
-    if (!cores || ub < 160 * 1024 || !buf || buf->GetCapacity() < sizeof(p) || !workspace) {
-        Invalid("tiling resources", "insufficient", "AIV cores, 160 KiB UB, tiling data and workspace slots");
+    if (!cores) {
+        Invalid("AIV cores", "0", "at least 1");
+        return ge::GRAPH_FAILED;
+    }
+    constexpr uint64_t requiredUb = 160 * 1024;
+    if (ub < requiredUb) {
+        Invalid("UB", std::to_string(ub) + " bytes", "at least " + std::to_string(requiredUb) + " bytes");
+        return ge::GRAPH_FAILED;
+    }
+    if (!buf || buf->GetCapacity() < sizeof(p) || !buf->GetData()) {
+        const auto actual = buf && buf->GetData() ? std::to_string(buf->GetCapacity()) + " bytes" : "absent";
+        Invalid("tiling buffer", actual, "at least " + std::to_string(sizeof(p)) + " bytes");
+        return ge::GRAPH_FAILED;
+    }
+    if (!workspace) {
+        Invalid("workspace", "absent", "at least one workspace slot");
         return ge::GRAPH_FAILED;
     }
     // All operator scratch is in UB. Reserve only the platform's library workspace.
