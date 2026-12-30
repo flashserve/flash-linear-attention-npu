@@ -297,9 +297,24 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
         }
     }
 
-    // Each active producer/consumer pair owns a fixed row of the ring.
+    // On Ascend960DT (DAV_9201, MIX_AIC_1_1), each group has 1 AIC + 1 AIV.
+    // When 3 * chainCount <= aicCoreNum and maxChunks >= 2, assign 2 Producers
+    // (even/odd chunks) + 1 Consumer per chain (launchGroups = 3 * chainCount)
+    // so Producer matches 2-AIV throughput without adding waves.
+    const bool useArch92TwoProducers =
+        platform.GetCurNpuArch() == NpuArch::DAV_9201 &&
+        td.maxChunks >= 2U &&
+        static_cast<uint64_t>(td.chainCount) * 3ULL <= static_cast<uint64_t>(groups);
+    if (useArch92TwoProducers) {
+        td.launchGroups = 3U * td.chainCount;
+    }
+
+    // Each active producer/consumer slot owns a fixed row of the ring.
     constexpr uint64_t ring = ChunkGatedDeltaRuleFwdChunk64::kRingChunks;
-    const uint64_t tiles = (td.launchGroups / 2U) * ring;
+    const uint64_t activeSlots = useArch92TwoProducers
+                                     ? static_cast<uint64_t>(td.chainCount)
+                                     : static_cast<uint64_t>(td.launchGroups / 2U);
+    const uint64_t tiles = activeSlots * ring;
     const uint64_t matrixBytes = tiles * 64U * 64U * sizeof(uint16_t);
     const uint64_t normBytes = tiles * 64U * 128U * sizeof(uint16_t);
     td.workspaceOffset = 0;

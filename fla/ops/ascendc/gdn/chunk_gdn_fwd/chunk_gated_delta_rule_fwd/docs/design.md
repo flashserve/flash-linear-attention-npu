@@ -246,7 +246,8 @@ Vector 减法。
 
 Ascend 960DT 的硬件核比为 C:V = 1:1，若复用 `MIX_AIC_1_2` 会产生较高的跨核软同步开销。`op_kernel/internal/arch92/` 下提供原生 `KERNEL_TYPE_MIX_AIC_1_1` 的 key64 实现，与 `arch35` 共享同一套 Host tiling（`TilingForChunkGatedDeltaRuleFwdChunk64`）与 768 × P KiB 环形 GM workspace，核心差异如下：
 
-- **单 chunk 流水节拍（无 even/odd 双 AIV 拆分）**：Producer 与 Consumer 均为 1 AIC + 1 AIV，每次迭代处理完整 64 行 chunk，AIV 持有完整 `[128, 128]` 状态（FP32 `64 KiB` + BF16 mirror `32 KiB`），零 `CrossCore mode=0x2` 同步，全部本地 AIC↔AIV 同步仅使用 `mode=0x4`，全局 ring/wave 同步使用 `mode=0x0`。
+- **自适应 `2P+1C` / `1P+1C` 流水调度（无 `mode=0x2`）**：默认 `1P+1C` 下 Producer 与 Consumer 均为 1 AIC + 1 AIV，每次迭代处理完整 64 行 chunk，AIV 持有完整 `[128, 128]` 状态（FP32 `64 KiB` + BF16 mirror `32 KiB`）；当 `3 * chainCount <= aicCoreNum` 且 `maxChunks >= 2` 时（例如小头数 GVA/MHA 场景），Host 自动为每条链分配 2 个 Producer（分担偶/奇 chunk）+ 1 个 Consumer（`launchGroups = 3 * chainCount`，单波次执行），零 `CrossCore mode=0x2` 同步，全部本地 AIC↔AIV 同步仅使用 `mode=0x4`，全局 ring/wave 同步使用 `mode=0x0`。
+- **Consumer AIV 状态更新融合与关键路径重排**：将 `StateAdd` 与下一 chunk 的 `StateDecay` 融合为单遍寄存器内 `StateAddDecayD64VF`（每 chunk 省去 128 KiB UB 读写），并将下一 chunk 的 `ConsumeNormalizedQ` 移至 `kConsS1` 发布之后以与 Cube `O`/`W`/`U` 重叠；全部 64/128 行热向量核采用 2× 行展开，`Inverse64VF` 合并为单 `__VEC_SCOPE__` + `LocalMemBar`。
 - **376 KiB 单 AIV UB 预算**：Producer AIV 使用 `248 KiB` UB 与 `96 KiB` L1（3 槽 K/Q 缓冲）；Consumer AIV 使用 `374 KiB <= 376 KiB` UB（双缓冲 64 行 V/Q/K/Right/O、三槽 gate、单 chunk `ubD` 与完整状态无重叠），以及 `272 KiB` L1。
 - **HardEvent 约束**：所有 `SetFlag`/`WaitFlag` 事件 ID 严格收敛在 `0..5`，全程保持 `--cce-auto-sync=off`。
 - **Fixpipe 写回**：Consumer/Producer 所有 `FixF32Full`/`FixB16Full`/`FixB16ScaledFull` 均单次发射（`subBlockId = 0`）写回目标 AIV UB 或 L1。

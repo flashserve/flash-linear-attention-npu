@@ -15,6 +15,19 @@
 
 namespace ChunkGatedDeltaRuleFwdArch92 {
 
+__aicore__ inline bool UseTwoProducers(const FusedTilingData &td)
+{
+    return td.chainCount > 0U && td.launchGroups == 3U * td.chainCount;
+}
+
+__aicore__ inline uint32_t ActiveSlots(const FusedTilingData &td)
+{
+    if (UseTwoProducers(td)) {
+        return td.chainCount;
+    }
+    return td.launchGroups > 1U ? (td.launchGroups >> 1) : 1U;
+}
+
 __aicore__ inline ChainLoc ResolveChain(const FusedTilingData &td, GM_ADDR cuSeqlens,
                                         uint32_t chainIdx)
 {
@@ -23,7 +36,7 @@ __aicore__ inline ChainLoc ResolveChain(const FusedTilingData &td, GM_ADDR cuSeq
     const int64_t sequence = static_cast<int64_t>(chainIdx) / td.valueHeads;
     loc.kh = loc.hv / (td.valueHeads / td.keyHeads);
     // The first active value head of a GVA group publishes Q/K in this wave.
-    const uint32_t slot = chainIdx % (td.launchGroups / 2U);
+    const uint32_t slot = chainIdx % ActiveSlots(td);
     const uint32_t withinHead = static_cast<uint32_t>(loc.hv - loc.kh * (td.valueHeads / td.keyHeads));
     loc.matrixBase = slot * kRingChunks;
     loc.normBase = (slot > withinHead ? slot - withinHead : 0U) * kRingChunks;
@@ -92,7 +105,7 @@ public:
             userWs + td.normalizedQKOffset));
         gmNormK_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             userWs + td.normalizedQKOffset +
-            static_cast<uint64_t>(td.launchGroups / 2U) * kRingChunks * kChunkElems * sizeof(bfloat16_t)));
+            static_cast<uint64_t>(ActiveSlots(td)) * kRingChunks * kChunkElems * sizeof(bfloat16_t)));
         gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ GateType *>(rawG));
         gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ GateType *>(beta));
         gmO_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(o));
@@ -129,15 +142,17 @@ public:
         GenerateScanIndices(ubShift_);
         PipeBarrier<PIPE_V>();
 
+        pairSync_ = UseTwoProducers(td_);
+        totalGens_ = pairSync_ ? (static_cast<int64_t>(td_.maxChunks) + 1) / 2
+                               : static_cast<int64_t>(td_.maxChunks);
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
         // Prime both K UB slot releases before the chunk loop.
         SetFlag<HardEvent::MTE3_MTE2>(1);
         SetFlag<HardEvent::MTE3_MTE2>(2);
-        // Prime single-chunk normalized K/Q generations 0 and 1.
-        const int64_t totalGens = static_cast<int64_t>(td_.maxChunks);
+        // Prime normalized K/Q generations 0 and 1.
         CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[0]);
         CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[0]);
-        if (totalGens >= 2) {
+        if (totalGens_ >= 2) {
             CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[1]);
             CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[1]);
         }
@@ -148,7 +163,8 @@ public:
         if (loc_.chunks != 0) {
             RunAivPrologue();
         }
-        for (int64_t iteration = 0; iteration < totalGens; ++iteration) {
+        const int64_t maxChunks = static_cast<int64_t>(td_.maxChunks);
+        for (int64_t iteration = 0; iteration < maxChunks; ++iteration) {
             if (iteration < loc_.chunks) {
                 const int64_t next = iteration + 1;
                 if (next < loc_.chunks) {
@@ -226,29 +242,39 @@ public:
     {
         InitBuffersCommon();
         InitBuffersAic();
+        pairSync_ = UseTwoProducers(td_);
+        totalGens_ = pairSync_ ? (static_cast<int64_t>(td_.maxChunks) + 1) / 2
+                               : static_cast<int64_t>(td_.maxChunks);
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
-        const int64_t totalGens = static_cast<int64_t>(td_.maxChunks);
-        // Prime single-chunk T and APrime generations 0 and 1.
+        // Prime T and APrime generations 0 and 1.
         CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[0]);
         CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[0]);
-        if (totalGens >= 2) {
+        if (totalGens_ >= 2) {
             CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[1]);
             CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[1]);
         }
-        for (int64_t chunk = 0; chunk < totalGens; ++chunk) {
-            const uint32_t slot = static_cast<uint32_t>(chunk & 1);
-            CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[slot]);
+        const int64_t maxChunks = static_cast<int64_t>(td_.maxChunks);
+        for (int64_t chunk = 0; chunk < maxChunks; ++chunk) {
+            const int64_t gen = pairSync_ ? (chunk >> 1) : chunk;
+            const uint32_t genSlot = static_cast<uint32_t>(gen & 1);
+            const bool doWait = !pairSync_ || ((chunk & 1) == 0);
+            const bool doRelease = (!pairSync_ || ((chunk & 1) == 1)) && (gen + 2 < totalGens_);
+            if (doWait) {
+                CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[genSlot]);
+            }
             if (chunk < loc_.chunks) {
-                RunCubePrepare(chunk, totalGens);
+                RunCubePrepare(chunk, genSlot, doWait, doRelease);
                 RunCubeQs(chunk);
                 RunCubeAfterWu(chunk);
             } else {
-                if (chunk + 2 < totalGens) {
-                    CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[slot]);
+                if (doRelease) {
+                    CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[genSlot]);
                 }
-                CrossCoreWaitFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[slot]);
-                if (chunk + 2 < totalGens) {
-                    CrossCoreSetFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[slot]);
+                if (doWait) {
+                    CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[genSlot]);
+                }
+                if (doRelease) {
+                    CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[genSlot]);
                 }
             }
         }
@@ -392,19 +418,19 @@ private:
         ConsumeNormalizedQ(0);
         ConvertInitialState();
         PrepareTailT(0);
-        PrepareCurrentStateHalf(0, 0, false);
-        PrepareCurrentStateHalf(0, 1, false);
+        WaitFlag<HardEvent::V_S>(1);
+        const int64_t rows0 = loc_.chunks == 1 ? loc_.tailRows : kChunk;
+        chunkDecay_[0] = ubEnergy_[0].GetValue(rows0 - 1);
+        PrepareCurrentStateHalf(0, 0);
+        PrepareCurrentStateHalf(0, 1);
         StateDecayVF(ubStateF_, chunkDecay_[0]);
         PipeBarrier<PIPE_V>();
         PrepareRightDecay(0);
     }
 
-    __aicore__ inline void PrepareCurrentStateHalf(int64_t chunk, uint32_t half, bool applyDecay)
+    __aicore__ inline void PrepareCurrentStateHalf(int64_t chunk, uint32_t half)
     {
-        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk,
-                                 chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
         LocalTensor<bfloat16_t> hPanel = l1H_[slot][half * (kStateElems / 2)];
         LocalTensor<bfloat16_t> statePanel = ubStateB_[half * (kStateElems / 2)];
         CopyNzToL1(hPanel, statePanel, kDim, kHalfDim, kDim, 0);
@@ -414,17 +440,9 @@ private:
         if (half != 0) {
             SetFlag<HardEvent::MTE3_V>(5);
             ubStateBArmed_ = true;
-        }
-        if (half == 0) {
-            WaitFlag<HardEvent::V_S>(1);
-            chunkDecay_[slot] = ubEnergy_[gateSlot].GetValue(window.rows - 1);
-            CrossCoreSetFlag<0x4, PIPE_MTE3>(kConsS);
-        } else {
             CrossCoreSetFlag<0x4, PIPE_MTE3>(kConsS1);
-        }
-        if (applyDecay) {
-            StateDecay64VF(ubStateF_, chunkDecay_[slot], half * kHalfDim);
-            PipeBarrier<PIPE_V>();
+        } else {
+            CrossCoreSetFlag<0x4, PIPE_MTE3>(kConsS);
         }
     }
 
@@ -499,10 +517,17 @@ private:
         SetFlag<HardEvent::MTE3_V>(4);
         ubRightArmed_ = true;
         CrossCoreSetFlag<0x4, PIPE_MTE3>(kConsRight1);
-        if (chunk + 1 < loc_.chunks) {
+        const bool hasNext = chunk + 1 < loc_.chunks;
+        float nextDecay = 1.0f;
+        if (hasNext) {
             UploadNextVb(chunk + 1);
             UploadNormalizedK(chunk + 1);
-            ConsumeNormalizedQ(chunk + 1);
+            WaitFlag<HardEvent::V_S>(1);
+            const uint32_t nextSlot = static_cast<uint32_t>((chunk + 1) & 1);
+            const uint32_t nextGateSlot = static_cast<uint32_t>((chunk + 1) % 3);
+            const int64_t nextRows = chunk + 2 == loc_.chunks ? loc_.tailRows : kChunk;
+            nextDecay = ubEnergy_[nextGateSlot].GetValue(nextRows - 1);
+            chunkDecay_[nextSlot] = nextDecay;
         }
 
         CrossCoreWaitFlag<0x4, PIPE_V>(kConsD);
@@ -510,22 +535,31 @@ private:
             WaitFlag<HardEvent::MTE3_V>(5);
             ubStateBArmed_ = false;
         }
-        StateAddD64VF(ubStateF_, ubStateB_, ubD_, 0);
+        if (hasNext) {
+            StateAddDecayD64VF<true>(ubStateF_, ubStateB_, ubD_, 0, nextDecay);
+        } else {
+            StateAddDecayD64VF<false>(ubStateF_, ubStateB_, ubD_, 0, 1.0f);
+        }
         PipeBarrier<PIPE_V>();
-        if (chunk + 1 < loc_.chunks) {
+        if (hasNext) {
             SetFlag<HardEvent::V_MTE3>(0);
             WaitFlag<HardEvent::V_MTE3>(0);
-            PrepareCurrentStateHalf(chunk + 1, 0, true);
+            PrepareCurrentStateHalf(chunk + 1, 0);
             PrepareRightDecay(chunk + 1);
         }
         CrossCoreWaitFlag<0x4, PIPE_V>(kConsD1);
         LocalTensor<float> dC2 = ubD_[kDim * kHalfDim];
-        StateAddD64VF(ubStateF_, ubStateB_, dC2, kHalfDim);
+        if (hasNext) {
+            StateAddDecayD64VF<true>(ubStateF_, ubStateB_, dC2, kHalfDim, nextDecay);
+        } else {
+            StateAddDecayD64VF<false>(ubStateF_, ubStateB_, dC2, kHalfDim, 1.0f);
+        }
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
-        if (chunk + 1 < loc_.chunks) {
-            PrepareCurrentStateHalf(chunk + 1, 1, true);
+        if (hasNext) {
+            PrepareCurrentStateHalf(chunk + 1, 1);
+            ConsumeNormalizedQ(chunk + 1);
         }
         CrossCoreWaitFlag<0x4, PIPE_MTE3>(kConsOL);
         if (rows != 0) {
@@ -540,25 +574,33 @@ private:
 
     __aicore__ inline void WaitNormalizedK(int64_t chunk)
     {
-        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[chunk & 1]);
+        if (!pairSync_ || ((chunk & 1) == 0)) {
+            const int64_t gen = pairSync_ ? (chunk >> 1) : chunk;
+            CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[gen & 1]);
+        }
     }
 
     __aicore__ inline void ReleaseNormalizedK(int64_t chunk)
     {
-        if (chunk + 2 < static_cast<int64_t>(td_.maxChunks)) {
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[chunk & 1]);
+        const int64_t gen = pairSync_ ? (chunk >> 1) : chunk;
+        if ((!pairSync_ || ((chunk & 1) == 1)) && gen + 2 < totalGens_) {
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[gen & 1]);
         }
     }
 
     __aicore__ inline void WaitNormalizedQ(int64_t chunk)
     {
-        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[chunk & 1]);
+        if (!pairSync_ || ((chunk & 1) == 0)) {
+            const int64_t gen = pairSync_ ? (chunk >> 1) : chunk;
+            CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[gen & 1]);
+        }
     }
 
     __aicore__ inline void ReleaseNormalizedQ(int64_t chunk)
     {
-        if (chunk + 2 < static_cast<int64_t>(td_.maxChunks)) {
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[chunk & 1]);
+        const int64_t gen = pairSync_ ? (chunk >> 1) : chunk;
+        if ((!pairSync_ || ((chunk & 1) == 1)) && gen + 2 < totalGens_) {
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[gen & 1]);
         }
     }
 
@@ -760,7 +802,8 @@ private:
         DataCopy(l1T_[chunk & 1], gmT_[offset], params);
     }
 
-    __aicore__ inline void RunCubePrepare(int64_t chunk, int64_t totalGens)
+    __aicore__ inline void RunCubePrepare(int64_t chunk, uint32_t genSlot,
+                                          bool doWait, bool doRelease)
     {
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
         if (chunk >= 2) {
@@ -770,19 +813,21 @@ private:
             CrossCoreWaitFlag<0x4, PIPE_MTE2>(kConsTailT);
         }
         LoadT(chunk);
-        if (chunk + 2 < totalGens) {
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[slot]);
+        if (doRelease) {
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[genSlot]);
         }
         SetFlag<HardEvent::MTE2_MTE1>(slot);
 
-        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[slot]);
+        if (doWait) {
+            CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[genSlot]);
+        }
         if (chunk >= 2) {
             WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[slot]);
         }
         const int64_t offset = (loc_.matrixBase + (chunk & (kRingChunks - 1))) * kMatrixElems;
         DataCopy(l1APrime_[slot], gmAPrime_[offset], kMatrixElems);
-        if (chunk + 2 < totalGens) {
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[slot]);
+        if (doRelease) {
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[genSlot]);
         }
         SetFlag<HardEvent::MTE2_MTE1>(2 + slot);
 
@@ -936,6 +981,8 @@ private:
 
     FusedTilingData td_{};
     ChainLoc loc_{};
+    bool pairSync_{false};
+    int64_t totalGens_{0};
     bool hasInitial_{false};
     bool ubOSBArmed_{false};
     bool ubWArmed_{false};
@@ -988,7 +1035,7 @@ public:
             userWs + td.normalizedQKOffset));
         gmNormK_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             userWs + td.normalizedQKOffset +
-            static_cast<uint64_t>(td.launchGroups / 2U) * kRingChunks * kChunkElems * sizeof(bfloat16_t)));
+            static_cast<uint64_t>(ActiveSlots(td)) * kRingChunks * kChunkElems * sizeof(bfloat16_t)));
         if (td.hasALog != 0) {
             gmALog_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog));
         }
@@ -1009,7 +1056,8 @@ public:
         }
     }
 
-    __aicore__ inline void RunAiv(GM_ADDR cuSeqlens, uint32_t chain, bool idle)
+    __aicore__ inline void RunAiv(GM_ADDR cuSeqlens, uint32_t chain, bool idle,
+                                  int64_t first = 0, int64_t step = 1)
     {
         InitBuffersCommon();
         InitBuffersAiv();
@@ -1018,28 +1066,32 @@ public:
         PipeBarrier<PIPE_V>();
 
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
+        const int64_t totalGens = step == 2
+                                      ? (static_cast<int64_t>(td_.maxChunks) + 1) / 2
+                                      : static_cast<int64_t>(td_.maxChunks);
+        int64_t nextGen = 0;
 
-        if (loc_.chunks > 0) {
-            LoadInputs(0);
-            PrepareLoadedInputs(0);
-            if (loc_.chunks > 1) {
-                LoadInputs(1);
+        if (first < loc_.chunks) {
+            LoadInputs(first, 0);
+            PrepareLoadedInputs(first, 0);
+            if (first + step < loc_.chunks) {
+                LoadInputs(first + step, 1);
             }
-            for (int64_t chunk = 0; chunk < loc_.chunks; ++chunk) {
-                if (chunk + 1 < loc_.chunks) {
-                    PrepareLoadedInputs(chunk + 1);
+            for (int64_t chunk = first; chunk < loc_.chunks; chunk += step, ++nextGen) {
+                if (chunk + step < loc_.chunks) {
+                    PrepareLoadedInputs(chunk + step, nextGen + 1);
                 }
-                if (chunk + 2 < loc_.chunks) {
-                    LoadInputs(chunk + 2);
+                if (chunk + 2 * step < loc_.chunks) {
+                    LoadInputs(chunk + 2 * step, nextGen + 2);
                 }
                 CrossCoreWaitFlag<0x4, PIPE_V>(kProdKkt);
                 const ChunkWindow window{loc_.tokenBegin + chunk * kChunk,
                                          chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
-                const uint32_t slot = static_cast<uint32_t>(chunk & 1);
-                const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
+                const uint32_t slot = static_cast<uint32_t>(nextGen & 1);
+                const uint32_t gateSlot = static_cast<uint32_t>(nextGen % 3);
                 WaitFlag<HardEvent::MTE3_V>(kProdInputMte3EventBase + slot);
                 Inverse64VF(ubKkt_, ubL_[slot], ubX_[slot], ubRatio_[slot], ubBeta_[gateSlot], ubEye_);
-                if (chunk >= 2) {
+                if (nextGen >= 2) {
                     WaitFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
                 }
                 Cast(ubABf_[slot], ubX_[slot], RoundMode::CAST_RINT, kMatrixElems);
@@ -1065,14 +1117,14 @@ public:
                 SetFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
                 CrossCoreSetFlag<0x4, PIPE_MTE3>(kProdADoneFlag);
             }
-            if (loc_.chunks >= 2) {
+            if (nextGen >= 2) {
                 WaitFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase +
-                                            static_cast<uint32_t>((loc_.chunks - 2) & 1));
+                                            static_cast<uint32_t>((nextGen - 2) & 1));
             }
             WaitFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase +
-                                        static_cast<uint32_t>((loc_.chunks - 1) & 1));
+                                        static_cast<uint32_t>((nextGen - 1) & 1));
         }
-        CompleteNormalizedQK(loc_.chunks);
+        CompleteNormalizedQK(nextGen, totalGens);
         for (uint32_t slot = 0; slot < 2; ++slot) {
             if (exportReleaseArmed_[slot]) {
                 WaitFlag<HardEvent::MTE3_MTE2>(kProdExportReleaseEventIds[slot]);
@@ -1087,21 +1139,25 @@ public:
         }
     }
 
-    __aicore__ inline void RunAic(GM_ADDR cuSeqlens, uint32_t chain, bool idle)
+    __aicore__ inline void RunAic(GM_ADDR cuSeqlens, uint32_t chain, bool idle,
+                                  int64_t first = 0, int64_t step = 1)
     {
         InitBuffersCommon();
         InitBuffersAic();
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
 
-        const int64_t totalGens = static_cast<int64_t>(td_.maxChunks);
-        for (int64_t chunk = 0; chunk < totalGens; ++chunk) {
-            const uint32_t genSlot = static_cast<uint32_t>(chunk & 1);
-            if (chunk >= 2) {
+        const int64_t totalGens = step == 2
+                                      ? (static_cast<int64_t>(td_.maxChunks) + 1) / 2
+                                      : static_cast<int64_t>(td_.maxChunks);
+        for (int64_t gen = 0; gen < totalGens; ++gen) {
+            const int64_t chunk = first + gen * step;
+            const uint32_t genSlot = static_cast<uint32_t>(gen & 1);
+            if (gen >= 2) {
                 CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[genSlot]);
                 CrossCoreWaitFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[genSlot]);
             }
             if (chunk < loc_.chunks) {
-                const uint32_t l1Slot = static_cast<uint32_t>(chunk % kPL1SlotCount);
+                const uint32_t l1Slot = static_cast<uint32_t>(gen % kPL1SlotCount);
                 RunProduct(l1K_[l1Slot], l1K_[l1Slot], l0B0_, l0C0_, ubKkt_, kProdK, kProdKkt);
                 RunProduct(l1QHat_[l1Slot], l1K_[l1Slot], l0B1_, l0C1_, ubQk_, kProdQ, kProdQK);
                 CrossCoreWaitFlag<0x4, PIPE_MTE2>(kProdTDoneFlag);
@@ -1179,18 +1235,17 @@ private:
         l0C1_ = buf.GetBuffer<BufferType::ASCEND_L0C, float>(kL0C1);
     }
 
-    __aicore__ inline void CompleteNormalizedQK(int64_t nextChunk)
+    __aicore__ inline void CompleteNormalizedQK(int64_t nextGen, int64_t totalGens)
     {
-        const int64_t totalGens = static_cast<int64_t>(td_.maxChunks);
-        for (int64_t chunk = nextChunk; chunk < totalGens; ++chunk) {
-            if (chunk >= 2) {
-                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[chunk & 1]);
+        for (int64_t gen = nextGen; gen < totalGens; ++gen) {
+            if (gen >= 2) {
+                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[gen & 1]);
             }
-            CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[chunk & 1]);
-            if (chunk >= 2) {
-                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[chunk & 1]);
+            CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[gen & 1]);
+            if (gen >= 2) {
+                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[gen & 1]);
             }
-            CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[chunk & 1]);
+            CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[gen & 1]);
         }
         if (totalGens >= 2) {
             CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[(totalGens - 2) & 1]);
@@ -1202,11 +1257,11 @@ private:
         }
     }
 
-    __aicore__ inline void PrepareLoadedInputs(int64_t chunk)
+    __aicore__ inline void PrepareLoadedInputs(int64_t chunk, int64_t gen)
     {
-        const uint32_t slot = static_cast<uint32_t>(chunk & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
-        const uint32_t l1Slot = static_cast<uint32_t>(chunk % kPL1SlotCount);
+        const uint32_t slot = static_cast<uint32_t>(gen & 1);
+        const uint32_t gateSlot = static_cast<uint32_t>(gen % 3);
+        const uint32_t l1Slot = static_cast<uint32_t>(gen % kPL1SlotCount);
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
         const int64_t offset = (loc_.normBase + (chunk & (kRingChunks - 1))) * kChunkElems;
         const bool writeNorm = loc_.matrixBase == loc_.normBase;
@@ -1220,11 +1275,11 @@ private:
         if (writeNorm) {
             DataCopy(gmNormK_[offset], ubKHat_[slot], kChunkElems);
         }
-        if (chunk >= 2) {
+        if (gen >= 2) {
             CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[slot]);
         }
         CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[slot]);
-        if (td_.writeQHat != 0) {
+        if (td_.writeQHat != 0 && writeNorm) {
             ExportKHat(chunk, slot, gateSlot);
         }
 
@@ -1260,7 +1315,7 @@ private:
         if (writeNorm) {
             DataCopy(gmNormQ_[offset], ubQHat_[slot], kChunkElems);
         }
-        if (chunk >= 2) {
+        if (gen >= 2) {
             CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[slot]);
         }
         CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[slot]);
@@ -1268,7 +1323,7 @@ private:
         GateRatioVF(ubRatio_[slot], ubG_[gateSlot], ubEnergy_[gateSlot],
                     ubEnergyRecip_[gateSlot], useEnergyRatio);
         PipeBarrier<PIPE_V>();
-        if (td_.writeQHat != 0) {
+        if (td_.writeQHat != 0 && writeNorm) {
             ExportQHat(chunk, slot, gateSlot);
         }
         if (td_.writeGCumsum != 0 || td_.writeBetaEff != 0) {
@@ -1298,12 +1353,12 @@ private:
         gateExportReleaseArmed_[gateSlot] = true;
     }
 
-    __aicore__ inline void LoadInputs(int64_t chunk)
+    __aicore__ inline void LoadInputs(int64_t chunk, int64_t gen)
     {
         const ChunkWindow window{loc_.tokenBegin + chunk * kChunk,
                                  chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
-        const uint32_t slot = static_cast<uint32_t>(chunk & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
+        const uint32_t slot = static_cast<uint32_t>(gen & 1);
+        const uint32_t gateSlot = static_cast<uint32_t>(gen % 3);
         const bool hadExportRelease = exportReleaseArmed_[slot];
         const bool hadGateExportRelease = gateExportReleaseArmed_[gateSlot];
         if (hadExportRelease) {
@@ -1465,6 +1520,31 @@ __aicore__ inline void RunChunk64PipelineAiv(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
                                              const FusedTilingData &td)
 {
     const uint32_t group = static_cast<uint32_t>(GetBlockIdx());
+    if (UseTwoProducers(td)) {
+        const uint32_t chain = group / 3U;
+        const uint32_t role = group % 3U;
+        const bool idle = chain >= td.chainCount;
+        if (role < 2U) {
+            ProducerRole prod;
+            prod.Init(k, q, rawG, beta, a, workspace, aLog, dtBias,
+                      qHat, kHat, qRstd, kRstd, gCumsum, betaEff, td);
+            prod.RunAiv(cuSeqlens, chain, idle, static_cast<int64_t>(role), 2);
+        } else if (td.writeH != 0) {
+            ConsumerRole<true> cons;
+            cons.Init(v, a, rawG, beta, o, h, aLog, dtBias,
+                      initialState, finalState, workspace, td);
+            cons.RunAiv(cuSeqlens, chain, idle);
+        } else {
+            ConsumerRole<false> cons;
+            cons.Init(v, a, rawG, beta, o, h, aLog, dtBias,
+                      initialState, finalState, workspace, td);
+            cons.RunAiv(cuSeqlens, chain, idle);
+        }
+        SetFlag<HardEvent::MTE3_V>(0);
+        WaitFlag<HardEvent::MTE3_V>(0);
+        return;
+    }
+
     const uint32_t slot = group >> 1;
     const uint32_t pairs = td.launchGroups > 1U ? (td.launchGroups >> 1) : 1U;
     for (uint32_t base = 0; base < td.chainCount; base += pairs) {
@@ -1474,7 +1554,7 @@ __aicore__ inline void RunChunk64PipelineAiv(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
             ProducerRole role;
             role.Init(k, q, rawG, beta, a, workspace, aLog, dtBias,
                       qHat, kHat, qRstd, kRstd, gCumsum, betaEff, td);
-            role.RunAiv(cuSeqlens, chain, idle);
+            role.RunAiv(cuSeqlens, chain, idle, 0, 1);
         } else if (td.writeH != 0) {
             ConsumerRole<true> role;
             role.Init(v, a, rawG, beta, o, h, aLog, dtBias,
@@ -1510,6 +1590,38 @@ __aicore__ inline void RunChunk64PipelineAic(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
                                              const FusedTilingData &td)
 {
     const uint32_t group = static_cast<uint32_t>(GetBlockIdx());
+    if (UseTwoProducers(td)) {
+        const uint32_t chain = group / 3U;
+        const uint32_t role = group % 3U;
+        const bool idle = chain >= td.chainCount;
+        SetHF32Mode(false);
+        SetFlag<HardEvent::M_MTE1>(0);
+        for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
+            SetFlag<HardEvent::FIX_M>(kL0CReleaseEventIds[region]);
+        }
+        if (role < 2U) {
+            ProducerRole prod;
+            prod.Init(k, q, rawG, beta, a, workspace, aLog, dtBias,
+                      qHat, kHat, qRstd, kRstd, gCumsum, betaEff, td);
+            prod.RunAic(cuSeqlens, chain, idle, static_cast<int64_t>(role), 2);
+        } else if (td.writeH != 0) {
+            ConsumerRole<true> cons;
+            cons.Init(v, a, rawG, beta, o, h, aLog, dtBias,
+                      initialState, finalState, workspace, td);
+            cons.RunAic(cuSeqlens, chain, idle);
+        } else {
+            ConsumerRole<false> cons;
+            cons.Init(v, a, rawG, beta, o, h, aLog, dtBias,
+                      initialState, finalState, workspace, td);
+            cons.RunAic(cuSeqlens, chain, idle);
+        }
+        WaitFlag<HardEvent::M_MTE1>(0);
+        for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
+            WaitFlag<HardEvent::FIX_M>(kL0CReleaseEventIds[region]);
+        }
+        return;
+    }
+
     const uint32_t slot = group >> 1;
     const uint32_t pairs = td.launchGroups > 1U ? (td.launchGroups >> 1) : 1U;
     for (uint32_t base = 0; base < td.chainCount; base += pairs) {
@@ -1524,7 +1636,7 @@ __aicore__ inline void RunChunk64PipelineAic(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
             ProducerRole role;
             role.Init(k, q, rawG, beta, a, workspace, aLog, dtBias,
                       qHat, kHat, qRstd, kRstd, gCumsum, betaEff, td);
-            role.RunAic(cuSeqlens, chain, idle);
+            role.RunAic(cuSeqlens, chain, idle, 0, 1);
         } else if (td.writeH != 0) {
             ConsumerRole<true> role;
             role.Init(v, a, rawG, beta, o, h, aLog, dtBias,

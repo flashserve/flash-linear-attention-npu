@@ -345,7 +345,7 @@ __aicore__ inline void NormalizeRowsNzVF(LocalTensor<bfloat16_t> &input,
     }
 }
 
-// Full 64-row V * beta -> NZ for single AIV.
+// Full 64-row V * beta -> NZ for single AIV (2x row-unrolled).
 __aicore__ inline void ScaleVbNzVF(LocalTensor<bfloat16_t> &v,
                                    LocalTensor<bfloat16_t> &out,
                                    LocalTensor<float> &beta)
@@ -358,16 +358,23 @@ __aicore__ inline void ScaleVbNzVF(LocalTensor<bfloat16_t> &v,
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
         MaskReg m128 = CreateMask<bfloat16_t, MaskPattern::ALL>();
-        RegTensor<float> even, odd, scale;
-        RegTensor<bfloat16_t> raw;
-        for (uint16_t row = 0; row < kChunk; ++row) {
-            LoadAlign(raw, src + static_cast<uint32_t>(row) * 128);
-            Cast<float, bfloat16_t, kChunk64CastB16F32>(even, raw, m16);
-            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd, raw, m16);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, b + row);
-            Mul(even, even, scale, all);
-            Mul(odd, odd, scale, all);
-            StoreNzEvenOdd(nz, row, even, odd, m16, m128, kChunk);
+        RegTensor<float> even0, odd0, scale0, even1, odd1, scale1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kChunk; row += 2) {
+            LoadAlign(raw0, src + static_cast<uint32_t>(row) * 128);
+            LoadAlign(raw1, src + static_cast<uint32_t>(row + 1) * 128);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(even0, raw0, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(even1, raw1, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd0, raw0, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd1, raw1, m16);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale0, b + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale1, b + (row + 1));
+            Mul(even0, even0, scale0, all);
+            Mul(even1, even1, scale1, all);
+            Mul(odd0, odd0, scale0, all);
+            Mul(odd1, odd1, scale1, all);
+            StoreNzEvenOdd(nz, row, even0, odd0, m16, m128, kChunk);
+            StoreNzEvenOdd(nz, row + 1U, even1, odd1, m16, m128, kChunk);
         }
     }
 }
@@ -385,22 +392,29 @@ __aicore__ inline void GateRatioVF(LocalTensor<float> &ratio,
     __VEC_SCOPE__
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
-        RegTensor<float> invJ, gI, diff, value;
+        RegTensor<float> invJ, gI0, gI1, diff0, diff1, val0, val1;
         if (useEnergyRatio) {
             LoadAlign(invJ, rcpAddr);
+            for (uint16_t row = 0; row < kChunk; row += 2) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(gI0, eAddr + row);
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(gI1, eAddr + (row + 1));
+                Mul(val0, gI0, invJ, all);
+                Mul(val1, gI1, invJ, all);
+                StoreAlign(r + static_cast<uint32_t>(row) * 64, val0, all);
+                StoreAlign(r + static_cast<uint32_t>(row + 1) * 64, val1, all);
+            }
         } else {
             LoadAlign(invJ, gAddr);
-        }
-        for (uint16_t row = 0; row < kChunk; ++row) {
-            if (useEnergyRatio) {
-                LoadAlign<float, LoadDist::DIST_BRC_B32>(gI, eAddr + row);
-                Mul(value, gI, invJ, all);
-            } else {
-                LoadAlign<float, LoadDist::DIST_BRC_B32>(gI, gAddr + row);
-                Sub(diff, gI, invJ, all);
-                Exp(value, diff, all);
+            for (uint16_t row = 0; row < kChunk; row += 2) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(gI0, gAddr + row);
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(gI1, gAddr + (row + 1));
+                Sub(diff0, gI0, invJ, all);
+                Sub(diff1, gI1, invJ, all);
+                Exp(val0, diff0, all);
+                Exp(val1, diff1, all);
+                StoreAlign(r + static_cast<uint32_t>(row) * 64, val0, all);
+                StoreAlign(r + static_cast<uint32_t>(row + 1) * 64, val1, all);
             }
-            StoreAlign(r + static_cast<uint32_t>(row) * 64, value, all);
         }
     }
 }
@@ -421,22 +435,33 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
     __VEC_SCOPE__
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
-        RegTensor<float> bi, gate, score, zero, expLo, expHi;
+        RegTensor<float> bi0, bi1, gate0, gate1, score0, score1, zero, expLo, expHi;
         Duplicate(zero, 0.0f, all);
         Duplicate(expLo, 1.92874985e-22f, all);
         Duplicate(expHi, 5.18470553e21f, all);
-        for (uint16_t row = 0; row < kChunk; ++row) {
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(bi, b + 192 + row);
-            LoadAlign(gate, r + static_cast<uint32_t>(row) * 64);
-            Max(gate, gate, expLo, all);
-            Min(gate, gate, expHi, all);
-            Mul(gate, gate, bi, all);
-            LoadAlign(score, kk + static_cast<uint32_t>(row) * 64);
-            Mul(gate, gate, score, all);
-            uint32_t lowerCount = row;
-            MaskReg lowerMask = UpdateMask<float>(lowerCount);
-            Select(gate, gate, zero, lowerMask);
-            StoreAlign(l + static_cast<uint32_t>(row) * 64, gate, all);
+        for (uint16_t row = 0; row < kChunk; row += 2) {
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(bi0, b + 192 + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(bi1, b + 192 + (row + 1));
+            LoadAlign(gate0, r + static_cast<uint32_t>(row) * 64);
+            LoadAlign(gate1, r + static_cast<uint32_t>(row + 1) * 64);
+            Max(gate0, gate0, expLo, all);
+            Max(gate1, gate1, expLo, all);
+            Min(gate0, gate0, expHi, all);
+            Min(gate1, gate1, expHi, all);
+            Mul(gate0, gate0, bi0, all);
+            Mul(gate1, gate1, bi1, all);
+            LoadAlign(score0, kk + static_cast<uint32_t>(row) * 64);
+            LoadAlign(score1, kk + static_cast<uint32_t>(row + 1) * 64);
+            Mul(gate0, gate0, score0, all);
+            Mul(gate1, gate1, score1, all);
+            uint32_t lowerCount0 = row;
+            uint32_t lowerCount1 = row + 1U;
+            MaskReg lowerMask0 = UpdateMask<float>(lowerCount0);
+            MaskReg lowerMask1 = UpdateMask<float>(lowerCount1);
+            Select(gate0, gate0, zero, lowerMask0);
+            Select(gate1, gate1, zero, lowerMask1);
+            StoreAlign(l + static_cast<uint32_t>(row) * 64, gate0, all);
+            StoreAlign(l + static_cast<uint32_t>(row + 1) * 64, gate1, all);
         }
     }
     PipeBarrier<PIPE_V>();
@@ -446,13 +471,13 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
 #define ARCH92_SOLVE_LOCAL(dst, src, rr, cc)                                                                           \
     LoadAlign<float, LoadDist::DIST_BRC_B32>(coefficient, l + (base + (rr)) * 64 + base + (cc));                       \
     MulAddDst(dst, src, coefficient, all);
-    for (uint16_t group = 0; group < 8; ++group) {
-        const uint32_t base = static_cast<uint32_t>(group) * 8;
-        __VEC_SCOPE__
-        {
-            MaskReg all = CreateMask<float, MaskPattern::ALL>();
-            RegTensor<float> y0, y1, y2, y3, y4, y5, y6, y7;
-            RegTensor<float> previous, coefficient;
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<float> y0, y1, y2, y3, y4, y5, y6, y7;
+        RegTensor<float> previous, coefficient;
+        for (uint16_t group = 0; group < 8; ++group) {
+            const uint32_t base = static_cast<uint32_t>(group) * 8;
             LoadAlign(y0, eyeAddr + (base + 0) * 64);
             LoadAlign(y1, eyeAddr + (base + 1) * 64);
             LoadAlign(y2, eyeAddr + (base + 2) * 64);
@@ -508,9 +533,10 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
             StoreAlign(x + (base + 5) * 64, y5, all);
             StoreAlign(x + (base + 6) * 64, y6, all);
             StoreAlign(x + (base + 7) * 64, y7, all);
+            LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
         }
-        PipeBarrier<PIPE_V>();
     }
+    PipeBarrier<PIPE_V>();
 #undef ARCH92_SOLVE_PREV
 #undef ARCH92_SOLVE_LOCAL
 }
@@ -526,21 +552,28 @@ __aicore__ inline void APrimeNzVF(LocalTensor<float> &qk,
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
-        RegTensor<float> gate, raw, zero;
+        RegTensor<float> gate0, gate1, raw0, raw1, zero;
         Duplicate(zero, 0.0f, all);
-        for (uint16_t row = 0; row < kChunk; ++row) {
-            LoadAlign(raw, score + static_cast<uint32_t>(row) * 64);
-            LoadAlign(gate, r + static_cast<uint32_t>(row) * 64);
-            Mul(gate, gate, raw, all);
-            uint32_t lowerCount = row + 1U;
-            MaskReg lower = UpdateMask<float>(lowerCount);
-            Select(gate, gate, zero, lower);
-            StoreBf16Nz64(nz, row, gate, all, m64, kChunk);
+        for (uint16_t row = 0; row < kChunk; row += 2) {
+            LoadAlign(raw0, score + static_cast<uint32_t>(row) * 64);
+            LoadAlign(raw1, score + static_cast<uint32_t>(row + 1) * 64);
+            LoadAlign(gate0, r + static_cast<uint32_t>(row) * 64);
+            LoadAlign(gate1, r + static_cast<uint32_t>(row + 1) * 64);
+            Mul(gate0, gate0, raw0, all);
+            Mul(gate1, gate1, raw1, all);
+            uint32_t lowerCount0 = row + 1U;
+            uint32_t lowerCount1 = row + 2U;
+            MaskReg lower0 = UpdateMask<float>(lowerCount0);
+            MaskReg lower1 = UpdateMask<float>(lowerCount1);
+            Select(gate0, gate0, zero, lower0);
+            Select(gate1, gate1, zero, lower1);
+            StoreBf16Nz64(nz, row, gate0, all, m64, kChunk);
+            StoreBf16Nz64(nz, row + 1U, gate1, all, m64, kChunk);
         }
     }
 }
 
-// Full 64-row QHat * exp(g) -> NZ for single AIV.
+// Full 64-row QHat * exp(g) -> NZ for single AIV (2x row-unrolled).
 __aicore__ inline void QHatExpNzVF(LocalTensor<bfloat16_t> &qHat,
                                    LocalTensor<bfloat16_t> &out,
                                    LocalTensor<float> &energy)
@@ -553,21 +586,28 @@ __aicore__ inline void QHatExpNzVF(LocalTensor<bfloat16_t> &qHat,
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
         MaskReg m128 = CreateMask<bfloat16_t, MaskPattern::ALL>();
-        RegTensor<float> even, odd, scale;
-        RegTensor<bfloat16_t> raw;
-        for (uint16_t row = 0; row < kChunk; ++row) {
-            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw, src + row * 16, kChunk, m128);
-            Cast<float, bfloat16_t, kChunk64CastB16F32>(even, raw, m16);
-            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd, raw, m16);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, e + row);
-            Mul(even, even, scale, all);
-            Mul(odd, odd, scale, all);
-            StoreNzEvenOdd(nz, row, even, odd, m16, m128, kChunk);
+        RegTensor<float> even0, odd0, scale0, even1, odd1, scale1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kChunk; row += 2) {
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw0, src + row * 16, kChunk, m128);
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw1, src + (row + 1U) * 16, kChunk, m128);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(even0, raw0, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(even1, raw1, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd0, raw0, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd1, raw1, m16);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale0, e + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale1, e + (row + 1));
+            Mul(even0, even0, scale0, all);
+            Mul(even1, even1, scale1, all);
+            Mul(odd0, odd0, scale0, all);
+            Mul(odd1, odd1, scale1, all);
+            StoreNzEvenOdd(nz, row, even0, odd0, m16, m128, kChunk);
+            StoreNzEvenOdd(nz, row + 1U, even1, odd1, m16, m128, kChunk);
         }
     }
 }
 
-// Full 64-row -KHat * beta * exp(g) -> NZ for single AIV.
+// Full 64-row -KHat * beta * exp(g) -> NZ for single AIV (2x row-unrolled).
 __aicore__ inline void KHatKbgNzVF(LocalTensor<bfloat16_t> &kHat,
                                    LocalTensor<bfloat16_t> &out,
                                    LocalTensor<float> &beta,
@@ -582,19 +622,29 @@ __aicore__ inline void KHatKbgNzVF(LocalTensor<bfloat16_t> &kHat,
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
         MaskReg m128 = CreateMask<bfloat16_t, MaskPattern::ALL>();
-        RegTensor<float> even, odd, scale, be;
-        RegTensor<bfloat16_t> raw;
-        for (uint16_t row = 0; row < kChunk; ++row) {
-            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw, src + row * 16, kChunk, m128);
-            Cast<float, bfloat16_t, kChunk64CastB16F32>(even, raw, m16);
-            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd, raw, m16);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(be, b + row);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, e + row);
-            Mul(scale, scale, be, all);
-            Muls(scale, scale, -1.0f, all);
-            Mul(even, even, scale, all);
-            Mul(odd, odd, scale, all);
-            StoreNzEvenOdd(nz, row, even, odd, m16, m128, kChunk);
+        RegTensor<float> even0, odd0, scale0, be0, even1, odd1, scale1, be1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kChunk; row += 2) {
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw0, src + row * 16, kChunk, m128);
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw1, src + (row + 1U) * 16, kChunk, m128);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(even0, raw0, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(even1, raw1, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd0, raw0, m16);
+            Cast<float, bfloat16_t, kChunk64CastB16F32Hi>(odd1, raw1, m16);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(be0, b + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(be1, b + (row + 1));
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale0, e + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale1, e + (row + 1));
+            Mul(scale0, scale0, be0, all);
+            Mul(scale1, scale1, be1, all);
+            Muls(scale0, scale0, -1.0f, all);
+            Muls(scale1, scale1, -1.0f, all);
+            Mul(even0, even0, scale0, all);
+            Mul(even1, even1, scale1, all);
+            Mul(odd0, odd0, scale0, all);
+            Mul(odd1, odd1, scale1, all);
+            StoreNzEvenOdd(nz, row, even0, odd0, m16, m128, kChunk);
+            StoreNzEvenOdd(nz, row + 1U, even1, odd1, m16, m128, kChunk);
         }
     }
 }
@@ -626,7 +676,7 @@ __aicore__ inline void DecayVF(LocalTensor<float> &decay,
     }
 }
 
-// Full 64-row Right[64, 64] = v_new[64, 64] * decay[64] -> NZ.
+// Full 64-row Right[64, 64] = v_new[64, 64] * decay[64] -> NZ (2x row-unrolled).
 __aicore__ inline void Right64NzVF(LocalTensor<bfloat16_t> &u,
                                    LocalTensor<bfloat16_t> &right,
                                    LocalTensor<float> &decay)
@@ -638,15 +688,21 @@ __aicore__ inline void Right64NzVF(LocalTensor<bfloat16_t> &u,
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
-        RegTensor<float> u0, scale;
-        RegTensor<bfloat16_t> raw;
-        for (uint16_t row = 0; row < kChunk; ++row) {
+        RegTensor<float> u0, u1, scale0, scale1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kChunk; row += 2) {
             LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(
-                raw, uAddr + static_cast<uint32_t>(row) * kHalfDim);
-            Cast<float, bfloat16_t, kChunk64CastB16F32>(u0, raw, all);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, dAddr + row);
-            Mul(u0, u0, scale, all);
+                raw0, uAddr + static_cast<uint32_t>(row) * kHalfDim);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(
+                raw1, uAddr + static_cast<uint32_t>(row + 1) * kHalfDim);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(u0, raw0, all);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(u1, raw1, all);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale0, dAddr + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale1, dAddr + (row + 1));
+            Mul(u0, u0, scale0, all);
+            Mul(u1, u1, scale1, all);
             StoreBf16Nz64(rAddr, row, u0, all, m64, static_cast<uint32_t>(kChunk));
+            StoreBf16Nz64(rAddr, row + 1U, u1, all, m64, static_cast<uint32_t>(kChunk));
         }
     }
 }
@@ -672,30 +728,14 @@ __aicore__ inline void StateDecayVF(LocalTensor<float> &state, float decay)
     }
 }
 
-// Full 128x64 FP32 state half decay.
-__aicore__ inline void StateDecay64VF(LocalTensor<float> &state, float decay,
-                                      uint32_t columnOffset)
-{
-    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
-    __VEC_SCOPE__
-    {
-        MaskReg all = CreateMask<float, MaskPattern::ALL>();
-        RegTensor<float> s0, alpha;
-        Duplicate(alpha, decay, all);
-        for (uint16_t row = 0; row < kDim; ++row) {
-            const uint32_t offset = static_cast<uint32_t>(row) * kDim + columnOffset;
-            LoadAlign(s0, s + offset);
-            Mul(s0, s0, alpha, all);
-            StoreAlign(s + offset, s0, all);
-        }
-    }
-}
-
-// Full 128x64 FP32 state += D[128, 64] and mirror to BF16 NZ [128, 64] panel.
-__aicore__ inline void StateAddD64VF(LocalTensor<float> &state,
-                                     LocalTensor<bfloat16_t> &stateBf,
-                                     LocalTensor<float> &d,
-                                     uint32_t columnOffset)
+// Fused 128x64 FP32 state += D[128, 64], mirror undecayed S_new to BF16 NZ [128, 64],
+// and optionally fuse next-chunk state decay in-register (eliminates 128 KiB UB round-trip/chunk).
+template <bool ApplyNextDecay>
+__aicore__ inline void StateAddDecayD64VF(LocalTensor<float> &state,
+                                          LocalTensor<bfloat16_t> &stateBf,
+                                          LocalTensor<float> &d,
+                                          uint32_t columnOffset,
+                                          float nextDecay)
 {
     __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
     __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
@@ -704,16 +744,31 @@ __aicore__ inline void StateAddD64VF(LocalTensor<float> &state,
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
-        RegTensor<float> s0, d0;
-        for (uint16_t row = 0; row < kDim; ++row) {
-            const uint32_t stateOffset = static_cast<uint32_t>(row) * kDim + columnOffset;
-            const uint32_t dOffset = static_cast<uint32_t>(row) * kHalfDim;
-            LoadAlign(s0, s + stateOffset);
-            LoadAlign(d0, dd + dOffset);
+        RegTensor<float> s0, s1, d0, d1, alpha;
+        if constexpr (ApplyNextDecay) {
+            Duplicate(alpha, nextDecay, all);
+        }
+        for (uint16_t row = 0; row < kDim; row += 2) {
+            const uint32_t stateOffset0 = static_cast<uint32_t>(row) * kDim + columnOffset;
+            const uint32_t stateOffset1 = stateOffset0 + kDim;
+            const uint32_t dOffset0 = static_cast<uint32_t>(row) * kHalfDim;
+            const uint32_t dOffset1 = dOffset0 + kHalfDim;
+            LoadAlign(s0, s + stateOffset0);
+            LoadAlign(s1, s + stateOffset1);
+            LoadAlign(d0, dd + dOffset0);
+            LoadAlign(d1, dd + dOffset1);
             Add(s0, s0, d0, all);
-            StoreAlign(s + stateOffset, s0, all);
+            Add(s1, s1, d1, all);
             StoreBf16Nz64(b + columnOffset * kDim, row, s0, all, m64,
                           static_cast<uint32_t>(kDim));
+            StoreBf16Nz64(b + columnOffset * kDim, row + 1U, s1, all, m64,
+                          static_cast<uint32_t>(kDim));
+            if constexpr (ApplyNextDecay) {
+                Mul(s0, s0, alpha, all);
+                Mul(s1, s1, alpha, all);
+            }
+            StoreAlign(s + stateOffset0, s0, all);
+            StoreAlign(s + stateOffset1, s1, all);
         }
     }
 }
