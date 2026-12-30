@@ -282,6 +282,14 @@ def dependency_cache(wheel):
     return DAILY_DEPS / hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
 
 
+def verified_dependency(path, expected):
+    try:
+        return not path.is_symlink() and path.is_file() and digest(path) == expected
+    except OSError as error:
+        print(f'[cpu-install] cannot read cached {path.name}: {error}', flush=True)
+        return False
+
+
 def restore_dependencies(cache, stage):
     # Expose only verified files to pip. A partial hit also seeds pip download.
     try:
@@ -291,10 +299,14 @@ def restore_dependencies(cache, stage):
     if not isinstance(hashes, dict) or not hashes:
         return False
     for path in cache.glob('*.whl'):
-        if (path.name in hashes and not path.is_symlink() and path.is_file()
-                and digest(path) == hashes[path.name]):
+        if path.name not in hashes or not verified_dependency(path, hashes[path.name]):
+            continue
+        try:
             os.link(path, stage / path.name)
-            del hashes[path.name]
+        except OSError as error:
+            print(f'[cpu-install] cannot link cached {path.name}: {error}', flush=True)
+            continue
+        del hashes[path.name]
     return not hashes
 
 
@@ -313,22 +325,26 @@ def cpu_requirements(wheel, cpu):
     return [cpu_requirement(platform.machine(), cpu), 'torch-npu==' + PINS['torch-npu'], str(wheel)]
 
 
+def download_dependencies(download, stage, wheel, cpu, env):
+    subprocess.run(download + ['--dest', str(stage)] + cpu_requirements(wheel, cpu),
+                   check=True, env=env)
+    (stage / wheel.name).unlink()  # Always install the original, read-only FLA wheel.
+    if cpu != stage:
+        (stage / cpu_wheel_name(platform.machine())).unlink()
+
+
 def prepare_dependencies(cache, stage, wheel, download, cpu, env):
     arch = platform.machine()
     torch = cpu_wheel_name(arch)
     hit = restore_dependencies(cache, stage)
     if (stage / torch).is_file():
         cpu = stage
-    elif not (cpu / torch).is_file() or digest(cpu / torch) != CPU_SHA256[arch]:
+    elif not verified_dependency(cpu / torch, CPU_SHA256[arch]):
         hit = False
         cpu = stage
     print('[cpu-install] dependency cache ' + ('hit' if hit else 'miss'), flush=True)
     if not hit:
-        subprocess.run(download + ['--dest', str(stage)] + cpu_requirements(wheel, cpu),
-                       check=True, env=env)
-        (stage / wheel.name).unlink()  # Always install the original, read-only FLA wheel.
-        if cpu != stage:
-            (stage / torch).unlink()
+        download_dependencies(download, stage, wheel, cpu, env)
     return cpu, hit
 
 
@@ -367,7 +383,16 @@ def install(wheel, report):
             source = ['--no-index', '--find-links', folder]
         command = pip + ['install'] + options + source + cpu_requirements(wheel, cpu)
         plan_command = command + ['--dry-run', '--report', str(report)]
-        subprocess.run(plan_command, check=True, env=env)
+        try:
+            subprocess.run(plan_command, check=True, env=env)
+        except subprocess.CalledProcessError:
+            # A valid checksum manifest can still omit a required wheel.
+            if not cache or not hit:
+                raise
+            print('[cpu-install] offline resolution failed, refreshing dependencies once', flush=True)
+            download_dependencies(download, stage, wheel, cpu, env)
+            hit = False
+            subprocess.run(plan_command, check=True, env=env)
         selected = validate_report(json.loads(report.read_text()), installed)
         print('CPU_DEPENDENCIES_VERIFIED: ' + json.dumps(selected, sort_keys=True), flush=True)
         subprocess.run(command + ['--report', str(report.with_name(report.stem + '-installed.json'))],
