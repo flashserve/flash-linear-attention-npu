@@ -15,7 +15,10 @@
 #ifndef PREF_PROCESS_FWD_KERNEL_MERGED_KERNEL_H
 #define PREF_PROCESS_FWD_KERNEL_MERGED_KERNEL_H
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/pre_process_fwd_kernel_merged_vector.h"
+#include "arch92/pre_process_fwd_kernel_merged_cube.h"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/pre_process_fwd_kernel_merged_vector.h"
 #include "arch35/pre_process_fwd_kernel_merged_cube.h"
 #else

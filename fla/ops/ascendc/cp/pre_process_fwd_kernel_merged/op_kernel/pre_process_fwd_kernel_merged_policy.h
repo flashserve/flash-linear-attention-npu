@@ -18,28 +18,41 @@
 namespace GDN {
 
 // ---------------- 目标 arch 分档 ----------------
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define PPFM_ARCH_IS_950 0
+#define PPFM_ARCH_IS_960 1
+#define PPFM_ARCH_IS_V3 1
+#ifndef PPFM_VTMP_UB
+#define PPFM_VTMP_UB 1
+#endif
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #define PPFM_ARCH_IS_950 1
+#define PPFM_ARCH_IS_960 0
+#define PPFM_ARCH_IS_V3 1
 // 950：有 L0C→UB 直连通道（A2 优化方案可用）
 #ifndef PPFM_VTMP_UB
 #define PPFM_VTMP_UB 1
 #endif
 #else
 #define PPFM_ARCH_IS_950 0
+#define PPFM_ARCH_IS_960 0
+#define PPFM_ARCH_IS_V3 0
 // 910B/910_93(A2/A3)：cube↔vector 必须经 GM，无 L0C→UB 通道
 #ifndef PPFM_VTMP_UB
 #define PPFM_VTMP_UB 0
 #endif
 #endif
-// 跨核 flag 模式：950 用 0x4（同 block 内 AIC↔AIV，每子核 slot），910B 用 0x2
-#if PPFM_ARCH_IS_950
+// 跨核 flag 模式：950/960 用 0x4（同 block 内 AIC↔AIV），910B 用 0x2
+#if PPFM_ARCH_IS_V3
 constexpr int32_t PPFM_XCORE_MODE = 0x4;
 #else
 constexpr int32_t PPFM_XCORE_MODE = 0x2;
 #endif
 
-// AIV UB 上限（编译期自检用）：950 = 256 KiB，A2/910B = 192 KiB
-#if PPFM_ARCH_IS_950
+// AIV UB 上限（编译期自检用）：960 = 384 KiB，950 = 256 KiB，A2/910B = 192 KiB
+#if PPFM_ARCH_IS_960
+constexpr int32_t PPFM_UB_CAP_BYTES = 384 * 1024;
+#elif PPFM_ARCH_IS_950
 constexpr int32_t PPFM_UB_CAP_BYTES = 256 * 1024;
 #else
 constexpr int32_t PPFM_UB_CAP_BYTES = 192 * 1024;
@@ -50,7 +63,7 @@ constexpr int32_t PPFM_UB_CAP_BYTES = 192 * 1024;
 // 的同一偏移」，
 //   所以 AIV 侧按**连续半区**（子核 i = 行 [i*K/2, (i+1)*K/2)）取自己那半。
 #ifndef PPFM_DH_CV
-#if PPFM_ARCH_IS_950
+#if PPFM_ARCH_IS_V3
 #define PPFM_DH_CV 1
 #else
 #define PPFM_DH_CV 0
@@ -58,9 +71,8 @@ constexpr int32_t PPFM_UB_CAP_BYTES = 192 * 1024;
 #endif
 
 // **T2 也走 L0C→UB**（与 dH 同一套 SPLIT_M 落点）。
-// 动机不只是性能：把 dH 挪进 UB 之后，T2 成了 m 链上**唯一**剩下的 "AIC→AIV 经 GM" 边，
-// 而 950 上这条边历史上就是薄弱点（validation 的九组排除实验）。
-// 顺带省掉每 chunk「T2 写 GM 64 KiB + 回读 64 KiB」。
+// A6（MIX_AIC_1_1, PPFM_SUB=1）上单 AIV 承载整块 128 行，关闭 T2_CV（T2 经 GM t2Buf）
+// 以确保总 UB 占用（~284 KiB）充裕落于 384 KiB 上限内。
 #ifndef PPFM_T2_CV
 #if PPFM_ARCH_IS_950
 #define PPFM_T2_CV 1
@@ -69,12 +81,10 @@ constexpr int32_t PPFM_UB_CAP_BYTES = 192 * 1024;
 #endif
 #endif
 
-// 950：实测只用跨核 flag 就够（并且去掉 DCCI 后竞态由 3/6 降到 1/6），默认 0。
-// 910B/910_93：实测 AIC 会读到 AIV 尚未对其他核可见的 bf16(h)（chunk0 的 h≡0 探针
-//   仍得到 1.6e-2 的 h），故先按 A2 老做法启用 DCCI/DSB；若后续定位到更精确的边，
-//   可只保留必要的那一条。
+// 950/960：实测只用跨核 flag 就够，默认 0。
+// 910B/910_93：启用 DCCI/DSB。
 #ifndef PPFM_LEGACY_CACHEOPS
-#if PPFM_ARCH_IS_950
+#if PPFM_ARCH_IS_V3
 #define PPFM_LEGACY_CACHEOPS 0
 #else
 #define PPFM_LEGACY_CACHEOPS 1
@@ -93,14 +103,14 @@ constexpr int32_t PPFM_UB_CAP_BYTES = 192 * 1024;
 #ifndef PPFM_A2_CACHEOPS_W
 //   **结论（2026-10-08，234 上机）**：W0R1（=A2 默认）在 60 进程位级口径下残差 1/60，
 //   基线 W1R1 是 9/60 ⇒ 去掉 W 组的 DCCI 没有让竞态变差，反而随 C7/C9 一起变好。
-#define PPFM_A2_CACHEOPS_W (PPFM_ARCH_IS_950 ? 1 : 0)
+#define PPFM_A2_CACHEOPS_W (PPFM_ARCH_IS_V3 ? 1 : 0)
 #endif
 #ifndef PPFM_A2_CACHEOPS_R
 #define PPFM_A2_CACHEOPS_R 1
 #endif
-// 注意：下面两个宏在 950 上必须恒为 0（= 与 PPFM_LEGACY_CACHEOPS 同源），
+// 注意：下面两个宏在 950/960 上必须恒为 0（= 与 PPFM_LEGACY_CACHEOPS 同源），
 //       以保证 950 的预处理输出与 kernel .o 逐字节不变（L-A）。
-#if PPFM_ARCH_IS_950
+#if PPFM_ARCH_IS_V3
 #define PPFM_KEEP_CACHEOPS_W 0
 #define PPFM_KEEP_CACHEOPS_R 0
 #else

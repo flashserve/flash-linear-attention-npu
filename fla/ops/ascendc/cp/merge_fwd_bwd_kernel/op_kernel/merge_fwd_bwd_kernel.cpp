@@ -9,7 +9,10 @@
 
 #include "merge_fwd_bwd_kernel_struct.h"
 #include "merge_fwd_bwd_kernel_tiling_key.h"
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/merge_fwd_bwd_kernel_cube.h"
+#include "arch92/merge_fwd_bwd_kernel_vector.h"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/merge_fwd_bwd_kernel_cube.h"
 #include "arch35/merge_fwd_bwd_kernel_vector.h"
 #else
@@ -65,7 +68,11 @@ __global__ __aicore__ void merge_fwd_bwd_kernel(
     // OpDef lists h as both input and output. Both addresses are the caller's h.
     (void)h_in;
     AscendC::AscendCUtils::SetOverflow(1);
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     REGISTER_TILING_DEFAULT(MergeFwBwd::MergeFwdBwdKernelTilingData);
     MergeFwBwd::MergeFwdBwdKernelTilingData tilingData;
     CopyTilingFromGm(reinterpret_cast<__gm__ MergeFwBwd::MergeFwdBwdKernelTilingData *>(tiling), tilingData);

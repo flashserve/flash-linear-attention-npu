@@ -170,6 +170,7 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
     tiling->stateVFirst = stateVFirst ? 1 : 0;
 
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    const bool isA6 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     const uint32_t coreNum = ascendcPlatform.GetCoreNum();
@@ -182,18 +183,18 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
     }
     if (aicNum <= 2U) {
         if (aivNum >= 8U) {
-            aicNum = aivNum / 2U;
+            aicNum = isA6 ? aivNum : (aivNum / 2U);
         } else if (coreNum >= 8U) {
             aicNum = coreNum;
         } else {
             aicNum = 28U;
         }
     }
-    if (aivNum < aicNum * 2U) {
+    if (!isA6 && aivNum < aicNum * 2U) {
         aivNum = aicNum * 2U;
     }
     // Fixpipe→UB: each AIV has one C slot. Default keep ≤4 heads/Mix core
-    // (≤2/AIV). MERGE_FWD_BWD_USED_AIC pin is honored as-is for stress.
+    // (≤2/AIV on 1:2). MERGE_FWD_BWD_USED_AIC pin is honored as-is for stress.
     uint32_t usedAic = static_cast<uint32_t>(std::min<int64_t>(
         static_cast<int64_t>(std::max(1U, aicNum)), std::max<int64_t>(1, Hv)));
     const uint32_t minAicForUb = static_cast<uint32_t>((std::max<int64_t>(1, Hv) + 3) / 4);
@@ -209,7 +210,9 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
         }
     }
     tiling->usedAic = static_cast<int64_t>(usedAic);
-    uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(usedAic * 2U, aicNum, aivNum);
+    uint32_t blockDim = isA6
+        ? usedAic
+        : ascendcPlatform.CalcTschBlockDim(usedAic * 2U, aicNum, aivNum);
     if (blockDim < usedAic) {
         blockDim = usedAic;
     }
