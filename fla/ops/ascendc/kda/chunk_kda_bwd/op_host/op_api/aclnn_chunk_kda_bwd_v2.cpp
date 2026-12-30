@@ -199,16 +199,20 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
 #else
     constexpr bool fused = false;
 #endif
-    if (!fused && (betaEffOptional != nullptr || useBetaSigmoidInKernel)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunkSize", std::to_string(chunkSize),
-            "beta sigmoid backward is only supported by the chunk32 fused route");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    if (allowNegEigval) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "allowNegEigval", "true",
-            "allow_neg_eigval is not supported by the current backward");
+    if (fused) {
+        if (betaEffOptional == nullptr || !useBetaSigmoidInKernel || allowNegEigval) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_NAME, "chunkSize", std::to_string(chunkSize),
+                "fused chunk32 requires beta_eff, useBetaSigmoidInKernel=true and allowNegEigval=false");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    } else if (betaEffOptional != nullptr || useBetaSigmoidInKernel || allowNegEigval) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "beta_eff,useBetaSigmoidInKernel,allowNegEigval",
+            std::string(betaEffOptional != nullptr ? "beta_eff=present" : "beta_eff=absent") + "," +
+                (useBetaSigmoidInKernel ? "useBetaSigmoid=true" : "useBetaSigmoid=false") + "," +
+                (allowNegEigval ? "allowNegEigval=true" : "allowNegEigval=false"),
+            "A5/A6 beta sigmoid backward is reserved: beta_eff must be null and both flags false");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(lowerBound >= -5.0 && lowerBound < 0.0)) {
@@ -502,12 +506,11 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         }
     }
     if (fused) {
-        const bool supportedFused = disableRecompute && qRstdOptional && kRstdOptional &&
-            useBetaSigmoidInKernel && betaEffOptional && rawGOptional;
+        const bool supportedFused = disableRecompute && qRstdOptional && kRstdOptional && rawGOptional;
         if (!supportedFused) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "chunk32", "unsupported",
-                "fused chunk32 requires saved caches, q/k rstd, raw_g and beta sigmoid");
+                "fused chunk32 requires saved caches, q/k rstd and raw_g");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
