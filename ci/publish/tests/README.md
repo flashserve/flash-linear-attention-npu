@@ -7,4 +7,4 @@ python -m unittest discover -s ci/publish -p 'test_*.py' -b
 for script in ci/publish/*.sh; do bash -n "$script" || exit 1; done
 ```
 
-使用临时目录和模拟数据检查两个入口、六包校验、OBS 源端校验和回归顺序。无需凭证或 NPU，不会发布软件包。
+使用临时目录和模拟数据检查版本 Daily、主线 Daily 和 Release 三个入口，覆盖 ARM 分工及回退、六包校验、OBS 源端校验、分组归档和 ATK 调度。无需凭证或 NPU，不会发布软件包。

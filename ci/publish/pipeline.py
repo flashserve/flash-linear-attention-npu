@@ -1,4 +1,4 @@
-"""Run one native builder, independent OBS queues and one device queue per architecture."""
+"""Run the wheels assigned to one native runner, with independent upload queues."""
 from __future__ import annotations
 
 import json
@@ -11,9 +11,9 @@ from pathlib import Path
 
 import regression
 from build_wheels import build_native
-from package_plan import atomic_write
+from package_plan import atomic_write, build_slot
 from upload_plan import build_destinations, upload
-from wheel_contract import SOC_TO_PACKAGE, TARGETS, expected_rows
+from wheel_contract import TARGETS, expected_rows
 
 
 def checkout(repo, sha):
@@ -44,7 +44,8 @@ def run(smoke_ready=None):
     run_models = plan.get("run_models", False)
     arch = env["DAILY_ARCH"]
     target = TARGETS[arch][0]
-    rows = [r for r in expected_rows(plan) if r["arch"] == arch]
+    slot = env.get("BUILD_SLOT", TARGETS[arch][1])
+    rows = [r for r in expected_rows(plan) if r["arch"] == arch and build_slot(plan, r) == slot]
     if not rows:
         raise ValueError("No wheels to build")
     priority = [r for r in rows if plan["channel"] == "daily" and r["soc"] == target
@@ -79,7 +80,7 @@ def run(smoke_ready=None):
             dest = reports / branch
             dest.mkdir(parents=True, exist_ok=True)
             run_atk = regression.should_run_atk(plan["channel"], branch)
-            if soc == target and not run_atk:
+            if not run_atk or slot != TARGETS[arch][1]:
                 (dest / "summary.md").write_text("### 全量 ATK · 按计划跳过\n", encoding="utf-8")
                 if not run_models:
                     (dest / "models.md").write_text("### 模型回归 · 本次未安排\n", encoding="utf-8")
@@ -144,13 +145,13 @@ def run(smoke_ready=None):
             failed = True
     if not all(future.result() for future in pending):
         failed = True
-    count = len(SOC_TO_PACKAGE)
     for branch, results in built.items():
+        count = sum(row["branch"] == branch for row in rows)
         dest = reports / branch
         receipts = uploaded[branch]
         report = {"verified": receipts if plan["channel"] == "daily" else receipts["release"]}
         if plan["channel"] == "daily":
-            report.update(build_id=env["FLA_DAILY_RUN_ID"], branch=branch, arch=arch,
+            report.update(build_id=env["FLA_DAILY_RUN_ID"], branch=branch, arch=arch, slot=slot,
                           built=validated[branch],
                           smoke_passed=smoke.get(branch, False))
         atomic_write(dest / "upload.json", report)

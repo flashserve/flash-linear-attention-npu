@@ -14,6 +14,41 @@ import wheel_contract
 
 
 class DailySmokeTests(unittest.TestCase):
+    def test_daily_balances_long_suites_and_uses_platform_median_for_new_groups(self):
+        groups = [({"group": name}, [name]) for name in ("short", "new", "long", "medium")]
+        batches = regression.balance_groups(groups, 2, {"short": 1, "long": 10, "medium": 5})
+        self.assertEqual([[s["group"] for s, _ in batch] for batch in batches],
+                         [["long", "short"], ["new", "medium"]])
+        for devices in range(1, 9):
+            batches = regression.balance_groups(groups, devices, {})
+            self.assertEqual(len(batches), devices)
+            self.assertCountEqual([s["group"] for batch in batches for s, _ in batch],
+                                  [s["group"] for s, _ in groups])
+        with self.assertRaises(ValueError):
+            regression.balance_groups(groups, 0, {})
+
+    def test_daily_uses_separate_platform_timings_and_release_keeps_round_robin(self):
+        history = json.loads(Path(regression.__file__).with_name("atk_group_durations.json").read_bytes())
+        for target in ("A2", "A5"):
+            records = history[target]
+            self.assertTrue(all(t > 0 for t in records.values()))
+            names = sorted(records, key=records.get)
+            groups = [(dict(group=k, op="op"), [k]) for k in [names[0], names[-1], names[-2]]]
+            for channel in ("daily", "release"):
+                def execute(smoke, group, device, reports):
+                    return dict(op="op", group=group[0]["group"], cases=1, error="", dut=1, device=device)
+
+                meta = dict(target=target, version="1", runner="r", channel=channel, tests="test",
+                            wheel="test.whl", sha="sha", sha256="hash")
+                with patch.object(regression, "enabled_groups", return_value=groups), \
+                        patch.object(regression, "execute", side_effect=execute):
+                    self.assertEqual(regression.run(None, meta, self.root, 2), 0)
+                rows = json.loads((self.root / "results.json").read_bytes())["results"]
+                devices = {r["group"]: r["device"] for r in rows}
+                self.assertEqual(len(devices), 3)
+                self.assertEqual(devices[names[-1]], 0 if channel == "daily" else 1)
+                self.assertNotEqual(devices[names[-1]], devices[names[-2]])
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)

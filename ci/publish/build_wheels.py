@@ -112,18 +112,21 @@ def wheel_check_version_args() -> str:
 DEPENDENCY_SCRIPTS = (PACKAGE_DIR / "prepare_publish_dependencies.py", HELPER)
 
 
+def reuse_dependencies() -> bool:
+    return (env_or("FLA_PKG_NO_CACHE", "0") != "1"
+            and os.getenv("CI_SEED_THIRD_PARTY", "true") == "true")
+
+
 def dependency_preparation_command(repo: str = "/workspace/daily-src") -> str:
-    fresh = (env_or("FLA_PKG_NO_CACHE", "0") == "1"
-             or os.getenv("CI_SEED_THIRD_PARTY", "true") != "true")
     return ("python3 /workspace/prepare_publish_dependencies.py --repo " + shlex.quote(repo)
-            + (" --fresh" if fresh else "") + "\n")
+            + ("" if reuse_dependencies() else " --fresh") + "\n")
 
 
 def clean_build_state(repo_root: Path) -> None:
     """清掉仓库下的 build/ 与 third_party/。
 
     不同 SOC / 分支的中间产物互相污染会导致编译偶发失败，每个组合
-    编译前都调用；third_party 由编译脚本自动重新拉取。
+    编译前都调用；依赖校验后复制或下载到本次构建的 third_party。
     """
     for sub in ("build", "build_out", "output", "third_party"):
         target = repo_root / sub
@@ -207,6 +210,12 @@ def build_local(repo_root: Path, soc: str, wheel_dir: Path, log_file: Path,
     ]
     for script in DEPENDENCY_SCRIPTS:
         argv += ["-v", f"{script}:/workspace/{script.name}:ro"]
+    # Keep the runner's seed outside the checkout and the ownership cleanup.
+    root = os.getenv("FLA_PKG_RUN_ROOT")
+    if root and os.getenv("FLA_PKG_BUILD_TYPE") == "daily" and reuse_dependencies():
+        seed = Path(root) / "cache/third_party"
+        if seed.is_dir():
+            argv += ["-v", f"{seed}:/opt/fla-ci/third_party:ro"]
     if no_cache:
         argv += ["-e", "PIP_NO_CACHE_DIR=1", "-e", "CCACHE_DISABLE=1"]
     for name in BUILD_ENV_NAMES:

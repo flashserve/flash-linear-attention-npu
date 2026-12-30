@@ -1,14 +1,11 @@
 """Manual check of the FLA Daily archive paths. Never write to the packages bucket."""
 import base64
 import hashlib
-from html.parser import HTMLParser
 import os
 import re
 import secrets
 import sys
 import time
-import urllib.request
-from urllib.parse import urljoin
 
 from obs import ObsClient, PutObjectHeader
 
@@ -19,7 +16,6 @@ STAGING = "ascend-ci-artifacts-staging"
 ENDPOINT = "https://obs.cn-southwest-2.myhuaweicloud.com"
 PROJECT = "flash-linear-attention-npu"
 PREFIX = f"{obs.NIGHTLY_PREFIX}/{PROJECT}"
-PUBLIC = f"https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/{PROJECT}/"
 
 
 def listing(client, bucket, prefix):
@@ -33,42 +29,6 @@ def require_ok(response, operation):
     status, _ = obs.resp_status(response)
     if not obs.is_ok(status):
         raise RuntimeError(f"{operation} failed (HTTP {status})")
-
-
-class Index(HTMLParser):
-    def __init__(self, name):
-        super().__init__()
-        self.url = PUBLIC + name
-        self.found = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a" and urljoin(PUBLIC, dict(attrs).get("href") or "") == self.url:
-            self.found = True
-
-
-def check_public(name, data):
-    pending = {"index": PUBLIC, "download": PUBLIC + name}
-    deadline = time.monotonic() + 600
-    while pending and time.monotonic() < deadline:
-        for target, url in list(pending.items()):
-            try:
-                with urllib.request.urlopen(url, timeout=10) as response:
-                    if target == "index":
-                        index = Index(name)
-                        index.feed(response.read().decode("utf-8", "replace"))
-                        if not index.found:
-                            continue
-                    elif response.read(len(data) + 1) != data:
-                        raise RuntimeError(f"Unexpected DevCloud content: {url}")
-            except OSError as error:
-                print(f"Waiting for {target}:", getattr(error, "code", type(error).__name__))
-                continue
-            print(f"Verified DevCloud {target}: {url}")
-            del pending[target]
-        if pending:
-            time.sleep(30)
-    if pending:
-        raise TimeoutError(f"DevCloud unconfirmed after 10 minutes: {', '.join(pending)}")
 
 
 def set_output(key, value):
@@ -137,7 +97,6 @@ def probe(client, cleanup):
     if listing(client, STAGING, key).get(key) != expected:
         raise RuntimeError(f"Size or ETag mismatch: {key}")
     print("Verified staging size and ETag")
-    check_public(name, data)
 
 
 def main(mode):

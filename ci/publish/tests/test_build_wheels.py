@@ -48,7 +48,7 @@ class BuildParallelismTests(unittest.TestCase):
 
 
 class SharedImageBuildTests(unittest.TestCase):
-    def exercise(self, build_rc=0, cleanup_fails=False):
+    def exercise(self, build_rc=0, cleanup_fails=False, arch='arm'):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, wheels = root / 'repo', root / 'wheels'
@@ -69,7 +69,7 @@ class SharedImageBuildTests(unittest.TestCase):
                     (wheels / 'flash_linear_attention_npu_a5-0.dev20261113+main.7065b0c-py3-none-manylinux_2_34_aarch64.whl').touch()
                 return build_rc
 
-            with patch.object(build_wheels.platform, 'machine', return_value='aarch64'), \
+            with patch.object(build_wheels.platform, 'machine', return_value=build_wheels.ARCH_TO_WHEEL[arch]), \
                  patch.object(build_wheels, 'docker_image', return_value='shared-ci:mutable'), \
                  patch.object(build_wheels.os, 'getuid', return_value=1000, create=True), \
                  patch.object(build_wheels.os, 'getgid', return_value=1000, create=True), \
@@ -84,7 +84,7 @@ class SharedImageBuildTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
                 else:
-                    result = build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                    result = build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch=arch)
                     self.assertEqual(len(result), 1)
             self.assertIn('sha256:immutable-ci-id', build_calls[0])
             self.assertNotIn('shared-ci:mutable', build_calls[0])
@@ -105,6 +105,29 @@ class SharedImageBuildTests(unittest.TestCase):
             self.assertEqual(calls[-1][-2:], [source, '/workspace/pkg-out'])
             self.assertIn('-Rh', calls[-1])
             self.assertIn('sha256:immutable-ci-id', calls[-1])
+            return build_calls[0], calls[-1]
+
+    def test_daily_seed_only_mounted_read_only_for_cached_builds(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, FLA_PKG_RUN_ROOT=tmp, FLA_PKG_BUILD_TYPE='daily',
+                CI_SEED_THIRD_PARTY='true', FLA_PKG_NO_CACHE='0'):
+            seed = Path(tmp) / 'cache/third_party'
+            mount = f'{seed}:/opt/fla-ci/third_party:ro'
+            self.assertNotIn(mount, self.exercise()[0])
+            self.assertFalse(seed.exists())
+            seed.mkdir(parents=True)
+            for arch in ('arm', 'x86'):
+                build, cleanup = self.exercise(arch=arch)
+                self.assertEqual(build.count(mount), 1)
+                self.assertEqual(build[build.index(mount) - 1], '-v')
+                self.assertNotIn(mount, cleanup)
+                self.assertNotIn('--fresh', build[-1])
+            for override in ({'FLA_PKG_BUILD_TYPE': 'release'}, {'FLA_PKG_NO_CACHE': '1'},
+                             {'CI_SEED_THIRD_PARTY': 'false'}):
+                with self.subTest(override=override), patch.dict(os.environ, override):
+                    build, _ = self.exercise()
+                    self.assertNotIn(mount, build)
+                    self.assertEqual('--fresh' in build[-1], 'FLA_PKG_BUILD_TYPE' not in override)
 
     def test_success_restores_ownership_using_pinned_image(self):
         self.exercise()
@@ -190,6 +213,30 @@ class PreparationTests(unittest.TestCase):
         result = self.run_prepare(seed=seed)
         self.assertEqual(result["archives"][0]["source"], "download")
         self.assertEqual(git(self.repo / "third_party/catlass", "rev-parse", "HEAD"), self.pins["catlass"])
+
+    def test_clean_build_reuses_only_verified_seed_entries(self):
+        self.run_prepare()
+        seed = self.root / "seed"
+        (self.repo / "third_party").rename(seed)
+        with patch.object(prep.compat, "fetch", side_effect=AssertionError("unexpected Git fetch")), \
+             patch.object(prep.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")):
+            for _ in range(2):
+                build_wheels.clean_build_state(self.repo)
+                result = self.run_prepare(seed=seed)
+                self.assertTrue(all(x["source"] == "cache" for x in result["git"] + result["archives"]))
+        build_wheels.clean_build_state(self.repo)
+        git(seed / "catlass", "config", "user.email", "test@localhost")
+        git(seed / "catlass", "config", "user.name", "test")
+        git(seed / "catlass", "commit", "--allow-empty", "-qm", "old pin")
+        old_pin = git(seed / "catlass", "rev-parse", "HEAD")
+        archive = seed / "pkg" / self.archive.name
+        archive.write_bytes(b"corrupt")
+        result = self.run_prepare(seed=seed)
+        self.assertEqual({d["name"]: d["source"] for d in result["git"]},
+                         {"catlass": "download", "opbase": "cache"})
+        self.assertEqual(result["archives"][0]["source"], "download")
+        self.assertEqual(git(seed / "catlass", "rev-parse", "HEAD"), old_pin)
+        self.assertEqual(archive.read_bytes(), b"corrupt")
 
     def test_partial_failure_keeps_previous_complete_set(self):
         self.run_prepare()

@@ -19,7 +19,7 @@ jobs:
       - name: Install OBS SDK
         id: sdk
         run: python3 -m pip install -r ci/publish/requirements-publish.txt
-      - name: Verify staging upload and DevCloud visibility
+      - name: Verify staging upload size and ETag
         id: staging
         timeout-minutes: 16
         env:
