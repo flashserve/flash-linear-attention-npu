@@ -5,7 +5,8 @@ import importlib.util
 import json
 import sys
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import replace
+from inspect import signature
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -191,21 +192,65 @@ class FlashGdnReferenceTest(unittest.TestCase):
         self.assertEqual(report["slots"]["A"]["different_repeats"], [2])
         self.assertTrue(report["slots"]["q_hat"]["alias_missing"])
 
+    def _check_atk_inputs(self, row, case, performance):
+        tensors = []
+        attrs = {}
+        for item in row["inputs"]:
+            if isinstance(item, list):
+                # ATK attrs is a list of scalar configs, not a tensor or a serialized list.
+                self.assertTrue(item)
+                name = item[0]["name"]
+                self.assertIn(name, ("cu_seqlens", "chunk_indices"))
+                for element in item:
+                    self.assertEqual((element["name"], element["type"], element["dtype"]), (name, "attrs", "int"))
+                    self.assertIs(type(element["range_values"]), int)
+                attrs[name] = [x["range_values"] for x in item]
+            elif item["type"] == "tensor":
+                tensors.append((item["name"], tuple(item["shape"]), item["dtype"], item["range_values"]))
+            else:
+                name, value = item["name"], item["range_values"]
+                dtype = {"layout": "string", "scale": "float", "chunk_size": "int"}.get(name, "attr_bool")
+                self.assertEqual((item["type"], item["dtype"], item["shape"]), ("attr", dtype, None))
+                if dtype == "attr_bool":
+                    self.assertIs(type(value), bool)
+                attrs[name] = None if value == "default" else value
+
+        self.assertEqual(len(row["inputs"]), len(tensors) + len(attrs))
+        expected = dict(case.kwargs(), use_exp2=False)
+        if case.cu is None:
+            del expected["cu_seqlens"]
+        self.assertEqual(attrs, expected)
+        signature(flashgdn_cpu).bind(**{key: None for key, *_ in tensors}, **attrs)
+
+        expected_tensors = []
+        for name, shape, dtype, bounds in tensor_specs(case):
+            distribution = list(bounds)
+            if performance:
+                if name in ("q", "k", "v"):
+                    std = 1.0 if name == "v" else 128 ** -0.5
+                    distribution = {"name": "nd", "mean": [0.0, 0.0], "std": [std, std], "range": None}
+                else:
+                    distribution = {"g": [-0.1, -0.01], "beta": [0.1, 0.9]}[name]
+            expected_tensors.append((name, shape, dtype, distribution))
+        self.assertEqual(tensors, expected_tensors)
+
     def test_frozen_atk_cases_match_matrix(self):
-        for suffix, size in (("", 66), ("_perf", 6), ("_mss", 15)):
+        accuracy = [name for name in CASES for _ in range(3)]
+        mss = ["default", "heads", "packed", "alias32", "alias_dense", "initial", "states", "full32",
+               "full_ntd", "full_tnd", "g1", "noht", "vk_noht", "step2", "g1_step2"]
+        for suffix, names in (("", accuracy), ("_perf", list(PERF_CASES)), ("_mss", mss)):
             rows = json.loads((ATK / f"atk_flashgdn_fwd{suffix}.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(rows), size)
-            for i, row in enumerate(rows):
-                self.assertEqual(row["id"], i)
-                name = row["name"].split("_", 3)[-1]
-                case = (PERF_CASES if suffix == "_perf" else CASES)[name]
-                tensors = row["inputs"][:-1]
-                self.assertEqual(json.loads(row["inputs"][-1]["range_values"]), json.loads(json.dumps(asdict(case))))
-                self.assertEqual([(x["name"], tuple(x["shape"]), x["dtype"]) for x in tensors],
-                                 [(key, shape, dtype) for key, shape, dtype, _ in tensor_specs(case)])
-                if not suffix:
-                    self.assertEqual(row["default_seed"], 1462 + i % 3)
-                    self.assertEqual(name, list(CASES)[i // 3])
+            self.assertEqual(len(rows), len(names))
+            for i, (row, name) in enumerate(zip(rows, names)):
+                with self.subTest(suffix=suffix, case_id=i, name=name):
+                    case = (PERF_CASES if suffix == "_perf" else CASES)[name]
+                    self.assertEqual(row["id"], i)
+                    self.assertEqual(row["name"], f"flashgdn_fwd_{i:03d}_{name}")
+                    self.assertEqual(row["default_seed"], 1462 if suffix else 1462 + i % 3)
+                    self.assertEqual(row["api_type"], "executor_flashgdn_fwd" + ("_step2" if case.step2 else ""))
+                    self.assertIsNone(row["outputs"])
+                    self.assertEqual(row["standard"], {"acc": "mixed_tolerance_bm", "perf": "not_key", "mem": 1.1})
+                    self._check_atk_inputs(row, case, suffix == "_perf")
 
 
 if __name__ == "__main__":

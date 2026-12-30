@@ -8,10 +8,12 @@ CPU 标杆和开发诊断不依赖 ATK；开发诊断不能替代 ATK 验收。
 - Q/K/V 为 BF16，K=V=128，Hv 是 Hk 的正整数倍。定长 BSND/BNSD 是 `[B,T,H,128]` /
   `[B,H,T,128]`；三维 packed TND/NTD 去掉物理 B=1，`cu_seqlens` 从 0 到 T，重复边界表示空序列。
 - g/beta 各自取 FP32 或 BF16，均为 `[B,T,Hv]` 或 `[T,Hv]`。核内 gate 要求传入 `a_log`，
-  `dt_bias` 可省略（按零偏置计算）；两者均为 FP32 `[Hv]`。不支持 `use_exp2=True`，负特征值选项依赖 beta sigmoid。
+  `dt_bias` 可省略（按零偏置计算）；两者均为 `[Hv]`，各支持 FP32、BF16 或 FP16。固化用例只传 FP32，
+  其余两种 dtype 在候选空间中。不支持 `use_exp2=True`，负特征值选项依赖 beta sigmoid。
 - 初态形状 `[N,Hv,128,128]`，定长 N=B，packed N 为序列数；`state_v_first` 时末两轴为 V,K。
   HT 跟随初态 dtype；无初态时 FP32。空序列保留初态，无初态则为零。
 - `scale=None` 取 `128**-0.5`，仅支持 `chunk_size=32`。默认 `layout="BNSD"`、`disable_recompute=True`、`output_final_state=False`。
+  显式传 `layout=None` 时，定长按 BSND、变长按 TND 解释，区别于省略该参数。
 - 所有模式固定返回十元组，未请求的输出为 `None`。O 以 token 为先，维数随 Q/K/V。三维变长输入使用 `TND/NTD`，四维变长保留首维 1，也可传 `BSND/BNSD`。g/beta 同步保留首维。
 - 可按照 `cu_seqlens` 提供展平的 `(序列号, 段内块号)`，每个非空段单独从块号 0 开始，省略时自动生成。
 
@@ -79,18 +81,37 @@ python tests/atk/flashgdn_fwd/scripts/verify.py --mode route --device 0 \
 
 ## ATK 用例映射
 
-按[公共说明](../README.md)准备 ATK ≥ 26.8.8、CANN、OPP 和 Python 包，执行：
+按[公共说明](../README.md)准备 ATK、CANN、OPP 和 Python 包。以下按 ATK 26.9.8 说明，在仓库根执行：
 
 ```bash
-GEN_CASES_DTYPE_NUMBERS=66 bash tests/atk/run_test_cpu.sh -op=flashgdn_fwd -scope=gen_cases
+GEN_CASES_DTYPE_NUMBERS=22 GEN_CASES_EXTRA_NUMBERS=0 GEN_CASES_SEED=20260813 \
+    bash tests/atk/run_test_cpu.sh -op=flashgdn_fwd -scope=gen_cases
 bash tests/atk/run_test_cpu.sh -op=flashgdn_fwd -scope=accuracy -npu_device_id=0
 bash tests/atk/run_test_cpu.sh -op=flashgdn_fwd -scope=all -npu_device_id=0
 ```
 
-生成器只生成精度候选。精度配置按下表冻结，22 组各使用 1462、1463、1464 三个种子。
-ATK 原生 `mixed_tolerance_bm` 比较 NPU DUT 与独立 CPU 标杆，过滤 None 前检查槽位。ATK 提供所有浮点输入，
-执行器还原属性、序列边界及 CPU 标杆输入 dtype，不重采样。`step2` 和 `g1_step2` 在输入上板后，
-将 Q/K/V 拷入尾维加倍的设备存储并用 `[..., ::2]` 构造 view，确认末轴步长为 2。CPU 侧保留同值连续输入。
+`gen_cases` 调用 `atk case`，按[参数空间](flashgdn_fwd.yaml)中单个输入最多的 dtype 数（3）乘以 `-dt 22`，
+生成 66 条精度候选，写入本目录下 `result/flashgdn_fwd/json/all_flashgdn_fwd.json`。
+[生成器](gen_flashgdn_fwd.py)只修正跨参数约束，不按行号重放固定矩阵。候选需按下表筛选、补充和固定种子，
+不可直接覆盖[精度集](atk_flashgdn_fwd.json)，也不生成性能集和 MSS 集。统计见[用例设计报告](test_case_design_report.md)。
+
+精度集共 22 组，每组连续 3 行，`default_seed` 依次为 1462、1463、1464。**ATK 26.9.8 默认用行内 `id` 作采样种子**；
+统一脚本沿用此行为。例如 `dense` 三行为 3、4、5。要按 `default_seed` 另跑一次精度，在本目录执行：
+
+```bash
+atk node --name npu_dut --backend npu --devices 0 --output_path ./atk_output/seed_accuracy \
+    node --name cpu_golden --backend cpu --output_path ./atk_output/seed_accuracy \
+    task -c ./atk_flashgdn_fwd.json -p ./executor_flashgdn_fwd.py \
+    --task accuracy --bm_device cpu --disable_id_seed --gm_init_flag -to 14400
+```
+
+两种种子口径分开记录，`GEN_CASES_SEED` 只控制候选参数采样。ATK 原生 `mixed_tolerance_bm` 比较 NPU DUT 与独立 CPU 标杆。
+`cu_seqlens`、`chunk_indices` 使用 ATK `attrs` 整数列表，缺省时省略；`scale` 和 `layout` 的 `default` 由 ATK 解为 `None`。
+自定义[执行器](executor_flashgdn_fwd.py)逐次使用 ATK 提供的浮点输入，CPU 在 FP64 计算前恢复声明的输入 dtype，
+两端均不重采样。执行器检查十槽返回掩码，再按槽序返回非空输出，因此 `outputs` 为 `null`。
+`step2` 和 `g1_step2` 用 `api_type=executor_flashgdn_fwd_step2`：上板后将 Q/K/V 拷入尾维加倍的设备存储，
+用 `[..., ::2]` 构造 view 并确认末轴步长为 2。CPU 侧保留同值连续输入。
+
 精度用例均匀分布：Q/K 不开归一化时 ±0.15、
 开启时 ±1，V ±0.5，g 原始增量 `[-0.1,-0.005]` 或 gate logits `[-2,1]`，beta 有效值 `[0.2,0.8]`
 或 logits `[-1,1]`，非对称初态 ±0.125，a_log `[-3,-1]`，dt_bias ±0.5。
@@ -106,25 +127,37 @@ ATK 原生 `mixed_tolerance_bm` 比较 NPU DUT 与独立 CPU 标杆，过滤 Non
 | 51–59 | g1、noht、vk_noht | 只传 a_log、仅关闭 HT、带偏置与非对称初态的 V-first 无 HT |
 | 60–65 | step2、g1_step2 | 真实尾维步长 2，dense 与 packed 无偏置、无 HT、空序列、别名组合 |
 
-| TilingKey | 选择条件 | 普通/边界精度 ID | MSS / 确定性 ID | SoC | 实际选择证据 |
+### TilingKey 与内存检测
+
+按 [host 选键](../../../fla/ops/ascendc/gdn/flashgdn_fwd/op_host/flash_gdn_fwd_tiling.cpp)和
+[模板声明](../../../fla/ops/ascendc/gdn/flashgdn_fwd/op_kernel/flashgdn_fwd_tiling_key.h)中的 `KEEP_INTERMEDIATES`
+分档。[MSS / 确定性集](atk_flashgdn_fwd_mss.json)按两档和状态、变长、非连续路径选取。表内是预期分派，不是实测证据。
+
+| TilingKey | `disable_recompute` | 普通 / 边界精度 ID | MSS / 确定性 ID | SoC | 实际选择证据 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | `flash_gdn_fwd_tiling.cpp` 固定 key | 0–2、36–38 / 6–14、24–29、39–44、51–65 | 0–9：default、heads、packed、alias32、alias_dense、initial、states、full32、full_ntd、full_tnd；10–14：g1、noht、vk_noht、step2、g1_step2 | A2/A3 | 待核对运行时记录 |
+| 0 | `False` | 3–5、15–17、21–23、33–35 / 6–14、30–32、54–56、60–62 | 1 heads、2 packed、5 initial、6 states、11 noht、13 step2 | A2/A3 | 待核对运行时记录 |
+| 1 | `True` | 0–2、36–38、45–50 / 18–20、24–29、39–44、51–53、57–59、63–65 | 0 default、3 alias32、4 alias_dense、7 full32、8 full_ntd、9 full_tnd、10 g1、12 vk_noht、14 g1_step2 | A2/A3 | 待核对运行时记录 |
 
-性能配置只测 DUT，沿用六个模型规格。均显式指定 `disable_recompute=False, output_final_state=True` 并取 O/HT，使用 chunk32、无初态、FP32 g/beta、默认 scale；packed 长度为 `(769,1279)×8`。
+### 性能模型与目标
+
+[性能集](atk_flashgdn_fwd_perf.json)只测 DUT，沿用六个模型规格。均显式指定 `disable_recompute=False, output_final_state=True`，预期 key 0，取 O/HT。使用 chunk32、无初态、FP32 g/beta、默认 scale；packed 长度为 `(769,1279)×8`。
+Q/K/V 服从零均值正态分布，Q/K 标准差为 `128**-0.5`，V 为 1；g、beta 分别均匀分布于 `[-0.1,-0.01]`、`[0.1,0.9]`。
 对照 H20 应选择 `bt=32, mode=L0B0G0` 的 `gpu` 列，按例排除 2 次预热，取 10 次调用内全部对应设备任务耗时之和的平均值。
-计算倍数为 H20 `gpu` 除以 A2 同范围设备时间。主核时间单列，不与墙钟或全设备任务时间混用。
+计算倍数为 H20 `gpu` 除以 A2 910B3 同范围设备时间，逐例要求 ≥ 0.8。主核时间单列，不与墙钟或全设备任务时间混用。
 
-| 性能 ID | 模型 | 布局 | B,T,Hk,Hv |
-| --- | --- | --- | --- |
-| 0 | perf1 | BSND | 1,8192,16,32 |
-| 1 | perf2 | BSND | 2,16384,8,16 |
-| 2 | perf3 | BSND | 4,32768,4,8 |
-| 3 | perf4 | TND | 1,16384,16,32 |
-| 4 | perf5 | TND | 1,16384,16,48 |
-| 5 | perf6 | TND | 1,16384,16,128 |
+| 性能 ID | 模型 | 布局 | B,T,Hk,Hv | H20 基线 μs | A2 上限 μs | A2 实测 μs | 倍数 | 结论 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 0 | perf1 | BSND | 1,8192,16,32 | 859.9 | 1074.875 | — | — | 待测 |
+| 1 | perf2 | BSND | 2,16384,8,16 | 1678.0 | 2097.5 | — | — | 待测 |
+| 2 | perf3 | BSND | 4,32768,4,8 | 3377.8 | 4222.25 | — | — | 待测 |
+| 3 | perf4 | TND | 1,16384,16,32 | 1514.8 | 1893.5 | — | — | 待测 |
+| 4 | perf5 | TND | 1,16384,16,48 | 2259.8 | 2824.75 | — | — | 待测 |
+| 5 | perf6 | TND | 1,16384,16,128 | 5707.4 | 7134.25 | — | — | 待测 |
 
 ## 验证状态
 
-CPU 单测覆盖手算递推、逆矩阵、初态转置、空序列、非法开关、返回槽和错误检测。
+CPU 单测覆盖手算递推、逆矩阵、初态转置、空序列、非法开关、返回槽、错误检测和三份 JSON 的签名、种子与分布。
+配置迁移沿用 `5a363f075` 的独立 CPU 标杆及浮点输入。精度 66 条、确定性和 MSS 各 15 条的设备失败数待核，
+本版六个模型的性能尚未测量，不作达标判断。
 ATK 原生生成、精度、确定性、MSS、性能及设备路由仍须按实际运行回执核对。记录应绑定代码版本、构建产物、
 SoC、逐例输出、失败项与原始计时；不得将开发诊断视为正式验收通过。
