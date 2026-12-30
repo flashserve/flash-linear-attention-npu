@@ -17,7 +17,8 @@ namespace ChunkGatedDeltaRuleFwdArch92 {
 
 __aicore__ inline bool UseTwoProducers(const FusedTilingData &td)
 {
-    return td.chainCount > 0U && td.launchGroups == 3U * td.chainCount;
+    return td.chainCount > 0U &&
+           (td.launchGroups == 3U * td.chainCount || td.launchGroups == 4U * td.chainCount);
 }
 
 __aicore__ inline uint32_t ActiveSlots(const FusedTilingData &td)

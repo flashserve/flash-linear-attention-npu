@@ -879,6 +879,259 @@ __aicore__ inline void StateMirrorVF(LocalTensor<float> &state,
     }
 }
 
+// ==================== Split-V64 (ROUTE 65) Vector Helpers ====================
+
+// Half-V 64x64 V_h * beta -> NZ [64, 64] (2x row-unrolled).
+__aicore__ inline void ScaleVb64NzVF(LocalTensor<bfloat16_t> &v,
+                                     LocalTensor<bfloat16_t> &out,
+                                     LocalTensor<float> &beta)
+{
+    __ubuf__ bfloat16_t *src = reinterpret_cast<__ubuf__ bfloat16_t *>(v.GetPhyAddr());
+    __ubuf__ bfloat16_t *nz = reinterpret_cast<__ubuf__ bfloat16_t *>(out.GetPhyAddr());
+    __ubuf__ float *b = reinterpret_cast<__ubuf__ float *>(beta.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> v0, v1, scale0, scale1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kChunk; row += 2) {
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(
+                raw0, src + static_cast<uint32_t>(row) * kHalfDim);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(
+                raw1, src + static_cast<uint32_t>(row + 1) * kHalfDim);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(v0, raw0, all);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(v1, raw1, all);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale0, b + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale1, b + (row + 1));
+            Mul(v0, v0, scale0, all);
+            Mul(v1, v1, scale1, all);
+            StoreBf16Nz64(nz, row, v0, all, m64, static_cast<uint32_t>(kChunk));
+            StoreBf16Nz64(nz, row + 1U, v1, all, m64, static_cast<uint32_t>(kChunk));
+        }
+    }
+}
+
+// Half-state (8192 FP32 elements = [128, 64] or [64, 128]) in-place decay.
+__aicore__ inline void StateHalfDecayVF(LocalTensor<float> &state, float decay)
+{
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<float> s0, s1, alpha;
+        Duplicate(alpha, decay, all);
+        for (uint16_t vec = 0; vec < kDim; vec += 2) {
+            const uint32_t offset = static_cast<uint32_t>(vec) * 64;
+            LoadAlign(s0, s + offset);
+            LoadAlign(s1, s + offset + 64);
+            Mul(s0, s0, alpha, all);
+            Mul(s1, s1, alpha, all);
+            StoreAlign(s + offset, s0, all);
+            StoreAlign(s + offset + 64, s1, all);
+        }
+    }
+}
+
+// !stateVFirst: [128, 64] FP32 ND -> [128, 64] BF16 NZ.
+__aicore__ inline void StateHalfMirrorVF(LocalTensor<float> &state,
+                                         LocalTensor<bfloat16_t> &stateBf)
+{
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> v0, v1;
+        for (uint16_t row = 0; row < kDim; row += 2) {
+            const uint32_t offset = static_cast<uint32_t>(row) * kHalfDim;
+            LoadAlign(v0, s + offset);
+            LoadAlign(v1, s + offset + kHalfDim);
+            StoreBf16Nz64(b, row, v0, all, m64, static_cast<uint32_t>(kDim));
+            StoreBf16Nz64(b, row + 1U, v1, all, m64, static_cast<uint32_t>(kDim));
+        }
+    }
+}
+
+// !stateVFirst: [128, 64] BF16 ND -> [128, 64] FP32 ND + [128, 64] BF16 NZ.
+__aicore__ inline void StateHalfWidenVF(LocalTensor<bfloat16_t> &input,
+                                        LocalTensor<float> &state,
+                                        LocalTensor<bfloat16_t> &stateBf)
+{
+    __ubuf__ bfloat16_t *src = reinterpret_cast<__ubuf__ bfloat16_t *>(input.GetPhyAddr());
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> v0, v1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kDim; row += 2) {
+            const uint32_t offset = static_cast<uint32_t>(row) * kHalfDim;
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw0, src + offset);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw1, src + offset + kHalfDim);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(v0, raw0, all);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(v1, raw1, all);
+            StoreAlign(s + offset, v0, all);
+            StoreAlign(s + offset + kHalfDim, v1, all);
+            StoreBf16Nz64(b, row, v0, all, m64, static_cast<uint32_t>(kDim));
+            StoreBf16Nz64(b, row + 1U, v1, all, m64, static_cast<uint32_t>(kDim));
+        }
+    }
+}
+
+// stateVFirst: [64, 128] FP32 ND -> [64, 128] BF16 NZ (totalRows = 64).
+__aicore__ inline void StateVFirstHalfMirrorVF(LocalTensor<float> &state,
+                                               LocalTensor<bfloat16_t> &stateBf)
+{
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> v0, v1;
+        for (uint16_t row = 0; row < kChunk; ++row) {
+            const uint32_t offset = static_cast<uint32_t>(row) * kDim;
+            LoadAlign(v0, s + offset);
+            LoadAlign(v1, s + offset + 64);
+            StoreBf16Nz64(b, row, v0, all, m64, static_cast<uint32_t>(kChunk));
+            StoreBf16Nz64(b + static_cast<uint32_t>(kHalfDim) * kChunk, row, v1, all, m64,
+                          static_cast<uint32_t>(kChunk));
+        }
+    }
+}
+
+// stateVFirst: [64, 128] BF16 ND -> [64, 128] FP32 ND + [64, 128] BF16 NZ (totalRows = 64).
+__aicore__ inline void StateVFirstHalfWidenVF(LocalTensor<bfloat16_t> &input,
+                                              LocalTensor<float> &state,
+                                              LocalTensor<bfloat16_t> &stateBf)
+{
+    __ubuf__ bfloat16_t *src = reinterpret_cast<__ubuf__ bfloat16_t *>(input.GetPhyAddr());
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> v0, v1;
+        RegTensor<bfloat16_t> raw0, raw1;
+        for (uint16_t row = 0; row < kChunk; ++row) {
+            const uint32_t offset = static_cast<uint32_t>(row) * kDim;
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw0, src + offset);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw1, src + offset + 64);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(v0, raw0, all);
+            Cast<float, bfloat16_t, kChunk64CastB16F32>(v1, raw1, all);
+            StoreAlign(s + offset, v0, all);
+            StoreAlign(s + offset + 64, v1, all);
+            StoreBf16Nz64(b, row, v0, all, m64, static_cast<uint32_t>(kChunk));
+            StoreBf16Nz64(b + static_cast<uint32_t>(kHalfDim) * kChunk, row, v1, all, m64,
+                          static_cast<uint32_t>(kChunk));
+        }
+    }
+}
+
+// !stateVFirst fused [128, 64] FP32 state += D_h, mirror undecayed BF16 NZ [128, 64],
+// and optionally multiply FP32 state by nextDecay in-register (2x row-unrolled).
+template <bool ApplyNextDecay>
+__aicore__ inline void StateAddDecayHalfK128VF(LocalTensor<float> &state,
+                                               LocalTensor<bfloat16_t> &stateBf,
+                                               LocalTensor<float> &d,
+                                               float nextDecay)
+{
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
+    __ubuf__ float *dd = reinterpret_cast<__ubuf__ float *>(d.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> s0, s1, d0, d1, alpha;
+        if constexpr (ApplyNextDecay) {
+            Duplicate(alpha, nextDecay, all);
+        }
+        for (uint16_t row = 0; row < kDim; row += 2) {
+            const uint32_t off0 = static_cast<uint32_t>(row) * kHalfDim;
+            const uint32_t off1 = off0 + kHalfDim;
+            LoadAlign(s0, s + off0);
+            LoadAlign(s1, s + off1);
+            LoadAlign(d0, dd + off0);
+            LoadAlign(d1, dd + off1);
+            Add(s0, s0, d0, all);
+            Add(s1, s1, d1, all);
+            StoreBf16Nz64(b, row, s0, all, m64, static_cast<uint32_t>(kDim));
+            StoreBf16Nz64(b, row + 1U, s1, all, m64, static_cast<uint32_t>(kDim));
+            if constexpr (ApplyNextDecay) {
+                Mul(s0, s0, alpha, all);
+                Mul(s1, s1, alpha, all);
+            }
+            StoreAlign(s + off0, s0, all);
+            StoreAlign(s + off1, s1, all);
+        }
+    }
+}
+
+// stateVFirst fused [64, 128] FP32 state += D_h, mirror undecayed BF16 NZ [64, 128],
+// and optionally multiply FP32 state by nextDecay in-register.
+template <bool ApplyNextDecay>
+__aicore__ inline void StateAddDecayVFirstHalfVF(LocalTensor<float> &state,
+                                                 LocalTensor<bfloat16_t> &stateBf,
+                                                 LocalTensor<float> &d,
+                                                 float nextDecay)
+{
+    __ubuf__ float *s = reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr());
+    __ubuf__ bfloat16_t *b = reinterpret_cast<__ubuf__ bfloat16_t *>(stateBf.GetPhyAddr());
+    __ubuf__ float *dd = reinterpret_cast<__ubuf__ float *>(d.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        RegTensor<float> s0, s1, d0, d1, alpha;
+        if constexpr (ApplyNextDecay) {
+            Duplicate(alpha, nextDecay, all);
+        }
+        for (uint16_t row = 0; row < kChunk; ++row) {
+            const uint32_t off0 = static_cast<uint32_t>(row) * kDim;
+            const uint32_t off1 = off0 + kHalfDim;
+            LoadAlign(s0, s + off0);
+            LoadAlign(s1, s + off1);
+            LoadAlign(d0, dd + off0);
+            LoadAlign(d1, dd + off1);
+            Add(s0, s0, d0, all);
+            Add(s1, s1, d1, all);
+            StoreBf16Nz64(b, row, s0, all, m64, static_cast<uint32_t>(kChunk));
+            StoreBf16Nz64(b + static_cast<uint32_t>(kHalfDim) * kChunk, row, s1, all, m64,
+                          static_cast<uint32_t>(kChunk));
+            if constexpr (ApplyNextDecay) {
+                Mul(s0, s0, alpha, all);
+                Mul(s1, s1, alpha, all);
+            }
+            StoreAlign(s + off0, s0, all);
+            StoreAlign(s + off1, s1, all);
+        }
+    }
+}
+
+// !stateVFirst finalState export: [128, 64] BF16 NZ -> [128, 64] BF16 ND.
+__aicore__ inline void Bf16PanelsToNd128x64(LocalTensor<bfloat16_t> nd,
+                                            LocalTensor<bfloat16_t> nz)
+{
+    __ubuf__ bfloat16_t *nAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(nd.GetPhyAddr());
+    __ubuf__ bfloat16_t *zAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(nz.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg m64 = CreateMask<bfloat16_t, MaskPattern::VL64>();
+        for (uint16_t row = 0; row < kDim; ++row) {
+            RegTensor<bfloat16_t> value;
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
+                value, zAddr + static_cast<uint32_t>(row) * 16, kDim, m64);
+            StoreAlign(nAddr + static_cast<uint32_t>(row) * kHalfDim, value, m64);
+        }
+    }
+}
+
 } // namespace ChunkGatedDeltaRuleFwdArch92
 
 #endif // CHUNK_GATED_DELTA_RULE_FWD_ARCH92_VECTOR_H

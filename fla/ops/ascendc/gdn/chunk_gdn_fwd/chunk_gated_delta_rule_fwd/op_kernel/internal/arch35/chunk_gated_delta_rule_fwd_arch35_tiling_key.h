@@ -18,7 +18,7 @@
 
 ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleFwd,
     ASCENDC_TPL_DTYPE_DECL(D_T_Q, GDN_TPL_FP16, GDN_TPL_BF16),
-    ASCENDC_TPL_UINT_DECL(ROUTE, 9, ASCENDC_TPL_UI_LIST, 1, 2, 32, 64, 301)
+    ASCENDC_TPL_UINT_DECL(ROUTE, 9, ASCENDC_TPL_UI_LIST, 1, 2, 32, 64, 65, 301)
 );
 
 // Phase 6 accepts both Q dtypes, while chunk32/chunk64 are BF16-only.

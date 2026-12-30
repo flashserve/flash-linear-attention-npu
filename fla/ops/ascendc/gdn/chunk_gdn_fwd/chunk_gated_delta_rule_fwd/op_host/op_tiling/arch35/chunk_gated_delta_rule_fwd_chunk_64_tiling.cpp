@@ -297,21 +297,29 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
         }
     }
 
-    // On Ascend960DT (DAV_9201, MIX_AIC_1_1), each group has 1 AIC + 1 AIV.
-    // When 3 * chainCount <= aicCoreNum and maxChunks >= 2, assign 2 Producers
-    // (even/odd chunks) + 1 Consumer per chain (launchGroups = 3 * chainCount)
-    // so Producer matches 2-AIV throughput without adding waves.
+    // On Ascend960DT (DAV_9201, MIX_AIC_1_1), each group has 1 AIC + 1 AIV:
+    // - When 4 * chainCount <= aicCoreNum and maxChunks >= 2, route to dedicated
+    //   TilingKey 65 (2P+2C Split-V64: 2 even/odd Producers + 2 V=64 Consumers
+    //   per chain) to halve the serial Consumer state-recurrence critical path.
+    // - When 3 * chainCount <= aicCoreNum < 4 * chainCount and maxChunks >= 2,
+    //   use 2P+1C on TilingKey 64.
+    // - Otherwise use 1P+1C on TilingKey 64.
+    const bool isArch92 = platform.GetCurNpuArch() == NpuArch::DAV_9201;
+    const bool useArch92SplitV =
+        isArch92 && td.maxChunks >= 2U &&
+        static_cast<uint64_t>(td.chainCount) * 4ULL <= static_cast<uint64_t>(groups);
     const bool useArch92TwoProducers =
-        platform.GetCurNpuArch() == NpuArch::DAV_9201 &&
-        td.maxChunks >= 2U &&
+        !useArch92SplitV && isArch92 && td.maxChunks >= 2U &&
         static_cast<uint64_t>(td.chainCount) * 3ULL <= static_cast<uint64_t>(groups);
-    if (useArch92TwoProducers) {
+    if (useArch92SplitV) {
+        td.launchGroups = 4U * td.chainCount;
+    } else if (useArch92TwoProducers) {
         td.launchGroups = 3U * td.chainCount;
     }
 
     // Each active producer/consumer slot owns a fixed row of the ring.
     constexpr uint64_t ring = ChunkGatedDeltaRuleFwdChunk64::kRingChunks;
-    const uint64_t activeSlots = useArch92TwoProducers
+    const uint64_t activeSlots = (useArch92SplitV || useArch92TwoProducers)
                                      ? static_cast<uint64_t>(td.chainCount)
                                      : static_cast<uint64_t>(td.launchGroups / 2U);
     const uint64_t tiles = activeSlots * ring;
@@ -337,12 +345,13 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                 return ge::GRAPH_FAILED);
     raw->SetDataSize(sizeof(td));
     workspace[0] = static_cast<size_t>(totalWorkspace);
-    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(64)));
+    const uint64_t route = useArch92SplitV ? static_cast<uint64_t>(65) : static_cast<uint64_t>(64);
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, route));
     context->SetBlockDim(td.launchGroups);
     context->SetScheduleMode(1);
     OP_LOGD(OP_NAME,
-            "Sparse key64: B=%ld Hk=%ld Hv=%ld T=%ld chains=%u maxChunks=%u groups=%u.",
-            batch, hk, hv, tokens, td.chainCount, td.maxChunks, td.launchGroups);
+            "Sparse key%lu: B=%ld Hk=%ld Hv=%ld T=%ld chains=%u maxChunks=%u groups=%u.",
+            route, batch, hk, hv, tokens, td.chainCount, td.maxChunks, td.launchGroups);
     return ge::GRAPH_SUCCESS;
 }
 } // namespace optiling

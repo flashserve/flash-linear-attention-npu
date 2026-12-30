@@ -172,6 +172,49 @@ constexpr uint32_t kCL1TSlotBytes = 8 * kKiB;
 constexpr uint32_t kCL1End = kCL1T + 2 * kCL1TSlotBytes;
 static_assert(kCL1End <= kL1Budget);
 
+// ---------------- Split-V64 (ROUTE 65) Consumer UB Map (262 KiB <= 376 KiB) ----------------
+// Each Consumer owns half of V (64 cols when !stateVFirst, or 64 rows when stateVFirst).
+// Double-buffered ubO_[2] allows Cube O_h to overlap completely with AIV Right64NzVF.
+constexpr uint32_t kCSvUbStateF = 0;                                   // 32 KiB: [128, 64] or [64, 128] FP32
+constexpr uint32_t kCSvUbStateB = kCSvUbStateF + 32 * kKiB;            // 16 KiB: [128, 64] or [64, 128] BF16 NZ
+constexpr uint32_t kCSvUbD = kCSvUbStateB + 16 * kKiB;                 // 32 KiB: D_h FP32 (aliases 16 KiB InitB)
+constexpr uint32_t kCSvUbP = kCSvUbD + 32 * kKiB;                      // 2 KiB: decay[0..1] + scratch
+constexpr uint32_t kCSvUbGates = kCSvUbP + 2 * kKiB;                   // 6 KiB: 3x2 KiB gate/beta/energy slots
+constexpr uint32_t kCSvUbShift = kCSvUbGates + 3 * kCUbGateSlotBytes;  // 2 KiB: scan shift indices
+constexpr uint32_t kCSvUbZero = kCSvUbShift + 2 * kKiB;                // 4 KiB: 32x64 BF16 zero pad for tail T
+constexpr uint32_t kCSvUbHExport = kCSvUbZero + 4 * kKiB;              // 16 KiB: [64, 128] or [64, 64] H export
+constexpr uint32_t kCSvUbOS = kCSvUbHExport + 16 * kKiB;               // 16 KiB: QExp [64, 128] BF16 NZ
+constexpr uint32_t kCSvUbQHat = kCSvUbOS + 16 * kKiB;                  // 16 KiB: Q slot 0 [64, 128]
+constexpr uint32_t kCSvUbQ = kCSvUbQHat + 16 * kKiB;                   // 16 KiB: Q slot 1 [64, 128]
+constexpr uint32_t kCSvUbKHat = kCSvUbQ + 16 * kKiB;                   // 16 KiB: K slot 0 [64, 128]
+constexpr uint32_t kCSvUbK = kCSvUbKHat + 16 * kKiB;                   // 16 KiB: K slot 1 [64, 128]
+constexpr uint32_t kCSvUbW = kCSvUbK + 16 * kKiB;                      // 16 KiB: Kbg [64, 128]
+constexpr uint32_t kCSvUbU = kCSvUbW + 16 * kKiB;                      // 8 KiB: Vb_h [64, 64] BF16 NZ
+constexpr uint32_t kCSvUbV = kCSvUbU + 8 * kKiB;                       // 16 KiB: 2x8 KiB V_h [64, 64] BF16 ND
+constexpr uint32_t kCSvUbVSlotBytes = 8 * kKiB;
+constexpr uint32_t kCSvUbVNew = kCSvUbV + 2 * kCSvUbVSlotBytes;        // 8 KiB: VNew_h [64, 64] BF16 ND
+constexpr uint32_t kCSvUbRight = kCSvUbVNew + 8 * kKiB;                // 8 KiB: Right_h [64, 64] BF16 NZ
+constexpr uint32_t kCSvUbO = kCSvUbRight + 8 * kKiB;                   // 16 KiB: 2x8 KiB double-buffered O_h
+constexpr uint32_t kCSvUbOSlotBytes = 8 * kKiB;
+constexpr uint32_t kCSvUbEndFinal = kCSvUbO + 2 * kCSvUbOSlotBytes;    // 262 KiB
+static_assert(kCSvUbShift + 6 * 64 * sizeof(uint32_t) <= kCSvUbZero);
+static_assert(kCSvUbEndFinal <= kUbBudget);
+
+// ---------------- Split-V64 (ROUTE 65) Consumer L1 Map (192 KiB <= 512 KiB) ----------------
+constexpr uint32_t kCSvL1Slot8 = 8 * kKiB;
+constexpr uint32_t kCSvL1W = 0;                                        // 32 KiB: 2x16 KiB
+constexpr uint32_t kCSvL1U = kCSvL1W + 2 * kCL1Slot16;                 // 16 KiB: 2x8 KiB
+constexpr uint32_t kCSvL1QExp = kCSvL1U + 2 * kCSvL1Slot8;             // 32 KiB: 2x16 KiB
+constexpr uint32_t kCSvL1K = kCSvL1QExp + 2 * kCL1Slot16;              // 32 KiB: 2x16 KiB
+constexpr uint32_t kCSvL1H0 = kCSvL1K + 2 * kCL1Slot16;                // 16 KiB: S_h slot 0
+constexpr uint32_t kCSvL1H1 = kCSvL1H0 + kCL1Slot16;                   // 16 KiB: S_h slot 1
+constexpr uint32_t kCSvL1VNew = kCSvL1H1 + kCL1Slot16;                 // 8 KiB: VNew_h
+constexpr uint32_t kCSvL1Right = kCSvL1VNew + kCSvL1Slot8;             // 8 KiB: Right_h
+constexpr uint32_t kCSvL1APrime = kCSvL1Right + kCSvL1Slot8;           // 16 KiB: 2x8 KiB
+constexpr uint32_t kCSvL1T = kCSvL1APrime + 2 * kCL1APrimeSlotBytes;   // 16 KiB: 2x8 KiB
+constexpr uint32_t kCSvL1End = kCSvL1T + 2 * kCL1TSlotBytes;           // 192 KiB
+static_assert(kCSvL1End <= kL1Budget);
+
 // ---------------- L0A / L0B / L0C Maps ----------------
 constexpr uint32_t kL0Bank0 = 0;
 constexpr uint32_t kL0Bank1 = 32 * kKiB;
