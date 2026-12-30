@@ -9,6 +9,29 @@ A6 已完成目标 SDK 编译、安装和产物一致性检查；修正后的最
 公开入口：`fla_npu.ops.ascendc.npu_chunk_kda_bwd_recompute`。
 输出顺序：`(gk, w, u, qg, kg)`。`gk` 为 FP32，其余 BF16。
 
+## A5 上的 chunk64 融合候选
+
+在仓库根目录执行第一条命令可用 CPU 检查 M=1…64 的条带打包、尾块补齐
+以及两次 Fixpipe 切片的数学模型。安装本次构建的算子和对应的 Python
+扩展后，在 Ascend950 上执行后两条命令，检查五个输出及重复调用的一致性，
+再测量默认模型尺寸的 NPU Event 耗时。
+
+```bash
+python3 tests/atk/chunk_kda_bwd_recompute/scripts/check_chunk64_fusion.py
+python3 tests/atk/chunk_kda_bwd_recompute/scripts/check_chunk64_fusion.py --npu
+KDA_BWD_WARMUP=10 KDA_BWD_ITERS=50 python3 tests/atk/chunk_kda_bwd_recompute/bench_npu_chunk_kda_bwd_recompute.py
+```
+
+对照时分别加载基线和候选的 OPP，保持设备、频率、形状、输入类型和计时
+轮数相同。单核仿真可用 `B=1, HK=2, HV=4, T=128/65`，分别覆盖满块与
+单行尾块。八个任务在快路径上应有 8 条 `MOV_UB_TO_L1`、8 条 `MMAD`
+和 16 条 `FIX_L0C_TO_DST`。历史实测数字对应各自的版本。
+
+CPU 脚本遍历有效行数 1 到 64，检查非正门控时两种指数输入的裁剪结果、
+V 的奇偶列合并、条带顺序和两份 Fixpipe 切片。另用正负中点乘积验证
+BF16 和 FP32 的 beta 都得到最近偶数舍入结果。建议另测 `HK=4, HV=8, T=256` 观察连续
+复用双缓冲的情况，并用 `HK=HV=1, T=64` 单独检查启动开销。
+
 ---
 
 ## 另一台 A5 机器：拉代码、编译、测性能

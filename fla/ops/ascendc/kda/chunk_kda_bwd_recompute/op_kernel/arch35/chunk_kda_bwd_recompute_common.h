@@ -73,12 +73,18 @@ __aicore__ inline void HeadsOnChunk(
     hEnd = (rem == 0) ? hv : rem;
 }
 
-// A resident 8KiB, then 32KiB ping-pong regions for kbg/vb.
-constexpr uint32_t kL1AOffset = 0;
-constexpr uint32_t kL1KbgSlot0Offset = 8 * 1024;
-constexpr uint32_t kL1KbgSlot1Offset = 40 * 1024;
-constexpr uint32_t kL1VbSlot0Offset = 72 * 1024;
-constexpr uint32_t kL1VbSlot1Offset = 104 * 1024;
+// Each AIV publishes one zN RHS [vb | kbg]. The L1 pitch stays 64 even on tails.
+constexpr uint32_t kPairN = kV + kK;
+constexpr uint32_t kC0 = 32 / sizeof(bfloat16_t);
+constexpr uint32_t kUbPitch = kBt + 1; // skew adjacent strips by a 32-byte block
+constexpr uint32_t kVbBytes = kBt * kV * sizeof(bfloat16_t);
+constexpr uint32_t kRhsBytes = kBt * kPairN * sizeof(bfloat16_t);
+constexpr uint32_t kL1VbSlot0Offset = 0;
+constexpr uint32_t kL1AOffset = kRhsBytes;
+constexpr uint32_t kL1VbSlot1Offset = kL1AOffset + kBt * kBt * sizeof(bfloat16_t);
+constexpr uint32_t kL1KbgSlot0Offset = kL1VbSlot0Offset + kVbBytes;
+constexpr uint32_t kL1KbgSlot1Offset = kL1VbSlot1Offset + kVbBytes;
+static_assert(kL1VbSlot1Offset + kRhsBytes <= 512 * 1024);
 
 // Mix 1 AIC : 2 AIV, mode 4: AIV1 is flagId+16. Untemplated CrossCoreWaitFlag
 // defaults to mode 0 (inter-core) and serializes every AIC onto one flag.
@@ -125,12 +131,12 @@ __aicore__ inline void BypassL2(AscendC::GlobalTensor<T> &tensor)
 }
 
 constexpr int32_t kEventA = 0;
-constexpr int32_t kEventL0A = 0;
-constexpr int32_t kEventL0B = 1;
+constexpr int32_t kEventL0Inputs = 0;
 constexpr int32_t kEventL0C0 = 0;
 constexpr int32_t kEventL0C1 = 1;
 constexpr int32_t kEventMte1M = 0;
-constexpr uint32_t kL0CTileBytes = 128 * 1024;
+constexpr uint32_t kL0CTileBytes = kBt * kPairN * sizeof(float);
+static_assert(kRhsBytes <= 64 * 1024 && 2 * kL0CTileBytes <= 256 * 1024);
 
 __aicore__ inline uint32_t KbgSlotOffset(uint32_t slot)
 {

@@ -91,7 +91,7 @@ public:
 
     __aicore__ inline void Process()
     {
-        if (useGate_ && useExp2_) {
+        if (UseFastPath()) {
             ProcessFastPingPong();
             return;
         }
@@ -99,6 +99,13 @@ public:
     }
 
 private:
+    static constexpr uint32_t kLogCacheHeads = 256;
+
+    __aicore__ inline bool UseFastPath() const
+    {
+        return useGate_ && useExp2_ && (!hasALog_ || Hv_ <= kLogCacheHeads);
+    }
+
     template <typename T>
     __aicore__ inline void LoadModelRows(
         LocalTensor<T> dst, const GlobalTensor<T> &src, uint64_t headOffset,
@@ -118,25 +125,57 @@ private:
             DataCopyPadExtParams<T>{false, 0, 0, static_cast<T>(0)});
     }
 
-    __aicore__ inline void CopyALogOnce(TEventID mte2Event)
+    __aicore__ inline void CopyALogOnce(LocalTensor<float> aLogAll, TEventID mte2Event)
     {
         if (!hasALog_) {
             return;
         }
-        auto aLogAll = aLogAllBuf_.Get<float>();
-        uint32_t nAlign = (static_cast<uint32_t>(Hv_) + 7U) & ~7U;
-        if (nAlign < 8U) {
-            nAlign = 8U;
+        const uint32_t count = Hv_ < kLogCacheHeads ? static_cast<uint32_t>(Hv_) : kLogCacheHeads;
+        DataCopyPad(aLogAll, aLogTensor_, {1, static_cast<uint32_t>(count * sizeof(float)), 0, 0, 0},
+                    {false, 0, 0, 0});
+        if (UseFastPath()) {
+            // The first head's MTE2_V event publishes A_log along with g, q, k and v.
+            return;
         }
-        if (nAlign > 256U) {
-            nAlign = 256U;
-        }
-        DataCopy(aLogAll, aLogTensor_, nAlign);
         SetFlag<HardEvent::MTE2_V>(mte2Event);
         WaitFlag<HardEvent::MTE2_V>(mte2Event);
         // Fallback reads A_log with Scalar GetValue; MTE2_V does not publish to PIPE_S.
         SetFlag<HardEvent::MTE2_S>(mte2ToSEvent_);
         WaitFlag<HardEvent::MTE2_S>(mte2ToSEvent_);
+    }
+
+    // Byte offsets within one ping-pong slot. FP32 gk overlays the FP32
+    // input gate, qg overlays q, and kg reuses the BF16 input gate space.
+    static constexpr uint32_t kTile = KdaBwdRecomputeArch35::kBt * KdaBwdRecomputeArch35::kK;
+    static constexpr uint32_t kQ = kTile * sizeof(float);
+    static constexpr uint32_t kKey = kQ + kTile * sizeof(QkType);
+    static constexpr uint32_t kValue = kKey + kTile * sizeof(QkType);
+    static constexpr uint32_t kOut = kValue + kTile * sizeof(QkType);
+    static constexpr uint32_t kBeta = kOut + kTile * sizeof(QkType);
+    static constexpr uint32_t kBias = kBeta + KdaBwdRecomputeArch35::kBt * sizeof(float);
+    static constexpr uint32_t kSlotBytes = 97 * 1024;
+    static_assert(kBias + KdaBwdRecomputeArch35::kK * sizeof(float) <= kSlotBytes);
+
+    static constexpr uint32_t kRhsElems = KdaBwdRecomputeArch35::kUbPitch * KdaBwdRecomputeArch35::kPairN;
+    static constexpr uint32_t kRhsBytes = kRhsElems * sizeof(QkType);
+    static constexpr uint32_t kLogOffset = kRhsBytes + 2 * kSlotBytes;
+    static_assert(kLogOffset + kLogCacheHeads * sizeof(float) <= 248 * 1024);
+
+    // This path owns UB and the local events exclusively. Only the fallback
+    // uses TPipe allocation. Offsets here are bytes, lengths are elements.
+    __aicore__ inline LocalTensor<uint8_t> FastSlot(uint32_t buf)
+    {
+        return LocalTensor<uint8_t>(TPosition::VECCALC, kRhsBytes + buf * kSlotBytes, kSlotBytes);
+    }
+
+    __aicore__ inline LocalTensor<QkType> FastRhs()
+    {
+        return LocalTensor<QkType>(TPosition::VECCALC, 0, kRhsElems);
+    }
+
+    __aicore__ inline LocalTensor<float> FastALog()
+    {
+        return LocalTensor<float>(TPosition::VECCALC, kLogOffset, kLogCacheHeads);
     }
 
     __aicore__ inline void FastCopyHeadIn(
@@ -153,14 +192,15 @@ private:
         const uint32_t rowElems = curChunkSize * static_cast<uint32_t>(K_);
         const uint32_t vElems = curChunkSize * static_cast<uint32_t>(V_);
 
-        WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[buf]);
-        auto gFp32 = gFp32Buf_[buf].Get<float>();
-        auto qLocal = qBuf_[buf].Get<QkType>();
-        auto kLocal = kBuf_[buf].Get<QkType>();
-        auto vLocal = vBuf_[buf].Get<QkType>();
-        auto outLocal = outBuf_[buf].Get<QkType>();
-        auto betaFp32 = betaFp32Buf_[buf].Get<float>();
-        auto dtBias = dtBiasBuf_[buf].Get<float>();
+        WaitFlag<HardEvent::MTE3_MTE2>(buf);
+        auto slot = FastSlot(buf);
+        auto gFp32 = slot.template ReinterpretCast<float>();
+        auto qLocal = slot[kQ].template ReinterpretCast<QkType>();
+        auto kLocal = slot[kKey].template ReinterpretCast<QkType>();
+        auto vLocal = slot[kValue].template ReinterpretCast<QkType>();
+        auto outLocal = slot[kOut].template ReinterpretCast<QkType>();
+        auto beta = slot[kBeta].template ReinterpretCast<BetaType>();
+        auto dtBias = slot[kBias].template ReinterpretCast<float>();
         if (hasDtBias_) {
             DataCopy(dtBias, dtBiasTensor_[h * K_], K_);
         }
@@ -172,31 +212,25 @@ private:
         LoadModelRows(qLocal, qTensor_, qkBase, rowElems, Hk_, K_, (tiling_->reserved & 2U) != 0U);
         LoadModelRows(kLocal, kTensor_, qkBase, rowElems, Hk_, K_, (tiling_->reserved & 2U) != 0U);
         LoadModelRows(vLocal, vTensor_, vBase, vElems, Hv_, V_, (tiling_->reserved & 4U) != 0U);
-        if constexpr (std::is_same<BetaType, float>::value) {
-            DataCopyPad(betaFp32, betaTensor_[betaBase],
-                        {1, static_cast<uint32_t>(curChunkSize * sizeof(float)), 0, 0, 0},
-                        {false, 0, 0, 0});
-        } else {
-            auto betaRaw = betaRawBuf_[buf].Get<BetaType>();
-            DataCopyPad(betaRaw, betaTensor_[betaBase],
-                        {1, static_cast<uint32_t>(curChunkSize * sizeof(BetaType)), 0, 0, 0},
-                        {false, 0, 0, 0});
-        }
-        SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_[buf]);
+        DataCopyPad(beta, betaTensor_[betaBase],
+                    {1, static_cast<uint32_t>(curChunkSize * sizeof(BetaType)), 0, 0, 0},
+                    {false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(buf);
     }
 
     __aicore__ inline void FastRunVf(uint32_t buf, uint64_t h, uint32_t curChunkSize)
     {
-        auto gFp32 = gFp32Buf_[buf].Get<float>();
-        auto qLocal = qBuf_[buf].Get<QkType>();
-        auto kLocal = kBuf_[buf].Get<QkType>();
-        auto vLocal = vBuf_[buf].Get<QkType>();
-        auto outLocal = outBuf_[buf].Get<QkType>();
-        auto betaFp32 = betaFp32Buf_[buf].Get<float>();
-        auto dtBias = dtBiasBuf_[buf].Get<float>();
-        auto aLogAll = aLogAllBuf_.Get<float>();
+        auto slot = FastSlot(buf);
+        auto gFp32 = slot.template ReinterpretCast<float>();
+        auto qLocal = slot[kQ].template ReinterpretCast<QkType>();
+        auto kLocal = slot[kKey].template ReinterpretCast<QkType>();
+        auto vLocal = slot[kValue].template ReinterpretCast<QkType>();
+        auto outLocal = slot[kOut].template ReinterpretCast<QkType>();
+        auto beta = slot[kBeta].template ReinterpretCast<BetaType>();
+        auto dtBias = slot[kBias].template ReinterpretCast<float>();
+        auto aLogAll = FastALog();
 
-        WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[buf]);
+        WaitFlag<HardEvent::MTE2_V>(buf);
         __ubuf__ float *aLogPtr = hasALog_ ?
             ((__ubuf__ float *)aLogAll.GetPhyAddr() + static_cast<uint32_t>(h)) : nullptr;
         __ubuf__ float *gPtr = (__ubuf__ float *)gFp32.GetPhyAddr();
@@ -207,84 +241,61 @@ private:
         } else {
             gInPtr = (__ubuf__ GateType *)outLocal.GetPhyAddr();
         }
-        __ubuf__ BetaType *betaInPtr;
-        if constexpr (std::is_same<BetaType, float>::value) {
-            betaInPtr = (__ubuf__ BetaType *)betaFp32.GetPhyAddr();
-        } else {
-            betaInPtr = (__ubuf__ BetaType *)betaRawBuf_[buf].Get<BetaType>().GetPhyAddr();
-        }
+        auto betaInPtr = (__ubuf__ BetaType *)beta.GetPhyAddr();
         const uint16_t vfRows = static_cast<uint16_t>(curChunkSize);
         auto qPtr = (__ubuf__ QkType *)qLocal.GetPhyAddr();
         auto kPtr = (__ubuf__ QkType *)kLocal.GetPhyAddr();
         auto vPtr = (__ubuf__ QkType *)vLocal.GetPhyAddr();
         auto kgPtr = (__ubuf__ QkType *)outLocal.GetPhyAddr();
-        if (curChunkSize == KdaBwdRecomputeArch35::kBt) {
-            if (hasDtBias_ && hasALog_) {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, true, true, true>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            } else if (hasDtBias_) {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, true, false, true>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            } else if (hasALog_) {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, false, true, true>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            } else {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, false, false, true>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            }
-        } else if (hasDtBias_ && hasALog_) {
-            KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                QkType, QkType, GateType, BetaType, true, true, false>(
-                gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                vfRows, lowerBound_);
+        // Gate cumsum only uses the current slot. Let it overlap the preceding
+        // RHS copy, then acquire the shared zN buffer before the first write.
+        if (hasDtBias_ && hasALog_) {
+            KdaBwdRecomputeArch35::SafeGateCumsumChunk128Vf<GateType, true, true>(
+                gPtr, gInPtr, biasPtr, aLogPtr, vfRows, lowerBound_);
         } else if (hasDtBias_) {
-            KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                QkType, QkType, GateType, BetaType, true, false, false>(
-                gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                vfRows, lowerBound_);
+            KdaBwdRecomputeArch35::SafeGateCumsumChunk128Vf<GateType, true, false>(
+                gPtr, gInPtr, biasPtr, aLogPtr, vfRows, lowerBound_);
         } else if (hasALog_) {
-            KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                QkType, QkType, GateType, BetaType, false, true, false>(
-                gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                vfRows, lowerBound_);
+            KdaBwdRecomputeArch35::SafeGateCumsumChunk128Vf<GateType, false, true>(
+                gPtr, gInPtr, biasPtr, aLogPtr, vfRows, lowerBound_);
         } else {
-            KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                QkType, QkType, GateType, BetaType, false, false, false>(
-                gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                vfRows, lowerBound_);
+            KdaBwdRecomputeArch35::SafeGateCumsumChunk128Vf<GateType, false, false>(
+                gPtr, gInPtr, biasPtr, aLogPtr, vfRows, lowerBound_);
         }
-        SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
+        PipeBarrier<PIPE_V>();
+        WaitFlag<HardEvent::MTE3_V>(0);
+        auto vbZn = (__ubuf__ QkType *)FastRhs().GetPhyAddr();
+        auto kbgZn = vbZn + KdaBwdRecomputeArch35::kUbPitch * KdaBwdRecomputeArch35::kV;
+        // With a nonpositive gate, the prefix is nonincreasing. Both gk and
+        // gk_last - gk are <= 0, so neither argument needs an upper clamp.
+        if (lowerBound_ <= 0.0f) {
+            KdaBwdRecomputeArch35::ExpQgKbgKgFromStoredGkVf<QkType, QkType, BetaType, true>(
+                gPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kbgZn, kgPtr, vbZn, vfRows);
+        } else {
+            KdaBwdRecomputeArch35::ExpQgKbgKgFromStoredGkVf<QkType, QkType, BetaType, false>(
+                gPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kbgZn, kgPtr, vbZn, vfRows);
+        }
+        SetFlag<HardEvent::V_MTE3>(0);
     }
 
-    __aicore__ inline void FastPublishL1(
-        uint32_t buf, uint32_t slot, uint32_t curChunkSize, bool waitL1Free)
+    __aicore__ inline void FastPublishL1(uint32_t slot, uint32_t curChunkSize, bool waitL1Free)
     {
-        constexpr uint32_t kk = KdaBwdRecomputeArch35::kK;
-        constexpr uint32_t vv = KdaBwdRecomputeArch35::kV;
-        auto kLocal = kBuf_[buf].Get<QkType>();
-        auto vLocal = vBuf_[buf].Get<QkType>();
-        LocalTensor<QkType> kbgL1 =
-            l1Buffer_[KdaBwdRecomputeArch35::KbgSlotOffset(slot)].template ReinterpretCast<QkType>();
-        LocalTensor<QkType> vbL1 =
-            l1Buffer_[KdaBwdRecomputeArch35::VbSlotOffset(slot)].template ReinterpretCast<QkType>();
-
-        WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
+        using namespace KdaBwdRecomputeArch35;
+        auto rhs = l1Buffer_[VbSlotOffset(slot)].template ReinterpretCast<QkType>();
+        // Skip the UB skew and any unused rows. L1 always has a 64-row pitch.
+        constexpr uint16_t strips = kPairN / kC0;
+        const DataCopyParams copy{strips, static_cast<uint16_t>(curChunkSize),
+                                  static_cast<uint16_t>(kUbPitch - curChunkSize),
+                                  static_cast<uint16_t>(kBt - curChunkSize)};
+        DataCopyEnhancedParams enhanced;
+        enhanced.blockMode = BlockMode::BLOCK_MODE_VECTOR;
+        WaitFlag<HardEvent::V_MTE3>(0);
         if (waitL1Free) {
-            KdaBwdRecomputeArch35::AivWaitChunkFree<PIPE_MTE3>();
+            AivWaitChunkFree<PIPE_MTE3>();
         }
-        KdaBwdRecomputeArch35::CopyUbNdToL1Zn(
-            kbgL1, kLocal, curChunkSize, kk, KdaBwdRecomputeArch35::kBt, 0);
-        KdaBwdRecomputeArch35::CopyUbNdToL1Zn(
-            vbL1, vLocal, curChunkSize, vv, KdaBwdRecomputeArch35::kBt, 0);
-        KdaBwdRecomputeArch35::AivSetChunkReady<PIPE_MTE3>();
+        DataCopy(rhs, FastRhs(), copy, enhanced);
+        SetFlag<HardEvent::MTE3_V>(0);
+        AivSetChunkReady<PIPE_MTE3>();
     }
 
     __aicore__ inline void FastStoreGm(
@@ -292,45 +303,28 @@ private:
     {
         const uint64_t outBase = (h * T_ + bos) * K_;
         const uint32_t rowElems = curChunkSize * static_cast<uint32_t>(K_);
-        auto gFp32 = gFp32Buf_[buf].Get<float>();
-        auto qLocal = qBuf_[buf].Get<QkType>();
-        auto outLocal = outBuf_[buf].Get<QkType>();
+        auto slot = FastSlot(buf);
+        auto gFp32 = slot.template ReinterpretCast<float>();
+        auto qLocal = slot[kQ].template ReinterpretCast<QkType>();
+        auto outLocal = slot[kOut].template ReinterpretCast<QkType>();
         if (gk_ != nullptr) {
             DataCopy(gkTensor_[outBase], gFp32, rowElems);
         }
         DataCopy(qgTensor_[outBase], qLocal, rowElems);
         DataCopy(kgTensor_[outBase], outLocal, rowElems);
-        SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[buf]);
+        SetFlag<HardEvent::MTE3_MTE2>(buf);
     }
 
     // Depth-2 UB so tile N+1 MTE2+VF overlap Cube(N) and GM(N).
     // Each AIV still owns one L1 slot; WaitFree stays immediately before L1 refill.
     __aicore__ inline void ProcessFastPingPong()
     {
-        constexpr uint32_t bt = KdaBwdRecomputeArch35::kBt;
-        constexpr uint32_t kk = KdaBwdRecomputeArch35::kK;
-        for (uint32_t i = 0; i < 2; ++i) {
-            pipe_->InitBuffer(gFp32Buf_[i], bt * kk * sizeof(float));
-            pipe_->InitBuffer(qBuf_[i], bt * kk * sizeof(QkType));
-            pipe_->InitBuffer(kBuf_[i], bt * kk * sizeof(QkType));
-            pipe_->InitBuffer(vBuf_[i], bt * kk * sizeof(QkType));
-            pipe_->InitBuffer(outBuf_[i], bt * kk * sizeof(QkType));
-            pipe_->InitBuffer(betaRawBuf_[i], bt * sizeof(BetaType));
-            pipe_->InitBuffer(betaFp32Buf_[i], bt * sizeof(float));
-            pipe_->InitBuffer(dtBiasBuf_[i], kk * sizeof(float));
-            mte2ToVEvent_[i] = pipe_->AllocEventID<HardEvent::MTE2_V>();
-            mte3ToMte2Event_[i] = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
-            SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_[i]);
-            WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[i]);
-            SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[i]);
-        }
-        pipe_->InitBuffer(aLogAllBuf_, 256 * sizeof(float));
-        vToMte3Event_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
-        mte2ToSEvent_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
-        SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
-        WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
-
-        CopyALogOnce(mte2ToVEvent_[0]);
+        // Credits 0/1 protect the alternating input slots. The sole packed
+        // matrix uses a separate event direction and a single credit.
+        SetFlag<HardEvent::MTE3_MTE2>(0);
+        SetFlag<HardEvent::MTE3_MTE2>(1);
+        SetFlag<HardEvent::MTE3_V>(0);
+        CopyALogOnce(FastALog(), 0);
 
         const uint32_t coreIdx = GetBlockIdx() / GetSubBlockNum();
         const uint32_t coreNumAic = tiling_->usedAic > 0 ? static_cast<uint32_t>(tiling_->usedAic)
@@ -348,11 +342,8 @@ private:
         uint32_t loadBuf = 0;
         uint32_t loadBos = 0;
         uint32_t loadRows = 0;
-        uint32_t loadSlot = 0;
         uint64_t loadH = 0;
 
-        // Chunk-major contiguous tasks, 4-head rotation inner. This AIV takes
-        // even or odd heads (slot = h&1); Cube sees the whole group.
         if (taskBegin < taskEnd) {
             const uint64_t firstLoop = taskBegin / hv;
             const uint64_t lastLoop = (taskEnd - 1U) / hv;
@@ -367,52 +358,38 @@ private:
                 uint64_t hEnd = 0;
                 KdaBwdRecomputeArch35::HeadsOnChunk(
                     taskBegin, taskEnd, hv, loopIdx, firstLoop, lastLoop, hStart, hEnd);
-                for (uint64_t hBase = hStart; hBase < hEnd; hBase += KdaBwdRecomputeArch35::kHeadRotate) {
-                    const uint64_t groupEnd =
-                        (hBase + KdaBwdRecomputeArch35::kHeadRotate < hEnd) ?
-                            (hBase + KdaBwdRecomputeArch35::kHeadRotate) : hEnd;
-                    for (uint64_t h = hBase; h < groupEnd; ++h) {
-                        if ((h & 1U) != subIdx) {
-                            continue;
-                        }
-                        const uint32_t slot = subIdx;
-
-                        FastCopyHeadIn(pp, static_cast<uint32_t>(loopIdx), h, bos, rows);
-                        if (hasLoaded) {
-                            FastRunVf(loadBuf, loadH, loadRows);
-                            FastPublishL1(loadBuf, loadSlot, loadRows, hasPublished);
-                            FastStoreGm(loadBuf, loadH, loadBos, loadRows);
-                            hasPublished = true;
-                        }
-                        hasLoaded = true;
-                        loadBuf = pp;
-                        loadBos = bos;
-                        loadRows = rows;
-                        loadSlot = slot;
-                        loadH = h;
-                        pp ^= 1U;
+                // The peer processes the other parity. A core range can start at an odd head.
+                const uint64_t firstHead = hStart + ((hStart ^ subIdx) & 1U);
+                for (uint64_t h = firstHead; h < hEnd; h += 2) {
+                    FastCopyHeadIn(pp, static_cast<uint32_t>(loopIdx), h, bos, rows);
+                    if (hasLoaded) {
+                        FastRunVf(loadBuf, loadH, loadRows);
+                        FastPublishL1(subIdx, loadRows, hasPublished);
+                        FastStoreGm(loadBuf, loadH, loadBos, loadRows);
+                        hasPublished = true;
                     }
+                    hasLoaded = true;
+                    loadBuf = pp;
+                    loadBos = bos;
+                    loadRows = rows;
+                    loadH = h;
+                    pp ^= 1U;
                 }
             }
         }
 
         if (hasLoaded) {
             FastRunVf(loadBuf, loadH, loadRows);
-            FastPublishL1(loadBuf, loadSlot, loadRows, hasPublished);
+            FastPublishL1(subIdx, loadRows, hasPublished);
             FastStoreGm(loadBuf, loadH, loadBos, loadRows);
         }
-        WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
-        WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[1]);
+        WaitFlag<HardEvent::MTE3_MTE2>(0);
+        WaitFlag<HardEvent::MTE3_MTE2>(1);
         if (hasLoaded) {
             KdaBwdRecomputeArch35::AivWaitChunkFree<PIPE_MTE3>();
         }
 
-        pipe_->ReleaseEventID<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
-        pipe_->ReleaseEventID<HardEvent::MTE2_V>(mte2ToVEvent_[1]);
-        pipe_->ReleaseEventID<HardEvent::V_MTE3>(vToMte3Event_);
-        pipe_->ReleaseEventID<HardEvent::MTE2_S>(mte2ToSEvent_);
-        pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
-        pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[1]);
+        WaitFlag<HardEvent::MTE3_V>(0);
     }
 
     __aicore__ inline void ProcessFallback()
@@ -434,7 +411,7 @@ private:
         pipe_->InitBuffer(dtBiasBuf_[0], kk * sizeof(float));
         pipe_->InitBuffer(expABuf_, kk * sizeof(float));
         pipe_->InitBuffer(oneFp32Buf_, kk * sizeof(float));
-        pipe_->InitBuffer(aLogAllBuf_, 256 * sizeof(float));
+        pipe_->InitBuffer(aLogAllBuf_, kLogCacheHeads * sizeof(float));
 
         mte2ToVEvent_[0] = pipe_->AllocEventID<HardEvent::MTE2_V>();
         vToMte3Event_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
@@ -452,7 +429,7 @@ private:
         SetFlag<HardEvent::V_S>(vToSEvent_);
         WaitFlag<HardEvent::V_S>(vToSEvent_);
 
-        CopyALogOnce(mte2ToVEvent_[0]);
+        CopyALogOnce(aLogAllBuf_.Get<float>(), mte2ToVEvent_[0]);
 
         const uint32_t coreIdx = GetBlockIdx() / GetSubBlockNum();
         const uint32_t coreNumAic = tiling_->usedAic > 0 ? static_cast<uint32_t>(tiling_->usedAic)
@@ -573,70 +550,6 @@ private:
         SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
 
-        if (useGate_ && useExp2_) {
-            PipeBarrier<PIPE_V>();
-            __ubuf__ float *aLogPtr = hasALog_ ?
-                ((__ubuf__ float *)aLogAll.GetPhyAddr() + static_cast<uint32_t>(h)) : nullptr;
-            __ubuf__ float *gPtr = (__ubuf__ float *)gFp32.GetPhyAddr();
-            __ubuf__ float *biasPtr = (__ubuf__ float *)dtBias.GetPhyAddr();
-            __ubuf__ GateType *gInPtr;
-            if constexpr (std::is_same<GateType, float>::value) {
-                gInPtr = (__ubuf__ GateType *)gPtr;
-            } else {
-                gInPtr = (__ubuf__ GateType *)outLocal.GetPhyAddr();
-            }
-            __ubuf__ BetaType *betaInPtr;
-            if constexpr (std::is_same<BetaType, float>::value) {
-                betaInPtr = (__ubuf__ BetaType *)betaFp32.GetPhyAddr();
-            } else {
-                betaInPtr = (__ubuf__ BetaType *)betaRawBuf_[0].Get<BetaType>().GetPhyAddr();
-            }
-            const uint16_t vfRows = static_cast<uint16_t>(curChunkSize);
-            auto qPtr = (__ubuf__ QkType *)qLocal.GetPhyAddr();
-            auto kPtr = (__ubuf__ QkType *)kLocal.GetPhyAddr();
-            auto vPtr = (__ubuf__ QkType *)vLocal.GetPhyAddr();
-            auto kgPtr = (__ubuf__ QkType *)outLocal.GetPhyAddr();
-            if (hasDtBias_ && hasALog_) {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, true, true>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            } else if (hasDtBias_) {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, true, false>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            } else if (hasALog_) {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, false, true>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            } else {
-                KdaBwdRecomputeArch35::FusedRecomputeChunk128Regbase<
-                    QkType, QkType, GateType, BetaType, false, false>(
-                    gPtr, gInPtr, biasPtr, aLogPtr, betaInPtr, qPtr, kPtr, vPtr, qPtr, kPtr, kgPtr, vPtr,
-                    vfRows, lowerBound_);
-            }
-            PipeBarrier<PIPE_V>();
-            SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
-            WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
-            if (waitL1Free) {
-                KdaBwdRecomputeArch35::AivWaitChunkFree<PIPE_MTE3>();
-            }
-            KdaBwdRecomputeArch35::CopyUbNdToL1Zn(
-                kbgL1, kLocal, curChunkSize, kk, KdaBwdRecomputeArch35::kBt, 0);
-            KdaBwdRecomputeArch35::CopyUbNdToL1Zn(
-                vbL1, vLocal, curChunkSize, vv, KdaBwdRecomputeArch35::kBt, 0);
-            KdaBwdRecomputeArch35::AivSetChunkReady<PIPE_MTE3>();
-            if (gk_ != nullptr) {
-                DataCopy(gkTensor_[outBase], gFp32, rowElems);
-            }
-            DataCopy(qgTensor_[outBase], qLocal, rowElems);
-            DataCopy(kgTensor_[outBase], outLocal, rowElems);
-            SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
-            return;
-        }
-
         if constexpr (!std::is_same<GateType, float>::value) {
             Cast(gFp32, outLocal, RoundMode::CAST_NONE, rowElems);
         }
@@ -648,7 +561,8 @@ private:
         PipeBarrier<PIPE_V>();
 
         if (hasALog_) {
-            Duplicate(expAVec, aLogAll.GetValue(h), K_);
+            const float logA = h < kLogCacheHeads ? aLogAll.GetValue(h) : aLogTensor_.GetValue(h);
+            Duplicate(expAVec, logA, K_);
             PipeBarrier<PIPE_V>();
             Exp(expAVec, expAVec, K_);
             PipeBarrier<PIPE_V>();

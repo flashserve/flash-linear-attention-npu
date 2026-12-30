@@ -47,9 +47,9 @@ CPU / ATK 标杆与上述公式一致，并对 `A/kbg/vb` 按 Cube 路径先量�
 AIC 数与任务数取 `usedAic`，`scheduleMode = 1`；A5 为 Mix **1 AIC : 2 AIV**，
 A6 为 Mix **1 AIC : 1 AIV**。
 
-- A5：`CoreTaskRange` 把任务切成连续 chunk-major 区间，避免
-  `task += coreNum` 的跨度跳转打断四 head 旋转。每个 Mix 核内按
-  `kHeadRotate = 4` 成组；AIV 按 `h & 1` 独占奇偶 head（slot 0/1）。
+- A5 的 `CoreTaskRange` 把任务切成连续 chunk-major 区间。AIV 按
+  `kHeadRotate = 4` 成组，每条 AIV 只处理归属自己的 `h & 1`。
+  AIC 顺序消费本核区间内的 head，允许首尾 chunk 只分到部分 head。
 - A2/A3：每组为同一 chunk 的最多 4 个连续 value head。逻辑核数取任务组数和平台可用 AIC 数 中的较小值，组号按核数跨步分配。两个 AIV 分别处理组内偶数和奇数 slot。
 - A6：AIC/AIV 按 1:1 配对；平台查询为零时，Host 从 TilingParse CompileInfo
   读取 A6 默认 64/64，再取两者较小值。空调用仍启动一个 inert block 用于关闭
@@ -91,26 +91,40 @@ IN/OUT/META 分别为 2×80、2×96、2×2 KiB，合计 356 KiB，剩余连续 2
 IN/META 由 V 消费完后释放，OUT 由 MTE3 写出后释放。L1 保持 144 KiB，
 其中 A 双槽共 16 KiB，RHS 双槽共 128 KiB。无新增 GM 临时区或中间 cast。
 
-### A5 快路径（`useGateInKernel && useExp2`）
+### A5 快路径
 
-Vector 走 `ProcessFastPingPong`：UB 双缓冲搬入 `g/q/k/v/beta`，RegBase
-`FusedRecomputeChunk128Regbase` 写出 `gk/qg/kg` 到 GM，并把 `kbg/vb`
-以 ND→NZ 形式写入 L1 ping-pong。Cube 驻留读取 `A`（L1 固定 8 KiB），
-等待对应 slot 的 ready 后做两次 MMAD，Fixpipe 写出 `u` 再写 `w`。
+启用条件是 `useGateInKernel && useExp2 && (!hasALog || HV <= 256)`。
 
-| Stage | 核 | 本轮计算 | 阶段结果 |
-| --- | --- | --- | --- |
-| V0 | Vector | 搬入 token；safe-gate + cumsum；生成 `qg/kg`；打包 `kbg/vb` 到 L1 | 公开 `gk/qg/kg`；L1 上 `kbg/vb` ready |
-| C1 | Cube | `u = A @ vb`（BF16×BF16→FP32） | Fixpipe `u` |
-| C2 | Cube | `w = A @ kbg` | Fixpipe `w`；释放 L1 slot |
+`ProcessFastPingPong` 通过双缓冲搬入 `g/q/k/v/beta`。满块和尾块都分两段
+执行。第一段 VF 计算 safe-gate，将 FP32 前缀和写入当前输入槽。向量屏障
+保证第二段 VF 读到最后一行。对上一任务 RHS 的 `MTE3_V` 等待放在两段
+之间，第一段可以和上一任务向 L1 发布 RHS 重叠。
 
-同一 chunk 上多个 head 可复用已装入的 `A`（`skipLoadA`），减少 GM→L1。
-在 A5（`arch35`）上，`A` 保留 `L2 NORMAL`（避免 AIC MTE2 瓶颈）；
-`v/g/beta/qg/kg/gk` 保持流式 `BypassL2`。`q/k` 与 `w/u` 按复用/驻留条件选择
-L2 策略（见下方专节，仅影响缓存驻留，不改变数值与访存地址）。
+在 A5（`arch35`）上，`A` 保留 `L2 NORMAL`（避免 AIC MTE2 瓶颈）；`v/g/beta/qg/kg/gk` 保持流式 `BypassL2`。
+`w/u` 在 `w+u` 工作集适合 L2 驻留时保持 `CACHE_MODE_NORMAL`，GQA（`hvPerHk > 1`）时 `q/k` 使用 `CACHE_MODE_NORMAL`
+（短窗口 L2 复用；与片上 `u/w` 融合配合的完整说明见文末专节）。
 
-非 `useGate && useExp2` 时 A5 走 `ProcessFallback`：仍在片上完成 Vector
-准备，但不同时启用 RegBase 融合快路径。
+Q 和 K 按前后各 64 列载入，与两份连续的门控向量逐列相乘。V 每行只乘
+一个广播的 `beta`，因此可以一次载入 128 个 BF16 值，按偶数列和奇数列
+分别扩展到 FP32。乘完后先把奇数列写入目标寄存器，再合并偶数列，
+两次转换都用 `CAST_RINT`。转换时已经恢复列顺序，每行少一次 V 载入和
+一次 `DeInterleave`。K 的门控乘法和 `kbg` 的打包顺序保持不变。
+
+对 `[vb | kbg]` 第 r 行第 c 列，两部分都按同一条带布局写到
+UB 的元素偏移 `((c / 16) * 65 + r) * 16 + c % 16`，其中除法取整。
+每个 16 列条带后留一个 32 B 空块，使相邻条带的起始地址错开。
+MTE3 用一条 16 段搬运指令跳过空块，向 L1 发布完整右矩阵，再写回
+`gk/qg/kg`。满块每个 head 的 UB→L1 指令从 16 条减到 1 条，数据仍为 32 KiB。
+
+尾块同样使用条带布局，MTE3 每段只搬 M 个块，源跳过 65−M 个块，目的跳过 64−M
+个块。满块和尾块由同一条指令发布。`ProcessFallback` 保留原有 ND→zN
+搬运。三条分支都使用固定 64 行的 L1 条带间距。
+
+Cube 等待生产者的 ready，一次载入 RHS，按 `[u | w] = A @ [vb | kbg]`
+执行一次 N=256 的 MMAD，K 只取有效行数 M。两次 Fixpipe 分别写入原有
+的 `u` 和 `w` 地址，第二次从 L0C 第 128 列起读，列偏移由当前 M 的
+分形布局计算。每个 head 有自己的 A。A 搬入 L0A 后立即释放 L1 的 A 区，
+在等待当前 Fixpipe 前预取下一任务的 A。`skipLoadA` 表示预取已经发出。
 
 ### A2/A3 四 head、每核八 slot 的 GM workspace 设计
 
@@ -130,12 +144,17 @@ AIC 消费当前页时填写下一页。尾 chunk 按有效行数读写，公开
 
 | 区域 | 偏移 | 容量 | 内容 |
 | --- | --- | --- | --- |
-| `A` | `0` | 8 KiB | BF16 `[64,64]`，可跨 head 复用 |
-| `kbg` slot0/1 | `8 / 40` KiB | 各 32 KiB | BF16 `[64,128]` ping-pong |
-| `vb` slot0/1 | `72 / 104` KiB | 各 32 KiB | BF16 `[64,128]` ping-pong |
+| RHS slot 0 | 0 KiB | 32 KiB | `vb` 和 `kbg` 从 0 和 16 KiB 开始 |
+| `A` | 32 KiB | 8 KiB | BF16 `[64,64]` |
+| RHS slot 1 | 40 KiB | 32 KiB | `vb` 和 `kbg` 从 40 和 56 KiB 开始 |
 
-合计约 136 KiB，低于 512 KiB L1。L0A/L0B 承载当前 MMAD 的 A/B tile；
-两块 L0C 各约 `kL0CTileBytes`，供 `u`/`w` 与相邻 head 流水。
+L1 共 72 KiB。L0A/L0B 最多占 8/32 KiB。两块 L0C 各 64 KiB，按 slot
+选择。快路径按固定字节偏移创建 LocalTensor，每条 AIV 的 UB 从低到高
+依次为带空块的 RHS 32.5 KiB、双缓冲 2 × 97 KiB 和 `A_log` 1 KiB，
+共计 227.5 KiB。每个输入槽内，`qg` 覆盖 `q`，`kg` 复用 BF16 的 `g`
+空间，FP32 的 `g` 被前缀和覆盖。槽位 0 和 1 用各自的 `MTE3_MTE2` 保护，
+写回 GM 后才允许下一次读入。共享 RHS 用独立的 `MTE3_V` 保护，释放点
+位于向 L1 发出搬运之后、GM 写回之前。fallback 继续由 TPipe 分配资源。
 
 ### Workspace
 
@@ -160,10 +179,11 @@ AIC 消费当前页时填写下一页。尾 chunk 按有效行数读写，公开
 | free | 7 (+16×slot) | AIC → AIV | Cube 已消费，AIV 可覆盖该 slot |
 
 核内 HardEvent 覆盖 MTE2↔V、MTE2↔S、MTE3↔MTE2、MTE1↔MTE2、M↔MTE1、FIX↔M。
-`A_log` 在 kernel 入口一次性 GM→UB：快路径 VF 和 fallback Vector 计算等
-`MTE2_V`；fallback 用 Scalar `GetValue` 读取同一 UB 前再等 `MTE2_S`。
-`hasALog=false` 时不搬 `A_log`，也不发这两次等待。
-空任务区间的核不发 flag。
+A5 在提供 `A_log` 时按实际字节数搬入最多 256 个元素。快路径用首个
+输入槽的 `MTE2_V` 一起发布。若 `HV > 256` 且提供了 `A_log`，改走
+fallback。fallback 在 Scalar 读取前额外等 `MTE2_S`，缓存范围外的
+元素按 head 从 GM 读取。未提供 `A_log` 时跳过该搬运及其专属同步。
+没有任务的 AIV 不发跨核 ready，也不等待跨核 free。
 
 A6 使用单 AIV，slot s 的 ready/free 分别为 `6+2*s`、`7+2*s`。
 MTE3 发布两份 RHS 后发 ready，AIC 完成两份 L1 读取后发 free。
