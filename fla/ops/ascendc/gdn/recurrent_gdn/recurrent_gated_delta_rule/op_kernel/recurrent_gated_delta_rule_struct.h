@@ -130,8 +130,19 @@ struct alignas(8) RecurrentGatedDeltaRuleTilingData {
     uint64_t stateSlots = 0;
     uint64_t batchSize = 0;
     uint64_t checkpointWidth = 0;
+    uint32_t tokenTile = 32U;
 };
 #pragma pack(pop)
+
+constexpr uint32_t RGDR_A6_SHORT_TOKEN_TILE = 4;
+constexpr uint32_t RGDR_A6_MAX_TOKEN_TILE = 32;
+
+inline constexpr uint32_t SelectA6TokenTile(uint64_t totalTokens, uint64_t batchSize)
+{
+    return (batchSize <= (static_cast<uint64_t>(-1) / RGDR_A6_SHORT_TOKEN_TILE) &&
+            totalTokens <= batchSize * RGDR_A6_SHORT_TOKEN_TILE) ?
+           RGDR_A6_SHORT_TOKEN_TILE : RGDR_A6_MAX_TOKEN_TILE;
+}
 
 } // namespace RecurrentGatedDeltaRule
 

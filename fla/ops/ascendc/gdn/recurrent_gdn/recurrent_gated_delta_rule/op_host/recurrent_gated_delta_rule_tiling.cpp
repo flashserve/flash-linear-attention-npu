@@ -473,30 +473,36 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         tilingData_.vStep = RGDR_REQUIRED_DIM;
         tilingData_.stateOutBufferNum = 1;
         tilingData_.attnOutBufferNum = 1;
+        tilingData_.tokenTile = static_cast<uint32_t>(tokenTile);
         return ge::GRAPH_SUCCESS;
     }
     if (compileInfo_.isA6) {
-        // A6/arch92: RGDRV2 uses a 32-token tile, 3 FP32 state banks, and two BF16
-        // checkpoint buffers (stateIo_[2] in
-        // op_kernel/arch92/recurrent_gated_delta_rule.h). For long-sequence prefill,
-        // adaptively split V=128 into 64- or 32-row slices when doing so reduces
-        // wave-quantization tail imbalance across A6 AIV cores.
-        constexpr uint64_t tokenTile = 32;
-        constexpr uint64_t stateBanks = 3;
+        // A6/arch92: RGDRV2 uses an adaptive 4-token (short-sequence decode/MTP) or
+        // 32-token (long-sequence prefill) tile, 4 FP32 state banks for FP32 State
+        // (or 3 FP32 state banks + 2 BF16 checkpoint buffers for BF16 State), and
+        // 4 x 512 B VF scratch vectors in op_kernel/arch92/recurrent_gated_delta_rule.h.
+        // For long-sequence prefill or under-occupied small-batch decode
+        // (B*HV < aivNum), adaptively split V=128 into 64- or 32-row slices when
+        // doing so reduces wave-adjusted cost across A6 AIV cores.
+        const uint64_t tokenTile =
+            RecurrentGatedDeltaRule::SelectA6TokenTile(tilingData_.totalTokens, tilingData_.batchSize);
         constexpr uint64_t inputBuffers = 2;
         constexpr uint64_t dim = RGDR_REQUIRED_DIM;
         constexpr uint64_t bf16Bytes = 2;
         constexpr uint64_t fp32Bytes = 4;
         constexpr uint64_t dataBlockBytes = 32;
+        constexpr uint64_t vfScratchBytes = 4ULL * dim * fp32Bytes;
         constexpr uint64_t ubGuardBytes = 4U * 1024U;
         const bool stateIsFp32 = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT;
+        const uint64_t stateBanks = stateIsFp32 ? 4ULL : 3ULL;
         const uint64_t pipelineBytes =
             stateBanks * dim * dim * fp32Bytes +
             inputBuffers * tokenTile * 3U * dim * bf16Bytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dim * bf16Bytes +
-            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes);
+            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes) +
+            vfScratchBytes;
         if (pipelineBytes + ubGuardBytes > compileInfo_.ubSize ||
             pipelineBytes > std::numeric_limits<uint32_t>::max()) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -507,21 +513,28 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         uint32_t selectedVStep = RGDR_REQUIRED_DIM;
         const uint64_t baseTasks = tilingData_.batchSize * tilingData_.valueHeads;
         const uint64_t maxDmaElements = std::numeric_limits<uint32_t>::max() / bf16Bytes;
-        if (baseTasks > 0 &&
+        const bool isLongSeq =
             tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / 16ULL &&
-            tilingData_.totalTokens >= tilingData_.batchSize * 16ULL &&
+            tilingData_.totalTokens >= tilingData_.batchSize * 16ULL;
+        const bool isUnderOccupied = baseTasks < static_cast<uint64_t>(compileInfo_.aivNum);
+        if (baseTasks > 0 &&
+            (isLongSeq || isUnderOccupied) &&
             baseTasks <= std::numeric_limits<uint64_t>::max() / 4ULL &&
             tilingData_.valueStrides[0] >= 32ULL &&
             tilingData_.valueStrides[0] - 32ULL <= maxDmaElements &&
             tilingData_.valueHeads * dim - 32ULL <= maxDmaElements) {
-            // Per-token Q/K norm + gate/beta header equals ~14 V-rows of 4-row unrolled
-            // compute; require >=10% wave-adjusted cost reduction to avoid marginal splits.
-            constexpr uint64_t headerRowCost = 14;
+            // Long-sequence per-token Q/K norm + gate/beta header equals ~14 V-rows;
+            // short-sequence decode carries higher fixed per-task overhead (~24 V-rows)
+            // and is restricted to single-wave occupancy (waves == 1).
+            const uint64_t headerRowCost = isLongSeq ? 14ULL : 24ULL;
             uint64_t bestCost = ((baseTasks - 1) / compileInfo_.aivNum + 1) * (dim + headerRowCost);
             for (uint32_t candidateVStep : {64U, 32U}) {
                 const uint64_t slices = dim / candidateVStep;
                 const uint64_t subTasks = baseTasks * slices;
                 const uint64_t waves = (subTasks - 1) / compileInfo_.aivNum + 1;
+                if (!isLongSeq && waves > 1ULL) {
+                    continue;
+                }
                 const uint64_t cost = waves * (candidateVStep + headerRowCost);
                 if (cost + bestCost / 10ULL < bestCost) {
                     bestCost = cost;
@@ -538,6 +551,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         tilingData_.vStep = selectedVStep;
         tilingData_.stateOutBufferNum = 1;
         tilingData_.attnOutBufferNum = 1;
+        tilingData_.tokenTile = static_cast<uint32_t>(tokenTile);
         return ge::GRAPH_SUCCESS;
     }
     constexpr uint32_t fixedUbBytes = 162240;
@@ -549,6 +563,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
     tilingData_.vStep = RGDR_REQUIRED_DIM;
     tilingData_.stateOutBufferNum = 2;
     tilingData_.attnOutBufferNum = 2;
+    tilingData_.tokenTile = 8U;
     return ge::GRAPH_SUCCESS;
 }
 
