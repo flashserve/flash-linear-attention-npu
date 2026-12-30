@@ -216,6 +216,18 @@ __simd_vf__ inline void FwdHStage1Arch92Vf(__ubuf__ bfloat16_t *uAndVNew,
             }
         }
     }
+    if (validTokens < FWD_H_CHUNK) {
+        RegTensor<bfloat16_t> zeroRow;
+        Duplicate(zeroRow, static_cast<bfloat16_t>(0), mask16);
+        for (uint16_t row = validTokens; row < FWD_H_CHUNK; ++row) {
+            const uint32_t rowOffset = static_cast<uint32_t>(row) * FWD_H_V;
+            if constexpr (WRITE_RIGHT) {
+                StoreAlign(right + rowOffset, zeroRow, mask16);
+            } else if constexpr (!SCALAR_G) {
+                StoreAlign(uAndVNew + rowOffset, zeroRow, mask16);
+            }
+        }
+    }
 }
 
 template <bool STATE_FP32, bool SCALAR_G, bool STATE_V_FIRST, bool WRITE_H,
@@ -351,6 +363,7 @@ public:
         coreIdx_ = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
         coreNum_ = AscendC::GetBlockNum();
         ub_ = FwdHArch92::UbBuffer();
+        l1_ = AscendC::LocalTensor<uint8_t>(AscendC::TPosition::A1, 0, 512 * 1024);
         InitLocalEvents();
     }
 
@@ -442,6 +455,32 @@ private:
     __aicore__ inline AscendC::LocalTensor<float> GkExpSlot()
     {
         return UbAt<float>(FwdHArch92::GK_EXP_BASE);
+    }
+
+    __aicore__ inline AscendC::LocalTensor<bfloat16_t> L1At(uint32_t slot, uint32_t base,
+                                                            uint32_t slotBytes) const
+    {
+        const uint32_t offset = (slot / FwdHArch92::HEADS) * FwdHArch92::L1_BANK_BYTES +
+                                base + (slot % FwdHArch92::HEADS) * slotBytes;
+        return l1_[offset].template ReinterpretCast<bfloat16_t>();
+    }
+
+    // Direct UB ND [rows, 128] BF16 -> AIC L1 NZ (8, rows, 16) via MTE3:
+    // serves both RowMajor -> zN and ColumnMajor (physical transposed) -> nZ.
+    __aicore__ inline void CopyUbNdToL1Nz(AscendC::LocalTensor<bfloat16_t> dstL1,
+                                          AscendC::LocalTensor<bfloat16_t> srcUb,
+                                          uint32_t rows) const
+    {
+        constexpr uint32_t kC0Elements = 16U;
+        constexpr uint32_t kCols = FWD_H_V;
+        constexpr uint16_t kSrcStride = static_cast<uint16_t>(kCols / kC0Elements - 1U);
+        AscendC::DataCopyEnhancedParams enhanced;
+        enhanced.blockMode = AscendC::BlockMode::BLOCK_MODE_VECTOR;
+        const AscendC::DataCopyParams params{static_cast<uint16_t>(rows), 1U, kSrcStride, 0U};
+        #pragma unroll 8
+        for (uint32_t fc = 0U; fc < kCols / kC0Elements; ++fc) {
+            AscendC::DataCopy(dstL1[fc * rows * kC0Elements], srcUb[fc * kC0Elements], params, enhanced);
+        }
     }
 
     // Event numbers are local to each direction. MTE3_V 0/1 protects right,
@@ -561,6 +600,11 @@ private:
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ioEvent);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ioEvent);
+        if (args_.tiling.useInitialState) {
+            auto l1H = L1At(FwdHArch92::BankSlot(0U, slot), FwdHArch92::L1_H_BASE,
+                            FWD_H_STATE_BF16_BYTES);
+            CopyUbNdToL1Nz(l1H, hLocal, FWD_H_K);
+        }
         AscendC::GlobalTensor<bfloat16_t> h;
         h.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.h));
         const uint64_t offset = FwdHHOffset(args_.tiling, unit.sequence, head.hv, unit.sequence.chunkPrefix);
@@ -700,25 +744,28 @@ private:
         const uint64_t offset = FwdHInputOffset(args_.tiling, unit.sequence.physicalBatch, head.hv,
                                                  chunk.tokenBegin, FWD_H_V);
         if constexpr (isScalarG) {
-            // Emit critical-path rightGm before vNew so AIC Stage2 starts sooner.
+            // Write critical-path right directly UB->L1 before GM vNew so AIC Stage2
+            // starts without GM round-trip and overlaps vNew writeback.
             if constexpr (WRITE_RIGHT) {
-                AscendC::GlobalTensor<bfloat16_t> rightGm;
-                rightGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
-                    args_.workspace + args_.tiling.vUpdateWorkspaceOffset));
-                AscendC::DataCopy(rightGm[FwdHArch92::RightOffset(coreIdx_, chunk.chunk, slot)],
-                                  RightSlot(slot), chunk.validTokens * FWD_H_V);
-                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
-                    FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, slot));
+                const uint32_t bankSlot = FwdHArch92::BankSlot(chunk.chunk, slot);
+                auto l1Right = L1At(bankSlot, FwdHArch92::L1_RIGHT_BASE,
+                                    FWD_H_TOKEN_MATRIX_BF16_BYTES);
+                CopyUbNdToL1Nz(l1Right, RightSlot(slot), FWD_H_CHUNK);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(FwdHArch92::RIGHT_FLAG + bankSlot);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ioEvent);
             }
             AscendC::DataCopy(vNew[offset], WorkBf16Slot(slot), chunk.validTokens * FWD_H_V);
         } else {
-            // In KEY_GK, right is bit-identical to vNew; AIC LoadRight reads args_.vNew directly.
-            AscendC::DataCopy(vNew[offset], WorkBf16Slot(slot), chunk.validTokens * FWD_H_V);
+            // In KEY_GK, right is bit-identical to vNew; send directly UB->L1 first,
+            // then stream vNew to GM in parallel with AIC Stage2.
             if constexpr (WRITE_RIGHT) {
-                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
-                    FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, slot));
+                const uint32_t bankSlot = FwdHArch92::BankSlot(chunk.chunk, slot);
+                auto l1Right = L1At(bankSlot, FwdHArch92::L1_RIGHT_BASE,
+                                    FWD_H_TOKEN_MATRIX_BF16_BYTES);
+                CopyUbNdToL1Nz(l1Right, WorkBf16Slot(slot), FWD_H_CHUNK);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(FwdHArch92::RIGHT_FLAG + bankSlot);
             }
+            AscendC::DataCopy(vNew[offset], WorkBf16Slot(slot), chunk.validTokens * FWD_H_V);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(workEvent);
     }
@@ -779,12 +826,18 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ioEvent);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ioEvent);
         if constexpr (WRITE_H) {
+            // Publish H_{c+1} directly UB->L1 first so AIC Stage0(c+1) starts
+            // immediately while MTE3 streams H_{c+1} to GM; D_FLAG follows GM store
+            // to keep PdSlot (aliased with hLocal in FP32 state) safe before Fixpipe.
+            const uint32_t nextBankSlot = FwdHArch92::BankSlot(chunk.chunk + 1U, slot);
+            auto l1H = L1At(nextBankSlot, FwdHArch92::L1_H_BASE, FWD_H_STATE_BF16_BYTES);
+            CopyUbNdToL1Nz(l1H, hLocal, FWD_H_K);
+            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(FwdHArch92::H_FLAG + slot);
             AscendC::GlobalTensor<bfloat16_t> h;
             h.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.h));
             const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunk.chunk + 1);
             const uint64_t offset = FwdHHOffset(args_.tiling, unit.sequence, head.hv, next.globalChunk);
             AscendC::DataCopy(h[offset], hLocal, FWD_H_K * FWD_H_V);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(FwdHArch92::H_FLAG + slot);
         } else {
             const uint64_t offset = FwdHStateOffset<STATE_V_FIRST>(
                 args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
@@ -831,12 +884,15 @@ private:
             const FwdHChunkSpan chunk = FwdHBuildChunk(unit.sequence, chunkId);
             RunStage1(unit, chunk);
             if (!chunk.last) {
-                const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunkId + 1);
-                PrefetchInputs(unit, next);
-                PrepareGateForAllHeads(unit, next);
+                PrefetchInputs(unit, FwdHBuildChunk(unit.sequence, chunkId + 1));
             }
             if (NeedsStage3(chunk)) {
                 RunStage3(unit, chunk);
+            }
+            if (!chunk.last) {
+                // Hide U/g MTE2 wait and gate Exp VF behind AIC Stage0(chunkId + 1)
+                // instead of stalling Stage3(chunkId) on the critical recurrence path.
+                PrepareGateForAllHeads(unit, FwdHBuildChunk(unit.sequence, chunkId + 1));
             }
         }
         const uint32_t updates = unit.sequence.chunkCount - (args_.tiling.storeFinalState ? 0 : 1);
@@ -866,6 +922,7 @@ private:
     uint32_t coreIdx_ = 0;
     uint32_t coreNum_ = 1;
     AscendC::LocalTensor<uint8_t> ub_{};
+    AscendC::LocalTensor<uint8_t> l1_{};
 };
 
 } // namespace GDN
