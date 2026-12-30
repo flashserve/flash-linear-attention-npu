@@ -41,7 +41,9 @@ class DailyPlanTests(unittest.TestCase):
         self.assertEqual(local.isoformat(), "2027-01-01T02:00:00+08:00")
         for event, delay in (("schedule", 0), ("schedule", 7), ("workflow_dispatch", 12)):
             day = (local + dt.timedelta(hours=delay)).date()
-            with self.subTest(event=event, delay=delay), patch.object(package_plan, "DEFAULT_BRANCHES", ("main",)), \
+            with self.subTest(event=event, delay=delay), \
+                    patch.object(package_plan, "DEFAULT_BRANCHES", ("v26.12.0",)), \
+                    patch.object(package_plan, "has_formal_release", return_value=(False, "")), \
                     patch.object(package_plan, "request_json", return_value=[{"sha": "a" * 40}]) as get:
                 plan = package_plan.workflow_plan("daily", event, {"DAILY_MODEL_WEEKDAY": "5"}, day)
                 self.assertEqual(plan["cann"], snapshot.return_value)

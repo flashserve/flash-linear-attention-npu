@@ -48,6 +48,44 @@ def release():
 
 @patch.object(ci, "resolve_snapshot", new=lambda: {"version": "9.3.0"})
 class TriggerTests(unittest.TestCase):
+    def test_daily_scopes_and_empty_version_plan(self):
+        env = {"DAILY_MODEL_WEEKDAY": "1"}
+        with patch.object(ci, "has_formal_release", side_effect=lambda b, *_: (b != "v26.12.0", "")), \
+                patch.object(ci, "resolve_commit", return_value=SHA):
+            version = ci.workflow_plan("daily", "workflow_dispatch", env, MONDAY)
+            self.assertEqual([r["branch"] for r in version["branches"]], ["v26.12.0"])
+            self.assertTrue(version["run_models"])
+        with patch.object(ci, "resolve_commit", return_value=SHA):
+            main = ci.workflow_plan("daily", "workflow_dispatch", dict(env, DAILY_SCOPE="main"), MONDAY)
+        self.assertEqual([r["branch"] for r in main["branches"]], ["main"])
+        self.assertFalse(main["run_models"])
+        self.assertEqual(len(wheels.expected_rows(main)), 6)
+        self.assertFalse(list(finalize_daily.candidates(main)))
+        with patch.object(ci, "has_formal_release", return_value=(True, "")):
+            empty = ci.workflow_plan("daily", "workflow_dispatch", {}, MONDAY)
+            self.assertEqual(ci.build_matrix(empty)["include"], [])
+            self.assertNotIn("cann", empty)
+        with self.assertRaises(ValueError):
+            ci.workflow_plan("daily", "workflow_dispatch", {"DAILY_SCOPE": "both"}, MONDAY)
+
+    def test_helper_eligibility_and_fallback(self):
+        labels = [{"name": n} for n in ("Linux", "ARM64", "self-hosted", ci.ARM_A5_RUNNER)]
+        runner = dict(name=ci.ARM_A5_RUNNER, labels=labels, status="online", busy=False)
+        with patch.object(ci, "request_json", return_value={"runners": [runner]}):
+            with patch.object(ci, "resolve_commit", return_value=SHA):
+                env = {"DAILY_SCOPE": "main", "DAILY_RUNNER_READ_TOKEN": "token"}
+                plan = ci.workflow_plan("daily", "workflow_dispatch", env, MONDAY)
+            self.assertTrue(plan["split_arm"])
+            self.assertEqual({job["runner"] for job in ci.build_matrix(plan)["include"]},
+                             {*ci.DEFAULT_RUNNERS.values(), ci.ARM_A5_RUNNER})
+        for change in [dict(busy=True), dict(status="offline"), dict(labels=labels[:-1]), dict(name="other")]:
+            with self.subTest(change=change), patch.object(ci, "request_json",
+                                                         return_value={"runners": [dict(runner, **change)]}):
+                self.assertFalse(ci.arm_helper_available("token"))
+        with patch.object(ci, "request_json", side_effect=RuntimeError("HTTP 403")):
+            self.assertFalse(ci.arm_helper_available("token"))
+        self.assertFalse(ci.arm_helper_available(""))
+
     @patch.object(ci, "build_plan", side_effect=daily)
     def test_one_model_day_or_disabled(self, build):
         for weekday in range(8):
@@ -122,13 +160,22 @@ class TriggerTests(unittest.TestCase):
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
             self.assertEqual(job.get("secrets"), "inherit", name)
-            self.assertEqual(job["with"], {"channel": channel})
+            expected_inputs = {"channel": channel}
+            if channel == "daily":
+                expected_inputs["daily_scope"] = "version"
+            self.assertEqual(job["with"], expected_inputs)
             self.assertIn(switch, job["if"])
             self.assertIn("github.ref == 'refs/heads/main'", job["if"])
             if channel == "daily":
                 self.assertIn("github.event_name == 'workflow_dispatch' ||", job["if"])
                 self.assertIn("github.event_name == 'schedule' && vars.DAILY_MIRROR_SCHEDULE == 'enabled'",
                               job["if"])
+        main = load("Nightly-CI-Main-pipeline_fla.yml")
+        self.assertEqual(main["on"], {"workflow_dispatch": ""})
+        job = main["jobs"]["pipeline"]
+        self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
+        self.assertEqual(job["with"], {"channel": "daily", "daily_scope": "main"})
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
         shared = load("build-regression.yml")
         self.assertEqual(list(shared["on"]), ["workflow_call"])
         jobs = shared["jobs"]
@@ -146,7 +193,10 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(verdict["steps"][-2]["with"]["pattern"], "daily-${{ github.run_id }}-${{ github.run_attempt }}-*")
         self.assertEqual(verdict["steps"][-1]["run"], "python3 ci/publish/finalize_daily.py decide")
         self.assertEqual(final["runs-on"], jobs["native"]["runs-on"])
-        self.assertEqual(final["strategy"], jobs["native"]["strategy"])
+        self.assertIn("needs.verdict.outputs.matrix", final["strategy"]["matrix"])
+        for stage in [verdict, final]:
+            self.assertIn("inputs.daily_scope == 'version'", stage["if"])
+        self.assertIn("needs.plan.outputs.has_builds", jobs["native"]["if"])
         self.assertIn("RUNNER_NAME", final["steps"][0]["run"])
         self.assertIn("needs.verdict.outputs.approved", final["steps"][-1]["env"]["APPROVED_JSON"])
         self.assertIn("ci/publish/finalize_daily.py", final["steps"][-1]["run"])
@@ -158,7 +208,8 @@ class TriggerTests(unittest.TestCase):
         first, release_step = [s for s in native["steps"] if "OBS_SECRET_KEY" in s.get("env", {})]
         command = '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/'
         self.assertEqual(first["run"], command + "daily_steps.py smoke")
-        self.assertEqual(first["if"], "inputs.channel == 'daily'")
+        self.assertIn("inputs.channel == 'daily' && inputs.daily_scope == 'version'", first["if"])
+        self.assertIn("matrix.platform != 'A5-arm'", first["if"])
         artifact = native["steps"][native["steps"].index(first) + 1]
         self.assertEqual(artifact["uses"], "actions/upload-artifact@v4")
         self.assertIn("!cancelled() && steps.smoke.outputs.planned == 'true'", artifact["if"])
@@ -169,7 +220,8 @@ class TriggerTests(unittest.TestCase):
         self.assertIn("!cancelled() && steps.smoke.outputs.state != ''", finish["if"])
         self.assertNotIn("secrets.", str(finish))
         self.assertEqual(release_step["run"], command + "pipeline.py")
-        self.assertEqual(release_step["if"], "inputs.channel == 'release'")
+        self.assertIn("inputs.channel == 'release' || inputs.daily_scope == 'main'", release_step["if"])
+        self.assertIn("matrix.platform == 'A5-arm'", release_step["if"])
         publisher = first["env"]
         self.assertEqual(publisher, release_step["env"])
         for suffix, mirror in (("AK", "OBS_ACCESS_KEY"), ("SK", "OBS_SECRET_KEY")):
@@ -417,7 +469,7 @@ def run(ready):
 
 
 class NativeBuildTests(unittest.TestCase):
-    def build(self, root, plan, arch, gate_error=False, missing=False, head=SHA, reports=None):
+    def build(self, root, plan, arch, gate_error=False, missing=False, head=SHA, reports=None, slot=None):
         branch = plan["branches"][0]["branch"]
         machine = wheels.ARCH_TO_WHEEL[arch]
         version = plan.get("release_version") or wheels.version_for(branch, plan["date"], SHA)
@@ -446,6 +498,7 @@ class NativeBuildTests(unittest.TestCase):
                 patch.object(build_env, "ensure_cpu_install", side_effect=check):
             if reports is not None:
                 env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
+                           BUILD_SLOT=slot or wheels.TARGETS[arch][1],
                            FLA_PKG_RUN_ROOT=str(root), FLA_DAILY_RUN_ID="42-1",
                            FLA_PKG_DOCKER_IMAGE="sha256:" + "d"*64, GITHUB_OUTPUT=str(root / "output"))
                 with patch.object(pipeline, "checkout"), patch.object(pipeline.subprocess, "run"), \
@@ -509,6 +562,48 @@ class NativeBuildTests(unittest.TestCase):
                     self.assertEqual(finalize_daily.finalize(plan, "42-1", arch, approved), 0)
             self.assertCountEqual([call.args[0].name for call in upload.call_args_list], approved)
             self.assertTrue(all(call.args[-1] == "history" for call in upload.call_args_list))
+
+    def test_split_builds_and_archive_only_on_the_originating_machine(self):
+        for branch in ("v26.12.0", "main"):
+            plan = dict(daily(MONDAY), channel="daily", split_arm=True, branches=[dict(branch=branch, sha=SHA)])
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                reports = {}
+                jobs = ci.build_matrix(plan)["include"]
+                self.assertEqual(len(jobs), 3)
+                for job in jobs:
+                    arch, slot = job["arch"], job["platform"]
+                    (root / slot).mkdir()
+                    folder = root / f"daily-42-1-{slot}"
+                    self.build(root / slot, plan, arch, reports=folder, slot=slot)
+                    path = folder / branch / "upload.json"
+                    reports[slot] = path
+                    report = json.loads(path.read_bytes())
+                    self.assertEqual(len(report["built"]), {"A2": 2, "A5": 3, "A5-arm": 1}[slot])
+                    self.assertEqual(report["smoke_passed"], branch != "main" and slot != "A5-arm")
+                    for destination in ("latest", "staging"):
+                        self.assertEqual(len(report["verified"][destination]), len(report["built"]))
+                approved = finalize_daily.decide(plan, "42-1", root)
+                if branch == "main":
+                    self.assertEqual(approved, {})
+                    continue
+                self.assertEqual(len(approved), 6)
+                with patch.object(finalize_daily, "upload") as upload:
+                    for job in finalize_daily.archive_matrix(plan, approved)["include"]:
+                        slot = job["platform"]
+                        with patch.dict(os.environ, FLA_PKG_RUN_ROOT=str(root / slot),
+                                        OBS_ACCESS_KEY="ak", OBS_SECRET_KEY="sk"):
+                            self.assertEqual(finalize_daily.finalize(plan, "42-1", job["arch"], approved, slot), 0)
+                    self.assertCountEqual([call.args[0].name for call in upload.call_args_list], approved)
+                for missing, count, remaining in [("A5-arm", 4, {"A2", "A5"}), ("A2", 2, {"A5-arm", "A5"}),
+                                                   ("A5", 0, set())]:
+                    content = reports[missing].read_bytes()
+                    reports[missing].unlink()
+                    partial = finalize_daily.decide(plan, "42-1", root)
+                    self.assertEqual(len(partial), count)
+                    matrix = finalize_daily.archive_matrix(plan, partial)["include"]
+                    self.assertEqual({job["platform"] for job in matrix}, remaining)
+                    reports[missing].write_bytes(content)
 
     def test_invalid_wheel_never_enters_the_manifest(self):
         for options in (dict(missing=True), dict(gate_error=True), dict(head="b" * 40)):
@@ -655,6 +750,30 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(self.published.listObjects.call_args.kwargs["prefix"], upload_plan.STAGING_PREFIX + "/")
         self.published.listObjects.assert_called_once()
 
+    def test_staging_probe_checks_obs_without_waiting_for_public_sync(self):
+        sdk = SimpleNamespace(ObsClient=Mock(), PutObjectHeader=SimpleNamespace)
+        client = Mock(wraps=self)
+
+        def put(bucket, key, content, headers):
+            self.assertEqual(bucket, upload_plan.STAGING_BUCKET)
+            self.objects[key] = obs.RemoteObject(len(content), base64.b64decode(headers.md5).hex())
+            return SimpleNamespace(status=200)
+
+        with patch.dict(sys.modules, {"obs": sdk}), \
+                patch.dict(os.environ, GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1"), \
+                patch("urllib.request.urlopen", side_effect=AssertionError("No public mirror polling")):
+            import check_daily_archive
+            with patch.object(check_daily_archive, "set_output") as output:
+                client.putContent = Mock(side_effect=put)
+                check_daily_archive.probe(client, cleanup=False)
+                os.environ["PROBE"] = output.call_args.args[1]
+                check_daily_archive.probe(client, cleanup=True)
+                self.assertFalse(self.objects)
+                client.putContent = Mock(return_value=SimpleNamespace(status=200))
+                with self.assertRaisesRegex(RuntimeError, "Size or ETag mismatch"):
+                    check_daily_archive.probe(client, cleanup=False)
+        self.sleep.assert_not_called()
+
     def test_different_published_content_only_updates_staging_at_the_same_key(self):
         key = f"{upload_plan.STAGING_PREFIX}/{self.wheel.name}"
         entry = SimpleNamespace(key=key, etag="0" * 32, size=self.wheel.stat().st_size)
@@ -730,7 +849,7 @@ class SourceTests(unittest.TestCase):
                 checked.append(info)
             report = self.folder / f"daily-42-1-{platform}" / self.branch / "upload.json"
             report.parent.mkdir(parents=True, exist_ok=True)
-            report.write_text(json.dumps(dict(branch=self.branch, arch=arch, build_id="42-1",
+            report.write_text(json.dumps(dict(branch=self.branch, arch=arch, slot=platform, build_id="42-1",
                                               smoke_passed=passed, built=checked)))
             self.reports[platform] = report
         self.assertEqual(len(self.removed), 6)
@@ -757,7 +876,9 @@ class SourceTests(unittest.TestCase):
 
     def test_both_groups_pass_publish_six_parent_wheels(self):
         self.stage_daily()
-        self.assertEqual(self.finish(), 0)
+        with patch("urllib.request.urlopen", side_effect=AssertionError("No public mirror polling")):
+            self.assertEqual(self.finish(), 0)
+        self.sleep.assert_not_called()
         self.assertEqual(set(self.puts[6:]), self.groups["A2"] | self.groups["A5"])
         self.assertEqual(len(self.objects), 12)
 
@@ -776,9 +897,13 @@ class SourceTests(unittest.TestCase):
 
     def test_approved_history_upload_failure_still_fails_finalize(self):
         self.stage_daily(a2=False)
-        with patch.object(self, "putFile", return_value=SimpleNamespace(status=403)) as put:
-            self.assertEqual(self.finish(), 1)
-        self.assertEqual({call.args[1] for call in put.call_args_list}, self.groups["A5"])
+        # A successful PUT without a matching source object is not an upload receipt.
+        for status in (403, 200):
+            with self.subTest(status=status), \
+                    patch.object(self, "putFile", return_value=SimpleNamespace(status=status)) as put:
+                self.assertEqual(self.finish(), 1)
+                self.assertEqual({call.args[1] for call in put.call_args_list}, self.groups["A5"])
+        self.sleep.assert_not_called()
 
     def test_mismatched_attempt_or_missing_report_never_touches_latest(self):
         self.stage_daily()

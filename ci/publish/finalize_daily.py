@@ -6,16 +6,17 @@ import re
 import sys
 import traceback
 
+from package_plan import build_matrix, build_slot
 from regression import should_run_atk
 from upload_plan import upload
 from wheel_contract import TARGETS, checked_wheel, expected_rows, wheel_name
 
 
-def read_report(folder, run_id, branch, arch):
-    path = folder / f"daily-{run_id}-{TARGETS[arch][1]}" / branch / "upload.json"
+def read_report(folder, run_id, branch, arch, slot):
+    path = folder / f"daily-{run_id}-{slot}" / branch / "upload.json"
     try:
         data = json.loads(path.read_bytes())
-        if (data["build_id"], data["branch"], data["arch"]) == (run_id, branch, arch):
+        if (data["build_id"], data["branch"], data["arch"], data["slot"]) == (run_id, branch, arch, slot):
             return data
     except (OSError, ValueError, TypeError, KeyError):
         pass
@@ -40,14 +41,15 @@ def decide(plan, run_id, folder):
         groups.setdefault((row["branch"], owner), {})[name] = row
     approved = {}
     for (branch, owner), group in groups.items():
-        reports = {arch: read_report(folder, run_id, branch, arch) for arch in TARGETS}
+        slots = {build_slot(plan, row): row["arch"] for row in group.values()}
+        reports = {slot: read_report(folder, run_id, branch, arch, slot) for slot, arch in slots.items()}
         try:
-            if reports[owner].get("smoke_passed") is not True:
+            if reports[TARGETS[owner][1]].get("smoke_passed") is not True:
                 raise ValueError("Missing or failed regression")
             # Approval uses CPU-validated build receipts, independent of both immediate uploads.
             digests = {}
             for name, row in group.items():
-                receipt, = (r for r in reports[row["arch"]]["built"] if r["wheel"] == name)
+                receipt, = (r for r in reports[build_slot(plan, row)]["built"] if r["wheel"] == name)
                 if (receipt["build_id"] != run_id or any(receipt[k] != v for k, v in row.items())
                         or not re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"])):
                     raise ValueError(f"Unexpected build receipt for {name}")
@@ -58,13 +60,19 @@ def decide(plan, run_id, folder):
     return approved
 
 
-def finalize(plan, run_id, arch, approved):
+def archive_matrix(plan, approved):
+    slots = {build_slot(plan, row) for name, row in candidates(plan) if name in approved}
+    return {"include": [job for job in build_matrix(plan)["include"] if job["platform"] in slots]}
+
+
+def finalize(plan, run_id, arch, approved, slot=None):
     if arch not in TARGETS or not run_id or not isinstance(approved, dict):
         raise ValueError("Expected native architecture, run attempt and approvals")
     root = Path(os.environ["FLA_PKG_RUN_ROOT"])
+    slot = slot or TARGETS[arch][1]
     failed = False
     for name, row in candidates(plan):
-        if row["arch"] != arch or name not in approved:
+        if row["arch"] != arch or build_slot(plan, row) != slot or name not in approved:
             continue
         try:
             # The plan selects local files and OBS keys. Reports only provide expected digests.
@@ -86,8 +94,9 @@ if __name__ == "__main__":
         approved = decide(plan, run_id, Path("native-reports"))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as stream:
             print("approved=" + json.dumps(approved, separators=(",", ":")), file=stream)
+            print("matrix=" + json.dumps(archive_matrix(plan, approved), separators=(",", ":")), file=stream)
         if not approved and any(candidates(plan)):
             raise SystemExit("No complete Daily regression group passed")
     else:
         raise SystemExit(finalize(plan, run_id, os.environ["DAILY_ARCH"],
-                                  json.loads(os.environ["APPROVED_JSON"])))
+                                   json.loads(os.environ["APPROVED_JSON"]), os.environ["BUILD_SLOT"]))

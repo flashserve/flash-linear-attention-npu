@@ -5,9 +5,11 @@ import json
 import os
 import platform
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,6 +35,7 @@ def enabled_groups(smoke, target):
 
 
 def execute(smoke, group, device, reports):
+    start = time.monotonic()
     suite, cases = group
     op, name = suite["op"], suite["group"]
     dest = reports / op / name
@@ -55,14 +58,38 @@ def execute(smoke, group, device, reports):
                     shutil.copyfile(path, copy)
         events = folder / "events.dut"
         result["dut"] = len(events.read_text().splitlines()) if events.exists() else 0
+    result["seconds"] = round(time.monotonic() - start, 3)
     return result
+
+
+def balance_groups(groups, devices, durations):
+    """Assign the longest suites first, always to the least loaded device."""
+    if devices < 1:
+        raise ValueError("ATK requires at least one device")
+    default = statistics.median(durations.values()) if durations else 1
+    loads = [0] * devices
+    batches = [[] for _ in loads]
+
+    def seconds(group):
+        return durations.get(group[0]["group"], default)
+
+    for group in sorted(groups, key=seconds, reverse=True):
+        device = min(range(devices), key=loads.__getitem__)
+        batches[device].append(group)
+        loads[device] += seconds(group)
+    return batches
 
 
 def run(smoke, meta, reports, devices):
     groups = enabled_groups(smoke, meta["target"])
+    if meta.get("channel") == "daily":
+        history = json.loads(Path(__file__).with_name("atk_group_durations.json").read_bytes())
+        batches = balance_groups(groups, devices, history[meta["target"]])
+    else:
+        batches = [groups[i::devices] for i in range(devices)]
 
     def worker(device):
-        return [execute(smoke, group, device, reports) for group in groups[device::devices]]
+        return [execute(smoke, group, device, reports) for group in batches[device]]
 
     with ThreadPoolExecutor(max_workers=devices) as pool:
         results = [r for batch in pool.map(worker, range(devices)) for r in batch]
