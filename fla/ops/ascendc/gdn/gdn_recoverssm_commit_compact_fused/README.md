@@ -28,5 +28,5 @@
 
 - [Python 与 ACLNN 接口、参数约束及调用示例](docs/api.md)
 - [状态回放、卷积窗口与分核设计](docs/design.md)
-- [ACLNN 调用示例](example/example_aclnn.cpp) 和 [运行脚本](example/run.sh)
+- [ACLNN 调用示例](example/example_aclnn.cpp)
 - [CPU 标杆](tests/reference.py) 和 [接口回归测试](tests/test_npu.py)
