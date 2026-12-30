@@ -23,7 +23,7 @@ constexpr CastTrait FP32_TO_B16_PACK = {
     RegLayout::ZERO,
     SatMode::NO_SAT,
     MaskMergeMode::MERGING,
-    AscendC::RoundMode::CAST_ROUND,
+    AscendC::RoundMode::CAST_RINT,
 };
 
 // Stage 0 每次 VF 只处理一个 HV。当前 VF 计算时，MTE2 使用另一物理

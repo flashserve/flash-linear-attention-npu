@@ -224,16 +224,17 @@ def chunk_gated_delta_rule_bwd_finalize_golden(
                 g_fp32[batch_idx, hv, token_start:token_end, None]
                 - g_fp32[batch_idx, hv, None, token_start:token_end]
             ).to(work_dtype)
-            d_a_chunk = torch.tril(
+            d_a_fp32 = torch.tril(
                 -(d_a2[batch_idx, hv, token_start:token_end, :chunk_len].float()
                   * gate_chunk.float()), diagonal=-1,
-            ).to(work_dtype)
+            )
+            d_a_chunk = d_a_fp32.to(work_dtype)
             d_a[batch_idx, hv, token_start:token_end, :chunk_len] = d_a_chunk
-            ad_a_chunk = (
-                d_a_chunk.float()
+            ad_a_fp32 = (
+                d_a_fp32
                 * a2[batch_idx, hv, token_start:token_end, :chunk_len].float()
                 * beta_fp32[batch_idx, hv, token_start:token_end, None]
-            ).to(work_dtype)
+            )
             dkbg0_chunk = dkbg0[batch_idx, hv, token_start:token_end].float()
             g_exp_chunk = g_exp[batch_idx, hv, token_start:token_end]
             bg_chunk = bg[batch_idx, hv, token_start:token_end]
@@ -243,7 +244,7 @@ def chunk_gated_delta_rule_bwd_finalize_golden(
                 db0_chunk + db_v_partial[batch_idx, hv, token_start:token_end]
             )
             dg_prepare[batch_idx, hv, token_start:token_end] = (
-                dg0_chunk + ad_a_chunk.float().sum(dim=-1) - ad_a_chunk.float().sum(dim=-2)
+                dg0_chunk + ad_a_fp32.sum(dim=-1) - ad_a_fp32.sum(dim=-2)
             )
             kb_chunk = kb[batch_idx, hv, token_start:token_end].float()
             dkb[batch_idx, hv, token_start:token_end] = torch.matmul(
