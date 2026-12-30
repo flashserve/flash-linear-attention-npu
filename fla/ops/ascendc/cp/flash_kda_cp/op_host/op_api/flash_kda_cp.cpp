@@ -47,6 +47,7 @@ struct Binding {
     bool extended, splitTurn;
     FlashKdaCp::Contract::Saves saves;
     int chunks;
+    bool partialTurn = false;
 
     bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
     {
@@ -303,7 +304,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
         if (rc) return session.Fail(rc);
         session.dirty = false;
     }
-    const bool typed = (mode & ExtendedMask) ||
+    const bool typed = (mode & ExtendedMask) || session.binding.partialTurn ||
                        (session.protocol && session.route == FLASH_KDA_CP_ZIGZAG);
     const unsigned family = session.plan.dynamic ? 3u : io ? 2u : unsigned(typed);
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
@@ -352,7 +353,19 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     const int64_t start = int64_t(rank) * x.tokens, stop = start + x.tokens;
     if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
         !std::is_sorted(edges, edges + x.count)) return -1;
-    ShardBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, bool(x.mode & StateMask)};
+    // Preserve the per-piece C64 rounding at an unaligned local turn.
+    // All ranks derive this bit from the same global edges. It is part of
+    // the immutable binding, independent of which rank owns the midpoint.
+    bool partialTurn = false;
+    if (x.front) {
+        const int64_t mid = int64_t(world) * (x.tokens / 2);
+        const auto *next = std::lower_bound(edges, edges+x.count, mid);
+        if (next != edges && next != edges+x.count && *next > mid) {
+            const auto startAt = std::max(mid - x.tokens/2, next[-1]);
+            partialTurn = (mid - startAt) % 64 != 0;
+        }
+    }
+    ShardBinding zig{local, x.length, x.front, {x.pre, x.preBack}, {x.post, x.postBack}, partialTurn || bool(x.mode & StateMask)};
     zig.saves = x.saves;
     zig.protocol = session.protocol;
     if (x.chunks) {
@@ -374,7 +387,7 @@ int BindContext(aclrtStream stream, const ForwardArgs &x)
     if (!rc) {
         session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
                            x.hv, x.tokens, x.count, x.length, x.pre, x.post, x.front, x.preBack, x.postBack,
-                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask), zig.saves, x.chunks};
+                           bool(x.mode & ExtendedMask), bool(x.mode & StateMask), zig.saves, x.chunks, partialTurn};
     }
     return rc;
 }
