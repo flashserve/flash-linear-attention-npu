@@ -491,24 +491,19 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Exp(Ub<float>(ExpG, 32), Ub<float>(G, 32), 32);
         PipeBarrier<PIPE_V>();
-        Mul(Ub<float>(Factor, 32), Ub<float>(Beta, 32), Ub<float>(ExpG, 32), 32);
-        PipeBarrier<PIPE_V>();
-        Muls(Ub<float>(Factor, 32), Ub<float>(Factor, 32), -1.0f, 32);
-        PipeBarrier<PIPE_V>();
-        // 三组各 32 项一次广播，G 和 Beta 在后段构造 Delta 与 L 时继续读。
-        const uint32_t last = valid == 0 ? 0 : valid - 1;
+        // 两个缩放项互不依赖。将行广播与因子生成交叠，保持各项的舍入次序。
         auto gRows = Ub<float>(Columns, 256);
         auto betaRows = Ub<float>(Columns + 1024, 256);
         Brcb(Ub<float>(Columns, 768), Ub<float>(G, 96), 12, {1, 8});
         Muls(Ub<float>(QFactor, 32), Ub<float>(ExpG, 32), j.scale, 32);
+        Mul(Ub<float>(Factor, 32), Ub<float>(Beta, 32), Ub<float>(ExpG, 32), 32);
         PipeBarrier<PIPE_V>();
+        Muls(Ub<float>(Factor, 32), Ub<float>(Factor, 32), -1.0f, 32);
         // 保持单 token 块的单位相对衰减。
         if (valid <= 1) Duplicate(Ub<float>(Residual, 32), 1.0f, 32);
         else {
-            Muls(Ub<float>(Residual, 32), Ub<float>(G, 32), -1.0f, 32);
-            PipeBarrier<PIPE_V>();
-            Add(Ub<float>(Residual, 32), Ub<float>(Residual, 32), gRows[last * 8],
-                uint64_t{32}, uint8_t{1}, {1, 1, 0, 4, 4, 0});
+            Sub(Ub<float>(Residual, 32), gRows[(valid - 1) * 8], Ub<float>(G, 32),
+                uint64_t{32}, uint8_t{1}, {1, 0, 1, 4, 0, 4});
             PipeBarrier<PIPE_V>();
             Exp(Ub<float>(Residual, 32), Ub<float>(Residual, 32), 32);
         }

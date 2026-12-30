@@ -54,7 +54,8 @@ inline bool PlanWorkspace(FlashGdnFwdTilingData &t, uint64_t chains, uint64_t sy
     using namespace FlashGdn::Features;
     // 限制可复用的 score、私有 Q/K 及 gate 总预算。至少容纳一个完整块的所有头。
     // 额外保留每段一个打分槽，吸收非对齐起点；队列、状态和公开输出不在此预算内。
-    constexpr uint64_t budget = 256ULL << 20;
+    // 一窗留足流水启动和清槽成本的摊销空间，避免刚越界即产生很短的尾窗。
+    constexpr uint64_t budget = 448ULL << 20;
     const bool privateNorm = (t.features & kNorm) && !(t.features & kKeep);
     const bool privateGate = (t.features & kGate) && !(t.features & kKeep);
     const uint64_t perRow = (privateNorm ? 2 * t.keyHeads * FlashGdn::kHeadDim * sizeof(uint16_t) : 0) +
@@ -62,6 +63,10 @@ inline bool PlanWorkspace(FlashGdnFwdTilingData &t, uint64_t chains, uint64_t sy
     const uint64_t perBlock = (kScoreBytes + LINE) * t.keyHeads + FlashGdn::kChunkSize * perRow;
     const uint64_t capacity = std::max<uint64_t>(1, budget / perBlock);
     t.windowChunks = std::min(t.batch * t.chunks, capacity);
+    if (t.chunks > capacity) {
+        // 相同窗数下均分，避免最后只跑少量块，同时降低最大单窗占用。
+        t.windowChunks = CeilDiv(t.chunks, CeilDiv(t.chunks, capacity));
+    }
     // 短序列按完整 batch 成组。长序列按 32 行块切，不让一个窗口横跨两个不完整 batch。
     if (!t.isVarlen && t.chunks <= capacity) t.windowChunks -= t.windowChunks % t.chunks;
     const uint64_t rows = std::min(t.batch * t.tokens, t.windowChunks * FlashGdn::kChunkSize);
