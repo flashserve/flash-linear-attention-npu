@@ -122,6 +122,7 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
         ascendcPlatform.GetLibApiWorkSpaceSize(),
         enableCompactWorkspace,
         isAscend960,
+        isAscend950,
     };
 
     ChunkKdaBwdRecomputeTilingProcessor processor(ctx, *tiling);

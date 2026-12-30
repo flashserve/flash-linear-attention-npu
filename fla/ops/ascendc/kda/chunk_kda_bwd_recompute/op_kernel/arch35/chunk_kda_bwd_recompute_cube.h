@@ -104,6 +104,13 @@ public:
         auto layoutW = MakeLayoutFromTag(tagW);
 
         const uint64_t hv = (Hv_ == 0) ? 1 : Hv_;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        const uint64_t wuTotalBytes = 2ULL * static_cast<uint64_t>(B_) * Hv_ * T_ *
+                                      static_cast<uint64_t>(K_) * sizeof(QkType);
+        const bool keepWuInL2 = (chunkSize_ == 32 && wuTotalBytes <= KdaBwdRecomputeArch35::kL2SizeBytes);
+#else
+        const bool keepWuInL2 = false;
+#endif
         const uint64_t totalTasks = chunkNum_ * hv;
         uint64_t taskBegin = 0;
         uint64_t taskEnd = 0;
@@ -142,9 +149,12 @@ public:
                     gmU.SetGlobalBuffer((__gm__ QkType *)u_ + (h * T_ + bos) * V_);
                     gmW.SetGlobalBuffer((__gm__ QkType *)w_ + (h * T_ + bos) * K_);
                     // A is 8KiB ND→NZ; keep L2 NORMAL. DISABLE made AIC MTE2 the wall
-                    // (~2.5 GB/s). w/u stay streaming writes.
-                    KdaBwdRecomputeArch35::BypassL2(gmU);
-                    KdaBwdRecomputeArch35::BypassL2(gmW);
+                    // (~2.5 GB/s). w/u stay streaming writes unless the whole w+u
+                    // working set fits in L2 (chunk32 medium shapes).
+                    if (chunkSize_ != 32 || !keepWuInL2) {
+                        KdaBwdRecomputeArch35::BypassL2(gmU);
+                        KdaBwdRecomputeArch35::BypassL2(gmW);
+                    }
 
                     auto tensorAGm = tla::MakeTensor(gmA, layoutA, Arch::PositionGM{});
                     auto tensorUGm = tla::MakeTensor(gmU, layoutU, Arch::PositionGM{});

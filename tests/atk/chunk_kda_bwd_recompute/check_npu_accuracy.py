@@ -65,13 +65,12 @@ def _fused_ref(q, k, v, g, beta, a, a_log, dt_bias, chunk_size: int):
     return gk, w.to(orig), u.to(orig), qg.to(orig), kg.to(orig)
 
 
-def _run_one(batch: int, hk: int, hv: int, tokens: int, seed: int) -> int:
+def _run_one(batch: int, hk: int, hv: int, tokens: int, seed: int, chunk_size: int = 64) -> int:
     import torch
     import torch_npu  # noqa: F401
-    from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute as chunk_kda_bwd_recompute
+    from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute
 
     torch.npu.set_device(0)
-    chunk_size = 64
     d = torch.bfloat16
     q = _randn((batch, hk, tokens, 128), d, seed + 1)
     k = _randn((batch, hk, tokens, 128), d, seed + 2)
@@ -84,7 +83,7 @@ def _run_one(batch: int, hk: int, hv: int, tokens: int, seed: int) -> int:
     ref = _fused_ref(q, k, v, g, beta, a, a_log, dt_bias, chunk_size)
 
     def launch():
-        return chunk_kda_bwd_recompute(
+        return npu_chunk_kda_bwd_recompute(
             q.npu(), k.npu(), v.npu(), g.npu(), beta.npu(), a.npu(), chunk_size,
             A_log=a_log.npu(), dt_bias=dt_bias.npu(),
             use_gate_in_kernel=True, use_exp2=True, lower_bound=-5.0,
@@ -99,7 +98,7 @@ def _run_one(batch: int, hk: int, hv: int, tokens: int, seed: int) -> int:
     first_cpu = tuple(t.detach().cpu() for t in first)
     second_cpu = tuple(t.detach().cpu() for t in second)
     print(f"device={torch.npu.get_device_name(0)} visible={os.environ.get('ASCEND_RT_VISIBLE_DEVICES')}")
-    print(f"shape B={batch} HK={hk} HV={hv} T={tokens}")
+    print(f"shape B={batch} HK={hk} HV={hv} T={tokens} chunk_size={chunk_size}")
     ok = True
     for name, got, again, cpu in zip(names, first_cpu, second_cpu, ref):
         g1 = got.float()
@@ -126,8 +125,9 @@ def main() -> int:
     parser.add_argument("--hv", type=int, default=8)
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--seed", type=int, default=20260817)
+    parser.add_argument("--chunk-size", type=int, default=64)
     args = parser.parse_args()
-    return _run_one(args.batch, args.hk, args.hv, args.tokens, args.seed)
+    return _run_one(args.batch, args.hk, args.hv, args.tokens, args.seed, args.chunk_size)
 
 
 if __name__ == "__main__":
