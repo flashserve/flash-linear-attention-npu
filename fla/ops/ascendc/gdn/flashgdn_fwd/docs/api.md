@@ -1,6 +1,11 @@
 # FlashGdnFwd 前向接口
 
-公开入口 `fla_npu.ops.ascendc.npu_flashgdn_fwd` 使用 `aclnnFlashGdnFwdV2`，与原 ACLNN 入口共享同一个 FlashGdnFwd 内核。两个 ACLNN 签名保持不变。
+公开入口 `fla_npu.ops.ascendc.npu_flashgdn_fwd` 使用同一套两阶段 ACLNN 接口：
+先调用 `aclnnFlashGdnFwdGetWorkspaceSize` 查询工作区并创建执行器，再调用 `aclnnFlashGdnFwd` 执行。
+完整声明见 [ACLNN 头文件](../op_host/op_api/aclnn_flash_gdn_fwd.h)。
+
+> 开发版迁移：此前双入口构建中的短签名与当前同名查询函数不兼容。C/C++ 调用方须按新头文件重新编译，
+> 动态绑定须同时更新两阶段符号和参数列表。请配套更新 Stable 库和 OPP，重启进程，不要混装历史开发包。
 
 ```python
 npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None,
@@ -44,6 +49,9 @@ BNSD/NTD 通过 Python 交换 token/head 轴的 view 适配到 BSND/TND ABI，�
 ## 返回值
 
 固定返回 `(O, HT, g_cumsum, A, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)`。未请求的槽位为 `None`。默认保存中间量并关闭 HT。变长时中间量保留 `B=1`，HT 的首维为序列数。
+
+直接调用 ACLNN 时只要求 `o` 必传；`ht` 传 `nullptr` 表示不写末态。其余输出指针必须与下表开关匹配，
+关闭时传 `nullptr`。未开启归一化时，`q_hat`、`k_hat` 的输入别名由 Python 入口返回，ACLNN 不写这两个槽。
 
 仅取 O 和 HT 时显式指定开关。以下示例的输入为定长 BSND。
 

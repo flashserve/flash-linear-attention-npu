@@ -64,7 +64,7 @@ run_npu_flashgdn_fwd(
   // Even a contiguous input can be an offset slice of a larger storage. Use
   // its actual storage span, not the view numel, for ACLNN's bounds checks.
   FLA_STABLE_EXEC(
-      "aclnnFlashGdnFwdV2", q_meta, stream, TensorArg(q_meta, kAclFormatNd),
+      "aclnnFlashGdnFwd", q_meta, stream, TensorArg(q_meta, kAclFormatNd),
       TensorArg(meta_of(k), kAclFormatNd), TensorArg(v_meta, kAclFormatNd),
       TensorArg(meta_of(g), kAclFormatNd), TensorArg(meta_of(beta), kAclFormatNd),
       int_array(boundaries), TensorArg(state_meta, kAclFormatNd),

@@ -53,6 +53,7 @@ static aclnnStatus FlashGdnFwd(const aclTensor *q, const aclTensor *k, const acl
 
 namespace {
 namespace Flags = FlashGdn::Features;
+constexpr const char *OP_NAME = "aclnnFlashGdnFwd";
 constexpr int64_t HEAD_DIM = 128;
 constexpr int64_t STREAM_CHUNK = FlashGdn::kChunkSize;
 
@@ -65,20 +66,14 @@ constexpr const char *OUTPUT_NAMES[] = {"o", "ht", "g_cumsum", "a", "beta_eff", 
                                         "k_rstd"};
 
 struct Params {
-    bool v2;
     const aclTensor *in[INPUT_COUNT];
     const aclTensor *out[OUTPUT_COUNT];
     const aclIntArray *cu;
     double scale;
     int64_t layout;
-    int64_t chunkSize = STREAM_CHUNK;
-    bool useExp2 = false;
-    uint64_t features = 0;
-
-    const char *Name() const
-    {
-        return v2 ? "aclnnFlashGdnFwdV2" : "aclnnFlashGdnFwd";
-    }
+    int64_t chunkSize;
+    bool useExp2;
+    uint64_t features;
 };
 
 struct Dimensions {
@@ -109,36 +104,36 @@ bool CheckAttributes(const Params &p)
 {
     const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
     if (arch != NpuArch::DAV_2201) {
-        OP_LOGE_FOR_INVALID_VALUE(p.Name(), "platform", std::to_string(static_cast<int>(arch)), "DAV_2201 (arch22)");
+        OP_LOGE_FOR_INVALID_VALUE(OP_NAME, "platform", std::to_string(static_cast<int>(arch)), "DAV_2201 (arch22)");
         return false;
     }
     if (p.layout < -1 || p.layout > 3 || (p.layout >= 0 && (p.layout >= 2) != (p.cu != nullptr))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            p.Name(), "layout,cu_seqlens", std::to_string(p.layout) + (p.cu ? ",present" : ",absent"),
+            OP_NAME, "layout,cu_seqlens", std::to_string(p.layout) + (p.cu ? ",present" : ",absent"),
             "expected -1 (automatic), BSND=0/BNSD=1 without cu_seqlens or TND=2/NTD=3 with cu_seqlens");
         return false;
     }
     if (!std::isfinite(p.scale) || std::abs(p.scale) > std::numeric_limits<float>::max()) {
-        OP_LOGE_FOR_INVALID_VALUE(p.Name(), "scale", std::to_string(p.scale), "finite FP32");
+        OP_LOGE_FOR_INVALID_VALUE(OP_NAME, "scale", std::to_string(p.scale), "finite FP32");
         return false;
     }
     if (p.chunkSize != STREAM_CHUNK) {
-        OP_LOGE_FOR_INVALID_VALUE(p.Name(), "chunk_size", std::to_string(p.chunkSize), "32");
+        OP_LOGE_FOR_INVALID_VALUE(OP_NAME, "chunk_size", std::to_string(p.chunkSize), "32");
         return false;
     }
     if (p.useExp2) {
-        OP_LOGE_FOR_INVALID_VALUE(p.Name(), "use_exp2", "true", "false");
+        OP_LOGE_FOR_INVALID_VALUE(OP_NAME, "use_exp2", "true", "false");
         return false;
     }
     if ((p.features & Flags::kAllowNeg) && !(p.features & Flags::kSigmoid)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(p.Name(), "allow_neg_eigval,use_beta_sigmoid_in_kernel", "true,false",
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "allow_neg_eigval,use_beta_sigmoid_in_kernel", "true,false",
                                                "allow_neg_eigval requires use_beta_sigmoid_in_kernel=true");
         return false;
     }
     const bool gate = (p.features & Flags::kGate) != 0;
     if (gate != (p.in[A_LOG] != nullptr) || (!gate && p.in[DT_BIAS])) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            p.Name(), "use_gate_in_kernel,a_log,dt_bias",
+            OP_NAME, "use_gate_in_kernel,a_log,dt_bias",
             std::string(gate ? "true" : "false") + (p.in[A_LOG] ? ",present" : ",absent") +
                 (p.in[DT_BIAS] ? ",present" : ",absent"),
             "use_gate_in_kernel=true requires a_log with optional dt_bias; omit both when false");
@@ -151,15 +146,17 @@ bool CheckOutputs(const Params &p)
 {
     const bool keep = (p.features & Flags::kKeep) != 0;
     const bool savedNorm = keep && (p.features & Flags::kNorm);
-    const bool enabled[OUTPUT_COUNT] = {true, true, keep, keep, (p.features & Flags::kSigmoid) != 0,
-                                        (p.features & Flags::kHistory) != 0, savedNorm, savedNorm, savedNorm, savedNorm};
+    // O is mandatory; HT presence itself selects final-state output.
+    const bool enabled[OUTPUT_COUNT - G_CUMSUM] = {
+        keep, keep, (p.features & Flags::kSigmoid) != 0, (p.features & Flags::kHistory) != 0,
+        savedNorm, savedNorm, savedNorm, savedNorm};
     for (size_t i = G_CUMSUM; i < OUTPUT_COUNT; ++i) {
-        if ((p.out[i] != nullptr) != enabled[i]) {
+        if ((p.out[i] != nullptr) != enabled[i - G_CUMSUM]) {
             const char *condition = i <= A ? "disable_recompute" : i == BETA_EFF ? "use_beta_sigmoid_in_kernel" :
                                     i == H ? "return_intermediate_states" : "disable_recompute && use_qk_l2norm_in_kernel";
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(p.Name(), OUTPUT_NAMES[i], p.out[i] ? "present" : "nullptr",
-                                                  std::string(condition) + (enabled[i] ? " is true; output required" :
-                                                                                         " is false; expected nullptr"));
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, OUTPUT_NAMES[i], p.out[i] ? "present" : "nullptr",
+                                                  std::string(condition) + (p.out[i] ? " is false; expected nullptr" :
+                                                                                      " is true; output required"));
             return false;
         }
     }
@@ -183,11 +180,11 @@ bool CheckDtypes(Params &p)
         }
         const auto type = p.in[i]->GetDataType();
         const bool valid = i <= V ? type == DataType::DT_BF16 :
-                           type == DataType::DT_FLOAT || (p.v2 && type == DataType::DT_BF16) ||
+                           type == DataType::DT_FLOAT || type == DataType::DT_BF16 ||
                                (i >= A_LOG && type == DataType::DT_FLOAT16);
         if (!valid) {
-            const char *expected = i <= V ? "BF16" : !p.v2 ? "FP32" : i >= A_LOG ? "FP32/BF16/FP16" : "FP32/BF16";
-            OP_LOGE_FOR_INVALID_DTYPE(p.Name(), INPUT_NAMES[i], op::ToString(type).GetString(), expected);
+            const char *expected = i <= V ? "BF16" : i >= A_LOG ? "FP32/BF16/FP16" : "FP32/BF16";
+            OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, INPUT_NAMES[i], op::ToString(type).GetString(), expected);
             return false;
         }
     }
@@ -197,7 +194,7 @@ bool CheckDtypes(Params &p)
     for (size_t i = 0; i < OUTPUT_COUNT; ++i) {
         const auto expected = OutputType(i, p.features);
         if (p.out[i] && p.out[i]->GetDataType() != expected) {
-            OP_LOGE_FOR_INVALID_DTYPE(p.Name(), OUTPUT_NAMES[i], op::ToString(p.out[i]->GetDataType()).GetString(),
+            OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, OUTPUT_NAMES[i], op::ToString(p.out[i]->GetDataType()).GetString(),
                                       op::ToString(expected).GetString());
             return false;
         }
@@ -215,13 +212,13 @@ bool CheckMetadata(const Params &p, Dimensions &d)
     }
     const size_t size = p.cu->Size();
     if (size < 2 || size - 1 > UINT32_MAX) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(p.Name(), "cu_seqlens.size", std::to_string(size),
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "cu_seqlens.size", std::to_string(size),
                                               "expected N+1 boundaries with a positive uint32 sequence count");
         return false;
     }
     const auto &cu = *p.cu;
     if (cu[0] != 0 || cu[size - 1] != d.tokens) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(p.Name(), "cu_seqlens[0],cu_seqlens[-1]",
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "cu_seqlens[0],cu_seqlens[-1]",
                                                std::to_string(cu[0]) + "," + std::to_string(cu[size - 1]),
                                                "expected 0 and T=" + std::to_string(d.tokens));
         return false;
@@ -231,7 +228,7 @@ bool CheckMetadata(const Params &p, Dimensions &d)
     d.streamChunks = 0;
     for (size_t i = 1; i < size; ++i) {
         if (cu[i] < cu[i - 1] || cu[i] > d.tokens) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(p.Name(), "cu_seqlens", std::to_string(cu[i]),
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "cu_seqlens", std::to_string(cu[i]),
                                                   "boundary " + std::to_string(i) + " must be in [" +
                                                       std::to_string(cu[i - 1]) + "," + std::to_string(d.tokens) + "]");
             return false;
@@ -243,10 +240,10 @@ bool CheckMetadata(const Params &p, Dimensions &d)
     return true;
 }
 
-bool CheckShape(const char *api, const char *name, const aclTensor *tensor, const op::Shape &expected)
+bool CheckShape(const char *name, const aclTensor *tensor, const op::Shape &expected)
 {
     if (tensor && tensor->GetViewShape() != expected) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(api, name, op::ToString(tensor->GetViewShape()).GetString(),
+        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, name, op::ToString(tensor->GetViewShape()).GetString(),
                                               std::string("expected ") + op::ToString(expected).GetString());
         return false;
     }
@@ -261,7 +258,7 @@ bool CheckShapes(const Params &p, Dimensions &d)
     const auto &v = p.in[V]->GetViewShape();
     if (q.GetDimNum() != rank || v.GetDimNum() != rank) {
         OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(
-            p.Name(), "q,v", std::to_string(q.GetDimNum()) + "," + std::to_string(v.GetDimNum()),
+            OP_NAME, "q,v", std::to_string(q.GetDimNum()) + "," + std::to_string(v.GetDimNum()),
             packed ? "packed layout expects rank-3 [T,H,128] views" : "dense layout expects rank-4 [B,T,H,128] views");
         return false;
     }
@@ -272,7 +269,7 @@ bool CheckShapes(const Params &p, Dimensions &d)
     if (d.batch <= 0 || d.tokens <= 0 || d.hk <= 0 || d.hv <= 0 || d.hv % d.hk != 0 ||
         d.tokens > UINT32_MAX - (STREAM_CHUNK - 1)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            p.Name(), "B,T,Hk,Hv", std::to_string(d.batch) + "," + std::to_string(d.tokens) + "," +
+            OP_NAME, "B,T,Hk,Hv", std::to_string(d.batch) + "," + std::to_string(d.tokens) + "," +
                                          std::to_string(d.hk) + "," + std::to_string(d.hv),
             "expected positive dimensions, Hv divisible by Hk and T+31 representable in uint32");
         return false;
@@ -294,12 +291,12 @@ bool CheckShapes(const Params &p, Dimensions &d)
                                              gate, ShapeOf({d.batch, d.chunks, d.hv, HEAD_DIM, HEAD_DIM}),
                                              hat, hat, rstd, rstd};
     for (size_t i = 0; i < INPUT_COUNT; ++i) {
-        if (!CheckShape(p.Name(), INPUT_NAMES[i], p.in[i], inputs[i])) {
+        if (!CheckShape(INPUT_NAMES[i], p.in[i], inputs[i])) {
             return false;
         }
     }
     for (size_t i = 0; i < OUTPUT_COUNT; ++i) {
-        if (!CheckShape(p.Name(), OUTPUT_NAMES[i], p.out[i], outputs[i])) {
+        if (!CheckShape(OUTPUT_NAMES[i], p.out[i], outputs[i])) {
             return false;
         }
     }
@@ -352,19 +349,19 @@ bool CheckStorage(const Params &p)
         }
         const auto *name = output ? OUTPUT_NAMES[i - INPUT_COUNT] : INPUT_NAMES[i];
         if (IsPrivateFormat(tensor->GetStorageFormat()) || IsPrivateFormat(tensor->GetViewFormat())) {
-            OP_LOGE_FOR_INVALID_FORMAT(p.Name(), name, "private format", "dense ND-compatible format");
+            OP_LOGE_FOR_INVALID_FORMAT(OP_NAME, name, "private format", "dense ND-compatible format");
             return false;
         }
         if (!ViewInBounds(tensor)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                p.Name(), name, std::string("invalid strides, span or size: view=") +
+                OP_NAME, name, std::string("invalid strides, span or size: view=") +
                                     op::ToString(tensor->GetViewShape()).GetString() + ", offset=" +
                                     std::to_string(tensor->GetViewOffset()) + ", storage=" +
                                     op::ToString(tensor->GetStorageShape()).GetString());
             return false;
         }
         if (output && !IsContiguous(tensor)) {
-            OP_LOGE_FOR_INVALID_STRIDE(p.Name(), name, "non-contiguous", "contiguous destination");
+            OP_LOGE_FOR_INVALID_STRIDE(OP_NAME, name, "non-contiguous", "contiguous destination");
             return false;
         }
     }
@@ -375,13 +372,13 @@ bool CheckParams(Params &p, Dimensions &d, uint64_t *workspaceSize, aclOpExecuto
 {
     for (size_t i = Q; i <= BETA; ++i) {
         if (!p.in[i]) {
-            OP_LOGE_WITH_INVALID_INPUT(p.Name(), INPUT_NAMES[i]);
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, INPUT_NAMES[i]);
             return false;
         }
     }
-    if (!p.out[O] || (!p.v2 && !p.out[HT]) || !workspaceSize || !executor) {
-        const char *name = !p.out[O] ? "o" : (!p.v2 && !p.out[HT]) ? "ht" : !workspaceSize ? "workspaceSize" : "executor";
-        OP_LOGE_WITH_INVALID_INPUT(p.Name(), name);
+    if (!p.out[O] || !workspaceSize || !executor) {
+        const char *name = !p.out[O] ? "o" : !workspaceSize ? "workspaceSize" : "executor";
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, name);
         return false;
     }
     return CheckAttributes(p) && CheckOutputs(p) && CheckDtypes(p) && CheckShapes(p, d) && CheckStorage(p);
@@ -485,12 +482,12 @@ aclnnStatus BuildExecutor(Params &p, const Dimensions &d, uint64_t *workspaceSiz
     auto owner = CREATE_EXECUTOR();
     auto *ex = owner.get();
     if (!ex) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(p.Name(), "executor", "CREATE_EXECUTOR returned nullptr");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "executor", "CREATE_EXECUTOR returned nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     const auto *counts = PrepareMetadata(p, d, ex);
     if (!counts) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(p.Name(), "cu_seqlens", "failed to allocate Stream32 metadata");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "cu_seqlens", "failed to allocate Stream32 metadata");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     int64_t tokenMajorMask = 0;
@@ -504,7 +501,7 @@ aclnnStatus BuildExecutor(Params &p, const Dimensions &d, uint64_t *workspaceSiz
             p.in[i] = InputStorage(p.in[i], i, d, p.cu != nullptr, tokenMajorMask, ex);
         }
         if (!p.in[i]) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(p.Name(), INPUT_NAMES[i], "failed to construct L0 input or cast");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, INPUT_NAMES[i], "failed to construct L0 input or cast");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -516,7 +513,7 @@ aclnnStatus BuildExecutor(Params &p, const Dimensions &d, uint64_t *workspaceSiz
             p.out[i] = ex->AllocTensor(ShapeOf({1}), OutputType(i, p.features), Format::FORMAT_ND);
         }
         if (!p.out[i]) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(p.Name(), OUTPUT_NAMES[i], "failed to construct L0 output");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, OUTPUT_NAMES[i], "failed to construct L0 output");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -532,39 +529,9 @@ aclnnStatus BuildExecutor(Params &p, const Dimensions &d, uint64_t *workspaceSiz
     owner.ReleaseTo(executor);
     return ACLNN_SUCCESS;
 }
-
-aclnnStatus Run(const char *api, void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
-{
-    const auto status = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
-    if (status != ACLNN_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(api, "executor", "CommonOpExecutorRun status=" +
-                                                                    std::to_string(status) + "; expected ACLNN_SUCCESS");
-    }
-    return status;
-}
 } // namespace
 
 aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
-    const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g, const aclTensor *beta,
-    const aclIntArray *cu, const aclTensor *h0, double scale, int64_t layout, aclTensor *o, aclTensor *ht,
-    uint64_t *workspaceSize, aclOpExecutor **executor)
-{
-    Params p{false, {q, k, v, g, beta, nullptr, h0}, {o, ht}, cu, scale, layout};
-    Dimensions dims{};
-    if (!CheckParams(p, dims, workspaceSize, executor)) {
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    L2_DFX_PHASE_1_WITHOUT_CACHE(aclnnFlashGdnFwd, DFX_IN(q, k, v, g, beta, cu, h0, scale, layout), DFX_OUT(o, ht));
-    return BuildExecutor(p, dims, workspaceSize, executor);
-}
-
-aclnnStatus aclnnFlashGdnFwd(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
-{
-    L2_DFX_PHASE_2(aclnnFlashGdnFwd);
-    return Run("aclnnFlashGdnFwd", workspace, workspaceSize, executor, stream);
-}
-
-aclnnStatus aclnnFlashGdnFwdV2GetWorkspaceSize(
     const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g, const aclTensor *beta,
     const aclIntArray *cu, const aclTensor *initialState, const aclTensor *aLog, const aclTensor *dtBias,
     double scale, int64_t layout, int64_t chunkSize, bool useExp2, bool useQkL2norm, bool useGate,
@@ -577,7 +544,7 @@ aclnnStatus aclnnFlashGdnFwdV2GetWorkspaceSize(
                               (disableRecompute ? Flags::kKeep : 0) | (returnIntermediateStates ? Flags::kHistory : 0) |
                               (stateVFirst ? Flags::kVFirst : 0) | (dtBias ? Flags::kBias : 0) |
                               (ht ? 0 : Flags::kNoFinal);
-    Params p{true, {q, k, v, g, beta, nullptr, initialState, nullptr, aLog, dtBias},
+    Params p{{q, k, v, g, beta, nullptr, initialState, nullptr, aLog, dtBias},
              {o, ht, gCumsum, a, betaEff, h, qHat, kHat, qRstd, kRstd}, cu, scale, layout, chunkSize, useExp2, features};
     Dimensions dims{};
     if (!CheckParams(p, dims, workspaceSize, executor)) {
@@ -585,15 +552,20 @@ aclnnStatus aclnnFlashGdnFwdV2GetWorkspaceSize(
     }
     // Packed metadata are derived from actual host boundary values on every call, not just the array length.
     L2_DFX_PHASE_1_WITHOUT_CACHE(
-        aclnnFlashGdnFwdV2, DFX_IN(q, k, v, g, beta, cu, initialState, aLog, dtBias, scale, layout, chunkSize, useExp2,
+        aclnnFlashGdnFwd, DFX_IN(q, k, v, g, beta, cu, initialState, aLog, dtBias, scale, layout, chunkSize, useExp2,
                                    useQkL2norm, useGate, useBetaSigmoid, allowNegEigval, disableRecompute,
                                    returnIntermediateStates, stateVFirst),
         DFX_OUT(o, ht, gCumsum, a, betaEff, h, qHat, kHat, qRstd, kRstd));
     return BuildExecutor(p, dims, workspaceSize, executor);
 }
 
-aclnnStatus aclnnFlashGdnFwdV2(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+aclnnStatus aclnnFlashGdnFwd(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnFlashGdnFwdV2);
-    return Run("aclnnFlashGdnFwdV2", workspace, workspaceSize, executor, stream);
+    L2_DFX_PHASE_2(aclnnFlashGdnFwd);
+    const auto status = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (status != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "executor", "CommonOpExecutorRun status=" +
+                                                    std::to_string(status) + "; expected ACLNN_SUCCESS");
+    }
+    return status;
 }

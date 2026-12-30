@@ -274,7 +274,7 @@ class FlashGdnWrapperTest(unittest.TestCase):
         )
         for kwargs, index, value, reason in cases:
             with self.subTest(reason=reason), mock.patch.object(self.stable, "_host_ints", lambda x: x):
-                error = RuntimeError(f"aclnnFlashGdnFwdV2GetWorkspaceSize failed: 161002. {reason}")
+                error = RuntimeError(f"aclnnFlashGdnFwdGetWorkspaceSize failed: 161002. {reason}")
                 self.backend.side_effect = error
                 with self.assertRaises(RuntimeError) as caught:
                     self.invoke(tensor, tensor, tensor, None, None, **kwargs)
@@ -283,13 +283,20 @@ class FlashGdnWrapperTest(unittest.TestCase):
 
 
 class FlashGdnStableContractTest(unittest.TestCase):
-    def test_stable_calls_only_native_v2_with_matching_header(self):
+    def test_stable_calls_only_native_entry_with_matching_header(self):
         abi = load_module("_flashgdn_abi", PACKAGE / "tools/op_abi_validate.py")
         calls = abi.filter_adapters(abi.adapter_calls(CSRC / "src"), "flashgdn_fwd")
-        symbol = "aclnnFlashGdnFwdV2"
+        symbol = "aclnnFlashGdnFwd"
         self.assertEqual(set(calls), {symbol})
-        headers = abi.parse_headers(OP_API, {symbol})
-        self.assertEqual(calls[symbol][1], headers[symbol])
+        headers = load_module("_flashgdn_contracts", PACKAGE / "fla_npu/_op_abi.py").public_prototypes(OP_API)
+        # Check the full header, not just names already present in the adapter.
+        expected = ("tensor",) * 5 + ("int_array",) + ("tensor",) * 3 + ("double", "int64", "int64")
+        expected += ("bool",) * 8 + ("tensor",) * 10
+        self.assertEqual(headers, {
+            symbol + "GetWorkspaceSize": expected + ("uint64*", "executor**"),
+            symbol: ("void*", "uint64", "executor*", "stream"),
+        })
+        self.assertEqual(tuple(calls[symbol][1]), expected)
 
     @unittest.skipUnless(CXX, "需要 CPU C++17 编译器，不需要 CANN/NPU")
     def test_real_cpp_planner_with_dense_varlen_and_invalid_metadata(self):
