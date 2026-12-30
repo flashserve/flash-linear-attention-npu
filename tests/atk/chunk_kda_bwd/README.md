@@ -65,3 +65,30 @@ atk node -b cpu task -c atk_chunk_kda_bwd.json -p executor_chunk_kda_bwd.py -s 0
 
 ATK CPU 单条实际执行：`success 1, failed 0`（仅 CPU 执行，不含 NPU 对比）。
 正式生成后运行 `python scripts/archive_cases.py` 可重现种子固定、静态去重和编号归档。
+
+## A6 V2 混合布局回归
+
+`scripts/bwd_a6_smoke.py` 使用独立的 FP64 递推梯度和 CPU 生成的前向缓存。
+从仓库根目录执行。先在旧版 A6 包上保存同一输入的设备输出，切换到新版包后再比较。
+
+```bash
+script=tests/atk/chunk_kda_bwd/scripts/bwd_a6_smoke.py
+args=(--layout TND --tokens 129 --cu-seqlens 0,0,1,1,1,66,129 --rstd --raw-dtype bfloat16)
+# 旧版
+python "$script" "${args[@]}" --dump /tmp/kda-before.pt
+# 新版
+python "$script" "${args[@]}" --baseline /tmp/kda-before.pt --repeats 2 --dump /tmp/kda-after.pt
+```
+
+默认分别比较保存和重算模式。脚本校验配置和实际输入，对每个模式的输出与旧版首轮、
+本次重复执行结果按零容差比较。CPU 参考误差单独报告，正式精度仍需校准和 ATK 验收。
+以下每组都使用独立的基线文件。
+
+| 参数 | 重算预期 reserved | 重点 |
+| --- | --- | --- |
+| `--layout BNSD --tokens 8 --rstd --no-bias` | 1 | T=H，只有 raw_g 跨行读取 |
+| `--layout NTD --tokens 128 --cu-seqlens 0,63,128 --beta-dtype bfloat16` | 1 | packed 跨块及尾块 |
+| 上例 TND | 5 | q_hat/k_hat 连续，v/raw_g 跨行读取 |
+| `--layout BSND --tokens 129 --cu-seqlens 0,0,64,129 --rstd --beta-dtype bfloat16 --raw-dtype bfloat16` | 5 | 四维变长 |
+| `--layout BSND --batch 2 --tokens 65` | 7 | 多批，q/k/v/raw_g 全部跨行读取 |
+| `--layout TND --tokens 8` | 7 | packed 且 T=H |

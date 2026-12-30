@@ -12,6 +12,7 @@
  * \brief CausalConv1d tiling entry and template registration.
  */
 
+#include "op_common/log/log.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "causal_conv1d_tiling_utils.h"
 #include "causal_conv1d_tiling_planner.h"
@@ -27,26 +28,30 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
 {
     uint64_t ubSize = 0;
     uint32_t coreNum = 0;
-    if (GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: GetPlatformInfo error", __func__);
+    uint64_t libApiWorkspaceSize = 0;
+    bool isRegbase = false;
+    if (GetPlatformInfo(context, ubSize, coreNum, libApiWorkspaceSize, isRegbase) != ge::GRAPH_SUCCESS) {
+        // GetPlatformInfo 内部已报 EZ0026（aicNum/ubSize），此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
 
     CausalConv1dTilingData *tiling = context->GetTilingData<CausalConv1dTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
     if (memset_s(tiling, sizeof(CausalConv1dTilingData), 0, sizeof(CausalConv1dTilingData)) != EOK) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: memset_s on tiling data failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "memset_s on tiling data failed");
         return ge::GRAPH_FAILED;
     }
 
     CausalConv1dAttrInfo attrInfo;
     if (GetAttrsInfo(context, attrInfo) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: GetAttrsInfo error", __func__);
+        // GetAttrsInfo 内部已带属性名和实际值上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
     bool hasBias = false;
     if (GetShapeDtypeInfo(context, attrInfo, *tiling, hasBias) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: GetShapeDtypeInfo failed.", __func__);
+        // GetShapeDtypeInfo 内部已带输入名和实际值上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
 
@@ -63,8 +68,9 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     const bool &hasActivation = (attrInfo.activationMode != 0);
     const char *plannerModeTag = "update";
     DimTileChoice baseDimChoice;
-    FnExecutionPlan fnExecutionPlan = FN_EXECUTION_PLAN_INVALID;
     FnHostPlan fnHostPlan;
+    int64_t updateStrideCapTier = 0;
+    int64_t updateStrideTier = 0;
     const int64_t *qslData = nullptr;
     if (isFn && tiling->inputMode == 0 && tiling->queryStartLocUseCpu != 0 &&
         tiling->queryStartLocDtype == METADATA_DTYPE_INT64) {
@@ -74,26 +80,41 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
 
     if (isFn) {
         fnHostPlan = ChooseFnHostPlan(context, *tiling, ubSize, coreNum);
-        plannerModeTag = GetFnTilingCaseName(fnHostPlan.caseKind);
         baseDimChoice = fnHostPlan.baseDimChoice;
-        fnExecutionPlan = fnHostPlan.executionPlan;
+        plannerModeTag = (baseDimChoice.baseDimCnt > 1) ? "token_dim_co_split" : "token_first";
     } else {
-        baseDimChoice = ChooseCanonicalUpdateBaseDimChoice(context, tiling->batch, tiling->dim, coreNum);
+        updateStrideCapTier = ChooseUpdateStrideCapTier(ubSize, isRegbase);
+        if (updateStrideCapTier < 0) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                context->GetNodeName(), "ubSize", std::to_string(ubSize),
+                "UB capacity is insufficient for any update stride tier");
+            return ge::GRAPH_FAILED;
+        }
+        const int64_t updateSeqLen = (tiling->inputMode == 1)
+                                         ? tiling->seqLen
+                                         : ((tiling->inputMode == 2) ? 1 : static_cast<int64_t>(tiling->maxQueryLen));
+        baseDimChoice = ChooseCanonicalUpdateBaseDimChoice(context, tiling->batch, tiling->dim, coreNum, ubSize,
+                                                           kUpdateStrideTiers[updateStrideCapTier], updateSeqLen);
+        updateStrideTier = ChooseUpdateStrideTier(baseDimChoice.baseDim);
+        OP_LOGD(context, "Update tile stride: capTier[%ld], tier[%ld], tileStride[%d], coreNum[%u].",
+                updateStrideCapTier, updateStrideTier, kUpdateStrideTiers[updateStrideTier], coreNum);
     }
 
     if (baseDimChoice.baseDim <= 0 || baseDimChoice.baseDimCnt <= 0 || baseDimChoice.gridSize <= 0) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: invalid dim tile size selection.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "dim",
+            "tiling computation failed");
         return ge::GRAPH_FAILED;
     }
 
     int64_t effectiveGridSize = baseDimChoice.gridSize;
 
     if (isFn) {
-        if (fnHostPlan.caseKind == FN_TILING_CASE_INVALID || fnExecutionPlan == FN_EXECUTION_PLAN_INVALID ||
-                        !fnHostPlan.tokenBlockChoice.enabled || fnHostPlan.tokenBlockChoice.tokenBlockSize <= 0 ||
-                        fnHostPlan.tokenBlockChoice.tokenBlockCnt <= 0 || fnHostPlan.tokenBlockChoice.gridSize <= 0 ||
-                        fnHostPlan.tokenCoreMapping.tokenCoreBudget <= 0 || fnHostPlan.tokenCoreMapping.blockDim <= 0) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: runMode=0 must resolve a valid unified token tiling plan.", __func__);
+        if (!fnHostPlan.tokenBlockChoice.enabled || fnHostPlan.tokenBlockChoice.tokenBlockSize <= 0 ||
+            fnHostPlan.tokenBlockChoice.tokenBlockCnt <= 0 || fnHostPlan.tokenBlockChoice.gridSize <= 0) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "runMode=0 must resolve a valid unified token tiling plan");
         return ge::GRAPH_FAILED;
     }
 
@@ -118,40 +139,32 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         }
         OP_LOGD(context,
                 "FnHostPlan(case=%s): inputMode[%ld], dim[%ld], cuSeqlen[%ld], baseDim[%ld], baseDimCnt[%ld], "
-                "tokenCoreBudget[%ld], tokenBlockSize[%ld], tokenBlockCnt[%ld], tokenBlocksPerCore[%ld], "
-                "tokenCoreTailCnt[%ld], explicitSeqRanges[%ld], baseGrid[%ld], phase1Grid[%ld], mappedBlockDim[%ld].",
+                "tokenCoreBudget[%ld], tokenBlockSize[%ld], tokenBlockCnt[%ld], explicitSeqRanges[%ld], "
+                "baseGrid[%ld], phase1Grid[%ld].",
                 plannerModeTag, tiling->inputMode, tiling->dim, tiling->cuSeqlen, baseDimChoice.baseDim,
-                baseDimChoice.baseDimCnt, fnHostPlan.tokenCoreMapping.tokenCoreBudget,
+                baseDimChoice.baseDimCnt,
+                ResolveFnTokenCoreBudget(baseDimChoice.baseDimCnt, coreNum),
                 fnHostPlan.tokenBlockChoice.tokenBlockSize, fnHostPlan.tokenBlockChoice.tokenBlockCnt,
-                fnHostPlan.tokenCoreMapping.tokenBlocksPerCore, fnHostPlan.tokenCoreMapping.tokenCoreTailCnt,
                 tiling->hasExplicitTokenSeqRanges,
-                baseDimChoice.gridSize, fnHostPlan.tokenBlockChoice.gridSize, fnHostPlan.tokenCoreMapping.blockDim);
+                baseDimChoice.gridSize, fnHostPlan.tokenBlockChoice.gridSize);
     }
 
-    uint32_t blockDim =
-        (effectiveGridSize < static_cast<int64_t>(coreNum)) ? static_cast<uint32_t>(effectiveGridSize) : coreNum;
-    if (isFn) {
-        const int64_t mappedBlockDim = (effectiveGridSize < fnHostPlan.tokenCoreMapping.blockDim) ? effectiveGridSize : fnHostPlan.tokenCoreMapping.blockDim;
-        if (mappedBlockDim <= 0) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: invalid mapped blockDim for runMode=0", __func__);
-        return ge::GRAPH_FAILED;
-    }
-        blockDim = static_cast<uint32_t>(mappedBlockDim);
-    }
+    // tokenBlockCnt <= tokenCoreBudget keeps the FN grid within coreNum, so the
+    // min is defensive only; the kernel resolves exactly one task per block.
+    const uint32_t blockDim =
+        static_cast<uint32_t>(std::min<int64_t>(effectiveGridSize, static_cast<int64_t>(coreNum)));
 
     OP_LOGD(context,
             "Tiling result: mode[%s], batch[%ld], dim[%ld], baseDim[%ld], baseDimCnt[%ld], gridSize[%ld], "
             "effectiveGrid[%ld], blockDim[%u], coreNum[%u], tokenTiling[%ld,%ld], hasActivation[%d], hasBias[%d], "
-            "fnPlan[%ld], maxQueryLen[%ld].",
+            "maxQueryLen[%ld].",
             plannerModeTag, batch, dim, baseDimChoice.baseDim, baseDimChoice.baseDimCnt, baseDimChoice.gridSize,
             effectiveGridSize, blockDim, coreNum, tiling->tokenBlockSize, tiling->tokenBlockCnt,
-            static_cast<int32_t>(hasActivation), static_cast<int32_t>(hasBias), static_cast<int64_t>(fnExecutionPlan),
-            tiling->maxQueryLen);
+            static_cast<int32_t>(hasActivation), static_cast<int32_t>(hasBias), tiling->maxQueryLen);
 
     context->SetBlockDim(blockDim);
     tiling->baseDim = baseDimChoice.baseDim;
     tiling->baseDimCnt = baseDimChoice.baseDimCnt;
-    const uint32_t fnPlanKey = NormalizeFnPlanTilingKey(runModeKey, fnExecutionPlan);
     const uint32_t widthKey = NormalizeWidthTilingKey(runModeKey, static_cast<int32_t>(tiling->width));
     if (isFn && tiling->numCacheLines > 0 && tiling->hasInitialState != 0) {
         constexpr int64_t kDtypeSize = 2;
@@ -160,25 +173,28 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         const int64_t syncWorkspaceSize = static_cast<int64_t>(blockDim) * kSyncBytesPerBlock;
         const int64_t snapshotWorkspaceSize = tiling->batch * historyCount * tiling->dim * kDtypeSize;
         const int64_t workspaceSize =
-            ASCENDC_RESERVED_WORKSPACE_SIZE + syncWorkspaceSize + snapshotWorkspaceSize;
+            static_cast<int64_t>(libApiWorkspaceSize) + syncWorkspaceSize + snapshotWorkspaceSize;
         if (SetWorkspaceSize(context, static_cast<size_t>(workspaceSize)) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: SetWorkspaceSize failed.", __func__);
+        // SetWorkspaceSize 内部已在 workspace 为空时上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
         if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: SetScheduleMode(1) error", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "SetScheduleMode(1) error");
         return ge::GRAPH_FAILED;
     }
         tiling->hasInitStateWorkspace = 1;
     } else {
         if (SetWorkspaceSize(context, 0) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: SetWorkspaceSize failed.", __func__);
+        // SetWorkspaceSize 内部已在 workspace 为空时上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
         tiling->hasInitStateWorkspace = 0;
     }
 
-    const uint64_t tilingKey = GET_TPL_TILING_KEY(runModeKey, widthKey, fnPlanKey);
+    const uint32_t strideKey = isFn ? CAUSAL_CONV1D_TPL_STRIDE_4096 : static_cast<uint32_t>(updateStrideTier);
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(runModeKey, widthKey, strideKey);
     context->SetTilingKey(tilingKey);
     return ge::GRAPH_SUCCESS;
 }

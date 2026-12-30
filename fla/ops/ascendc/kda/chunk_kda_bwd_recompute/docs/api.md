@@ -119,12 +119,17 @@ const std::array<const aclTensor *, 5> l0op::ChunkKdaBwdRecompute(
     double lowerBound, const char *inputLayout,
     const aclTensor *wOut, const aclTensor *uOut,
     const aclTensor *qgOut, const aclTensor *kgOut,
-    const aclTensor *gkOut, aclOpExecutor *executor);
+    const aclTensor *gkOut, aclOpExecutor *executor,
+    const char *modelLayout = "", bool qkHeadMajor = false);
 ```
 
-返回数组顺序为 `{wOut, uOut, qgOut, kgOut, gkOut}`。`inputLayout` 在 L0/L2
-仅做字符串校验与属性透传；张量仍须满足既有 rank-4 BNSD（或总层提供的
-batch=1 视图）契约，本算子不按该串重建视图或转置。
+返回数组顺序为 `{wOut, uOut, qgOut, kgOut, gkOut}`。`inputLayout` 仅接受
+`BNSD/NTD`。独立入口使用空 `modelLayout`，保持 rank-4 head-major 契约。
+
+反向 V2 通过内部 L0 属性 `modelLayout` 传入 `BSND/BNSD/TND/NTD`。此时 q/k/v
+按模型布局读取，成对提供 rstd 时 `qkHeadMajor=true`，q/k 为 head-major 的
+q_hat/k_hat。g 固定 token-major，beta、A 和五个输出固定 head-major。
+packed 张量由调用方补 B=1 视图。两个属性均不对独立 Python/ACLNN 入口开放。
 
 ## 数学边界
 

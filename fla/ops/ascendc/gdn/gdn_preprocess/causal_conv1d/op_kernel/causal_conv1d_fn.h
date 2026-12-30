@@ -19,8 +19,8 @@
 
 namespace NsCausalConv1d {
 
-template <typename T, uint32_t widthKey, uint32_t fnPlanKey>
-class CausalConv1dFn : public CausalConv1d<T, CAUSAL_CONV1D_TPL_RUN_MODE_FN, widthKey, fnPlanKey> {
+template <typename T, uint32_t widthKey>
+class CausalConv1dFn : public CausalConv1d<T, CAUSAL_CONV1D_TPL_RUN_MODE_FN, widthKey, 0> {
 public:
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates, GM_ADDR queryStartLoc,
                                 GM_ADDR cacheIndices, GM_ADDR hasInitialState, GM_ADDR numAcceptedTokens, GM_ADDR y,
@@ -65,13 +65,13 @@ public:
     }
 };
 
-template <typename T, uint32_t widthKey, uint32_t fnPlanKey>
+template <typename T, uint32_t widthKey>
 __aicore__ inline void RunCausalConv1dFn(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates,
                                          GM_ADDR queryStartLoc, GM_ADDR cacheIndices, GM_ADDR hasInitialState,
                                          GM_ADDR numAcceptedTokens, GM_ADDR y, GM_ADDR workspace,
                                          const CausalConv1dTilingData *tilingData)
 {
-    CausalConv1dFn<T, widthKey, fnPlanKey> op;
+    CausalConv1dFn<T, widthKey> op;
     op.Init(x, weight, bias, convStates, queryStartLoc, cacheIndices, hasInitialState, numAcceptedTokens, y, workspace,
             tilingData);
     op.Process();

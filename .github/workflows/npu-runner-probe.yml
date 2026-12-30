@@ -1,0 +1,67 @@
+name: NPU runner availability
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  load-scripts:
+    if: github.ref_protected && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    outputs:
+      detect_npu: ${{ steps.load.outputs.detect_npu }}
+      run_ci_container: ${{ steps.load.outputs.run_ci_container }}
+    steps:
+      - name: Load probe scripts from the protected commit
+        id: load
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in detect_npu run_ci_container; do
+            content=$(gh api "repos/$GITHUB_REPOSITORY/contents/ci/$script.sh?ref=$GITHUB_SHA" --jq '.content' | tr -d '\r\n')
+            test -n "$content"
+            printf '%s=%s\n' "$script" "$content" >> "$GITHUB_OUTPUT"
+          done
+
+  probe:
+    name: probe-${{ matrix.platform }}
+    needs: load-scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: a2
+            image: fla-npu-ci:9.1.0-910b
+            hardware_label: arm64
+            pool_label: flash-linear-attention-npu
+          - platform: a5
+            image: fla-npu-ci:9.1.0-950
+            hardware_label: ascend950
+            pool_label: flash-linear-attention-npu-a5
+    runs-on: [self-hosted, linux, npu, fla-ci-preferred, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}"]
+    timeout-minutes: 2
+    steps:
+      - name: Prepare probe scripts
+        id: prepare
+        shell: bash
+        env:
+          DETECT_NPU: ${{ needs.load-scripts.outputs.detect_npu }}
+          RUN_CI_CONTAINER: ${{ needs.load-scripts.outputs.run_ci_container }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/npu-probe.XXXXXXXX")
+          mkdir "$dir/ci"
+          printf '%s' "$DETECT_NPU" | base64 --decode > "$dir/ci/detect_npu.sh"
+          printf '%s' "$RUN_CI_CONTAINER" | base64 --decode > "$dir/ci/run_ci_container.sh"
+          test -s "$dir/ci/detect_npu.sh"
+          test -s "$dir/ci/run_ci_container.sh"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - name: Check preferred NPU availability
+        env:
+          PROBE_DIR: ${{ steps.prepare.outputs.dir }}
+          CI_IMAGE: ${{ matrix.image }}
+          CI_REQUIRE_PRELOADED_IMAGE: 'false'
+          CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
+          CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
+        run: bash "$PROBE_DIR/ci/run_ci_container.sh" --probe-preferred

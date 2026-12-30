@@ -1,0 +1,18 @@
+name: FLA Operator Review Trigger
+
+on:
+  pull_request:
+    types: [opened]
+    # The trusted scan checks the numeric lower bound before calling the model.
+    branches: [main, 'v[0-9]+.[0-9]+.[0-9]+']
+
+# Fork PRs only signal the trusted main workflow. No checkout or secrets.
+permissions: {}
+
+jobs:
+  opened:
+    # Fork PRs cannot rely on repository variables. The main workflow checks the switch.
+    if: github.repository == 'flashserve/flash-linear-attention-npu'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Opened PR ${{ github.event.pull_request.number }}"

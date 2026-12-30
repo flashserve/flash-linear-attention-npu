@@ -883,10 +883,10 @@ globalThis.core = {
         self.assertIn('mount_args+=(-v "$host_tmpdir:$container_tmpdir")', container_script)
         self.assertIn('CI_TMPDIR must be an absolute container path', container_script)
 
-    def test_npu_matrix_enables_fail_fast(self):
+    def test_npu_matrix_disables_fail_fast(self):
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
         job = workflow["jobs"]["ascend-npu"]
-        self.assertTrue(job["strategy"]["fail-fast"])
+        self.assertIs(job["strategy"]["fail-fast"], False)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux shell test")
     def test_proxy_values_reach_later_steps_and_reject_newlines(self):
@@ -1108,6 +1108,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 (root / "ci/tests").mkdir(parents=True)
                 for source in (
                     RUN_CHECKS_PATH,
+                    REPO_ROOT / "ci/installed_opp.sh",
                     REPO_ROOT / "ci/classify_changes.py",
                     REPO_ROOT / "ci/manage_npu_ci_stage_report.py",
                 ):
@@ -1124,7 +1125,8 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                     env["FLA_NPU_BUILD_ARGS"] = inherited_build_args
                 env.update({"CI_TEST_REAL_PYTHON3": sys.executable, "CI_TEST_BUILD_ENV_LOG": str(build_log)})
                 completed = subprocess.run(
-                    ["bash", "-c", "source() { :; }; export -f source; exec bash ci/tests/parallelism.sh"],
+                    ["bash", "-c", 'source() { case "$1" in */ci/installed_opp.sh) builtin source "$@" ;; esac; }; '
+                     'export -f source; exec bash ci/tests/parallelism.sh'],
                     cwd=root, env=env, text=True, encoding="utf-8", capture_output=True, check=False,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -1399,7 +1401,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
         self.assertIn("prerequisite stage ${failed_stage} failed", script)
         self.assertIn("CI_STAGE=%q", script)
         self.assertIn("CI_OPS=%q", script)
-        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=%q", script)
+        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=false", script)
         self.assertIn('image="fla-npu-ci:9.1.0-950"', script)
         self.assertIn('dockerfile="ci/Dockerfile.ascend950"', script)
         self.assertIn("CI_TMPDIR=%q", script)
@@ -1418,6 +1420,22 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
         self.assertIn("install_latest_arch_wheel", tests_only_body)
         self.assertNotIn("test.sh", tests_only_body)
         self.assertIn("existing GDR/Example-ST stage", tests_only_body)
+
+    def test_main_wheel_searches_devcloud_and_legacy_parent_only(self):
+        script = RUN_CHECKS_PATH.read_text(encoding="utf-8")
+        install = script[script.index("install_latest_arch_wheel()"):script.index("build_opp_run_package()")]
+        for soc, tier in (("ascend910b", "a2"), ("ascend910_93", "a3"), ("ascend950", "a5")):
+            with self.subTest(soc=soc):
+                command = install + '\npython3() { printf "%s\\n" "$@"; }\ninstall_latest_arch_wheel'
+                output = subprocess.check_output(["bash", "-ec", command], env=dict(os.environ, ci_soc=soc), text=True)
+                args = output.splitlines()[1:]
+                package = f"flash-linear-attention-npu-{tier}"
+                self.assertIn("--no-index", args)
+                self.assertEqual(args[-1], f"{package}==0.*")
+                self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--find-links"], [
+                    "https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/nightly/flash-linear-attention-npu/",
+                    f"https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/{package}/",
+                ])
 
     def test_ci_contract_tests_run_outside_the_npu_environment_stage(self):
         run_checks = RUN_CHECKS_PATH.read_text(encoding="utf-8")
@@ -1493,7 +1511,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 self.assertTrue(all(item["payload"]["state"] == "pending" for item in pending))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
-    def test_prepare_reuses_only_complete_same_run_success(self):
+    def test_completed_smoke_must_validate_the_current_runtime_before_reuse(self):
         target_url = "https://github.com/example/repo/actions/runs/88"
         statuses = [
             {
@@ -1515,8 +1533,8 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
             for item in records
             if item["kind"] == "output"
         }
-        self.assertEqual(outputs["should_run"], "false")
-        self.assertFalse(any(item["kind"] == "status" for item in records))
+        self.assertEqual(outputs["should_run"], "true")
+        self.assertEqual(sum(item["kind"] == "status" for item in records), len(STATUS_CONTEXTS))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_prepare_reuse_requires_current_base_and_workflow_run_identity(self):
@@ -1888,8 +1906,10 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         names = [step.get("name", "") for step in self.matrix_steps]
         cleanup = next(index for index, name in enumerate(names) if name.startswith("清理 "))
         record = next(index for index, name in enumerate(names) if name.startswith("记录 "))
-        upload = next(index for index, name in enumerate(names) if name.startswith("上传 "))
+        step_ids = [step.get("id") for step in self.matrix_steps]
+        upload = step_ids.index("upload_results_1")
         self.assertIn("always()", self.matrix_steps[cleanup]["if"])
+        self.assertLess(step_ids.index("upload_atk_4"), cleanup)
         self.assertLess(cleanup, record)
         self.assertLess(record, upload)
 
@@ -2067,6 +2087,7 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self.assertEqual(statuses[0]["state"], "failure")
         self.assertIn("CI_STAGE='opp-package'", comment)
         self.assertIn("CI_OPS='chunk_fwd_o'", comment)
+        self.assertIn("CI_REQUIRE_PRELOADED_IMAGE='false'", comment)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_finalize_script_marks_failed_stage_and_all_downstream_checks_failed(self):

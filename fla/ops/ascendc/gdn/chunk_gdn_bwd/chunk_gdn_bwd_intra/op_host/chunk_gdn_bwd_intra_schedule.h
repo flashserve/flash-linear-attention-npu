@@ -14,10 +14,10 @@
 
 namespace optiling {
 
-// A2/A3 and A5 support runtime GVA up to 16; A6 uses the fixed GVA keys.
+// All supported architectures use runtime GVA for ratios above 4, up to 16.
 constexpr int64_t INTRA_MAX_GVA_RATIO_ARCH22 = 16;
 constexpr int64_t INTRA_MAX_GVA_RATIO_ARCH35 = 16;
-constexpr int64_t INTRA_MAX_GVA_RATIO_ARCH92 = 4;
+constexpr int64_t INTRA_MAX_GVA_RATIO_ARCH92 = 16;
 
 constexpr int64_t IntraMaxGvaRatio(bool arch22, bool arch92 = false)
 {

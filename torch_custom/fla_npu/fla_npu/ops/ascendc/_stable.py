@@ -14,6 +14,7 @@ State version after a successful call.
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import warnings
@@ -437,6 +438,7 @@ def _register_launcher(path):
     error = register(namespace.encode(), paths.encode())
     if error:
         raise RuntimeError("Stable registration failed: " + error.decode("utf-8", "replace"))
+    _install_kda_list_dispatch(namespace)
 
 
 def _check_overlay_order_capability(path: str) -> None:
@@ -694,6 +696,51 @@ def npu_recurrent_kda(
     if inplace_final_state and output_final_state:
         final_state = initial_state
     return out, final_state
+
+
+_KDA_CALLS = itertools.count()
+_KDA_LIBRARIES = {}
+
+
+def _install_kda_list_dispatch(namespace):
+    import torch
+
+    name = namespace + "::npu_kda_recoverssm_commit_compact_fused"
+    if namespace in _KDA_LIBRARIES or torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"):
+        return
+    library = torch.library.Library(namespace, "IMPL", "PrivateUse1")
+    dispatch = getattr(torch.ops, namespace)
+
+    def commit(conv, state, correction, normalized_key, decay, state_indices, *plan):
+        call = next(_KDA_CALLS)
+        try:
+            for row in itertools.zip_longest(conv, state, correction, normalized_key, decay):
+                dispatch._kda_collect_layer(state_indices, call, *row)
+            dispatch._kda_launch_layers(call, state_indices, *plan)
+        except BaseException:
+            dispatch._kda_discard_layers(state_indices, call)
+            raise
+
+    library.impl("npu_kda_recoverssm_commit_compact_fused", commit)
+    _KDA_LIBRARIES[namespace] = library
+
+
+def npu_kda_recoverssm_commit_compact_fused(
+    conv, state, correction, normalized_key, decay,
+    state_indices, state_commit_lens, final_state_indices,
+    boundary_commit_lens=None, boundary_state_indices=None, boundary_recovery_lens=None,
+    *, align_mode=False, null_block_id=-1,
+):
+    """Replay the accepted records and compact the supplied convolution and state pages in place."""
+    conv, state = list(conv), list(state)
+    for page in itertools.chain(conv, state):
+        _refuse_grad_state("npu_kda_recoverssm_commit_compact_fused", page)
+    _op("npu_kda_recoverssm_commit_compact_fused")(
+        conv, state, list(correction), list(normalized_key), list(decay),
+        state_indices, state_commit_lens, final_state_indices,
+        boundary_commit_lens, boundary_state_indices, boundary_recovery_lens,
+        align_mode, null_block_id, _current_stream_ptr())
+    _increment_version()(conv + state)
 
 
 # ---------------------------------------------------------------------------
@@ -1120,6 +1167,31 @@ def _reject_conv1d_scheduling(**values):
             "Ascend operator: " + ", ".join(enabled))
 
 
+def _conv1d_query_start_loc_values(query_start_loc, query_start_loc_cpu):
+    """Host view of ``query_start_loc`` for ``validate_data``.
+
+    Only called when validation is requested: reading a device tensor syncs
+    the stream, which the normal hot path must not pay for.
+    """
+
+    if query_start_loc_cpu is not None:
+        return [int(value) for value in query_start_loc_cpu]
+    if query_start_loc is None:
+        return None
+    return [int(value) for value in query_start_loc.detach().cpu().tolist()]
+
+
+def _validate_conv1d_query_start_loc(values, *, total_tokens):
+    if len(values) < 2:
+        raise ValueError("query_start_loc must contain at least [0, total_tokens]")
+    if values[0] != 0 or values[-1] != total_tokens:
+        raise ValueError(
+            "query_start_loc must start at 0 and end at "
+            f"{total_tokens}, got ({values[0]}, {values[-1]})")
+    if any(left > right for left, right in zip(values, values[1:])):
+        raise ValueError(f"query_start_loc must be non-decreasing, got {values}")
+
+
 def npu_causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1168,6 +1240,12 @@ def npu_causal_conv1d_fn(
         "none" if activation is None else str(activation))
     if code is None:
         code = _conv1d_activation_code(activation)
+    if validate_data:
+        qsl_values = _conv1d_query_start_loc_values(
+            query_start_loc, query_start_loc_cpu)
+        if qsl_values is not None:
+            _validate_conv1d_query_start_loc(
+                qsl_values, total_tokens=x.shape[0])
     stream = _current_stream_ptr()
     op = _OP_CACHE.get("npu_causal_conv1d_fn")
     if op is None:
@@ -1211,8 +1289,6 @@ def npu_gdn_recoverssm_commit_compact_fused(
     if not isinstance(null_block_id, int) or not isinstance(align_mode, bool):
         raise TypeError("GDN expects an integer null_block_id and a boolean align_mode")
     device = state_indices.device
-    plan = (state_indices, final_state_indices, state_commit_lens, boundary_state_indices,
-            boundary_recovery_lens, boundary_commit_lens)
     # Autograd metadata does not cross the Stable ABI. Device and stride
     # checks run in the native adapter before ACL tensor descriptors are built.
     for pages in (convstates, state):
@@ -1227,7 +1303,9 @@ def npu_gdn_recoverssm_commit_compact_fused(
         try:
             for layer in zip(*groups):
                 collect(call, *layer)
-            launch(call, *plan, null_block_id, align_mode, _current_stream_ptr())
+            launch(call, state_indices, final_state_indices, state_commit_lens,
+                   boundary_state_indices, boundary_recovery_lens, boundary_commit_lens,
+                   null_block_id, align_mode, _current_stream_ptr())
         except BaseException:
             discard(state_indices, call)
             raise
@@ -1269,6 +1347,20 @@ def npu_causal_conv1d_update(
         "none" if activation is None else str(activation))
     if code is None:
         code = _conv1d_activation_code(activation)
+    if validate_data:
+        qsl_values = _conv1d_query_start_loc_values(
+            query_start_loc, query_start_loc_cpu)
+        if qsl_values is not None:
+            _validate_conv1d_query_start_loc(
+                qsl_values, total_tokens=x.shape[0])
+            observed_max = max(
+                (right - left for left, right in zip(
+                    qsl_values, qsl_values[1:])),
+                default=0)
+            if max_query_len >= 0 and max_query_len < observed_max:
+                raise ValueError(
+                    f"max_query_len={max_query_len} is smaller than the "
+                    f"observed segment length {observed_max}")
     stream = _current_stream_ptr()
     op = _OP_CACHE.get("npu_causal_conv1d_update")
     if op is None:
@@ -1966,7 +2058,7 @@ def npu_chunk_gated_delta_rule_bwd_finalize(
         scale=None, chunk_size=64, use_qk_l2_norm_in_kernel=False,
         use_beta_sigmoid_in_kernel=False, use_gate_in_kernel=False,
         state_v_first=False, use_exp2=True):
-    """Dispatch A2/A3 explicitly and preserve the Ascend950 finalize path."""
+    """Dispatch A2/A3 explicitly; A5/A6 share the original finalize call."""
 
     import torch
 
@@ -1985,10 +2077,10 @@ def npu_chunk_gated_delta_rule_bwd_finalize(
             use_gate_in_kernel=use_gate_in_kernel,
             state_v_first=state_v_first, use_exp2=use_exp2,
         )
-    if not device_name.startswith("Ascend950"):
+    if not device_name.startswith(("Ascend950", "Ascend960")):
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_bwd_finalize only supports Ascend "
-            f"950, got {device_name}.")
+            f"950 or 960, got {device_name}.")
     if use_gate_in_kernel:
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_bwd_finalize: use_gate_in_kernel only "
@@ -2109,14 +2201,14 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
                       state_v_first=False, implementation="auto",
                       q_rstd=None, k_rstd=None, layout="BNSD", use_beta_sigmoid_in_kernel=False,
                       allow_neg_eigval=False, beta_eff=None):
-    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5 V2.
+    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5/A6 V2.
 
     layout controls q/k/v and dq/dk/dv (BNSD/BSND/NTD/TND).
     With q_rstd/k_rstd, q/k are saved head-major normalized tensors.
     do/raw_g/beta and dg/db are always token-major. With fused sigmoid,
     beta is original logits and beta_eff is required FP32 head-major cache.
     Without fused sigmoid beta is effective beta and beta_eff must be None.
-    A5 V2 reserves fused sigmoid: beta_eff=None and both sigmoid flags False.
+    A5/A6 V2 reserve fused sigmoid: beta_eff=None and both sigmoid flags False.
     All saved Token caches are head-major. 4D varlen calls require B=1.
     dg/db follow raw_g/beta dtypes; A_log/dt_bias and dA/dbias are FP32.
     """
@@ -2374,6 +2466,7 @@ def npu_merge_fwd_bwd_kernel(
 # exactly one side declares the contract for a given backend.
 for _contract_op in (
         "npu_gdn_recoverssm_commit_compact_fused",
+        "npu_kda_recoverssm_commit_compact_fused",
         "npu_causal_conv1d_fn",
         "npu_causal_conv1d_update",
         "npu_recurrent_gated_delta_rule",

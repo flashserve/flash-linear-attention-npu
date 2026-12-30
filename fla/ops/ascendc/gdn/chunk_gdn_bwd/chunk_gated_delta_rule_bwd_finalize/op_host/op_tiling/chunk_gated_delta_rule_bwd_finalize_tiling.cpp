@@ -20,6 +20,64 @@ using namespace GDN;
 namespace optiling {
 namespace {
 
+// 0: generic/reordered metadata; >0: canonical equal-length sequences;
+// -1: canonical packed chunks with all internal sequence boundaries aligned.
+// <=-2: up to four canonical sequences, with three 20-bit prefix lengths
+// packed as -2 - (length0 | length1 << 20 | length2 << 40).
+int64_t CanonicalChunkSchedule(
+    const int64_t *cu, int64_t cuSize, const int64_t *pairs, int64_t pairSize,
+    int64_t tokens, int64_t chunkSize)
+{
+    if (cu == nullptr || pairs == nullptr || cuSize < 2 || pairSize <= 0 ||
+        pairSize % 2 != 0 || tokens <= 0 || chunkSize <= 0 || cu[0] != 0) {
+        return 0;
+    }
+    const int64_t seqs = cuSize - 1;
+    if (cu[seqs] != tokens) { return 0; }
+    constexpr int64_t packedSequenceLimit = 4;
+    constexpr uint32_t prefixLengthBits = 20;
+    constexpr uint64_t prefixLengthMask = (uint64_t{1} << prefixLengthBits) - 1;
+    constexpr int64_t packedModeBase = -2;
+    static_assert((packedSequenceLimit - 1) * prefixLengthBits < 63);
+    bool uniform = true;
+    bool aligned = true;
+    bool packable = seqs <= packedSequenceLimit;
+    uint64_t packedLengths = 0;
+    int64_t firstLength = 0;
+    for (int64_t seq = 0; seq < seqs; ++seq) {
+        if (cu[seq] < 0 || cu[seq] > tokens || cu[seq + 1] < cu[seq] ||
+            cu[seq + 1] > tokens) { return 0; }
+        const int64_t length = cu[seq + 1] - cu[seq];
+        if (seq == 0) { firstLength = length; }
+        uniform = uniform && length == firstLength;
+        if (seq + 1 < seqs) {
+            aligned = aligned && cu[seq + 1] % chunkSize == 0;
+            if (packable && static_cast<uint64_t>(length) <= prefixLengthMask) {
+                packedLengths |= static_cast<uint64_t>(length) << (seq * prefixLengthBits);
+            } else {
+                packable = false;
+            }
+        }
+    }
+    if ((!uniform || firstLength <= 0) && !aligned && !packable) { return 0; }
+    int64_t record = 0;
+    const int64_t records = pairSize / 2;
+    for (int64_t seq = 0; seq < seqs; ++seq) {
+        const int64_t length = cu[seq + 1] - cu[seq];
+        const int64_t chunks = length / chunkSize + (length % chunkSize != 0);
+        if (chunks > records - record) { return 0; }
+        for (int64_t local = 0; local < chunks; ++local, ++record) {
+            if (pairs[2 * record] != seq || pairs[2 * record + 1] != local) { return 0; }
+        }
+    }
+    if (record != records) { return 0; }
+    if (uniform && firstLength > 0) {
+        return firstLength / chunkSize + (firstLength % chunkSize != 0);
+    }
+    if (aligned) { return -1; }
+    return packable ? packedModeBase - static_cast<int64_t>(packedLengths) : 0;
+}
+
 std::string ShapeText(const gert::StorageShape *storage)
 {
     if (storage == nullptr) {
@@ -93,9 +151,8 @@ bool CheckRank(const gert::StorageShape *shape, size_t rank)
     return shape != nullptr && shape->GetStorageShape().GetDimNum() == rank;
 }
 
-ge::graphStatus ValidateShapes(gert::TilingContext *context,
-                               GDN::ChunkGatedDeltaRuleBwdFinalizeTilingData &tiling,
-                               bool stateVFirst, int64_t inputLayout)
+ge::graphStatus ValidateShapes(gert::TilingContext *context, ChunkGatedDeltaRuleBwdFinalizeTilingData &tiling,
+                               bool stateVFirst, FinalizeLayout::Layout inputLayout, bool isArch92)
 {
     // 先从真实输入 shape 提取运行时规格，再校验当前仅支持的 64/128 档位；
     // 禁止用编译期常量代替 shape 推导结果写入 tiling data。
@@ -138,10 +195,10 @@ ge::graphStatus ValidateShapes(gert::TilingContext *context,
     const gert::Shape h = hShape->GetStorageShape();
     const gert::Shape dh = dhShape->GetStorageShape();
     tiling.B = q.GetDim(0);
-    tiling.HK = (inputLayout == GDN::FinalizeLayout::BSND) ? q.GetDim(2) : q.GetDim(1);
-    tiling.T = (inputLayout == GDN::FinalizeLayout::BSND) ? q.GetDim(1) : q.GetDim(2);
+    tiling.HK = (inputLayout == FinalizeLayout::BSND) ? q.GetDim(2) : q.GetDim(1);
+    tiling.T = (inputLayout == FinalizeLayout::BSND) ? q.GetDim(1) : q.GetDim(2);
     tiling.K = q.GetDim(3);
-    tiling.HV = (inputLayout == GDN::FinalizeLayout::BSND) ? v.GetDim(2) : v.GetDim(1);
+    tiling.HV = (inputLayout == FinalizeLayout::BSND) ? v.GetDim(2) : v.GetDim(1);
     tiling.V = v.GetDim(3);
     tiling.chunkSize = a.GetDim(3);
     if (tiling.B <= 0 || tiling.HK <= 0 || tiling.HV <= 0 || tiling.T <= 0) {
@@ -165,12 +222,13 @@ ge::graphStatus ValidateShapes(gert::TilingContext *context,
     tiling.headRatio = tiling.HV / tiling.HK;
     if (tiling.HV % tiling.HK != 0 || tiling.headRatio < 1 || tiling.headRatio > FinalizeHost::kA5PublishedMaxG) {
         const std::string actual = "HK=" + std::to_string(tiling.HK) + ", HV=" + std::to_string(tiling.HV);
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "HV/HK", actual, "integer in [1, 16] on A5");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "HV/HK", actual,
+            isArch92 ? "integer in [1, 16] on A6" : "integer in [1, 16] on A5");
         return ge::GRAPH_FAILED;
     }
 
     if (k.GetDim(0) != tiling.B ||
-                    ((inputLayout == GDN::FinalizeLayout::BSND) ?
+                    ((inputLayout == FinalizeLayout::BSND) ?
                          (k.GetDim(1) != tiling.T || k.GetDim(2) != tiling.HK) :
                          (k.GetDim(1) != tiling.HK || k.GetDim(2) != tiling.T)) ||
                     k.GetDim(3) != tiling.K) {
@@ -186,7 +244,7 @@ ge::graphStatus ValidateShapes(gert::TilingContext *context,
         return ge::GRAPH_FAILED;
     }
     if (v.GetDim(0) != tiling.B ||
-                    ((inputLayout == GDN::FinalizeLayout::BSND) ? (v.GetDim(1) != tiling.T || v.GetDim(2) != tiling.HV)
+                    ((inputLayout == FinalizeLayout::BSND) ? (v.GetDim(1) != tiling.T || v.GetDim(2) != tiling.HV)
                                        : (v.GetDim(1) != tiling.HV || v.GetDim(2) != tiling.T)) ||
                     vNew.GetDim(0) != tiling.B || vNew.GetDim(1) != tiling.HV ||
                     vNew.GetDim(2) != tiling.T || vNew.GetDim(3) != tiling.V ||
@@ -234,11 +292,9 @@ ge::graphStatus ValidateShapes(gert::TilingContext *context,
     return ge::GRAPH_SUCCESS;
 }
 
-} // namespace
-
-ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *context)
+ge::graphStatus TilingFinalize(gert::TilingContext *context)
 {
-    auto *tiling = context->GetTilingData<GDN::ChunkGatedDeltaRuleBwdFinalizeTilingData>();
+    auto *tiling = context->GetTilingData<ChunkGatedDeltaRuleBwdFinalizeTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
     auto attrs = context->GetAttrs();
     OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
@@ -253,20 +309,19 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
         OP_LOGE_WITH_INVALID_ATTR(context->GetNodeName(), "layout", qkvLayout, "BNSD, BSND, NTD or TND");
         return ge::GRAPH_FAILED;
     }
-    const int64_t layoutValue =
-        (std::strcmp(qkvLayout, "BSND") == 0 || std::strcmp(qkvLayout, "TND") == 0)
-            ? GDN::FinalizeLayout::BSND : GDN::FinalizeLayout::BNSD;
+    const FinalizeLayout::Layout layoutValue = (std::strcmp(qkvLayout, "BSND") == 0 || std::strcmp(qkvLayout, "TND") == 0)
+        ? FinalizeLayout::BSND : FinalizeLayout::BNSD;
     tiling->layout = layoutValue;
-    // A2/A3 使用私有 tiling；A5 保留基线属性读取、shape 和 workspace 流程。
-    const platform_ascendc::PlatformAscendC routePlatform(context->GetPlatformInfo());
-    const auto npuArch = routePlatform.GetCurNpuArch();
+    const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    const auto npuArch = platform.GetCurNpuArch();
     if (npuArch == NpuArch::DAV_2201) {
-        return gdn_finalize_arch22::Tiling(context, routePlatform);
+        return gdn_finalize_arch22::Tiling(context, platform);
     }
-    if (npuArch != NpuArch::DAV_3510) {
+    const bool isArch92 = (npuArch == NpuArch::DAV_9201);
+    if (!isArch92 && npuArch != NpuArch::DAV_3510) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             context->GetNodeName(), "npuArch", std::to_string(static_cast<int32_t>(npuArch)),
-            "only DAV_3510 reaches this path; DAV_2201 uses the arch22 private tiling");
+            "DAV_3510 or DAV_9201");
         return ge::GRAPH_FAILED;
     }
     // 必选输入判空必须先于 ValidateShapes 的 rank 检查：
@@ -281,7 +336,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "dh");
         return ge::GRAPH_FAILED;
     }
-    if (ValidateShapes(context, *tiling, stateVFirstValue, layoutValue) != ge::GRAPH_SUCCESS) {
+    if (ValidateShapes(context, *tiling, stateVFirstValue, layoutValue, isArch92) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
 
@@ -340,7 +395,8 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
     } else {
         tiling->seqNum = tiling->B;
         tiling->chunkNumForT = CeilDiv(tiling->T, tiling->chunkSize);
-        if (tiling->headRatio > 4 && tiling->B > std::numeric_limits<int64_t>::max() / tiling->chunkNumForT) {
+        if ((isArch92 || tiling->headRatio > 4) &&
+            tiling->B > std::numeric_limits<int64_t>::max() / tiling->chunkNumForT) {
             const std::string actual = "B=" + std::to_string(tiling->B) +
                 ", chunksPerSequence=" + std::to_string(tiling->chunkNumForT);
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "chunk count", actual,
@@ -368,9 +424,20 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
         return ge::GRAPH_FAILED;
     }
 
-    const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-    const uint32_t aicCoreNum = std::max<uint32_t>(1, platform.GetCoreNumAic());
-    constexpr int64_t maxHeadsPerTask = 4;
+    if (isArch92 && tiling->isVariable != 0) {
+        const auto *cuTensor = context->GetOptionalInputTensor(INPUT_CU_SEQLENS_IDX);
+        const auto *pairTensor = context->GetOptionalInputTensor(INPUT_CHUNK_INDICES_IDX);
+        if (cuTensor != nullptr && pairTensor != nullptr &&
+            cuTensor->GetDataType() == ge::DT_INT64 && pairTensor->GetDataType() == ge::DT_INT64) {
+            tiling->chunkNumForT = CanonicalChunkSchedule(
+                cuTensor->GetData<int64_t>(), tiling->seqNum + 1,
+                pairTensor->GetData<int64_t>(), tiling->totalChunkNum * 2, tiling->T, tiling->chunkSize);
+        }
+    }
+
+    const uint32_t availableCoreNum = std::min<uint32_t>(platform.GetCoreNumAic(), platform.GetCoreNumAiv());
+    const uint32_t aicCoreNum = std::max<uint32_t>(1, availableCoreNum);
+    const int64_t maxHeadsPerTask = isArch92 ? 3 : 4;
     if (tiling->totalChunkNum > std::numeric_limits<int64_t>::max() / tiling->HK) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "chunkCount,HK",
             std::to_string(tiling->totalChunkNum) + "," + std::to_string(tiling->HK),
@@ -379,7 +446,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
     }
     const int64_t totalGvaTaskNum = tiling->totalChunkNum * tiling->HK;
     if (tiling->headRatio > maxHeadsPerTask) {
-        // One logical task owns a complete (chunk, HK); four HVs per window.
+        // One logical task owns a complete (chunk, HK) across physical windows.
         tiling->taskGroupSize = maxHeadsPerTask;
         tiling->headGroupNum = tiling->HK;
         tiling->taskNum = totalGvaTaskNum;
@@ -403,6 +470,15 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
             return ge::GRAPH_FAILED;
         }
         tiling->taskNum = tiling->totalChunkNum * tiling->headGroupNum;
+    }
+
+    // Only underfilled G=2..4 uses one independent HV per task. S15 is
+    // deferred until one final AIV-only barrier, so no core races on dq/dk.
+    if (isArch92 && tiling->headRatio > 1 && tiling->headRatio <= 4 &&
+        totalGvaTaskNum < aicCoreNum) {
+        tiling->taskGroupSize = 1;
+        tiling->headGroupNum = tiling->HV;
+        tiling->taskNum = totalGvaTaskNum * tiling->headRatio;
     }
 
     const auto qDesc = context->GetInputDesc(INPUT_Q_IDX);
@@ -565,15 +641,37 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
     tiling->stateVFirst = stateVFirstValue ? 1 : 0;
 
     const uint32_t blockDim = std::max<uint32_t>(1, std::min<uint64_t>(aicCoreNum, tiling->taskNum));
-    // AIC/AIV 最多跨一个 task group 重叠。每个 AIC 使用两套固定
-    // HEAD window 奇偶轮转，避免 workspace 随逻辑 task 数增长。
+    const bool splitGva = isArch92 && tiling->headRatio > 1 && tiling->taskGroupSize == 1;
+    const uint64_t selectedCg = isArch92 ?
+        static_cast<uint64_t>(std::min<int64_t>(3, tiling->taskGroupSize)) : 4;
+    if (isArch92) {
+        uint64_t ubBytes = 0;
+        uint64_t l1Bytes = 0;
+        platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
+        platform.GetCoreMemSize(platform_ascendc::CoreMemType::L1, l1Bytes);
+        constexpr uint64_t ubMainBytesPerHead = 124 * 1024;
+        constexpr uint64_t prefetchStateBytesPerHead = 2 * 128 * 128 * sizeof(uint16_t);
+        constexpr uint64_t l1BytesPerHead = 152 * 1024;
+        const uint64_t requiredUb = selectedCg * (ubMainBytesPerHead +
+            (selectedCg <= 2 ? prefetchStateBytesPerHead : 0));
+        const uint64_t requiredL1 = selectedCg * l1BytesPerHead;
+        if (availableCoreNum == 0 || ubBytes < requiredUb || l1Bytes < requiredL1) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "A6 core/UB/L1 capacity",
+                std::to_string(availableCoreNum) + "," + std::to_string(ubBytes) + "," + std::to_string(l1Bytes),
+                "at least one AIC/AIV pair and sufficient memory for the selected CG policy");
+            return ge::GRAPH_FAILED;
+        }
+    }
     const uint64_t vectorBytes = static_cast<uint64_t>(tiling->chunkSize) * tiling->K * sizeof(uint16_t);
-    constexpr uint64_t workspaceBufferCount = 8; // 2 windows * 4 HEADs
+    const uint64_t workspaceWindowCount = isArch92 ? 3 : 2;
+    const uint64_t workspaceBufferCount = workspaceWindowCount * selectedCg;
     constexpr uint64_t workspaceRegionCount = 7;
     const uint64_t privateBytes = tiling->headRatio > 4 ?
         static_cast<uint64_t>(blockDim) * 2 * GDN::GVA_ACC_CORE_BYTES : 0;
+    const uint64_t partialBytes = splitGva ?
+        static_cast<uint64_t>(tiling->taskNum) * 2 * vectorBytes : 0;
     const uint64_t userWorkspace = static_cast<uint64_t>(blockDim) *
-        workspaceBufferCount * workspaceRegionCount * vectorBytes + privateBytes;
+        workspaceBufferCount * workspaceRegionCount * vectorBytes + privateBytes + partialBytes;
     if (userWorkspace > std::numeric_limits<size_t>::max() - platform.GetLibApiWorkSpaceSize()) {
         const std::string actual = "userBytes=" + std::to_string(userWorkspace) +
             ", systemBytes=" + std::to_string(platform.GetLibApiWorkSpaceSize());
@@ -596,6 +694,13 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *conte
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;
+}
+
+} // namespace
+
+ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdFinalize(gert::TilingContext *context)
+{
+    return TilingFinalize(context);
 }
 
 ge::graphStatus TilingPrepareForChunkGatedDeltaRuleBwdFinalize(gert::TilingParseContext *context)

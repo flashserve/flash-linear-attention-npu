@@ -305,9 +305,9 @@ class ManagedRunWorkflowTest(unittest.TestCase):
 
     def build_adapter_ci(self):
         source = (REPO_ROOT / "ci/run_checks.sh").read_text(encoding="utf-8")
-        names = ["configure_installed_fla_npu_opp", "install_custom_opp_package", "build_pytorch_adapter"]
+        names = ["install_custom_opp_package", "build_pytorch_adapter"]
         env = self.env.copy()
-        script = "set -euo pipefail\n"
+        script = "set -euo pipefail\n" + (REPO_ROOT / "ci/installed_opp.sh").read_text(encoding="utf-8")
         # A real Python without site-packages makes the no-wheel case
         # independent of whatever is installed on the test machine.
         bin_dir = self.root / "bin"

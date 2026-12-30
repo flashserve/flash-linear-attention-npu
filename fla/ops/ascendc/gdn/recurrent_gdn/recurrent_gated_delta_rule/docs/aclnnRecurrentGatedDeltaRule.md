@@ -18,22 +18,27 @@
 
 - 接口功能：完成变步长的Recurrent Gated Delta Rule计算。
 
-- 计算公式：
+Recurrent Gated Delta Rule（循环门控Delta规则，RGDR）是一种应用于循环神经网络的算子，也被应用于一种线性注意力机制中。
+在每个时间步 $`t`$，网络根据当前的输入 $`q_t`$、$`k_t`$、$`v_t`$ 和上一个隐藏状态 $`S_{t-1}`$，计算当前的注意力输出 $`o_t`$ 和新的隐藏状态 $`S_t`$。
+在这个过程中，门控单元会决定有多少新信息存入隐藏状态，以及有多少旧信息需要被遗忘。
 
-  Recurrent Gated Delta Rule（循环门控Delta规则，RGDR）是一种应用于循环神经网络的算子，也被应用于一种线性注意力机制中。
-  在每个时间步 $t$，网络根据当前的输入 $q_t$、$k_t$、$v_t$ 和上一个隐藏状态 $S_{t-1}$，计算当前的注意力输出 $o_t$ 和新的隐藏状态 $S_t$。
-  在这个过程中，门控单元会决定有多少新信息存入隐藏状态，以及有多少旧信息需要被遗忘。
+```math
+\begin{aligned}
+\widetilde{S}_t &= \alpha_t S_{t-1}, \\
+S_t &= \widetilde{S}_t + \beta_t (v_t - \widetilde{S}_t k_t) k_t^{\mathsf{T}}.
+\end{aligned}
+```
 
-  $$
-  S_t := S_{t-1}(\alpha_t Diag(\alpha_{kt})(I - \beta_t k_t k_t^T)) + \beta_t v_t k_t^T = \alpha_t Diag(\alpha_{kt})S_{t-1} + \beta_t (v_t - \alpha_t Diag(\alpha_{kt})S_{t-1}k_t)k_t^T
-  $$
+```math
+o_t = S_t (s q_t).
+```
 
-  $$
-  o := \frac{S_t q_t}{\sqrt{d_k}}
-  $$
+其中，$`S_{t-1}, \widetilde{S}_t, S_t \in \mathbb{R}^{d_v \times d_k}`$，
+$`q_t, k_t \in \mathbb{R}^{d_k}`$，$`v_t, o_t \in \mathbb{R}^{d_v}`$，
+$`\alpha_t`$ 和 $`\beta_t`$ 分别为当前时间步的标量衰减系数和更新系数，
+$`s`$ 为调用时传入的 `scaleValue`。
 
-  其中，$S_{t-1},S_t \in R^{d_v \times d_k}$，$q_t, k_t \in R^{d_k}$，$v_t \in R^{d_v}$，$\alpha_t \in R$，$\alpha_k \in R^{d_k}$，$\beta_t \in R$，$o \in R^{d_v}$
-
+启用融合预处理时，$`q_t`$、$`k_t`$ 和 $`\beta_t`$ 使用相应开关处理后的值，$`\alpha_t`$ 由有效门控值取指数得到。
 
 ## 函数原型
 
@@ -78,16 +83,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
 
 - 参数说明
 
-  <table style="undefined; table-layout: fixed; width: 1450px"><colgroup>
-  <col style="width: 170px">
-  <col style="width: 120px">
-  <col style="width: 300px">
-  <col style="width: 350px">
-  <col style="width: 100px">
-  <col style="width: 100px">
-  <col style="width: 165px">
-  <col style="width: 145px">
-  </colgroup>
+  <table>
   <thead>
     <tr>
       <th>参数名</th>
@@ -105,7 +101,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>query</td>
       <td>输入</td>
       <td>公式中的q。</td>
-      <td><ul><li>不支持空Tensor。</li></td>
+      <td><ul><li>不支持空Tensor。</li></ul></td>
       <td>BFLOAT16</td>
       <td>ND</td>
       <td>(T, Nk, Dk)</td>
@@ -115,7 +111,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>key</td>
       <td>输入</td>
       <td>公式中的k。</td>
-      <td><ul><li>不支持空Tensor。</li></td>
+      <td><ul><li>不支持空Tensor。</li></ul></td>
       <td>BFLOAT16</td>
       <td>ND</td>
       <td>(T, Nk, Dk)</td>
@@ -125,7 +121,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>value</td>
       <td>输入</td>
       <td>公式中的v。</td>
-      <td><ul><li>不支持空Tensor。</li></td>
+      <td><ul><li>不支持空Tensor。</li></ul></td>
       <td>BFLOAT16</td>
       <td>ND</td>
       <td>(T, Nv, Dv)</td>
@@ -135,7 +131,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>beta</td>
       <td>输入</td>
       <td>公式中的β。</td>
-      <td><ul><li>不支持空Tensor。</li></td>
+      <td><ul><li>不支持空Tensor。</li></ul></td>
       <td>BFLOAT16、FLOAT32</td>
       <td>ND</td>
       <td>(T, Nv)</td>
@@ -145,7 +141,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>stateRef</td>
       <td>输入&输出</td>
       <td>状态矩阵，公式中的S。</td>
-      <td><ul><li>不支持空Tensor。支持 K 轴连续、无内部重叠的正 stride Tensor，不得与其他输入或 out 重叠。</li></td>
+      <td><ul><li>不支持空Tensor。支持 K 轴连续、无内部重叠的正 stride Tensor，不得与其他输入或 out 重叠。</li></ul></td>
       <td>BFLOAT16、FLOAT32</td>
       <td>ND</td>
       <td>(BlockNum, Nv, Dv, Dk)</td>
@@ -165,7 +161,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>ssmStateIndices</td>
       <td>输入</td>
       <td>输入序列到状态矩阵的映射索引。</td>
-      <td><ul><li>不支持空Tensor。</li><li>一维按 token 顺序存储索引；二维每行对应一个请求，W 需覆盖有效长度和初始 State 索引位置。</li><li>有效索引位于[0, BlockNum)；请求间不得重叠写 State，也不得覆盖其他请求的初始 State。</li></td>
+      <td><ul><li>不支持空Tensor。</li><li>一维按 token 顺序存储索引；二维每行对应一个请求，W 需覆盖有效长度和初始 State 索引位置。</li><li>有效索引位于[0, BlockNum)；请求间不得重叠写 State，也不得覆盖其他请求的初始 State。</li></ul></td>
       <td>INT32</td>
       <td>ND</td>
       <td>(T,) 或 (B, W)</td>
@@ -175,7 +171,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>g</td>
       <td>输入</td>
       <td>衰减系数，公式中的α=e^g。</td>
-      <td><ul><li>不支持空Tensor。</li><li>传入nullptr时不衰减；useGateInKernel为true时必须提供，并与aLog一起计算融合 gate。</li></td>
+      <td><ul><li>不支持空Tensor。</li><li>传入nullptr时不衰减；useGateInKernel为true时必须提供，并与aLog一起计算融合 gate。</li></ul></td>
       <td>BFLOAT16、FLOAT32</td>
       <td>ND</td>
       <td>(T, Nv)</td>
@@ -195,7 +191,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
       <td>numAcceptedTokens</td>
       <td>输入</td>
       <td>每个序列接受的token数量。</td>
-      <td><ul><li>可传入nullptr，默认每个请求取1。</li><li>非空请求的一维索引范围为[1, actualSeqLengths[i+1]]，二维索引范围为[1, W]；空请求不读取该值。</li></td>
+      <td><ul><li>可传入nullptr，默认每个请求取1。</li><li>非空请求的一维索引范围为[1, actualSeqLengths[i+1]]，二维索引范围为[1, W]；空请求不读取该值。</li></ul></td>
       <td>INT32</td>
       <td>ND</td>
       <td>(B,)</td>
@@ -224,7 +220,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
     <tr>
       <td>scaleValue</td>
       <td>输入</td>
-      <td>query的缩放因子，对应公式中的 1/sqrt(d_k)。</td>
+      <td>query 的缩放因子，对应公式中的 s。</td>
       <td>必须为有限浮点数。</td>
       <td>FLOAT</td>
       <td>-</td>
@@ -274,7 +270,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
     <tr>
       <td>out</td>
       <td>输出</td>
-      <td>公式中的o。</td>
+      <td>公式中的 o_t。</td>
       <td>连续Tensor，不得与输入或State重叠；无效前缀的输出没有数值语义。</td>
       <td>BFLOAT16</td>
       <td>ND</td>
@@ -301,11 +297,7 @@ aclnnStatus aclnnRecurrentGatedDeltaRule(
   aclnnStatus： 返回状态码，参数约束与错误行为见[接口文档](api.md#校验与异常)。
 
   第一段接口完成入参校验，出现以下场景时报错：
-  <table style="undefined;table-layout: fixed; width: 1050px"><colgroup>
-  <col style="width: 250px">
-  <col style="width: 130px">
-  <col style="width: 670px">
-  </colgroup>
+  <table>
   <thead>
     <tr>
       <th>返回值</th>
@@ -345,11 +337,7 @@ actualSeqLengths、ssmStateIndices和numAcceptedTokens的设备端数值约束�
 ## aclnnRecurrentGatedDeltaRule
 
 - 参数说明
-  <table style="undefined;table-layout: fixed; width: 1050px"><colgroup>
-  <col style="width: 250px">
-  <col style="width: 130px">
-  <col style="width: 670px">
-  </colgroup>
+  <table>
   <thead>
     <tr>
       <th>参数名</th>
