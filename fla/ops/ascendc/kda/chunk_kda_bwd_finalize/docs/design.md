@@ -13,7 +13,9 @@ dA/dbias 不受其控制。op 定义另有内部可选 string 属性 `model_layo
 A2/A3 使用现有 outputTokenMajor：token-major 地址为 `(b*T+t)*H+h`，
 head-major 地址为 `(b*H+h)*T+t`。dg 按 D=128 展开，db 为标量。
 token-major 行间跳过 H-1 个 head；head-major 行间无间隔。
-db 的 UB 每行保持 32 字节对齐，用已有 DataCopyPad 写回，无额外 Cast/Transpose。
+db 写出按 gateOutputTokenMajor 选择。跨头写出时，每行在 UB 中按 32 字节对齐。
+同一头的 token 连续时，向独立输出槽写入连续的 FP32 值或转换后的 BF16 值，
+每片只发一笔 DataCopyPad，字节数为有效行数乘以 db 元素大小。
 
 A5 的 GatePost 和 dBeta 写回复用 FinalizeOutputOffset，并按布局标记选择 GM stride。
 总接口内部将同一公开 layout 传给 `output_layout` 与 `model_layout`：
@@ -42,8 +44,9 @@ A5 的 GatePost 和 dBeta 写回复用 FinalizeOutputOffset，并按布局标记
 ## Gradient dtype writeback
 
 All gate arithmetic, chunk partials and parameter reductions remain FP32.
-The A2/A3 final gate stage casts dg with CAST_RINT into the retired raw-gate
-input slot before DMA, then waits for MTE3 before that slot is reused by MTE2.
+The A2/A3 final gate stage writes FP32 dg directly or uses CAST_RINT to pack
+BF16 dg after reduction. MTE3 completion protects each output slot before its
+next vector write and both slots at the band boundary.
 The A5 gate stage uses its retired raw-gate tile at UB[176,208) KiB for the
 BF16 result; the existing stage7 MTE3-to-MTE2 event protects its lifetime.
 No UB allocation or workspace size changes are needed.
@@ -66,10 +69,50 @@ Finalize 的 raw_g/beta 支持 BF16/FP32，dg/dbeta 跟随对应输入；A_log/d
 固定 FP32。FP32 累计量 gk、d_aqk、dq_raw、归约 workspace 不变，独立 Finalize 的
 output_layout 仍控制五个逐 token 梯度。
 
-A2/A3 Stage11 将 BF16 raw_g 读入既有 raw 槽，在每个 tile 的临时区尚未使用时扩展为
-FP32（compact 使用 [184,192) KiB product 区，其他路径使用 [128,136) KiB q 区），
-再复制回 raw 槽，避免重叠 Cast；A_log 和 dt_bias 直接按 FP32 读取。双缓冲事件继续保护
-MTE2/V/MTE3 生命周期。A5 在 Stage11 VF 加载 BF16 寄存器后转换 FP32，沿用原有 FP32
+### Arch22 的任务分配与流水
+
+A2/A3 的 101、102 两个 tiling key 共享调度和 UB 布局，保持原有的输入、输出、
+host tiling、workspace 大小和 192 KiB UB 预算。令 C 为 chunk 数，H 为头数，K 为
+启动的 AIC 数，初始任务数为 W = ceil(H/2) × C。每个 AIC 与两个 AIV 配合。
+
+- 变长输入的相邻头对按相反方向遍历 chunk。工作序号决定双缓冲 bank，物理
+  chunk 和 head 决定所有张量索引，包括 S12 的 partial。定长输入保持正序。
+- H 为奇数时，最后一个头最多能配对 P = min(floor(C/2), W − K) 组。只有
+  ceil((W − P)/K) 小于 ceil(W/K) 时才配对。前 P 项与后 P 项对应，每路都处理
+  一个完整的 chunk，长块分给 owner 0。其余任务只占一路，统一排在末尾。
+  这样每个已启动的核至少有一项工作，S0 的状态预取不跨越空闲后又激活的通路。
+- 两路若有不同的带数，较短的一路参与上带的空握手，不访问该带的 GM。
+  AIC 在各路首个有效带加载下三角矩阵。S8 的低带和 S10 的最后一段有效行只做
+  K=32 的乘法，另一带需要跨带贡献时保留 K=64。AIC 与 AIV 对每个有效带
+  使用同一套 ready、loaded 事件计数，空伙伴也完成握手。
+- 首轮 S0 预取下一轮状态。稳态将预取移到 S6 发出就绪信号后，避免占用 S2
+  的 MTE2 队列。L1 内预取区与 S8、S10 使用的区间不相交。
+
+### Arch22 的片上数据与数值顺序
+
+- S3 在 UB 保存逐行的严格下三角位掩码，S5 结束时保留 Q、K、gk、dBeta 和
+  逆向首带的 dG。dG 使用原下三角浮点矩阵的 [64,80) KiB 区间。尾块只搬有效
+  行，最后一片补零，空片不发起越界 DMA。
+- S7 使用 32 行分带。令 c 是中心值，d 是有方向的指数差。整数部分使用
+  FP32 加减 1.5 × 2²³ 取最近偶数。同一带先夹到 [−127,127]，在选定方向
+  后再执行下限 −126，跨带直接使用 [−126,127]。按原顺序从 c 和 gk 还原
+  残差，保留 FP32 Exp 和幂的乘法。该处理不依赖门控值单调。同带正指数
+  直接保留在 bandExp，供 S9 和 S11 读取。
+- S9 一次处理最多 32 行。归一化投影和逐行乘积采用同一块临时区，dQ 直接
+  写入用户输出，dG 留给 S11。行归约将 128 通道分为两半，每半先按 8 通道
+  归约，再合并 8 个部分和。32 行所需的临时区是 [182,184) KiB。
+- S11 每带使用两个 16 行槽，分别占用 [88,120) 与 [120,152) KiB。每槽包含
+  left、right、dK 和 raw_g。BF16 的 raw_g 在片上转换为 FP32。先处理高行，
+  每 8 行保留原逆扫树、跨组进位及参数归约顺序。短组仍逐行累积。dK 归一化、
+  dBeta 与 gate 计算穿插到独立的向量指令之间。两个输出都在带末等 MTE3 完成。
+- 最后一带的 MTE2 读完工作区就发布 WORKSPACE_FREE。随后只有 UB 计算、
+  用户输出和独立 partial 写回，不再访问该 bank。S12 在全体 AIV 同步后按原
+  chunk 顺序累加，完整的 16 项循环展开，尾项只处理实际个数。中间结果采集
+  保留诊断布局与写回路径。
+
+### A5 及总接口
+
+A5 在 Stage11 VF 加载 BF16 寄存器后转换 FP32，沿用原有 FP32
 链式求导；BF16 全掩码覆盖全部 128 个元素，不能复用只覆盖一半 lane 的 FP32 掩码。
 Stage12 的参数跨 chunk 归约及写回均保持 FP32。
 

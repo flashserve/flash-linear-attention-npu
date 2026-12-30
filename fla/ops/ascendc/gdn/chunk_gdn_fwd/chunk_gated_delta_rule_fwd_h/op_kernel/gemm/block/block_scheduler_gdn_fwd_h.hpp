@@ -214,9 +214,11 @@ struct BlockSchedulerGdnFwdH {
         vBlockSize = vHeadDim;
         taskNum = batch * vNumHead;
         headGroups = vNumHead / kNumHead;
-        // A short final chunk can retire one AIV subcore before its partner. Keep one task stream
-        // per core until the two-stream protocol has a reverse credit for that asymmetric tail.
-        uint32_t maxTaskCntPerLoop = 1;
+        // Keep one stream for varlen or a partial final chunk because an AIV subcore
+        // may retire the short tail before its partner. Dense full chunks have no such
+        // asymmetric tail, so use both ping-pong streams to overlap two heads per core.
+        uint32_t maxTaskCntPerLoop =
+            (!isVariedLen && (seqlen % chunkSize == 0) && taskNum > cubeCoreNum) ? 2 : 1;
         taskStride = cubeCoreNum * maxTaskCntPerLoop;
         for (uint32_t streamId = 0; streamId < PING_PONG_STAGES; ++streamId) {
             auto& stream = runningQ.streams[streamId];

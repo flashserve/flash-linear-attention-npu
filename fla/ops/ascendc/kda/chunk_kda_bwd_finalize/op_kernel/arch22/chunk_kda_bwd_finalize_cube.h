@@ -358,13 +358,12 @@ public:
 
     template <bool CAPTURE = false, bool FINALIZE_Q = false, bool COMPUTE_RIGHT = false, bool FINALIZE_K = false>
     __aicore__ inline void Stage8(const FinalizeTilingData &tiling, const ChunkInfo &chunk, int64_t chunkIndex,
-                                  int64_t firstHead, uint32_t core, uint32_t bank, GM_ADDR capture)
+                                  int64_t firstHead, uint32_t core, uint32_t bank, GM_ADDR capture, uint32_t secondRows)
     {
         for (int32_t start = ((chunk.validRows - 1) / 32) * 32; start >= 0; start -= 32) {
             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(BAND_READY);
-            const bool compact = FINALIZE_K && !CAPTURE && chunk.validRows == CHUNK_SIZE && start == 0;
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (owner != 0 && secondRows <= static_cast<uint32_t>(start)) {
                     continue;
                 }
                 auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
@@ -374,7 +373,10 @@ public:
                                                                        owner * WS_HEAD_BYTES + bank * WS_BANK_BYTES));
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(keFree_[owner]);
                 // Both lower matrices stay in L1 through Stage 8/10 and both bands.
-                if (start == ((chunk.validRows - 1) / 32) * 32) {
+                // A shorter partner loads its lower matrices on its own first band.
+                const int64_t rows = owner == 0 ? chunk.validRows : secondRows;
+                const bool compact = FINALIZE_K && !CAPTURE && start == 0;
+                if (start == ((rows - 1) / 32) * 32) {
                     CopyToL1(l1.ReinterpretCast<float>(), input[WS_DAQK_FP32 / 4], 64, 64, 64, 64);
                     CopyToL1(l1[16384].ReinterpretCast<float>(), input[WS_DAKK_FP32 / 4], 64, 64, 64, 64);
                 }
@@ -391,7 +393,7 @@ public:
                 // Each phase uses one L0 slot per head and keeps the two MMADs in flight.
                 for (uint32_t matrix = 0; matrix < 2; ++matrix) {
                     for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                        if (firstHead + owner >= tiling.heads) {
+                        if (owner != 0 && secondRows <= static_cast<uint32_t>(start)) {
                             continue;
                         }
                         auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
@@ -401,6 +403,7 @@ public:
                         AscendC::SetHF32Mode(false);
                         auto a = l1[matrix * 16384].ReinterpretCast<float>();
                         auto b = l1[32768].ReinterpretCast<float>();
+                        const bool compact = start == 0;
                         if (compact) {
                             LoadBandFp32<false, false, 32>(a[start * 8], b, owner);
                         } else {
@@ -414,7 +417,7 @@ public:
                     auto fix = AscendC::FixpipeParamsV220(128, 32, 32, 128, false);
                     fix.quantPre = QuantMode_t::NoQuant;
                     for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                        if (firstHead + owner >= tiling.heads) {
+                        if (owner != 0 && secondRows <= static_cast<uint32_t>(start)) {
                             continue;
                         }
                         AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(resultReady_[owner]);
@@ -430,7 +433,7 @@ public:
                 }
             } else {
                 for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                    if (firstHead + owner >= tiling.heads) {
+                    if (owner != 0 && secondRows <= static_cast<uint32_t>(start)) {
                         if constexpr (FINALIZE_Q) {
                             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(S8_SECOND_READY);
                         }
@@ -476,24 +479,25 @@ public:
                 AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(BAND_LOADED);
             }
             if constexpr (COMPUTE_RIGHT) {
-                Stage10<CAPTURE>(tiling, chunkIndex, firstHead, core, bank, capture, start,
-                                 FINALIZE_K && !CAPTURE && chunk.validRows == CHUNK_SIZE && start == 32);
+                Stage10<CAPTURE>(tiling, chunkIndex, firstHead, core, bank, capture, start, FINALIZE_K && !CAPTURE,
+                                 chunk.validRows, secondRows);
             }
         }
     }
 
     template <bool CAPTURE = false>
     __aicore__ inline void Stage10(const FinalizeTilingData &tiling, int64_t chunkIndex, int64_t firstHead,
-                                   uint32_t core, uint32_t bank, GM_ADDR capture, uint32_t start,
-                                   bool compact = false)
+                                   uint32_t core, uint32_t bank, GM_ADDR capture, uint32_t start, bool allowCompact,
+                                   uint32_t firstRows, uint32_t secondRows)
     {
         // Second band handshake: qPos/bkPos are ready; Stage 9 runs independently.
         AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(BAND_READY);
         for (uint32_t matrix = 0; matrix < 2; ++matrix) {
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (owner != 0 && secondRows <= start) {
                     continue;
                 }
+                const bool compact = allowCompact && (owner == 0 ? firstRows : secondRows) <= start + 32;
                 auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
                 AscendC::GlobalTensor<float> input;
                 input.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(workspace_ +
@@ -501,31 +505,33 @@ public:
                                                                        owner * WS_HEAD_BYTES + bank * WS_BANK_BYTES));
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(keFree_[owner]);
                 const uint32_t kRows = compact ? 32 : 64;
-                const uint32_t sourceRow = compact ? 32 : 0;
+                const uint32_t sourceRow = compact ? start : 0;
                 CopyToL1(l1[32768].ReinterpretCast<float>(),
                          input[(matrix == 0 ? WS_QPOS : WS_BKPOS) / 4 + sourceRow * HEAD_DIM],
                          kRows, 128, kRows, 128);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(keReady_[owner]);
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (owner != 0 && secondRows <= start) {
                     continue;
                 }
+                const bool compact = allowCompact && (owner == 0 ? firstRows : secondRows) <= start + 32;
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(keReady_[owner]);
                 auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
                 auto a = l1[matrix * 16384].ReinterpretCast<float>();
                 auto b = l1[32768].ReinterpretCast<float>();
                 if (compact) {
                     // lower keeps its 64-row NZ stride; B is compact 32-row NZ.
-                    LoadBandFp32<true, false, 32>(a[start * 64 + 32 * 8], b, owner);
+                    LoadBandFp32<true, false, 32>(a[start * 64 + start * 8], b, owner);
                 } else {
                     LoadBandFp32<true>(a[start * 64], b, owner);
                 }
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (owner != 0 && secondRows <= start) {
                     continue;
                 }
+                const bool compact = allowCompact && (owner == 0 ? firstRows : secondRows) <= start + 32;
                 AscendC::SetHF32Mode(false);
                 Multiply<float, false, true>(32, 128, compact ? 32 : 64, owner, matrix == 0, matrix == 1);
                 if (matrix == 1) {
@@ -553,7 +559,7 @@ public:
                 }
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner < tiling.heads) {
+                if (owner == 0 || secondRows > start) {
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(keFree_[owner]);
                 }
             }

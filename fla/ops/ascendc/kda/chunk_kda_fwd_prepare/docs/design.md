@@ -1,5 +1,8 @@
 # ChunkKdaFwdPrepare 设计
 
+A2/A3 的 arch22 流水、UB 分配及事件时序详见 [A2/A3 设计](design_a2.md)（方案设计规则 V2）。
+其中 Stage 0 分阶段执行 Q/K 归一化，Stage 2 和 Stage 4 通过紧凑的 FP32 Raw 布局交接数据。
+
 ## 1. 边界
 
 `ChunkKdaFwdPrepare` 是独立的 Ascend C 算子，完成：

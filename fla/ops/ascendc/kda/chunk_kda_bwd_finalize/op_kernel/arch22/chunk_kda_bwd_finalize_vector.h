@@ -10,6 +10,9 @@
 
 namespace KDA::Arch22 {
 
+// Each bank becomes reusable as soon as the last S11 workspace load retires.
+constexpr uint16_t WORKSPACE_FREE = 12;
+
 template <typename BetaT>
 class ChunkKdaBwdFinalizeVector {
 public:
@@ -433,7 +436,7 @@ public:
     __aicore__ inline void Stage5(const FinalizeTilingData &tiling, const ChunkInfo &chunk, int64_t chunkIndex,
                                   int64_t head, uint32_t owner, uint32_t core, GM_ADDR capture, uint32_t bank)
     {
-        static_assert(!KEEP_INPUTS || (FULL_CHUNK && !CAPTURE));
+        static_assert(!KEEP_INPUTS || !CAPTURE);
         constexpr uint32_t ROWS = 16;
         constexpr uint32_t ELEMENTS = ROWS * HEAD_DIM;
         constexpr float LN2 = 0.6931471805599453f;
@@ -489,15 +492,15 @@ public:
         }
         AscendC::TEventID slotFree[2];
         if constexpr (KEEP_INPUTS) {
-            // Full q/k/gk stay at the addresses used by Stage 7. Stage 3
+            // Keep the valid q/k/gk rows at the addresses used by Stage 7. Stage 3
             // output readers and the rH gather have retired before this copy.
             if constexpr (!CUBE_RH) {
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
             }
-            LoadModel(ub_.ReinterpretCast<bfloat16_t>(), q_, token, CHUNK_SIZE, modelTiling_->qkTokenMajor);
-            LoadModel(ub_[UB_K].ReinterpretCast<bfloat16_t>(), k_, token, CHUNK_SIZE, modelTiling_->qkTokenMajor);
-            AscendC::DataCopy(ub_[UB_EXP2_GK].ReinterpretCast<float>(), gk_[token * HEAD_DIM], CHUNK_SIZE * HEAD_DIM);
+            LoadModel(ub_.ReinterpretCast<bfloat16_t>(), q_, token, rows, modelTiling_->qkTokenMajor);
+            LoadModel(ub_[UB_K].ReinterpretCast<bfloat16_t>(), k_, token, rows, modelTiling_->qkTokenMajor);
+            AscendC::DataCopy(ub_[UB_EXP2_GK].ReinterpretCast<float>(), gk_[token * HEAD_DIM], rows * HEAD_DIM);
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 slotFree[slot] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
             }
@@ -508,6 +511,7 @@ public:
         AscendC::Exp(gate, gate, HEAD_DIM);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Mul(gate, gate, rh, HEAD_DIM);
+        const uint32_t tiles = KEEP_INPUTS ? (rows + ROWS - 1) / ROWS : CHUNK_SIZE / ROWS;
         // Acknowledge the two old output permissions before re-priming.
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady_[0]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady_[0]);
@@ -515,9 +519,13 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
             const uint32_t first = slot * ROWS;
             const uint32_t active = first < rows ? (rows - first < ROWS ? rows - first : ROWS) : 0;
-            LoadStage5Tile<KEEP_INPUTS>(state, gb, token, first, active, slot);
+            if (slot < tiles) {
+                LoadStage5Tile<KEEP_INPUTS>(state, gb, token, first, active, slot);
+            } else {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
+            }
         }
-        for (uint32_t tile = 0; tile < 4; ++tile) {
+        for (uint32_t tile = 0; tile < tiles; ++tile) {
             const uint32_t slot = tile & 1;
             const uint32_t first = tile * ROWS;
             const uint32_t offset = first * HEAD_DIM;
@@ -532,12 +540,14 @@ public:
             auto dqIn = input[KEEP_INPUTS ? 2 * ELEMENTS : 3 * ELEMENTS];
             auto dqOut = KEEP_INPUTS ? dqIn : ub_[slot * 24 * 1024].ReinterpretCast<float>();
             auto dkOut = KEEP_INPUTS ? stateIn : dqOut[ELEMENTS];
-            auto dgOut = KEEP_INPUTS ? gbIn : dqOut[2 * ELEMENTS];
+            const bool keepDg = KEEP_INPUTS && (first / 32 == (rows - 1) / 32);
+            auto dgOut = keepDg ? ub_[64 * 1024].ReinterpretCast<float>()[(first % 32) * HEAD_DIM] :
+                                  (KEEP_INPUTS ? gbIn : dqOut[2 * ELEMENTS]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
             if (active < ROWS) {
-                AscendC::Duplicate(input[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
-                AscendC::Duplicate(input[3 * ELEMENTS + active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
+                AscendC::Duplicate(gIn[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
+                AscendC::Duplicate(dqIn[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
                 AscendC::Duplicate(kIn[active * HEAD_DIM].ReinterpretCast<uint16_t>(), uint16_t(0),
                                    (ROWS - active) * HEAD_DIM);
                 AscendC::Duplicate(qIn[active * HEAD_DIM].ReinterpretCast<uint16_t>(), uint16_t(0),
@@ -565,7 +575,7 @@ public:
             AscendC::Cast(qFloat, qIn, AscendC::RoundMode::CAST_NONE, ELEMENTS);
             if constexpr (!KEEP_INPUTS) {
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
-                if (tile + 2 < 4) {
+                if (tile + 2 < tiles) {
                     const uint32_t next = (tile + 2) * ROWS;
                     const uint32_t count = next < rows ? (rows - next < ROWS ? rows - next : ROWS) : 0;
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
@@ -604,7 +614,7 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady_[slot]);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady_[slot]);
             if constexpr (SAVE_DQ && FULL_CHUNK && !CAPTURE) {
-                if (tile == 3) {
+                if (tile + 1 == tiles) {
                     // Preserve the final eight rows until the first Stage 9 remap.
                     AscendC::Adds(ub_[188 * 1024].ReinterpretCast<float>(), dqOut[8 * HEAD_DIM], 0.0f,
                                   8 * HEAD_DIM);
@@ -616,7 +626,9 @@ public:
                 AscendC::DataCopy(dq[offset], dqOut, ELEMENTS);
             }
             AscendC::DataCopy(dk[offset], dkOut, ELEMENTS);
-            AscendC::DataCopy(dg[offset], dgOut, ELEMENTS);
+            if (!keepDg) {
+                AscendC::DataCopy(dg[offset], dgOut, ELEMENTS);
+            }
             if constexpr (CAPTURE) {
                 AscendC::DataCopy(snapshot[CAPTURE_DQ_BASE + offset * 4], dqOut.ReinterpretCast<uint8_t>(),
                                   ELEMENTS * 4);
@@ -625,20 +637,21 @@ public:
                 AscendC::DataCopy(snapshot[CAPTURE_DG_BASE + offset * 4], dgOut.ReinterpretCast<uint8_t>(),
                                   ELEMENTS * 4);
             }
-            if (tile == 3) {
-                AscendC::DataCopy(dbOut, db, CHUNK_SIZE);
-                if constexpr (CAPTURE) {
+            if constexpr (CAPTURE) {
+                if (tile + 1 == tiles) {
+                    AscendC::DataCopy(dbOut, db, CHUNK_SIZE);
                     AscendC::DataCopy(snapshot[CAPTURE_DB_BASE], db.ReinterpretCast<uint8_t>(), CHUNK_SIZE * 4);
                 }
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
             if constexpr (KEEP_INPUTS) {
-                if (tile + 2 < 4) {
+                if (tile + 2 < tiles) {
                     // Input and output share the slot: refill only after all
                     // three stores retire. The other slot can compute meanwhile.
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(slotFree[slot]);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(slotFree[slot]);
-                    LoadStage5Tile<true>(state, gb, token, (tile + 2) * ROWS, ROWS, slot);
+                    const uint32_t next = (tile + 2) * ROWS;
+                    LoadStage5Tile<true>(state, gb, token, next, rows - next < ROWS ? rows - next : ROWS, slot);
                 } else {
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
                 }
@@ -677,7 +690,7 @@ public:
     __aicore__ inline void Stage7(const FinalizeTilingData &tiling, const ChunkInfo &chunk, int64_t chunkIndex,
                                   int64_t head, uint32_t owner, uint32_t core, GM_ADDR capture, uint32_t bank)
     {
-        // Dispatch once per chunk; full chunks have fixed counts in Stages 7/9/11.
+        // Dispatch once per chunk. Full chunks have fixed counts in Stages 7/9/11.
         if (chunk.validRows == CHUNK_SIZE) {
             Stage7Impl<CAPTURE, CONSUME_BANDS, FINALIZE_Q, Q_NORM, COMPUTE_RIGHT, FINALIZE_K, true>(
                 tiling, chunk, chunkIndex, head, owner, core, capture, bank);
@@ -692,7 +705,7 @@ public:
     __aicore__ inline void Stage7Impl(const FinalizeTilingData &tiling, const ChunkInfo &chunk, int64_t chunkIndex,
                                       int64_t head, uint32_t owner, uint32_t core, GM_ADDR capture, uint32_t bank)
     {
-        constexpr uint32_t ROWS = FULL_CHUNK && !CAPTURE ? 32 : 16;
+        constexpr uint32_t ROWS = CAPTURE ? 16 : 32;
         constexpr uint32_t ELEMENTS = ROWS * HEAD_DIM;
         constexpr float LN2 = 0.6931471805599453f;
         const uint32_t rows = FULL_CHUNK ? CHUNK_SIZE : chunk.validRows;
@@ -709,8 +722,8 @@ public:
                 capture + static_cast<uint64_t>(head * tiling.chunks + chunkIndex) * CAPTURE_BYTES));
         }
         // 0--64 KiB: q/k/original gk; 64--80: FP32 mask, or compact Stage 11 raw gates.
-        // Full-chunk lower: inputs [88,120), value [120,128), FP32 outputs [144,160).
-        // Tail/capture lower retains the 16-row input/value/hi-lo layout.
+        // Production lower: inputs [88,120), value [120,128), FP32 outputs [144,160).
+        // Capture lower retains the 16-row input/value/hi-lo layout.
         // Bands: FP32 outputs [88,120), exponent/power scratch [120,160).
         // 160--176: band exponent; 176--178: beta broadcast; gather offsets stay
         // at 84.75 KiB.
@@ -727,7 +740,7 @@ public:
         auto indices = ub_[84 * 1024 + 768].ReinterpretCast<int32_t>();
         // Drain old layouts before remapping. Input and output permissions remain
         // independent.
-        // Full lower stores use [144,160); 16-row lower stores use [178,186) KiB.
+        // Production lower stores use [144,160); 16-row lower stores use [178,186) KiB.
         // Bands then reuse retired inputs, independently of capture BF16 outputs.
         AscendC::TEventID fp32Free[2];
         for (uint32_t slot = 0; slot < 2; ++slot) {
@@ -742,11 +755,11 @@ public:
         // outputs.
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
-        if constexpr (!FULL_CHUNK || CAPTURE || !FINALIZE_K) {
+        if constexpr (CAPTURE || !FINALIZE_K) {
             LoadModel(q, q_, token, rows, modelTiling_->qkTokenMajor);
             LoadModel(k, k_, token, rows, modelTiling_->qkTokenMajor);
             AscendC::DataCopy(g, gk_[token * HEAD_DIM], rows * HEAD_DIM);
-        } // Full production chunks retain q/k/gk from Stage 5.
+        } // Production chunks retain q/k/gk from Stage 5, including partial chunks.
         AscendC::Brcb(broadcast, ub_[UB_BETA].ReinterpretCast<float>(), 8, {1, 8});
         for (uint32_t slot = 0; slot < 2; ++slot) {
             auto input = ub_[UB_WORK + slot * ROWS * CHUNK_SIZE * 2 * sizeof(float)].ReinterpretCast<float>();
@@ -779,7 +792,7 @@ public:
                 // Alternate by output matrix, independently of the input tile slot.
                 const uint32_t outputSlot = matrix;
                 auto output = ub_[120 * 1024 + outputSlot * 8 * 1024].ReinterpretCast<bfloat16_t>();
-                if constexpr (FINALIZE_K && !Q_NORM && !CAPTURE) {
+                if constexpr (FINALIZE_K && !CAPTURE) {
                     AscendC::SetCmpMask(ub_[UB_MASK_ADDR].ReinterpretCast<uint64_t>()[first / 16 * 4]);
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::SetVectorMask<float>(64);
@@ -792,16 +805,24 @@ public:
                                  ROWS * CHUNK_SIZE);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(value, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[outputSlot]);
-                AscendC::PipeBarrier<PIPE_V>();
+                if constexpr (CAPTURE) {
+                    AscendC::Muls(value, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[outputSlot]);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
                 {
                     // Preserve both FP32 lower matrices for Stage 10.
-                    const uint32_t fp32Slot = tile & 1;
+                    // Alternate output slots across matrices. The first band waits on slot 0
+                    // before reusing [144,152) KiB for exponent reconstruction.
+                    const uint32_t fp32Slot = CAPTURE ? (tile & 1) : matrix;
                     auto fp32Output =
                         ub_[(ROWS == 32 ? 144 + fp32Slot * 8 : 178 + fp32Slot * 4) * 1024].ReinterpretCast<float>();
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(fp32Free[fp32Slot]);
-                    AscendC::Adds(fp32Output, value, 0.0f, ROWS * CHUNK_SIZE);
+                    if constexpr (CAPTURE) {
+                        AscendC::Adds(fp32Output, value, 0.0f, ROWS * CHUNK_SIZE);
+                    } else {
+                        AscendC::Muls(fp32Output, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady_[outputSlot]);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady_[outputSlot]);
                     const uint32_t fp32Dst = matrix == 0 ? WS_DAQK_FP32 : WS_DAKK_FP32;
@@ -810,7 +831,6 @@ public:
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(fp32Free[fp32Slot]);
                 }
                 if constexpr (!CAPTURE) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[outputSlot]);
                     continue;
                 }
                 AscendC::Cast(output, value, AscendC::RoundMode::CAST_RINT, ROWS * CHUNK_SIZE);
@@ -868,7 +888,11 @@ public:
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(center, bandExp.ReinterpretCast<int32_t>(), AscendC::RoundMode::CAST_NONE, HEAD_DIM);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Duplicate(bandExp, 0.0f, 32 * HEAD_DIM);
+            // Stage 9 and 11 read only valid rows, all written by qPos below.
+            // Only capture exports the padded part of the band.
+            if constexpr (CAPTURE) {
+                AscendC::Duplicate(bandExp, 0.0f, 32 * HEAD_DIM);
+            }
             // qPos and bkPos use the same positive exponent in each tile.
             for (uint32_t phase = 0; phase < (CONSUME_BANDS ? 2 : 1); ++phase) {
                 for (uint32_t tile = 0; tile < CHUNK_SIZE / BAND_ROWS; ++tile) {
@@ -882,9 +906,9 @@ public:
                         const uint32_t active = first < limit && (matrix == 0 || first >= start) ?
                                                     (limit - first < BAND_ROWS ? limit - first : BAND_ROWS) :
                                                     0;
-                        if constexpr (FULL_CHUNK && FINALIZE_K && !CAPTURE) {
-                            // Cube reads only the valid 32-row half with K=32.
-                            // An empty tile consumes no local ready/free event.
+                        if constexpr (FINALIZE_K && !CAPTURE) {
+                            // Cube reads kNeg only through this band and positive inputs
+                            // only from this band onward. A partial tile is still zero padded.
                             if (active == 0) {
                                 continue;
                             }
@@ -895,18 +919,85 @@ public:
                         auto value = ub_[(CAPTURE ? 104 : 88 + slot * 16) * 1024].ReinterpretCast<float>();
                         auto operand = ub_[(CAPTURE ? 136 : 88 + slot * 16) * 1024].ReinterpretCast<float>();
                         auto rebuilt = ub_[(CAPTURE ? 112 : 136) * 1024].ReinterpretCast<float>();
-                        auto exponent = ub_[(CAPTURE ? 144 : 120) * 1024].ReinterpretCast<float>();
+                        constexpr bool FAST_BANDS = CONSUME_BANDS && FINALIZE_K && !CAPTURE;
+                        const bool sameBand = FAST_BANDS && first == static_cast<uint32_t>(start);
+                        auto exponent = sameBand && matrix != 0 ?
+                                            bandExp :
+                                            ub_[(CAPTURE ? 144 : 120) * 1024].ReinterpretCast<float>();
+                        // The first kNeg scratch overlaps slot 0 of the lower planes.
+                        // Other output slots stay untouched until the operand cast.
+                        const bool waitEarly = !FAST_BANDS || (matrix == 0 && first == 0);
                         if constexpr (!CAPTURE) {
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(fp32Free[slot]);
+                            if (waitEarly) {
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(fp32Free[slot]);
+                            }
                         }
                         if (active != 0) {
-                            if (active < BAND_ROWS) {
-                                AscendC::Duplicate(value, 0.0f, BAND_ELEMENTS);
-                            }
-                            // Never evaluate Exp on masked rows or reconstruct gk from Stage
-                            // 1's exponent.
                             AscendC::PipeBarrier<PIPE_V>();
-                            if (matrix != 2) {
+                            if (CONSUME_BANDS && FINALIZE_K && !CAPTURE && matrix != 2) {
+                                const uint32_t count = active * HEAD_DIM;
+                                auto power = rebuilt.ReinterpretCast<int32_t>();
+                                constexpr float ROUND_BIAS = 12582912.0f; // 1.5 * 2^23
+                                if (sameBand && matrix == 1) {
+                                    // The signed nearest integer was saved by kNeg.
+                                    AscendC::Muls(exponent, bandExp, -1.0f, count);
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                } else {
+                                    if (matrix == 0) {
+                                        AscendC::Sub(exponent, center, g[first * HEAD_DIM], 64, active,
+                                                     {1, 1, 1, 16, 0, 16});
+                                        AscendC::Sub(exponent[64], center[64], g[first * HEAD_DIM + 64], 64, active,
+                                                     {1, 1, 1, 16, 0, 16});
+                                    } else {
+                                        AscendC::Sub(exponent, g[first * HEAD_DIM], center, 64, active,
+                                                     {1, 1, 1, 16, 16, 0});
+                                        AscendC::Sub(exponent[64], g[first * HEAD_DIM + 64], center[64], 64, active,
+                                                     {1, 1, 1, 16, 16, 0});
+                                    }
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                    // First clip symmetrically for reuse. In this binade
+                                    // one FP32 ULP is 1 and the bias is even.
+                                    AscendC::Maxs(exponent, exponent, sameBand ? -127.0f : -126.0f, count);
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                    AscendC::Mins(exponent, exponent, 127.0f, count);
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                    AscendC::Adds(exponent, exponent, ROUND_BIAS, count);
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                    AscendC::Adds(sameBand ? bandExp : exponent, exponent, -ROUND_BIAS, count);
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                }
+                                if (sameBand) {
+                                    // Apply the asymmetric clamp after choosing the sign.
+                                    // This preserves both original powers even if |d| > 126.
+                                    AscendC::Maxs(exponent, bandExp, -126.0f, count);
+                                    AscendC::PipeBarrier<PIPE_V>();
+                                }
+                                // The integer is exact. The low nine bits now hold p+127.
+                                AscendC::Adds(rebuilt, exponent, ROUND_BIAS + 127.0f, count);
+                                AscendC::PipeBarrier<PIPE_V>();
+                                AscendC::ShiftLeft(power, power, static_cast<int32_t>(23), count);
+                                if (matrix == 0) {
+                                    AscendC::Sub(exponent, center, exponent, 64, active, {1, 1, 1, 16, 0, 16});
+                                    AscendC::Sub(exponent[64], center[64], exponent[64], 64, active,
+                                                 {1, 1, 1, 16, 0, 16});
+                                } else {
+                                    AscendC::Add(exponent, exponent, center, 64, active, {1, 1, 1, 16, 16, 0});
+                                    AscendC::Add(exponent[64], exponent[64], center[64], 64, active,
+                                                 {1, 1, 1, 16, 16, 0});
+                                }
+                                AscendC::PipeBarrier<PIPE_V>();
+                                if (matrix == 0) {
+                                    AscendC::Sub(exponent, exponent, g[first * HEAD_DIM], count);
+                                } else {
+                                    AscendC::Sub(exponent, g[first * HEAD_DIM], exponent, count);
+                                }
+                                AscendC::PipeBarrier<PIPE_V>();
+                                AscendC::Muls(exponent, exponent, LN2, count);
+                                AscendC::PipeBarrier<PIPE_V>();
+                                AscendC::Exp(exponent, exponent, count);
+                                AscendC::PipeBarrier<PIPE_V>();
+                                AscendC::Mul(exponent, exponent, rebuilt, count);
+                            } else if (matrix != 2) {
                                 const uint32_t count = active * HEAD_DIM;
                                 auto power = rebuilt.ReinterpretCast<int32_t>();
                                 if (matrix == 0) {
@@ -951,11 +1042,19 @@ public:
                                 AscendC::PipeBarrier<PIPE_V>();
                                 AscendC::Mul(exponent, exponent, rebuilt, count);
                             }
+                            if constexpr (FAST_BANDS) {
+                                if (!waitEarly) {
+                                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(fp32Free[slot]);
+                                }
+                            }
+                            if (active < BAND_ROWS) {
+                                AscendC::Duplicate(value[active * HEAD_DIM], 0.0f, (BAND_ROWS - active) * HEAD_DIM);
+                            }
                             AscendC::Cast(operand, matrix == 1 ? q[first * HEAD_DIM] : k[first * HEAD_DIM],
                                           AscendC::RoundMode::CAST_NONE, active * HEAD_DIM);
                             AscendC::PipeBarrier<PIPE_V>();
                             AscendC::Mul(value, operand, exponent, active * HEAD_DIM);
-                            if (matrix == 1 && first < end) {
+                            if (!sameBand && matrix == 1 && first < end) {
                                 AscendC::Adds(bandExp[(first - start) * HEAD_DIM], exponent, 0.0f, active * HEAD_DIM);
                             }
                             if (matrix == 2) {
@@ -964,8 +1063,14 @@ public:
                                 AscendC::Mul(value[64], value[64], broadcast[first * 8], 64, active,
                                              {1, 1, 0, 16, 16, 1});
                             }
+                        } else if constexpr (FAST_BANDS) {
+                            if (!waitEarly) {
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(fp32Free[slot]);
+                            }
                         }
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+                        if constexpr (CAPTURE) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+                        }
                         AscendC::PipeBarrier<PIPE_V>();
                         {
                             auto fp32Output = ub_[(88 + slot * (CAPTURE ? 8 : 16)) * 1024].ReinterpretCast<float>();
@@ -985,7 +1090,6 @@ public:
                             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(fp32Free[slot]);
                         }
                         if constexpr (!CAPTURE) {
-                            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
                             continue;
                         }
                         if (active == 0) {
@@ -1064,17 +1168,9 @@ public:
                 }
                 if constexpr (COMPUTE_RIGHT) {
                     if constexpr (FINALIZE_K) {
-                        if constexpr (FULL_CHUNK && !CAPTURE) {
-                            if (start == 0) {
-                                Stage11<CAPTURE, Q_NORM, FULL_CHUNK, 16>(tiling, chunk, chunkIndex, head, owner, core,
+                        if constexpr (!CAPTURE) {
+                            Stage11<false, Q_NORM, FULL_CHUNK, 16, true>(tiling, chunk, chunkIndex, head, owner, core,
                                                                          capture, bank, start, end);
-                            } else if constexpr (!Q_NORM) {
-                                Stage11<CAPTURE, Q_NORM, FULL_CHUNK, 16, true>(
-                                    tiling, chunk, chunkIndex, head, owner, core, capture, bank, start, end);
-                            } else {
-                                Stage11<CAPTURE, Q_NORM, FULL_CHUNK>(tiling, chunk, chunkIndex, head, owner, core,
-                                                                     capture, bank, start, end);
-                            }
                         } else {
                             Stage11<CAPTURE, Q_NORM, FULL_CHUNK>(tiling, chunk, chunkIndex, head, owner, core, capture,
                                                                  bank, start, end);
@@ -1102,7 +1198,7 @@ public:
         qRstd_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(qRstd));
     }
 
-    template <bool CAPTURE, bool Q_NORM, bool FULL_CHUNK = false, bool DEFER_LEFT = false>
+    template <bool CAPTURE, bool Q_NORM, bool FULL_CHUNK = false, bool RESIDENT_DG = false>
     __aicore__ inline void Stage9(const FinalizeTilingData &tiling, const ChunkInfo &chunk, int64_t chunkIndex,
                                   int64_t head, uint32_t owner, uint32_t core, GM_ADDR capture, uint32_t bank,
                                   uint32_t start, uint32_t end)
@@ -1122,12 +1218,115 @@ public:
             savedDq.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(capture + record + CAPTURE_DQ));
             savedDg.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(capture + record + CAPTURE_DG));
         }
-        // Keep Stage 7's q/k/gk, mask, diagonal and band exponent intact.
-        // Two 24 KiB slots hold raw/dq/dg; bases are updated after their last read.
-        // BF16 outputs: [136,144); q/k scratch: [144,160); product: [184,192) KiB.
+        // Keep Stage 7's Q, K, diagonal and band exponent intact.
         auto q = ub_.ReinterpretCast<bfloat16_t>();
         auto k = ub_[UB_K].ReinterpretCast<bfloat16_t>();
         auto exponent = ub_[160 * 1024].ReinterpretCast<float>();
+        if constexpr (RESIDENT_DG && !CAPTURE) {
+            // One complete band. Reuse the key plane for the normalized product
+            // and the local gradient plane for the gate contribution.
+            const uint32_t active = end - start;
+            const uint32_t first = start;
+            auto dg = ub_[64 * 1024].ReinterpretCast<float>();
+            auto input = ub_[88 * 1024].ReinterpretCast<float>();
+            auto local = input;
+            auto dq = ub_[104 * 1024].ReinterpretCast<float>();
+            auto packed = ub_[120 * 1024].ReinterpretCast<bfloat16_t>();
+            auto key = ub_[128 * 1024].ReinterpretCast<float>();
+            auto product = key;
+            auto query = ub_[144 * 1024].ReinterpretCast<float>();
+            auto partial = ub_[178 * 1024].ReinterpretCast<float>();
+            auto rowScale = ub_[180 * 1024].ReinterpretCast<float>();
+            auto rstd = ub_[81 * 1024].ReinterpretCast<float>();
+            auto diag = ub_[80 * 1024 + 512].ReinterpretCast<float>();
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
+            if constexpr (Q_NORM) {
+                AscendC::DataCopyPad(rstd, qRstd_[token + start], {1, (end - start) * 4U, 0, 0, 0}, {true, 0, 0, 0.0f});
+            }
+            if (FULL_CHUNK && !Q_NORM && first == 32) {
+                // Stage 5 retained the last eight dQ rows above the S7 scratch.
+                AscendC::DataCopy(dq, dqBase[first * HEAD_DIM], 24 * HEAD_DIM);
+                AscendC::Adds(dq[24 * HEAD_DIM], ub_[188 * 1024].ReinterpretCast<float>(), 0.0f, 8 * HEAD_DIM);
+            } else {
+                AscendC::DataCopy(dq, dqBase[first * HEAD_DIM], active * HEAD_DIM);
+            }
+            if (start + 32 < chunk.validRows) {
+                AscendC::DataCopy(dg, dgBase[first * HEAD_DIM], active * HEAD_DIM);
+            }
+            AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S8_READY);
+            AscendC::DataCopy(input, raw[first * HEAD_DIM], active * HEAD_DIM);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
+            AscendC::Cast(query, q[first * HEAD_DIM], AscendC::RoundMode::CAST_NONE, active * HEAD_DIM);
+            AscendC::Cast(key, k[first * HEAD_DIM], AscendC::RoundMode::CAST_NONE, active * HEAD_DIM);
+            AscendC::Brcb(rowScale, diag[first], 4, {1, 8});
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
+            {
+                AscendC::Mul(local, input, exponent, active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(local, local, 1.0f / 65536.0f, active * HEAD_DIM);
+                AscendC::Mul(product, key, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                AscendC::Mul(product[64], key[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(dq, dq, local, active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(dq, dq, product, active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(local, query, local, active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(dg, dg, local, active * HEAD_DIM);
+                if constexpr (Q_NORM) {
+                    AscendC::Mul(product, dq, query, active * HEAD_DIM);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    ReduceRowHalves<32>(partial, product, active);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(partial, partial, partial[32], 32);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Brcb(rowScale, partial, 4, {1, 8});
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(product, query, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    AscendC::Mul(product[64], query[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Sub(dq, dq, product, active * HEAD_DIM);
+                    AscendC::Brcb(rowScale, rstd, 4, {1, 8});
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(dq, dq, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    AscendC::Mul(dq[64], dq[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(packed, dq, AscendC::RoundMode::CAST_RINT, active * HEAD_DIM);
+            }
+            if (active < 32) {
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Duplicate(dg[active * HEAD_DIM], 0.0f, (32 - active) * HEAD_DIM);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[1]);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady_[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady_[0]);
+            {
+                if (tiling.outputTokenMajor) {
+                    const uint64_t dst = (static_cast<uint64_t>(batch) * tiling.tokens + chunk.tokenStart + first) *
+                                             tiling.heads * HEAD_DIM +
+                                         static_cast<uint64_t>(head) * HEAD_DIM;
+                    AscendC::DataCopyPad(dq_[dst], packed,
+                                         {static_cast<uint16_t>(active), HEAD_DIM * sizeof(bfloat16_t), 0,
+                                          static_cast<uint32_t>((tiling.heads - 1) * HEAD_DIM * sizeof(bfloat16_t)),
+                                          0});
+                } else {
+                    AscendC::DataCopy(dq_[(token + first) * HEAD_DIM], packed, active * HEAD_DIM);
+                }
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[0]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[1]);
+            return;
+        }
+        // Capture and intermediate-stage harnesses still export the bases.
+        // Their two 16-row tiles retain the original workspace layout.
         auto query = ub_[144 * 1024].ReinterpretCast<float>();
         auto key = ub_[152 * 1024].ReinterpretCast<float>();
         auto product = ub_[184 * 1024].ReinterpretCast<float>();
@@ -1148,25 +1347,12 @@ public:
             auto input = ub_[(88 + slot * 24) * 1024].ReinterpretCast<float>();
             const uint32_t first = start + slot * ROWS;
             // Both bases are from Stage 5; prefetch them before waiting for Cube.
-            if constexpr (FULL_CHUNK && !CAPTURE && DEFER_LEFT && !Q_NORM) {
-                if (first == 48) {
-                    AscendC::DataCopy(input[ELEMENTS], dqBase[first * HEAD_DIM], 8 * HEAD_DIM);
-                    // Consume the cache before product[184,192) reuses its storage.
-                    AscendC::Adds(input[ELEMENTS + 8 * HEAD_DIM], ub_[188 * 1024].ReinterpretCast<float>(),
-                                  0.0f, 8 * HEAD_DIM);
-                } else {
-                    AscendC::DataCopy(input[ELEMENTS], dqBase[first * HEAD_DIM], ELEMENTS);
-                }
-            } else {
-                AscendC::DataCopy(input[ELEMENTS], dqBase[first * HEAD_DIM], ELEMENTS);
-            }
+            AscendC::DataCopy(input[ELEMENTS], dqBase[first * HEAD_DIM], ELEMENTS);
             AscendC::DataCopy(input[2 * ELEMENTS], dgBase[first * HEAD_DIM], ELEMENTS);
         }
         AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S8_READY);
-        if constexpr (!DEFER_LEFT) {
-            if (owner != 0) {
-                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S8_SECOND_READY);
-            }
+        if (owner != 0) {
+            AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S8_SECOND_READY);
         }
         for (uint32_t slot = 0; slot < 2; ++slot) {
             auto input = ub_[(88 + slot * 24) * 1024].ReinterpretCast<float>();
@@ -1316,15 +1502,79 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
+    template <uint32_t ROWS>
+    __aicore__ inline void ReduceRowHalves(AscendC::LocalTensor<float> sums, AscendC::LocalTensor<float> product,
+                                           uint32_t active)
+    {
+        static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32);
+        if (active == ROWS) {
+            // The largest call (32 rows) uses [182,184) KiB for 512 partial sums.
+            // Group 8 x 8 lanes per half row. Keep the two halves separate
+            // until the caller adds them.
+            auto blocks = ub_[182 * 1024].ReinterpretCast<float>();
+            AscendC::BlockReduceSum<float>(blocks, product, ROWS, 64, 1, 1, 16);
+            AscendC::BlockReduceSum<float>(blocks[ROWS * 8], product[64], ROWS, 64, 1, 1, 16);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::BlockReduceSum<float>(sums, blocks, ROWS / 4, 64, 1, 1, 8);
+        } else if (ROWS == 16 && active >= 8) {
+            // Keep the same block reduction for the complete low group. The
+            // final one to seven rows use the original whole-row reduction.
+            auto blocks = ub_[182 * 1024].ReinterpretCast<float>();
+            AscendC::BlockReduceSum<float>(blocks, product, 8, 64, 1, 1, 16);
+            AscendC::BlockReduceSum<float>(blocks[64], product[64], 8, 64, 1, 1, 16);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::BlockReduceSum<float>(sums, blocks, 1, 64, 1, 1, 8);
+            AscendC::BlockReduceSum<float>(sums[16], blocks[64], 1, 64, 1, 1, 8);
+            if (active > 8) {
+                AscendC::WholeReduceSum(sums[8], product[8 * HEAD_DIM], 64, active - 8, 1, 1, 16);
+                AscendC::WholeReduceSum(sums[24], product[8 * HEAD_DIM + 64], 64, active - 8, 1, 1, 16);
+            }
+        } else {
+            // Keep the tail's padded reduction lanes unchanged.
+            AscendC::WholeReduceSum(sums, product, 64, active, 1, 1, 16);
+            AscendC::WholeReduceSum(sums[ROWS], product[64], 64, active, 1, 1, 16);
+        }
+    }
+
+    __aicore__ inline void AddGateBias(AscendC::LocalTensor<float> raw, uint32_t active)
+    {
+        AscendC::Add(raw, raw, ub_[UB11_BIAS].ReinterpretCast<float>(), 64, active, {1, 1, 1, 16, 16, 0});
+        AscendC::Add(raw[64], raw[64], ub_[UB11_BIAS].ReinterpretCast<float>()[64], 64, active, {1, 1, 1, 16, 16, 0});
+    }
+
+    template <uint32_t STEP, uint32_t ROWS>
+    __aicore__ inline void ScanStep(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src)
+    {
+        // Independent eight-row groups share a barrier. Preserve the original tree.
+        constexpr uint32_t span = (8 - STEP) * HEAD_DIM;
+        for (uint32_t group = 0; group < ROWS; group += 8) {
+            const uint32_t pos = group * HEAD_DIM;
+            AscendC::Add(dst[pos], src[pos], src[pos + STEP * HEAD_DIM], span);
+            AscendC::Adds(dst[pos + span], src[pos + span], 0.0f, STEP * HEAD_DIM);
+        }
+    }
+
+    __aicore__ inline void AddSuffix(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src,
+                                     AscendC::LocalTensor<float> suffix)
+    {
+        AscendC::Add(dst, src, suffix, 64, 8, {1, 1, 1, 16, 16, 0});
+        AscendC::Add(dst[64], src[64], suffix[64], 64, 8, {1, 1, 1, 16, 16, 0});
+    }
+
+
     template <bool CAPTURE, bool K_NORM, bool FULL_CHUNK = false, uint32_t ROWS = 8, bool COMPACT = false>
     __aicore__ inline void Stage11(const FinalizeTilingData &tiling, const ChunkInfo &chunk, int64_t chunkIndex,
                                    int64_t head, uint32_t owner, uint32_t core, GM_ADDR capture, uint32_t bank,
                                    uint32_t start, uint32_t end)
     {
-        static_assert(!COMPACT || (FULL_CHUNK && !CAPTURE && !K_NORM && ROWS == 16));
-        // Compact first band: two four-plane slots [88,120)/[120,152) KiB.
-        // Raw gate has two slots at [64,80); right -> q -> derivative -> packed dk.
-        // Key becomes scan scratch after dk formation; raw gate is already prefetched.
+        static_assert(!COMPACT || (!CAPTURE && ROWS == 16));
+        // In an eight-row full tile, the gate coefficient can survive the dk/db computation.
+        constexpr bool EARLY_GATE = FULL_CHUNK && !CAPTURE && ROWS == 8;
+        // The host requires dG and raw_g to have the same dtype.
+        constexpr bool BF16_GATE = sizeof(DTYPE_RAW_G) == sizeof(bfloat16_t);
+        // Each production band has two four-plane slots [88,120)/[120,152) KiB.
+        // Raw gate is the fourth plane in each slot. [64,80) holds resident dG.
+        // Scan scratch reuses the consumed band exponent or key after projection.
         // dk stays FP32 until the final Cast; dg becomes the gated output in place.
         constexpr uint32_t TILES = 32 / ROWS;
         constexpr uint32_t E = ROWS * HEAD_DIM;
@@ -1338,12 +1588,9 @@ public:
             saved.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
                 capture + static_cast<uint64_t>(head * tiling.chunks + chunkIndex) * CAPTURE_BYTES));
         }
-        // Last-band 16-row path: input slots [24,64)/[88,128) KiB replace dead k/gk.
-        // q[8,16) is dead too; gate outputs use [8,16)/[184,192). Lower mask stays live.
-        // q/k/product use [128,152); gate temporaries reuse q/k after their last read.
-        // The eight-row path keeps two 20 KiB inputs at [88,128).
-        // 128--148: q/k and arithmetic; 148--160: independent dk/g output pairs.
-        // Keep 160--178 band exponent/beta and 80--88 resident state intact.
+        // The eight-row capture path still snapshots intermediate values.
+        // Its two input slots occupy [88,128) KiB. Neither layout overwrites
+        // the channel parameters, suffix or partial sums in [80,88) KiB.
         auto query = ub_[128 * 1024].ReinterpretCast<float>();
         auto key = ub_[(COMPACT ? 152 : (ROWS == 16 ? 136 : 132)) * 1024].ReinterpretCast<float>();
         auto product = ub_[(COMPACT ? 184 : (ROWS == 16 ? 144 : 136)) * 1024].ReinterpretCast<float>();
@@ -1361,35 +1608,24 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
         for (uint32_t slot = 0; slot < 2; ++slot) {
-            LoadStage11Tile<ROWS, COMPACT>(ws, token, start + (TILES - 1 - slot) * ROWS, end, slot);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+            LoadStage11Tile<ROWS, COMPACT, CAPTURE, FULL_CHUNK>(ws, token, start + (TILES - 1 - slot) * ROWS, end,
+                                                                slot);
+            if constexpr (TILES > 2) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+            }
         }
-        if constexpr (FULL_CHUNK && !CAPTURE && K_NORM && ROWS == 8) {
+        if constexpr (EARLY_GATE) {
             // The first tile's gate coefficient does not depend on right or its scan.
             // These temporaries survive dk/db arithmetic until the gate multiply.
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
-            auto raw = ub_[88 * 1024].ReinterpretCast<float>()[4 * E];
-            constexpr uint32_t active = ROWS;
-            constexpr uint32_t count = E;
-            ExpandRawGate<COMPACT>(raw, count);
-            AscendC::Add(raw, raw, ub_[UB11_BIAS].ReinterpretCast<float>(), 64, active, {1, 1, 1, 16, 16, 0});
-            AscendC::Add(raw[64], raw[64], ub_[UB11_BIAS].ReinterpretCast<float>()[64], 64, active,
-                         {1, 1, 1, 16, 16, 0});
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(gateTemp, raw, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Abs(gateTemp, gateTemp, count);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(gateTemp, gateTemp, -1.0f, count);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Exp(gateTemp, gateTemp, count);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Adds(denom, gateTemp, 1.0f, count);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(denom, denom, denom, count);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Div(gateTemp, gateTemp, denom, count);
+            auto source = ub_[88 * 1024].ReinterpretCast<float>()[4 * E];
+            auto raw = source;
+            if constexpr (BF16_GATE) {
+                raw = ub_[152 * 1024].ReinterpretCast<float>();
+                CastRawGate(raw, source, E);
+            }
+            GateCoefficient(raw, gateTemp, denom, expA, ROWS);
         }
         // Only right depends on Stage 10. Queue the other inputs before waiting.
         AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S10_FIRST_READY);
@@ -1401,8 +1637,22 @@ public:
             auto input =
                 ub_[(COMPACT ? 88 + slot * 32 : (ROWS == 16 ? (slot == 0 ? 24 : 88) : 88 + slot * 20)) * 1024]
                     .ReinterpretCast<float>();
-            AscendC::DataCopy(input[E], ws[WS_RIGHT / 4 + first * HEAD_DIM], E);
+            if constexpr (COMPACT && !FULL_CHUNK) {
+                if (first < end) {
+                    const uint32_t valid = end - first < ROWS ? end - first : ROWS;
+                    AscendC::DataCopy(input[E], ws[WS_RIGHT / 4 + first * HEAD_DIM], valid * HEAD_DIM);
+                }
+            } else {
+                AscendC::DataCopy(input[E], ws[WS_RIGHT / 4 + first * HEAD_DIM], E);
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
+        }
+        if constexpr (!CAPTURE && TILES == 2) {
+            // The final two input tiles include every read of WS_LEFT,
+            // WS_RIGHT and the base gradients. Only UB and user stores remain.
+            if (start == 0) {
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(WORKSPACE_FREE + bank);
+            }
         }
         for (uint32_t tile = 0; tile < TILES; ++tile) {
             const uint32_t slot = tile & 1;
@@ -1414,12 +1664,14 @@ public:
             auto left = input;
             auto right = input[E];
             auto dk = input[2 * E];
-            auto dg = input[3 * E];
-            auto raw = COMPACT ? ub_[(64 + slot * 8) * 1024].ReinterpretCast<float>() : input[4 * E];
+            // dG rows remain resident from S9 until the gate suffix consumes them.
+            auto dg = CAPTURE ? input[3 * E] : ub_[64 * 1024].ReinterpretCast<float>()[(first - start) * HEAD_DIM];
+            auto rawSource = COMPACT ? input[3 * E] : input[4 * E];
+            auto raw = rawSource;
             auto queryTile = COMPACT ? right : query;
             auto gateTile = COMPACT ? right : gateTemp;
-            auto db =
-                ub_[(ROWS == 16 ? 181 * 1024 + slot * 64 : 178 * 1024 + 512 + slot * 32)].ReinterpretCast<float>();
+            // S5 produced every valid db row in the resident [80.25,80.5) KiB plane.
+            auto db = ub_[UB_DB_V].ReinterpretCast<float>()[first];
             auto packedDb = ub_[178 * 1024 + slot * ROWS * 32].ReinterpretCast<float>();
             auto packedDk =
                 COMPACT ? right.ReinterpretCast<bfloat16_t>() :
@@ -1427,14 +1679,26 @@ public:
             auto gateOut =
                 COMPACT ? dg :
                           ub_[(ROWS == 16 ? (slot == 0 ? 8 : 184) : 152 + slot * 4) * 1024].ReinterpretCast<float>();
+            // Non-compact BF16: keep the expanded input in the independent output slot.
+            // Use the retired DMA plane for the FP32 result until the parameter reductions finish.
+            if constexpr (BF16_GATE && !COMPACT) {
+                raw = gateOut;
+                gateOut = rawSource;
+            }
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+            if constexpr (TILES > 2) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
+            }
             if (active != 0) {
+                // Amortize Vector barriers over the independent dBeta, dK and gate chains.
+                // For noncompact tiles gateOut is scratch until the scan consumes dG.
+                const bool lateGate = !COMPACT && (!EARLY_GATE || tile != 0);
                 const uint32_t count = active * HEAD_DIM;
-                if constexpr (FULL_CHUNK && !CAPTURE && K_NORM && ROWS == 8) {
-                    if (tile != 0) ExpandRawGate<COMPACT>(raw, count);
-                } else {
-                    ExpandRawGate<COMPACT>(raw, count);
+                if constexpr (BF16_GATE && !COMPACT) {
+                    if (lateGate) {
+                        AscendC::Cast(raw, rawSource.ReinterpretCast<DTYPE_RAW_G>(), AscendC::RoundMode::CAST_NONE,
+                                      count);
+                    }
                 }
                 auto exponent = ub_[160 * 1024].ReinterpretCast<float>()[(first - start) * HEAD_DIM];
                 if constexpr (!COMPACT) {
@@ -1445,124 +1709,197 @@ public:
                               AscendC::RoundMode::CAST_NONE, count);
                 AscendC::Mul(left, left, exponent, count);
                 AscendC::Div(right, right, exponent, count);
+                AscendC::Brcb(rowScale, ub_[UB_BETA].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Muls(left, left, 1.0f / 65536.0f, count);
                 AscendC::Muls(right, right, 1.0f / 65536.0f, count);
+                if (lateGate) {
+                    AddGateBias(raw, active);
+                }
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(product, left, key, count);
+                if (lateGate) {
+                    AscendC::Mul(gateOut, raw, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
+                }
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::WholeReduceSum(sums, product, 64, active, 1, 1, 16);
-                AscendC::WholeReduceSum(sums[ROWS], product[64], 64, active, 1, 1, 16);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(sums, sums, sums[ROWS], ROWS);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(db, db, sums, active);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(db, db, ub_[UB11_BETA_FACTOR].ReinterpretCast<float>()[first], active);
-                AscendC::Brcb(rowScale, ub_[UB_BETA].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
-                AscendC::PipeBarrier<PIPE_V>();
+                ReduceRowHalves<ROWS>(sums, product, active);
                 AscendC::Mul(left, left, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::Mul(left[64], left[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                if (lateGate) {
+                    AscendC::Abs(gateOut, gateOut, count);
+                }
                 AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(sums, sums, sums[ROWS], ROWS);
                 AscendC::Sub(product, left, right, count);
                 AscendC::Add(dk, dk, left, count);
+                if (lateGate) {
+                    AscendC::Muls(gateOut, gateOut, -1.0f, count);
+                }
                 AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(db, db, sums, active);
                 AscendC::Mul(product, product, key, count);
                 AscendC::Add(dk, dk, right, count);
                 AscendC::Brcb(rowScale, ub_[80 * 1024 + 512].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
+                if (lateGate) {
+                    AscendC::Exp(gateOut, gateOut, count);
+                }
+                if constexpr (COMPACT && BF16_GATE) {
+                    raw = left;
+                    AscendC::Cast(raw, rawSource.ReinterpretCast<DTYPE_RAW_G>(), AscendC::RoundMode::CAST_NONE, count);
+                }
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Add(dg, dg, product, count);
+                AscendC::Mul(db, db, ub_[UB11_BETA_FACTOR].ReinterpretCast<float>()[first], active);
                 if constexpr (COMPACT) {
-                    // right has been consumed by dk; reuse it only after that read.
+                    // right now holds q. Compact raw lives in left or its own FP32 slot.
                     AscendC::Cast(queryTile, ub_.ReinterpretCast<bfloat16_t>()[first * HEAD_DIM],
                                  AscendC::RoundMode::CAST_NONE, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                }
-                AscendC::Mul(product, queryTile, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                AscendC::Mul(product[64], queryTile[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(dk, dk, product, count);
-                if constexpr (K_NORM) {
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(product, dk, key, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::WholeReduceSum(sums, product, 64, active, 1, 1, 16);
-                    AscendC::WholeReduceSum(sums[ROWS], product[64], 64, active, 1, 1, 16);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Add(sums, sums, sums[ROWS], ROWS);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Brcb(rowScale, sums, ROWS / 8, {1, 8});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(product, key, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                    AscendC::Mul(product[64], key[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Sub(dk, dk, product, count);
-                    AscendC::Brcb(rowScale, ub_[UB11_RSTD].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(dk, dk, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                    AscendC::Mul(dk[64], dk[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                }
-                AscendC::PipeBarrier<PIPE_V>();
-                if constexpr (!COMPACT) {
-                    AscendC::Cast(packedDk, dk, AscendC::RoundMode::CAST_RINT, count);
-                }
-                // Eight rows scan in three steps; left is dead after dk/db/dg formation.
-                // Carry crosses tiles and 32-row bands, never chunks.
-                if constexpr (ROWS == 16) {
-                    // Keep the two original eight-row scans in reverse order.
-                    for (int32_t group = 8; group >= 0; group -= 8) {
-                        auto scanSrc = dg[group * HEAD_DIM];
-                        // key is dead after dk formation on the compact path.
-                        auto scanDst = COMPACT ? key[group * HEAD_DIM] : left[group * HEAD_DIM];
-                        for (uint32_t step = 1; step < 8; step *= 2) {
-                            const uint32_t prefix = (8 - step) * HEAD_DIM;
-                            AscendC::Add(scanDst, scanSrc, scanSrc[step * HEAD_DIM], prefix);
-                            AscendC::Adds(scanDst[prefix], scanSrc[prefix], 0.0f, step * HEAD_DIM);
-                            AscendC::PipeBarrier<PIPE_V>();
-                            auto temp = scanSrc;
-                            scanSrc = scanDst;
-                            scanDst = temp;
-                        }
-                        AscendC::Add(dg[group * HEAD_DIM], scanSrc, suffix, 64, 8, {1, 1, 1, 16, 16, 0});
-                        AscendC::Add(dg[group * HEAD_DIM + 64], scanSrc[64], suffix[64], 64, 8, {1, 1, 1, 16, 16, 0});
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Adds(suffix, dg[group * HEAD_DIM], 0.0f, HEAD_DIM);
-                        AscendC::PipeBarrier<PIPE_V>();
-                    }
-                } else if (active == ROWS) {
-                    auto scanSrc = dg;
-                    auto scanDst = left;
-                    for (uint32_t step = 1; step < ROWS; step *= 2) {
-                        const uint32_t prefix = (ROWS - step) * HEAD_DIM;
-                        AscendC::Add(scanDst, scanSrc, scanSrc[step * HEAD_DIM], prefix);
-                        AscendC::Adds(scanDst[prefix], scanSrc[prefix], 0.0f, step * HEAD_DIM);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        auto temp = scanSrc;
-                        scanSrc = scanDst;
-                        scanDst = temp;
-                    }
-                    AscendC::Add(dg, scanSrc, suffix, 64, ROWS, {1, 1, 1, 16, 16, 0});
-                    AscendC::Add(dg[64], scanSrc[64], suffix[64], 64, ROWS, {1, 1, 1, 16, 16, 0});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Adds(suffix, dg, 0.0f, HEAD_DIM);
-                    AscendC::PipeBarrier<PIPE_V>();
+                    AddGateBias(raw, active);
                 } else {
-                    for (int32_t row = active - 1; row >= 0; --row) {
-                        AscendC::Add(dg[row * HEAD_DIM], dg[row * HEAD_DIM], suffix, HEAD_DIM);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Adds(suffix, dg[row * HEAD_DIM], 0.0f, HEAD_DIM);
-                        AscendC::PipeBarrier<PIPE_V>();
+                    // Reuse right as denominator after its last read by dK.
+                    AscendC::Mul(queryTile, queryTile, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    AscendC::Mul(queryTile[64], queryTile[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    if (lateGate) {
+                        AscendC::Adds(right, gateOut, 1.0f, count);
                     }
                 }
-                if constexpr (FULL_CHUNK && !CAPTURE && K_NORM && ROWS == 8) {
-                    if (tile != 0) {
-                        AscendC::Add(raw, raw, ub_[UB11_BIAS].ReinterpretCast<float>(), 64, active,
-                                     {1, 1, 1, 16, 16, 0});
-                        AscendC::Add(raw[64], raw[64], ub_[UB11_BIAS].ReinterpretCast<float>()[64], 64, active,
-                                     {1, 1, 1, 16, 16, 0});
+                AscendC::PipeBarrier<PIPE_V>();
+                if constexpr (COMPACT) {
+                    AscendC::Mul(product, queryTile, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    AscendC::Mul(product[64], queryTile[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                } else {
+                    AscendC::Add(dk, dk, queryTile, count);
+                    if (lateGate) {
+                        AscendC::Mul(right, right, right, count);
+                    }
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+                if constexpr (COMPACT) {
+                    AscendC::Add(dk, dk, product, count);
+                    AscendC::Mul(gateTile, raw, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
+                } else if (lateGate) {
+                    // The 16-row gateTile may alias the retired query.
+                    AscendC::Div(gateTile, gateOut, right, count);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+                if (active == ROWS) {
+                    // Both exponent readers have finished. This tile's bandExp holds
+                    // the scan, leaving key live until its final normalization read.
+                    auto scan = COMPACT ? exponent : left;
+                    if constexpr (K_NORM) {
+                        AscendC::Mul(product, dk, key, count);
+                    }
+                    ScanStep<1, ROWS>(scan, dg);
+                    if constexpr (COMPACT) {
+                        AscendC::Abs(gateTile, gateTile, count);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if constexpr (K_NORM) {
+                        ReduceRowHalves<ROWS>(sums, product, active);
+                    }
+                    ScanStep<2, ROWS>(dg, scan);
+                    if constexpr (COMPACT) {
+                        AscendC::Muls(gateTile, gateTile, -1.0f, count);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if constexpr (K_NORM) {
+                        AscendC::Add(sums, sums, sums[ROWS], ROWS);
+                    }
+                    ScanStep<4, ROWS>(scan, dg);
+                    if constexpr (COMPACT) {
+                        AscendC::Exp(gateTile, gateTile, count);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if constexpr (K_NORM) {
+                        AscendC::Brcb(rowScale, sums, ROWS / 8, {1, 8});
+                    }
+                    AddSuffix(dg[(ROWS - 8) * HEAD_DIM], scan[(ROWS - 8) * HEAD_DIM], suffix);
+                    if constexpr (COMPACT) {
+                        AscendC::Adds(denom, gateTile, 1.0f, count);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if constexpr (K_NORM) {
+                        // In-place projection avoids clobbering the compact gate denominator.
+                        AscendC::Mul(key, key, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                        AscendC::Mul(key[64], key[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    }
+                    if constexpr (ROWS == 16) {
+                        AddSuffix(dg, scan, dg[8 * HEAD_DIM]);
+                        if constexpr (COMPACT) {
+                            AscendC::Mul(denom, denom, denom, count);
+                        }
+                    }
+                    if constexpr (K_NORM || ROWS == 16) {
                         AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Mul(gateTile, raw, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
+                    }
+                    if constexpr (K_NORM) {
+                        AscendC::Sub(dk, dk, key, count);
+                        AscendC::Brcb(rowScale, ub_[UB11_RSTD].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
+                    }
+                    AscendC::Adds(suffix, dg, 0.0f, HEAD_DIM);
+                    if constexpr (COMPACT) {
+                        AscendC::Div(gateTile, gateTile, denom, count);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if constexpr (K_NORM) {
+                        AscendC::Mul(dk, dk, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                        AscendC::Mul(dk[64], dk[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    }
+                } else {
+                    if constexpr (K_NORM) {
                         AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Mul(product, dk, key, count);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        ReduceRowHalves<ROWS>(sums, product, active);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Add(sums, sums, sums[ROWS], ROWS);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Brcb(rowScale, sums, ROWS / 8, {1, 8});
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Mul(product, key, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                        AscendC::Mul(product[64], key[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Sub(dk, dk, product, count);
+                        AscendC::Brcb(rowScale, ub_[UB11_RSTD].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Mul(dk, dk, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                        AscendC::Mul(dk[64], dk[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if constexpr (COMPACT) {
+                        // Keep the two original eight-row scans in reverse order.
+                        for (int32_t group = 8; group >= 0; group -= 8) {
+                            if constexpr (!FULL_CHUNK) {
+                                if (active < static_cast<uint32_t>(group + 8)) {
+                                    // Preserve the scalar recurrence for a short high group.
+                                    for (int32_t row = static_cast<int32_t>(active) - 1; row >= group; --row) {
+                                        AscendC::Add(dg[row * HEAD_DIM], dg[row * HEAD_DIM], suffix, HEAD_DIM);
+                                        AscendC::PipeBarrier<PIPE_V>();
+                                        AscendC::Adds(suffix, dg[row * HEAD_DIM], 0.0f, HEAD_DIM);
+                                        AscendC::PipeBarrier<PIPE_V>();
+                                    }
+                                    continue;
+                                }
+                            }
+                            auto scanSrc = dg[group * HEAD_DIM];
+                            // key is dead after dk formation on the compact path.
+                            auto scanDst = COMPACT ? key[group * HEAD_DIM] : left[group * HEAD_DIM];
+                            for (uint32_t step = 1; step < 8; step *= 2) {
+                                const uint32_t prefix = (8 - step) * HEAD_DIM;
+                                AscendC::Add(scanDst, scanSrc, scanSrc[step * HEAD_DIM], prefix);
+                                AscendC::Adds(scanDst[prefix], scanSrc[prefix], 0.0f, step * HEAD_DIM);
+                                AscendC::PipeBarrier<PIPE_V>();
+                                auto temp = scanSrc;
+                                scanSrc = scanDst;
+                                scanDst = temp;
+                            }
+                            AscendC::Add(dg[group * HEAD_DIM], scanSrc, suffix, 64, 8, {1, 1, 1, 16, 16, 0});
+                            AscendC::Add(dg[group * HEAD_DIM + 64], scanSrc[64], suffix[64], 64, 8,
+                                         {1, 1, 1, 16, 16, 0});
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::Adds(suffix, dg[group * HEAD_DIM], 0.0f, HEAD_DIM);
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
                         AscendC::Abs(gateTile, gateTile, count);
                         AscendC::PipeBarrier<PIPE_V>();
                         AscendC::Muls(gateTile, gateTile, -1.0f, count);
@@ -1574,48 +1911,72 @@ public:
                         AscendC::Mul(denom, denom, denom, count);
                         AscendC::PipeBarrier<PIPE_V>();
                         AscendC::Div(gateTile, gateTile, denom, count);
+                    } else {
+                        for (int32_t row = active - 1; row >= 0; --row) {
+                            AscendC::Add(dg[row * HEAD_DIM], dg[row * HEAD_DIM], suffix, HEAD_DIM);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::Adds(suffix, dg[row * HEAD_DIM], 0.0f, HEAD_DIM);
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
                     }
-                } else {
-                    AscendC::Add(raw, raw, ub_[UB11_BIAS].ReinterpretCast<float>(), 64, active, {1, 1, 1, 16, 16, 0});
-                    AscendC::Add(raw[64], raw[64], ub_[UB11_BIAS].ReinterpretCast<float>()[64], 64, active,
-                                 {1, 1, 1, 16, 16, 0});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(gateTile, raw, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Abs(gateTile, gateTile, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Muls(gateTile, gateTile, -1.0f, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Exp(gateTile, gateTile, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Adds(denom, gateTile, 1.0f, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(denom, denom, denom, count);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Div(gateTile, gateTile, denom, count);
                 }
                 AscendC::Mul(gateOut, dg, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
                 AscendC::PipeBarrier<PIPE_V>();
+                if constexpr (!COMPACT) {
+                    AscendC::Cast(packedDk, dk, AscendC::RoundMode::CAST_RINT, count);
+                }
                 AscendC::Muls(gateOut, gateOut, tail_.lowerBound, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(gateOut, gateOut, gateTile, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(product, gateOut, raw, count);
+                // The gate coefficient is dead. Reduce bias in that plane alongside dA_log.
+                if (ROWS == 16 && active == ROWS) {
+                    for (uint32_t pos = 0; pos < E; pos += 8 * HEAD_DIM) {
+                        AscendC::Add(gateTile[pos], gateOut[pos], gateOut[pos + 4 * HEAD_DIM], 4 * HEAD_DIM);
+                    }
+                }
                 AscendC::PipeBarrier<PIPE_V>();
                 if constexpr (!FULL_CHUNK) {
-                    AscendC::Duplicate(sums, 0.0f, 16);
+                    AscendC::Duplicate(sums, 0.0f, 2 * ROWS);
                     AscendC::PipeBarrier<PIPE_V>();
                 }
-                AscendC::WholeReduceSum(sums, product, 64, active, 1, 1, 16);
-                AscendC::WholeReduceSum(sums[ROWS], product[64], 64, active, 1, 1, 16);
+                ReduceRowHalves<ROWS>(sums, product, active);
+                if (ROWS == 16 && active == ROWS) {
+                    for (uint32_t pos = 0; pos < E; pos += 8 * HEAD_DIM) {
+                        AscendC::Add(gateTile[pos], gateTile[pos], gateTile[pos + 2 * HEAD_DIM], 2 * HEAD_DIM);
+                    }
+                }
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Add(sums, sums, sums[ROWS], ROWS);
+                if (ROWS == 16 && active == ROWS) {
+                    for (uint32_t pos = 0; pos < E; pos += 8 * HEAD_DIM) {
+                        AscendC::Add(gateTile[pos], gateTile[pos], gateTile[pos + HEAD_DIM], HEAD_DIM);
+                    }
+                }
                 AscendC::PipeBarrier<PIPE_V>();
-                if constexpr (ROWS == 16) {
-                    // Preserve both eight-row parameter reductions and their accumulation order.
+                if (ROWS == 16 && active == ROWS) {
                     for (int32_t group = 8; group >= 0; group -= 8) {
                         AscendC::Add(partial[HEAD_DIM], partial[HEAD_DIM], sums[group], 8);
+                        AscendC::Add(partial, partial, gateTile[group * HEAD_DIM], HEAD_DIM);
                         AscendC::PipeBarrier<PIPE_V>();
+                    }
+                } else if constexpr (ROWS == 16) {
+                    // Preserve both eight-row parameter reductions and their accumulation order.
+                    for (int32_t group = 8; group >= 0; group -= 8) {
+                        if (!FULL_CHUNK && active <= static_cast<uint32_t>(group)) {
+                            continue;
+                        }
+                        AscendC::Add(partial[HEAD_DIM], partial[HEAD_DIM], sums[group], 8);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        if (!FULL_CHUNK && active < static_cast<uint32_t>(group + 8)) {
+                            // As in the eight-row path, accumulate short bias groups in ascending row order.
+                            for (uint32_t row = group; row < active; ++row) {
+                                AscendC::Add(partial, partial, gateOut[row * HEAD_DIM], HEAD_DIM);
+                                AscendC::PipeBarrier<PIPE_V>();
+                            }
+                            continue;
+                        }
                         AscendC::Add(product, gateOut[group * HEAD_DIM], gateOut[(group + 4) * HEAD_DIM], 4 * HEAD_DIM);
                         AscendC::PipeBarrier<PIPE_V>();
                         AscendC::Add(product, product, product[2 * HEAD_DIM], 2 * HEAD_DIM);
@@ -1648,7 +2009,9 @@ public:
             if (active < ROWS) {
                 AscendC::Duplicate(dk[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
                 AscendC::Duplicate(dg[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
-                AscendC::Duplicate(gateOut[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
+                if constexpr (!COMPACT) {
+                    AscendC::Duplicate(gateOut[active * HEAD_DIM], 0.0f, (ROWS - active) * HEAD_DIM);
+                }
                 // db_base already has zero padding from Stage 5; valid-lane math preserves it.
             }
             AscendC::PipeBarrier<PIPE_V>();
@@ -1656,17 +2019,25 @@ public:
                 // The derivative's final read is complete; right now holds packed dk.
                 AscendC::Cast(packedDk, dk, AscendC::RoundMode::CAST_RINT, E);
             }
-            if constexpr (sizeof(DTYPE_D_BETA) == sizeof(float)) {
+            auto dbOut = packedDb.template ReinterpretCast<DTYPE_D_BETA>();
+            if (!tiling.gateOutputTokenMajor) {
+                // Consecutive tokens of one head need just one DMA, including partial tiles.
+                if constexpr (sizeof(DTYPE_D_BETA) == sizeof(float)) {
+                    // MTE2 refills db while MTE3 drains the separate output buffer.
+                    AscendC::Muls(packedDb, db, 1.0f, ROWS);
+                } else {
+                    AscendC::Cast(dbOut, db, AscendC::RoundMode::CAST_RINT, ROWS);
+                }
+            } else if constexpr (sizeof(DTYPE_D_BETA) == sizeof(float)) {
                 AscendC::Brcb(packedDb, db, ROWS / 8, {1, 8});
             } else {
                 // Each dBeta row starts at a 32-byte boundary for strided GM writes.
                 AscendC::Brcb(rowScale, db, ROWS / 8, {1, 8});
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(packedDb.template ReinterpretCast<DTYPE_D_BETA>(), rowScale,
+                AscendC::Cast(dbOut, rowScale,
                               AscendC::RoundMode::CAST_RINT, 8, ROWS, {1, 1, 1, 1});
             }
-            // The raw-gate input slot is dead after the gate chain rule; reuse it
-            // for BF16 writeback without rounding parameter-reduction partials.
+            // The FP32 raw value has had its last reader. Reuse it for packed dG.
             auto gatePacked = raw.template ReinterpretCast<DTYPE_D_G>();
             if constexpr (sizeof(DTYPE_D_G) == 2) {
                 AscendC::Cast(gatePacked, gateOut, AscendC::RoundMode::CAST_RINT, E);
@@ -1694,10 +2065,13 @@ public:
                 AscendC::DataCopyPad(dg_[outputToken * HEAD_DIM], gatePacked,
                     {static_cast<uint16_t>(active), gateBytes, 0,
                      static_cast<uint32_t>(outputStride * gateBytes), 0});
-                AscendC::DataCopyPad(
-                    db_[outputToken], packedDb.template ReinterpretCast<DTYPE_D_BETA>(),
-                    {static_cast<uint16_t>(active), sizeof(DTYPE_D_BETA), 0,
-                     static_cast<uint32_t>(outputStride * sizeof(DTYPE_D_BETA)), 0});
+                if (tiling.gateOutputTokenMajor) {
+                    AscendC::DataCopyPad(db_[outputToken], dbOut,
+                        {static_cast<uint16_t>(active), sizeof(DTYPE_D_BETA), 0,
+                         static_cast<uint32_t>(outputStride * sizeof(DTYPE_D_BETA)), 0});
+                } else {
+                    AscendC::DataCopyPad(db_[outputToken], dbOut, {1, static_cast<uint32_t>(active * sizeof(DTYPE_D_BETA)), 0, 0, 0});
+                }
             }
             if constexpr (CAPTURE) {
                 AscendC::DataCopy(saved[CAPTURE_DK / 4 + first * HEAD_DIM], dk, E);
@@ -1706,17 +2080,24 @@ public:
                 AscendC::DataCopy(saved[CAPTURE_DB / 4 + first], db, ROWS);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
-            if constexpr (CAPTURE || sizeof(DTYPE_D_G) == 2) {
-                // BF16 writeback and snapshots read input slots before MTE2 reuse.
+            // Only snapshots still read a refillable input slot. Compact tiles have no refill
+            // (two slots, two tiles); the band drain below protects their in-place outputs.
+            if constexpr (CAPTURE) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
             if (tile + 2 < TILES) {
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[slot]);
-                LoadStage11Tile<ROWS, COMPACT>(ws, token, first - 2 * ROWS, end, slot);
+                LoadStage11Tile<ROWS, COMPACT, CAPTURE, FULL_CHUNK>(ws, token, first - 2 * ROWS, end, slot);
                 AscendC::DataCopy(input[E], ws[WS_RIGHT / 4 + (first - 2 * ROWS) * HEAD_DIM], E);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
+                if constexpr (!CAPTURE && TILES > 2) {
+                    // The last refill loads rows starting at zero of the last band.
+                    if (start == 0 && tile + 3 == TILES) {
+                        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(WORKSPACE_FREE + bank);
+                    }
+                }
             }
         }
         for (uint32_t slot = 0; slot < 2; ++slot) {
@@ -1766,20 +2147,38 @@ private:
             {static_cast<uint16_t>(rows), HEAD_DIM * sizeof(T),
              static_cast<uint32_t>((t.heads - 1) * HEAD_DIM * sizeof(T)), 0, 0}, {false,0,0,static_cast<T>(0)});
     }
-    template <bool COMPACT>
-    __aicore__ inline void ExpandRawGate(AscendC::LocalTensor<float> raw, uint32_t count)
+    __aicore__ inline void CastRawGate(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src,
+                                       uint32_t count)
     {
-        if constexpr (sizeof(DTYPE_RAW_G) == 2) {
-            // Product (compact) or q scratch is not live yet; expanding Cast is disjoint.
-            auto expanded = ub_[(COMPACT ? 184 : 128) * 1024].ReinterpretCast<float>();
-            AscendC::Cast(expanded, raw.ReinterpretCast<DTYPE_RAW_G>(), AscendC::RoundMode::CAST_NONE, count);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Copy(raw, expanded, static_cast<uint64_t>(64), count / 64, {1, 1, 8, 8});
-            AscendC::PipeBarrier<PIPE_V>();
-        }
+        AscendC::Cast(dst, src.ReinterpretCast<DTYPE_RAW_G>(), AscendC::RoundMode::CAST_NONE, count);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
-    template <uint32_t ROWS = 8, bool COMPACT = false>
+    __aicore__ inline void GateCoefficient(AscendC::LocalTensor<float> raw, AscendC::LocalTensor<float> gateTemp,
+                                          AscendC::LocalTensor<float> denom, AscendC::LocalTensor<float> expA,
+                                          uint32_t active)
+    {
+        const uint32_t count = active * HEAD_DIM;
+        AscendC::Add(raw, raw, ub_[UB11_BIAS].ReinterpretCast<float>(), 64, active, {1, 1, 1, 16, 16, 0});
+        AscendC::Add(raw[64], raw[64], ub_[UB11_BIAS].ReinterpretCast<float>()[64], 64, active,
+                     {1, 1, 1, 16, 16, 0});
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(gateTemp, raw, expA, 64, active * 2, {1, 1, 0, 8, 8, 0});
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Abs(gateTemp, gateTemp, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(gateTemp, gateTemp, -1.0f, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Exp(gateTemp, gateTemp, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds(denom, gateTemp, 1.0f, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(denom, denom, denom, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Div(gateTemp, gateTemp, denom, count);
+    }
+
+    template <uint32_t ROWS = 8, bool COMPACT = false, bool CAPTURE = false, bool FULL_CHUNK = false>
     __aicore__ inline void LoadStage11Tile(AscendC::GlobalTensor<float> ws, int64_t token, uint32_t first, uint32_t end,
                                            uint32_t slot)
     {
@@ -1787,17 +2186,23 @@ private:
         auto input =
             ub_[(COMPACT ? 88 + slot * 32 : (ROWS == 16 ? (slot == 0 ? 24 : 88) : 88 + slot * 20)) * 1024]
                 .ReinterpretCast<float>();
+        const uint32_t active = FULL_CHUNK ? ROWS : (first < end ? (end - first < ROWS ? end - first : ROWS) : 0);
+        if constexpr (COMPACT) {
+            // Empty compact slots still take part in the ready/free protocol.
+            if (active != 0) {
+                AscendC::DataCopy(input, ws[WS_LEFT / 4 + first * HEAD_DIM], active * HEAD_DIM);
+                AscendC::DataCopy(input[2 * E], ws[WS_DK_BASE / 4 + first * HEAD_DIM], active * HEAD_DIM);
+                LoadModel(input[3 * E].ReinterpretCast<DTYPE_RAW_G>(), rawG_, token + first, active,
+                          modelTiling_->rawTokenMajor);
+            }
+            return;
+        }
         AscendC::DataCopy(input, ws[WS_LEFT / 4 + first * HEAD_DIM], E);
         AscendC::DataCopy(input[2 * E], ws[WS_DK_BASE / 4 + first * HEAD_DIM], E);
-        AscendC::DataCopy(input[3 * E], ws[WS_DG_BASE / 4 + first * HEAD_DIM], E);
-        AscendC::DataCopy(
-            ub_[(ROWS == 16 ? 181 * 1024 + slot * 64 : 178 * 1024 + 512 + slot * 32)].ReinterpretCast<float>(),
-            ws[WS_DB_BASE / 4 + first], ROWS);
-        const uint32_t active = first < end ? (end - first < ROWS ? end - first : ROWS) : 0;
-        if constexpr (COMPACT) {
-            // The bitmask frees the old [64,80) KiB triangle for two raw-gate tiles.
-            LoadModel(ub_[(64 + slot * 8) * 1024].ReinterpretCast<DTYPE_RAW_G>(), rawG_, token + first, ROWS, modelTiling_->rawTokenMajor);
-        } else if (active != 0) {
+        if constexpr (CAPTURE) {
+            AscendC::DataCopy(input[3 * E], ws[WS_DG_BASE / 4 + first * HEAD_DIM], E);
+        }
+        if (active != 0) {
             LoadModel(input[4 * E].ReinterpretCast<DTYPE_RAW_G>(), rawG_, token + first, active, modelTiling_->rawTokenMajor);
         }
     }
@@ -1810,7 +2215,7 @@ private:
         if constexpr (KEEP_INPUTS) {
             AscendC::DataCopy(input, state[first * HEAD_DIM], ELEMENTS);
             AscendC::DataCopy(input[ELEMENTS], gb[first * HEAD_DIM], ELEMENTS);
-            AscendC::DataCopy(input[2 * ELEMENTS], dqRaw_[(token + first) * HEAD_DIM], ELEMENTS);
+            AscendC::DataCopy(input[2 * ELEMENTS], dqRaw_[(token + first) * HEAD_DIM], rows * HEAD_DIM);
         } else {
             AscendC::DataCopy(input[ELEMENTS], state[first * HEAD_DIM], ELEMENTS);
             AscendC::DataCopy(input[2 * ELEMENTS], gb[first * HEAD_DIM], ELEMENTS);

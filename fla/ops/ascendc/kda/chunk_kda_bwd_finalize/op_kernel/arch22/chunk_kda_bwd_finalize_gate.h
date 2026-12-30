@@ -47,9 +47,17 @@ __aicore__ inline void FinalizeStage12(const FinalizeTailArgs &tail, const Final
             const uint32_t slot = tile & 1;
             const uint32_t count = tiling.chunks - tile * CHUNKS < CHUNKS ? tiling.chunks - tile * CHUNKS : CHUNKS;
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ready[slot]);
-            for (uint32_t chunk = 0; chunk < count; ++chunk) {
-                AscendC::Add(total, total, ub[slot * SLOT + chunk * PARTIAL_FLOATS], PARTIAL_FLOATS);
-                AscendC::PipeBarrier<PIPE_V>();
+            if (count == CHUNKS) {
+#pragma unroll
+                for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
+                    AscendC::Add(total, total, ub[slot * SLOT + chunk * PARTIAL_FLOATS], PARTIAL_FLOATS);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+            } else {
+                for (uint32_t chunk = 0; chunk < count; ++chunk) {
+                    AscendC::Add(total, total, ub[slot * SLOT + chunk * PARTIAL_FLOATS], PARTIAL_FLOATS);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(free[slot]);
             if (tile + 2 < tiles) {

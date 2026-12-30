@@ -9,6 +9,10 @@ using namespace AscendC;
 __aicore__ inline uint32_t MinusOffset(uint32_t band) {
     return 0x8000+band*(band+1)*0x800;
 }
+// Prefix length of compact [32, 16*(s+1)] Raw bands in FP32 elements.
+__aicore__ inline uint32_t RawOffset(uint32_t band) {
+    return 256U*band*(band+1U);
+}
 struct Work {
     uint32_t batch=0, token=0, rows=0, head[2]={0,0}, qh[2]={0,0};
     bool active[2]={false,false}, owner[2]={false,false};
