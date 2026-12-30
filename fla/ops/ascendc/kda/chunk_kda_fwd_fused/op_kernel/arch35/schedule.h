@@ -13,7 +13,8 @@ namespace KdaForward::Chunk32::H1U2
 struct Slots {
     // Resident state, input staging and scratch use the same 512-byte unit as addrUB.
     static constexpr uint32_t Unroll = 2;
-    static constexpr uint32_t KiAUb = 0; // H1 uses qn_ub instead.
+    // Slot 0 holds KI-A after m1_h1 is consumed and before the next v_kds2_h0.
+    static constexpr uint32_t KiAUb = 0;
     static constexpr uint32_t Scratch = 0;
     static constexpr uint32_t InputBase = 354;
     static constexpr uint32_t InputSlots = 2;
@@ -180,21 +181,23 @@ struct Slots {
     static constexpr uint32_t kds_qds2_a_h1 = 5;
     static constexpr uint32_t y2_a_h1 = 5;
     static constexpr uint32_t iter_out2_a_h1 = 1;
-    static constexpr uint32_t addrL0B[9] = {0, 0, 16, 16, 16, 16, 48, 40};
-    static constexpr uint32_t kdki_b_h0 = 1;
+    // Keep KI in L0B from QDKI through KDKI. The intervening state load uses the opposite end:
+    // KI h0 [40, 64) with state h1 [0, 32), KI h1 [0, 24) with state h0 [32, 64) (KiB).
+    static constexpr uint32_t addrL0B[9] = {0, 0, 16, 16, 32, 16, 48, 40};
     static constexpr uint32_t qdki_b_h0 = 7;
+    static constexpr uint32_t kdki_b_h0 = qdki_b_h0;
     static constexpr uint32_t kds_qds1_b_h0 = 5;
     static constexpr uint32_t y1_b_h0 = 1;
     static constexpr uint32_t iter_out1_b_h0 = 5;
-    static constexpr uint32_t kds_qds2_b_h0 = 5;
-    static constexpr uint32_t y2_b_h0 = 5;
+    static constexpr uint32_t kds_qds2_b_h0 = 4;
+    static constexpr uint32_t y2_b_h0 = 4;
     static constexpr uint32_t iter_out2_b_h0 = 5;
-    static constexpr uint32_t kdki_b_h1 = 7;
     static constexpr uint32_t qdki_b_h1 = 1;
+    static constexpr uint32_t kdki_b_h1 = qdki_b_h1;
     static constexpr uint32_t kds_qds1_b_h1 = 5;
     static constexpr uint32_t y1_b_h1 = 6;
     static constexpr uint32_t iter_out1_b_h1 = 6;
-    static constexpr uint32_t kds_qds2_b_h1 = 5;
+    static constexpr uint32_t kds_qds2_b_h1 = 1;
     static constexpr uint32_t y2_b_h1 = 5;
     static constexpr uint32_t iter_out2_b_h1 = 1;
     static constexpr uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
@@ -256,8 +259,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(kd_h1);
         if constexpr (phase != Fill) {
             stage_ub_kds(kds2_ub_h0, kds2_c_h0);
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
-            stage_l0ab_kplus_kminus(kdki_a_h1, kdki_b_h1, kd_h1, kd2_h1, ki_h1);
+            stage_l0ab_kplus_kminus<false, true>(kdki_a_h1, kdki_b_h1, kd_h1, kd2_h1, ki_h1);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(kds2_c_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h1);
@@ -273,7 +275,6 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kdki_a_h1);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kdki_c_h1);
             stage_kplus_kminus(kdki_c_h1, kdki_a_h1, kdki_b_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kdki_a_h1);
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(kdki_c_h1);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
@@ -513,7 +514,6 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(ki_h0);
         if constexpr (phase != Drain) {
             // The three waits inside the helper cover KD, KD2 and KI before loading KI.
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             stage_l0ab_kplus_kminus<true>(qdki_a_h0, qdki_b_h0, qd_h0, qd2_h0, ki_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h0);
@@ -528,7 +528,6 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(s2_h1);
         if constexpr (phase != Drain) {
             stage_kplus_kminus(qdki_c_h0, qdki_a_h0, qdki_b_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
         }
         // Steady consumes KR, gamma, beta and state here. Drain only consumes state.
         if constexpr (phase != Fill) {
@@ -540,7 +539,6 @@ public:
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
         if constexpr (phase != Fill) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             stage_l0b_state(kds_qds2_b_h1, s2_h1);
         }
         if constexpr (phase != Drain) {
@@ -582,7 +580,6 @@ public:
         }
         if constexpr (phase != Fill) {
             stage_kplus_qplus_score<true>(kds2_c_h1, qds2_c_h1, kds_qds2_a_h1, kds_qds2_b_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(gamma_h0);
         AscendC::Mutex::Unlock<PIPE_MTE1>(beta_h0);
@@ -606,8 +603,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(kds2_c_h1);
         }
         if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
-            stage_l0ab_kplus_kminus(kdki_a_h0, kdki_b_h0, kd_h0, kd2_h0, ki_h0);
+            stage_l0ab_kplus_kminus<false, true>(kdki_a_h0, kdki_b_h0, kd_h0, kd2_h0, ki_h0);
         }
         if constexpr (phase != Fill) {
             stage_ub_kds(kds2_ub_h1, kds2_c_h1);
@@ -630,7 +626,6 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kdki_a_h0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kdki_c_h0);
             stage_kplus_kminus(kdki_c_h0, kdki_a_h0, kdki_b_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(kdki_c_h0);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kdki_a_h0);
         }
@@ -900,7 +895,6 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(ki_h1);
         if constexpr (phase != Drain) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             stage_l0ab_kplus_kminus<true>(qdki_a_h1, qdki_b_h1, qd_h1, qd2_h1, ki_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(qd_h1);
@@ -923,8 +917,6 @@ public:
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             stage_kplus_kminus(qdki_c_h1, qdki_a_h1, qdki_b_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             stage_l0b_state(kds_qds2_b_h0, s2_h0);
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(s1_h1);
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds2_h0);
@@ -959,7 +951,6 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(beta_h1);
         if constexpr (phase != Drain) {
             stage_kplus_qplus_score<true>(kds2_c_h0, qds2_c_h0, kds_qds2_a_h0, kds_qds2_b_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
             stage_ub_gamma(gamma_ub_h1, beta2_ub_h1, gamma_h1, beta_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(gamma_h1);
@@ -1210,6 +1201,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(kr_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(kn_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(ki_ub_h0);
+        AscendC::Mutex::Lock<PIPE_V>(KiAUb);
         AscendC::Mutex::Lock<PIPE_V>(qn_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(qd_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(kd2_ub_h0);
@@ -1219,7 +1211,7 @@ public:
         if constexpr (phase != Drain) {
             // Prepare the next block while Cube computes the state update for the previous block.
             stage_prepare_qplus_kplus_kminus_kres<0>(kdaImp0, qd_ub_h0, kd_ub_h0, kd2_ub_h0, qd2_ub_h0, ki_ub_h0, kr_ub_h0,
-                                     gamma_pre_ub_h0, qn_ub_h0, kn_ub_h0);
+                                     gamma_pre_ub_h0, kn_ub_h0);
             if (iter + 1 < steps) {
                 kdaImp0.stage_prepare_g_prefetch<0>(iter + 1);
             }
@@ -1235,6 +1227,7 @@ public:
         }
         AscendC::Mutex::Unlock<PIPE_V>(kr_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(ki_ub_h0);
+        AscendC::Mutex::Unlock<PIPE_V>(KiAUb);
         AscendC::Mutex::Unlock<PIPE_V>(kd2_ub_h0);
         if constexpr (phase != Fill) {
             Wait<PIPE_V, FIXtoV_UBReady>();
@@ -1299,6 +1292,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE3>(beta_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(s2_partial_ub_h1);
         AscendC::Mutex::Lock<PIPE_MTE3>(ki_ub_h0);
+        AscendC::Mutex::Lock<PIPE_MTE3>(KiAUb);
         if constexpr (phase != Fill) {
             stage_iter_final<0>(kdaImp1, s2_ub_h1, s1_delta_ub3_h1, s1_delta_ub4_h1, gamma_ub_h1);
         }
@@ -1310,6 +1304,7 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(fp_s2_h1);
         AscendC::Mutex::Unlock<PIPE_MTE3>(beta_ub_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(ki_ub_h0);
+        AscendC::Mutex::Unlock<PIPE_MTE3>(KiAUb);
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(gamma_h0);
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kr_h0);
@@ -1563,6 +1558,7 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(kn_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(qd_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(ki_ub_h1);
+        AscendC::Mutex::Lock<PIPE_V>(KiAUb);
         AscendC::Mutex::Lock<PIPE_V>(qd2_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(kd2_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(gamma2_pre_ub_h1);
@@ -1572,12 +1568,13 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(kn_ub_h1);
         if constexpr (phase != Drain) {
             stage_prepare_qplus_kplus_kminus_kres<1>(kdaImp1, qd_ub_h1, kd_ub_h1, kd2_ub_h1, qd2_ub_h1, ki_ub_h1, kr_ub_h1,
-                                     gamma_pre_ub_h1, qn_ub_h1, kn_ub_h1);
+                                     gamma_pre_ub_h1, kn_ub_h1);
             if (iter + 1 < steps) {
                 kdaImp1.stage_prepare_g_prefetch<1>(iter + 1);
             }
         }
         AscendC::Mutex::Unlock<PIPE_V>(ki_ub_h1);
+        AscendC::Mutex::Unlock<PIPE_V>(KiAUb);
         AscendC::Mutex::Unlock<PIPE_V>(qn_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(qd_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(kr_ub_h1);
@@ -1642,6 +1639,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(s1_delta_ub4_h0);
         AscendC::Mutex::Lock<PIPE_V>(gamma_ub_h0);
         AscendC::Mutex::Lock<PIPE_MTE3>(ki_ub_h1);
+        AscendC::Mutex::Lock<PIPE_MTE3>(KiAUb);
         AscendC::Mutex::Lock<PIPE_MTE3>(kr_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(s2_partial_ub_h0);
         if constexpr (phase != Drain) {
@@ -1651,6 +1649,7 @@ public:
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(out2_ub_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(ki_ub_h1);
+        AscendC::Mutex::Unlock<PIPE_MTE3>(KiAUb);
         AscendC::Mutex::Unlock<PIPE_V>(fp_s2_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(gamma_pre_ub_h1);
         if constexpr (phase != Drain) {
@@ -2913,7 +2912,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(gamma2_pre_ub_h1);
         if constexpr (phase != Drain) {
             stage_prepare_qplus_kplus_kminus_kres<1>(kdaImp1, qd_ub_h1, kd_ub_h1, kd2_ub_h1, qd2_ub_h1, ki_ub_h1, kr_ub_h1,
-                                     gamma_pre_ub_h1, qn_ub_h1, kn_ub_h1);
+                                     gamma_pre_ub_h1, kn_ub_h1);
             if (iter + 1 < steps) {
                 kdaImp1.stage_prepare_g_prefetch<1>(iter + 1);
             }
@@ -3415,6 +3414,8 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(kd2_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(kd_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(ki_ub_h0);
+        // KI-A reuses the upper half of the snapshot after MTE3 reads it.
+        AscendC::Mutex::Lock<PIPE_V>(s2_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(qd2_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(qd_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(gamma2_pre_ub_h0);
@@ -3422,7 +3423,7 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(kn_ub_h0);
         if constexpr (phase != Drain) {
             stage_prepare_qplus_kplus_kminus_kres<0>(kdaImp0, qd_ub_h0, kd_ub_h0, kd2_ub_h0, qd2_ub_h0, ki_ub_h0, kr_ub_h0,
-                                     gamma_pre_ub_h0, qn_ub_h0, kn_ub_h0);
+                                     gamma_pre_ub_h0, kn_ub_h0);
             if (iter + 1 < steps) {
                 kdaImp0.stage_prepare_g_prefetch<0>(iter + 1);
             }
@@ -3431,6 +3432,7 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(kr_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(gamma_pre_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(ki_ub_h0);
+        AscendC::Mutex::Unlock<PIPE_V>(s2_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(qd2_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(kd_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(qn_ub_h0);

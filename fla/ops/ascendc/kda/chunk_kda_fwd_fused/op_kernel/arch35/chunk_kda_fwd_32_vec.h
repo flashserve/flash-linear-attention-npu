@@ -1345,10 +1345,8 @@ protected:
         auto kr_addr = L1b(Layout::addrL1[kr] * 1024 + 32 * 128 * 2 * head.subid);
         auto gamma_addr = L1b(Layout::addrL1[gamma] * 1024 + 512 * head.subid);
         auto beta_addr = L1b(Layout::addrL1[beta] * 1024 + 128 * head.subid);
-        if constexpr (Layout::Unroll == 1) {
-            CopyNz<16, 128, 1, 0>(Ub(Layout::KiAUb * 512),
-                                  L1b((Layout::KiAOffset(ki) + head.subid * 4) * 1024));
-        }
+        CopyNz<16, 128, 1, 0>(Ub(Layout::KiAUb * 512),
+                              L1b((Layout::KiAOffset(ki) + head.subid * 4) * 1024));
         CopyNz<32, 128, 1, 0>(ki_ub_addr, ki_addr);
         if constexpr (EarlyReady)
         {
@@ -1445,7 +1443,7 @@ protected:
     template <int Slot>
     __aicore__ inline void stage_prepare_qplus_kplus_kminus_kres(Head &head, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub,
                                                  uint32_t qd2_ub, uint32_t ki_ub, uint32_t kr_ub,
-                                                 uint32_t gamma_pre_ub, uint32_t qn_ub, uint32_t kn_ub)
+                                                 uint32_t gamma_pre_ub, uint32_t kn_ub)
     {
         auto qd_ub_addr = Ptr(qd_ub);
         auto qd2_ub_addr = Ptr(qd2_ub);
@@ -1454,18 +1452,10 @@ protected:
         auto ki_ub_addr = Ptr(ki_ub);
         auto kr_ub_addr = Ptr(kr_ub);
         auto gamma_ub_addr = Ptr(gamma_pre_ub);
-        auto kiFirst = Layout::Unroll == 1 ? (__ubuf__ void *)Ub(Layout::KiAUb * 512).GetPhyAddr() : Ptr(qn_ub);
+        auto kiFirst = (__ubuf__ void *)Ub(Layout::KiAUb * 512).GetPhyAddr();
         auto kOdd = Ptr(kn_ub);
         head.template stage_prepare_qplus_kplus_kminus_kres<Slot>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr,
                                                   kr_ub_addr, gamma_ub_addr, kiFirst, kOdd);
-        if constexpr (Layout::Unroll == 2) {
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(7);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(7);
-            CopyNz<16, 128, 1, 0>(Ub(Layout::addrUB[qn_ub] * 512),
-                                  L1b((Layout::KiAOffset(Slot == 0 ? Layout::ki_h0 : Layout::ki_h1) + head.subid * 4) * 1024));
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(7);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(7);
-        }
     }
 
     template <int Slot, int Half>
