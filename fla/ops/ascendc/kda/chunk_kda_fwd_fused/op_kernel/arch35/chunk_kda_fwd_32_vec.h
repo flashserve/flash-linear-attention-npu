@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chunk_kda_fwd_32_common.h"
 #include "kernel_tensor.h"
 
 namespace KdaForward::Chunk32
@@ -1273,4 +1274,201 @@ public:
     }
 };
 
+} // namespace KdaForward::Chunk32
+
+namespace KdaForward::Chunk32
+{
+template <uint64_t M, uint64_t N, uint64_t ElementSize>
+__aicore__ inline void ub_l1_single(const AscendC::LocalTensor<uint8_t> &ub,
+                                     const AscendC::LocalTensor<uint8_t> &l1)
+{
+    using Element = typename AscendC::Std::conditional<ElementSize == 4, float, bfloat16_t>::type;
+    AscendC::DataCopy(l1.ReinterpretCast<Element>(), ub.ReinterpretCast<Element>(), M * N);
+}
+
+template <uint64_t M, uint64_t N, uint16_t SrcGap, uint16_t DstGap>
+__aicore__ inline void CopyNz(const AscendC::LocalTensor<uint8_t> &ub,
+                              const AscendC::LocalTensor<uint8_t> &l1)
+{
+    AscendC::DataCopyParams p;
+    p.blockCount = N * sizeof(bfloat16_t) / 32;
+    p.blockLen = M;
+    p.srcStride = SrcGap;
+    p.dstStride = DstGap;
+    AscendC::DataCopy(l1.ReinterpretCast<bfloat16_t>(), ub.ReinterpretCast<bfloat16_t>(), p);
+}
+
+template <class Layout> class VectorDataMove : public ScheduleKernel
+{
+protected:
+    using Head = VectorCompute<Layout>;
+    __aicore__ inline void ub_to_l1_v_kds(Head &head, uint32_t v_kds1, uint32_t v_kds1_ub)
+    {
+        auto v_kds1_ub_addr = Ub(Layout::addrUB[v_kds1_ub] * 512);
+        auto v_kds1_addr = L1b(Layout::addrL1[v_kds1] * 1024 + 16 * 16 * 2 * head.subid);
+        CopyNz<16, 128, 1, 16>(v_kds1_ub_addr, v_kds1_addr);
+    }
+
+    // EarlyReady signals QD or KI as soon as its transfer completes, before the other operands.
+    template <bool EarlyReady = false>
+    __aicore__ inline void ub_to_l1_qdkd(Head &head, uint32_t qd, uint32_t kd, uint32_t kd2, uint32_t qd2,
+                                         uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub, uint32_t qd2_ub)
+    {
+        auto qd_ub_addr = Ub(Layout::addrUB[qd_ub] * 512);
+        auto qd2_ub_addr = Ub(Layout::addrUB[qd2_ub] * 512);
+        auto kd_ub_addr = Ub(Layout::addrUB[kd_ub] * 512);
+        auto kd2_ub_addr = Ub(Layout::addrUB[kd2_ub] * 512);
+        auto qd_addr = L1b(Layout::addrL1[qd] * 1024 + 32 * 128 * 2 * head.subid);
+        auto qd2_addr = L1b(Layout::addrL1[qd2] * 1024 + 16 * 128 * 2 * head.subid);
+        auto kd_addr = L1b(Layout::addrL1[kd] * 1024 + 32 * 128 * 2 * head.subid);
+        auto kd2_addr = L1b(Layout::addrL1[kd2] * 1024 + 16 * 128 * 2 * head.subid);
+        CopyNz<32, 128, 1, 0>(qd_ub_addr, qd_addr);
+        CopyNz<16, 128, 1, 0>(qd2_ub_addr, qd2_addr);
+        if constexpr (EarlyReady)
+        {
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(qd);
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(qd2);
+        }
+        CopyNz<32, 128, 1, 0>(kd_ub_addr, kd_addr);
+        CopyNz<16, 128, 1, 0>(kd2_ub_addr, kd2_addr);
+    }
+
+    template <bool EarlyReady = false>
+    __aicore__ inline void ub_to_l1_kikr(Head &head, uint32_t ki, uint32_t kr, uint32_t gamma, uint32_t beta,
+                                         uint32_t ki_ub, uint32_t kr_ub, uint32_t gamma_pre_ub, uint32_t beta_ub)
+    {
+        auto ki_ub_addr = Ub(Layout::addrUB[ki_ub] * 512);
+        auto kr_ub_addr = Ub(Layout::addrUB[kr_ub] * 512);
+        auto gamma_ub_addr = Ub(Layout::addrUB[gamma_pre_ub] * 512);
+        auto beta_ub_addr = Ub(Layout::addrUB[beta_ub] * 512);
+        auto ki_addr = L1b(Layout::addrL1[ki] * 1024 + 32 * 128 * 2 * head.subid);
+        auto kr_addr = L1b(Layout::addrL1[kr] * 1024 + 32 * 128 * 2 * head.subid);
+        auto gamma_addr = L1b(Layout::addrL1[gamma] * 1024 + 512 * head.subid);
+        auto beta_addr = L1b(Layout::addrL1[beta] * 1024 + 128 * head.subid);
+        if constexpr (Layout::Unroll == 1) {
+            CopyNz<16, 128, 1, 0>(Ub(Layout::KiAUb * 512),
+                                  L1b((Layout::KiAOffset(ki) + head.subid * 4) * 1024));
+        }
+        CopyNz<32, 128, 1, 0>(ki_ub_addr, ki_addr);
+        if constexpr (EarlyReady)
+        {
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(ki);
+        }
+        CopyNz<32, 128, 1, 0>(kr_ub_addr, kr_addr);
+        ub_l1_single<1, 128, 4>(gamma_ub_addr, gamma_addr);
+        ub_l1_single<1, 32, 4>(beta_ub_addr, beta_addr);
+    }
+
+    __aicore__ inline void ub_to_l1_mqk(Head &head, uint32_t mqk, uint32_t mqk_ub)
+    {
+        auto mqk_ub_addr = Ub(Layout::addrUB[mqk_ub] * 512);
+        auto mqk_addr = L1b(Layout::addrL1[mqk] * 1024 + 32 * 32 * 2 * head.subid);
+        ub_l1_single<32, 32, 2>(mqk_ub_addr, mqk_addr);
+    }
+
+    __aicore__ inline void ub_to_gm_out(Head &head, int block, uint32_t src, uint32_t half)
+    {
+        head.StoreOutput(Layout::addrUB[src] * 512, block, half);
+    }
+
+    __aicore__ inline void ub_to_l1_mm(Head &head, uint32_t mm, uint32_t m_ub)
+    {
+        auto m_ub_addr = Ub(Layout::addrUB[m_ub] * 512);
+        auto mm_addr = L1b(Layout::addrL1[mm] * 1024 + 32 * 32 * 2 * head.subid);
+        ub_l1_single<32, 32, 2>(m_ub_addr, mm_addr);
+    }
+
+    // Only the first state read of a head can use the zero-initialized resident buffer.
+    template <int Slot, bool Initial>
+    __aicore__ inline void ub_to_l1_state(Head &head, int step, uint32_t dst, uint32_t src)
+    {
+        auto state = Ub(Layout::addrUB[src] * 512);
+        if constexpr (Initial)
+        {
+            if (step == 0 && !head.initial)
+            {
+                state = Ub(Layout::StateSlot(Slot) * 512);
+            }
+        }
+        auto target = L1b(Layout::addrL1[dst] * 1024 + 64 * 16 * 2 * head.subid);
+        CopyNz<64, 128, 0, 64>(state, target);
+    }
+};
+} // namespace KdaForward::Chunk32
+
+namespace KdaForward::Chunk32
+{
+template <class Layout> class VectorOps : public VectorDataMove<Layout>
+{
+protected:
+    using Head = VectorCompute<Layout>;
+    __aicore__ inline __ubuf__ void *Ptr(uint32_t slot)
+    {
+        return (__ubuf__ void *)Ub(Layout::addrUB[slot] * 512).GetPhyAddr();
+    }
+    template <int Slot>
+    __aicore__ inline void vec_prepare_g(Head &head, int loop_id, uint32_t gamma1_pre_ub, uint32_t beta1_ub,
+                                         uint32_t qn1_ub, uint32_t kn1_ub)
+    {
+        auto gamma_ub_addr = Ptr(gamma1_pre_ub);
+        auto beta_ub_addr = Ptr(beta1_ub);
+        auto qq2_ub_addr = Ptr(qn1_ub);
+        auto kk2_ub_addr = Ptr(kn1_ub);
+        head.template vec_prepare_g3<Slot>(loop_id, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+    }
+
+    // Final selects the second 64-column state part. Half selects the 32-token chunk.
+    // Quarter 0/1 updates 32 columns at a time. The default updates the whole part.
+    template <int Final, int Half, int Quarter = 2>
+    __aicore__ inline void vec_iter(Head &head, uint32_t state, uint32_t delta0, uint32_t delta1, uint32_t gamma)
+    {
+        head.template vec_iter_half<Final, Half, Quarter>(Ptr(state), Ptr(delta0), Ptr(delta1), Ptr(gamma));
+    }
+
+    __aicore__ inline void vec_tril(Head &head, uint32_t mqk_ub, uint32_t l_ub, uint32_t kdki_ub, uint32_t qdki_ub,
+                                    uint32_t beta2_ub)
+    {
+        auto mqk_ub_addr = Ptr(mqk_ub);
+        auto l_ub_addr = Ptr(l_ub);
+        auto kdki_ub_addr = Ptr(kdki_ub);
+        auto qdki_ub_addr = Ptr(qdki_ub);
+        auto beta_ub_addr = Ptr(beta2_ub);
+        head.vec_tril(mqk_ub_addr, l_ub_addr, kdki_ub_addr, qdki_ub_addr, beta_ub_addr);
+    }
+
+    template <int Slot>
+    __aicore__ inline void vec_prepare_qdkd_kikr(Head &head, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub,
+                                                 uint32_t qd2_ub, uint32_t ki_ub, uint32_t kr_ub,
+                                                 uint32_t gamma_pre_ub, uint32_t qn_ub, uint32_t kn_ub)
+    {
+        auto qd_ub_addr = Ptr(qd_ub);
+        auto qd2_ub_addr = Ptr(qd2_ub);
+        auto kd_ub_addr = Ptr(kd_ub);
+        auto kd2_ub_addr = Ptr(kd2_ub);
+        auto ki_ub_addr = Ptr(ki_ub);
+        auto kr_ub_addr = Ptr(kr_ub);
+        auto gamma_ub_addr = Ptr(gamma_pre_ub);
+        auto kiFirst = Layout::Unroll == 1 ? (__ubuf__ void *)Ub(Layout::KiAUb * 512).GetPhyAddr() : Ptr(qn_ub);
+        auto kOdd = Ptr(kn_ub);
+        head.template vec_prepare_qdkd_kikr<Slot>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr,
+                                                  kr_ub_addr, gamma_ub_addr, kiFirst, kOdd);
+        if constexpr (Layout::Unroll == 2) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(7);
+            CopyNz<16, 128, 1, 0>(Ub(Layout::addrUB[qn_ub] * 512),
+                                  L1b((Layout::KiAOffset(Slot == 0 ? Layout::ki_h0 : Layout::ki_h1) + head.subid * 4) * 1024));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(7);
+        }
+    }
+
+    template <int Slot, int Half>
+    __aicore__ inline void vec_v_kds(Head &head, uint32_t v_kds1_ub, uint32_t kds1_ub, uint32_t beta2_ub)
+    {
+        auto beta_ub_addr = Ptr(beta2_ub);
+        auto kds_ub_addr = Ptr(kds1_ub);
+        auto v_kds_ub_addr = Ptr(v_kds1_ub);
+        head.template vec_v_kds<Slot, Half>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+    }
+};
 } // namespace KdaForward::Chunk32

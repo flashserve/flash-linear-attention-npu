@@ -1,20 +1,6 @@
 #pragma once
 
-#include "chunk_kda_fwd_32_common.h"
-
-#include "head1/layout.h"
-#include "head2/layout.h"
-#include "schedule_sync.h"
-#if defined(__DAV_C310_CUBE__)
-#include "cube_ops.h"
-#include "head1/cube_schedule.h"
-#include "head2/cube_schedule.h"
-#elif defined(__DAV_C310_VEC__)
-#include "vector_compute.h"
-#include "vector_ops.h"
-#include "head1/vector_schedule.h"
-#include "head2/vector_schedule.h"
-#endif
+#include "schedule.h"
 
 namespace KdaForward {
 namespace Chunk32 {

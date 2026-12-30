@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chunk_kda_fwd_32_common.h"
 #include "c_api/asc_cube.h"
 
 namespace KdaForward::Chunk32
