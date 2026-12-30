@@ -36,7 +36,7 @@ __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
 #endif
     if ASCEND_IS_AIV {
 #ifdef FLA_CP_EXTENDED
-        if (args.tiling.gateMode != 2) {
+        if (args.tiling.gateMode != 2 || args.directScores) {
             PrepareUnbounded<Gate,OnePhysicalHead,NegateRhsK,aligned>(args,&pipe
 #ifdef FLA_CP_OVERLAP_SCAN
                 , rows,rowHeads

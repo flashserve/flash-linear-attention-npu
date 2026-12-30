@@ -471,7 +471,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                 }
             }
         }
-        if constexpr(!Bounded) intervals_=NeedsIntervals();
+        if constexpr (!Bounded) {
+            intervals_ = NeedsIntervals();
+#ifdef FLA_CP_EXTENDED
+            intervals_ = intervals_ || a_.directScores;
+#endif
+        }
         if(!Bounded && intervals_) {
             IntervalPrefix();
             return;

@@ -61,6 +61,7 @@ struct PrepareKernelArgs {
 #endif
     uint64_t valueRow = 0, qkRow = 0;
     bool ownsQk = false;
+    bool directScores = false;
     bool gateFloat = false;
     bool betaFloat = false;
 #endif

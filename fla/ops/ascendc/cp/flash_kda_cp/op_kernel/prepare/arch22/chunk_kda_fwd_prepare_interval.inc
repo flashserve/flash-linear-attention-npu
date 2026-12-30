@@ -63,15 +63,24 @@ __aicore__ __attribute__((noinline)) void IntervalSuffix() {
     Exp(work_,work_,w_.rows*128);VBarrier();
 }
 
-__aicore__ inline void IntervalDot(LocalTensor<float> dst, LocalTensor<float> row,
-                                  LocalTensor<float> live,uint32_t n) {
-    auto low=q_[8192].template ReinterpretCast<float>();
-    auto high=k_[8192].template ReinterpretCast<float>();
+// Accumulate both products in parallel. The two FP32 temporaries use
+// only the upper halves of Q/K after the score and RHS DMAs drain.
+// Each sum uses the matching row of 64 lower and 64 upper channels.
+__aicore__ inline void IntervalDots(LocalTensor<float> aq, LocalTensor<float> ak,
+                                    LocalTensor<float> query, LocalTensor<float> key,
+                                    LocalTensor<float> live, uint32_t n) {
+    auto qdot=q_[8192].template ReinterpretCast<float>();
+    auto kdot=k_[8192].template ReinterpretCast<float>();
     BinaryRepeatParams broadcast{1,1,1,8,16,0};
-    Mul(low,live,row,64,n,broadcast);
-    Mul(high,live[64],row[64],64,n,broadcast);VBarrier();
-    Add(low,low,high,n*64);VBarrier();
-    WholeReduceSum(dst,low,64,n,1,1,8);VBarrier();
+    Mul(qdot,live,query,64,n,broadcast);
+    Mul(kdot,live,key,64,n,broadcast);
+    VBarrier();
+    MulAddDst(qdot,live[64],query[64],64,n,broadcast);
+    MulAddDst(kdot,live[64],key[64],64,n,broadcast);
+    VBarrier();
+    WholeReduceSum(aq,qdot,64,n,1,1,8);
+    WholeReduceSum(ak,kdot,64,n,1,1,8);
+    VBarrier();
 }
 
 // Each live key sees precisely steps j+1..i, never a difference of saturated
@@ -90,7 +99,6 @@ __aicore__ __attribute__((noinline)) void IntervalScores() {
         }
         Cast(live[i*128],k_[i*128],RoundMode::CAST_NONE,128);
         Cast(query,q_[i*128],RoundMode::CAST_NONE,128);VBarrier();
-        IntervalDot(work_[pack],query,live,i+1);
-        IntervalDot(work_[pack+16*n],live[i*128],live,i+1);
+        IntervalDots(work_[pack],work_[pack+16*n],query,live[i*128],live,i+1);
     }
 }

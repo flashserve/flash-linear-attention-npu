@@ -8,6 +8,10 @@ namespace FlashKdaCp {
 // Shared GM wire format. These option words are data, not TilingKeys.
 namespace Contract {
 constexpr int MaxRanks = 128;
+// Rank-local token budget for direct causal dots. Separate from C64
+// rounding, so changing a replay window never changes the chosen math.
+constexpr int ScoreChunk = 64;
+constexpr int DirectScoreTokens = 4 * ScoreChunk;
 constexpr int HelperCapacity = 8;
 constexpr int SlotsPerHelper = 5;
 // Inline plan capacity only. Dynamic plans store two shard ranges instead.
