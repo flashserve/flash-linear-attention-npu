@@ -61,6 +61,7 @@
         this->AICore().AddConfig("ascend910b", arch22_config);
         this->AICore().AddConfig("ascend910_93", arch22_config);
         this->AICore().AddConfig("ascend950", aicore_config);
+        this->AICore().AddConfig("ascend960dt", aicore_config);
     }
 };
  OP_ADD(SolveTri);

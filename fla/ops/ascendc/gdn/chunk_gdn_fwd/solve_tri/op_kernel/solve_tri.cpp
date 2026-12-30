@@ -5,14 +5,21 @@
 #include "kernel_operator.h"
 
 #ifndef CATLASS_ARCH
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define CATLASS_ARCH 9201
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #define CATLASS_ARCH 3510
 #else
 #define CATLASS_ARCH 2201
 #endif
 #endif
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/solve_tri_ascend960_16.h"
+#include "arch92/solve_tri_ascend960_32.h"
+#include "arch92/solve_tri_ascend960_64.h"
+#include "arch92/solve_tri_ascend960_128.h"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/solve_tri_ascend950_16.h"
 #include "arch35/solve_tri_ascend950_32.h"
 #include "arch35/solve_tri_ascend950_64.h"
@@ -27,7 +34,37 @@
 
 using namespace AscendC;
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+__global__ __aicore__ void solve_tri(GM_ADDR x, GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR x_out,
+                                     GM_ADDR workspace, GM_ADDR tiling)
+{
+    if (TILING_KEY_IS(64)) {
+        KERNEL_TASK_TYPE(64, KERNEL_TYPE_MIX_AIC_1_1);
+        GET_TILING_DATA(tilingData, tiling);
+        SolveTri64<DTYPE_X, DTYPE_X> op;
+        op.Init(x, cu_seqlens, chunk_indices, x_out, workspace, &tilingData);
+        op.Process();
+    } else if (TILING_KEY_IS(128)) {
+        KERNEL_TASK_TYPE(128, KERNEL_TYPE_MIX_AIC_1_1);
+        GET_TILING_DATA(tilingData, tiling);
+        SolveTri128<DTYPE_X, DTYPE_X> op;
+        op.Init(x, cu_seqlens, chunk_indices, x_out, workspace, &tilingData);
+        op.Process();
+    } else if (TILING_KEY_IS(16)) {
+        KERNEL_TASK_TYPE(16, KERNEL_TYPE_MIX_AIC_1_1);
+        GET_TILING_DATA(tilingData, tiling);
+        SolveTri16<DTYPE_X, DTYPE_X> op;
+        op.Init(x, cu_seqlens, chunk_indices, x_out, workspace, &tilingData);
+        op.Process();
+    } else if (TILING_KEY_IS(32)) {
+        KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_1);
+        GET_TILING_DATA(tilingData, tiling);
+        SolveTri32<DTYPE_X, DTYPE_X> op;
+        op.Init(x, cu_seqlens, chunk_indices, x_out, workspace, &tilingData);
+        op.Process();
+    }
+}
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 __global__ __aicore__ void solve_tri(GM_ADDR x, GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR x_out,
                                      GM_ADDR workspace, GM_ADDR tiling)
 {

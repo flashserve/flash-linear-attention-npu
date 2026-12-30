@@ -180,11 +180,11 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     }
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     const auto arch = platform.GetCurNpuArch();
-    if (arch != NpuArch::DAV_2201 && arch != NpuArch::DAV_3510) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", "RecoverSSM supports only DAV_2201 and DAV_3510.");
+    if (arch != NpuArch::DAV_2201 && arch != NpuArch::DAV_3510 && arch != NpuArch::DAV_9201) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", "RecoverSSM supports only DAV_2201, DAV_3510 and DAV_9201.");
         return ge::GRAPH_FAILED;
     }
-    const bool a5 = arch == NpuArch::DAV_3510;
+    const bool a5 = arch == NpuArch::DAV_3510 || arch == NpuArch::DAV_9201;
     const uint64_t workCount = layers * requests;
     const uint64_t groups = std::min<uint64_t>(a5 ? platform.GetCoreNumAiv() : platform.GetCoreNumAiv() / 2, workCount);
     if (groups == 0) {

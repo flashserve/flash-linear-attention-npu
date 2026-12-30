@@ -422,7 +422,8 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
          }
          ws[0] = ((userWorkspaceSize + 511) / 512) * 512 + sysWorkspaceSize;
      } else {
-    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510) {
+    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 ||
+        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201) {
     // FP32 MBH：每 AIC 核一块 side×side FP32 NZ 中转（Fixpipe ChannelSplit L0C→GM→L1）
     // chunk16 纯 Vector，不需要中转；chunk32 把两个 32×32 打进 64×64 工作区
     size_t mbhSide = static_cast<size_t>(chunkSize);

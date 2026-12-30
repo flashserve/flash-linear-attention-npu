@@ -3,7 +3,9 @@
 #include "kernel_tiling/kernel_tiling.h"
 #include "kda_recoverssm_commit_compact_fused_tiling.h"
 #include "kda_recoverssm_commit_compact_fused_tiling_key.h"
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/kda_recoverssm_commit_compact_fused.h"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/kda_recoverssm_commit_compact_fused.h"
 #else
 #include "arch22/kda_recoverssm_commit_compact_fused.h"
@@ -27,7 +29,7 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     if (data.cacheTokens == 0) {
         return;
     }
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
     InitSocState();
 #endif
     CommitKernel<KERNEL_MODE> op;
