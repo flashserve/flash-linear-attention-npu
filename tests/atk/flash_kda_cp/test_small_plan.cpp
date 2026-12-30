@@ -7,13 +7,13 @@
 using namespace FlashKdaCp::Host;
 int main() {
     unsigned long cases = 0;
-    for (int p : {2, 4, 8, 16, 32, 64}) {
+    for (int p : {2, 4, 8, 16, 32, 64, 96, 128}) {
         std::vector<int32_t> ids(p), host(p);
         for (int i=0; i<p; i++) {
             ids[i] = i ^ 1;
             host[i] = i/16;
         }
-        for (int n : {63, 511, 512, 2048, 8192, 20481, 1048576, 2147483520}) for (int g : {1, 7, 16, 18, 20, 21, 22, 23, 24})
+        for (int n : {63, 64, 65, 127, 128, 129, 511, 512, 2048, 8192, 20481, 1048576, 2147483520}) for (int g : {1, 7, 16, 18, 20, 21, 22, 23, 24})
         for (int h=0; h<=129; h++) {
             const int64_t end = int64_t(n)*p;
             int64_t e[] = {0, end};
