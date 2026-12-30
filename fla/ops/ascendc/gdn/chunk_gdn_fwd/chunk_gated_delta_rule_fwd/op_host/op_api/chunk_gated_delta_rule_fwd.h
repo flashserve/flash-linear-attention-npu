@@ -10,7 +10,7 @@
 
 namespace l0op {
 
-// Fused key64 L0 entry, used only by the Ascend950 Prepare path.
+// Fused key64 L0 entry, used by the Ascend950 and Ascend960DT chunk64 fused path.
 const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     const aclTensor *q,
     const aclTensor *k,

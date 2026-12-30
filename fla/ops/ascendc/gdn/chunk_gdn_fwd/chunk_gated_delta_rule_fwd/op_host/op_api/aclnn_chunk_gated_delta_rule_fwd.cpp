@@ -177,8 +177,8 @@ static bool UseChunk64FusedPath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     int64_t hq = 0;
     int64_t hv = 0;
-    return IsAscend950() && GetA5Chunk64Heads(params, hq, hv) && hv >= hq && hv % hq == 0 &&
-           !params.useExp2 &&
+    return (IsAscend950() || IsAscend960DT()) && GetA5Chunk64Heads(params, hq, hv) &&
+           hv >= hq && hv % hq == 0 && !params.useExp2 &&
            params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
            params.oOut != nullptr && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
 }
@@ -1211,7 +1211,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
     } else if (UsePreparePath(params)) {
         if (!(dtype == DataType::DT_BF16 && info.vDim == HEAD_DIM_128 &&
               params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 &&
-              info.hv / info.hq <= PREPARE_PATH_MAX_HV_PER_HK)) {
+              (IsAscend960DT() || info.hv / info.hq <= PREPARE_PATH_MAX_HV_PER_HK))) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                 OP_NAME, "dtype,V,chunkSize,Hv/Hk",
                 ge::TypeUtils::DataTypeToSerialString(dtype) + "," + std::to_string(info.vDim) + "," +

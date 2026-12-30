@@ -1,4 +1,4 @@
-# ChunkGatedDeltaRuleFwd API（arch35 chunk64 融合路径）
+# ChunkGatedDeltaRuleFwd API（arch35 / arch92 chunk64 融合路径）
 
 ## 接口
 
@@ -86,7 +86,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 
 融合路径的选择条件如下；任一条不满足时按 main 既有逻辑回退到 prepare/H/O 或 Phase6：
 
-- `chunk_size == 64`，SoC 为 Ascend 950 / arch35；
+- `chunk_size == 64`，SoC 为 Ascend 950 / arch35 或 Ascend 960DT / arch92；
 - `q/k/v` 为 BF16，`K=V=128`，`Hv % Hk == 0` 且 `Hv/Hk` 为任意正整数；
 - `a_log`、`dt_bias` 均为空；
 - `use_exp2=false`，Q/K L2Norm 和 beta sigmoid 可分别开关；
@@ -136,5 +136,5 @@ ACLNN 返回码：
 - 公开 `torch_custom` 十元组与 `aclnnChunkGatedDeltaRuleFwd` ABI 相对 main 不变；本路径只追加
   `fused_prepare`、`output_a`、`use_qk_l2norm` 内部属性。ACLNN 以 `betaEffOutOptional` 是否非空决定是否计算 sigmoid。
 - chunk32 使用 main 的实现；Phase6 的 key 1/2/301 及其 workspace 布局不变。
-- A2/A3 的 `arch22` 实现相对 main 无差异；A6 行为不变。
+- A2/A3 的 `arch22` 实现相对 main 无差异；A6（`ascend960dt` / `arch92`）在满足上述融合条件时使用原生 `MIX_AIC_1_1` 的 key64 融合路径，其余合法组合保留三段式 Prepare/H/O 路径。
 - 所有不匹配融合选择条件的调用保留既有 prepare/H/O 或 Phase6 分派与校验。
