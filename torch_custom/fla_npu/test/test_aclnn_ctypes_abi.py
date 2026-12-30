@@ -181,8 +181,9 @@ class GdnAllocationContractTest(unittest.TestCase):
                 self.assertEqual(out[5] is not None, intermediate)
                 if intermediate:
                     self.assertEqual(tuple(out[5].shape), (1, 2, 4, 128, 128))
-                self.assertIs(out[6], q)
-                self.assertIs(out[7], k)
+                # With L2 off, only the training outputs alias the inputs.
+                self.assertIs(out[6], q if training else None)
+                self.assertIs(out[7], k if training else None)
                 self.assertIsNone(out[8])
                 self.assertIsNone(out[9])
 
