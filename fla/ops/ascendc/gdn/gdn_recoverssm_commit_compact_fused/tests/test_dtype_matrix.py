@@ -11,7 +11,7 @@ from itertools import product
 from pathlib import Path
 
 
-OP = "InplaceGdnRecoverssmCommitCompactFused"
+OP = "GdnRecoverssmCommitCompactFused"
 INPUTS = ("convstates", "state", "correction", "normalized_key", "decay",
           "state_indices", "final_state_indices", "state_commit_lens",
           "boundary_state_indices", "boundary_recovery_lens", "boundary_commit_lens")
@@ -76,7 +76,7 @@ class DtypeMatrixTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("ASCEND_HOME_PATH"), "requires the CANN environment")
     def test_op_build(self):
         cann = Path(os.environ["ASCEND_HOME_PATH"])
-        source = Path(__file__).resolve().parents[1] / "op_host" / "inplace_gdn_recoverssm_commit_compact_fused_def.cpp"
+        source = Path(__file__).resolve().parents[1] / "op_host" / "gdn_recoverssm_commit_compact_fused_def.cpp"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             lib = root / "op_def.so"

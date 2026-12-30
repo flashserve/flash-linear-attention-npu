@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Standalone ACLNN example. Select a device with ./example_aclnn <device-id>.
 #include <acl/acl.h>
-#include "aclnn_inplace_gdn_recoverssm_commit_compact_fused.h"
+#include "aclnn_gdn_recoverssm_commit_compact_fused.h"
 
 #include <cstdint>
 #include <iostream>
@@ -65,7 +65,7 @@ struct Inputs {
 
     int Query(uint64_t &bytes, aclOpExecutor *&executor)
     {
-        return aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
+        return aclnnGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
             lists[0], lists[1], lists[2], lists[3], lists[4], plans[0], plans[1], plans[2],
             plans[3], plans[4], plans[5], 0, true, &bytes, &executor);
     }
@@ -124,7 +124,7 @@ void Run(aclrtStream stream)
     aclOpExecutor *executor = nullptr;
     Check(example.args.Query(bytes, executor), "GetWorkspaceSize");
     void *workspace = bytes ? example.args.Allocate(bytes) : nullptr;
-    Check(aclnnInplaceGdnRecoverssmCommitCompactFused(workspace, bytes, executor, stream), "launch");
+    Check(aclnnGdnRecoverssmCommitCompactFused(workspace, bytes, executor, stream), "launch");
     Check(aclrtSynchronizeStream(stream), "synchronize");
     example.Verify();
     std::cout << "{\"id\":\"rt_example\",\"workspace_bytes\":" << bytes

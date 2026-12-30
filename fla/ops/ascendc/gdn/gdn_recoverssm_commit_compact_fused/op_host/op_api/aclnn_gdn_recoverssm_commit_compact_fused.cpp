@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "aclnn_inplace_gdn_recoverssm_commit_compact_fused.h"
+#include "aclnn_gdn_recoverssm_commit_compact_fused.h"
 #include "graph/types.h"
 #include "op_common/log/log.h"
 #include "opdev/common_types.h"
@@ -11,12 +11,12 @@
 using namespace op;
 
 // op_build generates the inner two-stage API with the same signature.
-extern "C" decltype(aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize)
-    aclnnInnerInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize;
-extern "C" decltype(aclnnInplaceGdnRecoverssmCommitCompactFused) aclnnInnerInplaceGdnRecoverssmCommitCompactFused;
+extern "C" decltype(aclnnGdnRecoverssmCommitCompactFusedGetWorkspaceSize)
+    aclnnInnerGdnRecoverssmCommitCompactFusedGetWorkspaceSize;
+extern "C" decltype(aclnnGdnRecoverssmCommitCompactFused) aclnnInnerGdnRecoverssmCommitCompactFused;
 
 namespace {
-constexpr const char *OP_NAME = "InplaceGdnRecoverssmCommitCompactFused";
+constexpr const char *OP_NAME = "GdnRecoverssmCommitCompactFused";
 
 struct AclInputs {
     const aclTensorList *pages[5];
@@ -60,7 +60,7 @@ aclnnStatus Reject(const char *name, const std::string &actual, const std::strin
 }
 } // namespace
 
-extern "C" aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
+extern "C" aclnnStatus aclnnGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
     aclTensorList *convstatesRef, aclTensorList *stateRef, const aclTensorList *correction,
     const aclTensorList *normalizedKey, const aclTensorList *decay, const aclTensor *stateIndices,
     const aclTensor *finalStateIndices, const aclTensor *stateCommitLens,
@@ -75,7 +75,7 @@ extern "C" aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSi
     }
     // Only the generated inner API owns executor caching.
     L2_DFX_PHASE_1_WITHOUT_CACHE(
-        aclnnInplaceGdnRecoverssmCommitCompactFused,
+        aclnnGdnRecoverssmCommitCompactFused,
         DFX_IN(convstatesRef, stateRef, correction, normalizedKey, decay, stateIndices, finalStateIndices,
                stateCommitLens, boundaryStateIndicesOptional, boundaryRecoveryLensOptional, boundaryCommitLensOptional,
                nullBlockId, alignMode),
@@ -99,15 +99,15 @@ extern "C" aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSi
         return Reject(error.name.c_str(), error.actual, error.expected,
                       error.dtype ? ACLNN_ERR_PARAM_INVALID : ACLNN_ERR_INNER_TILING_ERROR);
     }
-    return aclnnInnerInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
+    return aclnnInnerGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
         convstatesRef, stateRef, correction, normalizedKey, decay, stateIndices, finalStateIndices, stateCommitLens,
         boundaryStateIndicesOptional, boundaryRecoveryLensOptional, boundaryCommitLensOptional,
         nullBlockId, alignMode, workspaceSize, executor);
 }
 
-extern "C" aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFused(
+extern "C" aclnnStatus aclnnGdnRecoverssmCommitCompactFused(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnInplaceGdnRecoverssmCommitCompactFused);
-    return aclnnInnerInplaceGdnRecoverssmCommitCompactFused(workspace, workspaceSize, executor, stream);
+    L2_DFX_PHASE_2(aclnnGdnRecoverssmCommitCompactFused);
+    return aclnnInnerGdnRecoverssmCommitCompactFused(workspace, workspaceSize, executor, stream);
 }

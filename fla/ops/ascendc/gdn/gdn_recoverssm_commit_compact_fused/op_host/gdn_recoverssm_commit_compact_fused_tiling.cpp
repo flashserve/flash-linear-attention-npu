@@ -11,7 +11,7 @@ namespace optiling {
 namespace {
 void Invalid(const char *name, const std::string &actual, const std::string &expected)
 {
-    constexpr const char *op = "InplaceGdnRecoverssmCommitCompactFused";
+    constexpr const char *op = "GdnRecoverssmCommitCompactFused";
 #ifdef OP_LOGE_FOR_INVALID_VALUE
     OP_LOGE_FOR_INVALID_VALUE(op, name, actual, expected);
 #else
@@ -88,5 +88,5 @@ ge::graphStatus TileGdnCommit(gert::TilingContext *ctx)
     return ge::GRAPH_SUCCESS;
 }
 } // namespace
-IMPL_OP_OPTILING(InplaceGdnRecoverssmCommitCompactFused).Tiling(TileGdnCommit);
+IMPL_OP_OPTILING(GdnRecoverssmCommitCompactFused).Tiling(TileGdnCommit);
 } // namespace optiling

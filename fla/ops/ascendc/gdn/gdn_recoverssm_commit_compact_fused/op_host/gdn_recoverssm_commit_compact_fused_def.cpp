@@ -2,9 +2,9 @@
 #include "register/op_def_registry.h"
 
 namespace ops {
-class InplaceGdnRecoverssmCommitCompactFused : public OpDef {
+class GdnRecoverssmCommitCompactFused : public OpDef {
 public:
-    explicit InplaceGdnRecoverssmCommitCompactFused(const char *name) : OpDef(name)
+    explicit GdnRecoverssmCommitCompactFused(const char *name) : OpDef(name)
     {
         const std::initializer_list<ge::Format> nd = {ge::FORMAT_ND};
         const std::initializer_list<ge::DataType> conv = {ge::DT_FLOAT16, ge::DT_BF16};
@@ -29,11 +29,11 @@ public:
         config.DynamicCompileStaticFlag(true).DynamicFormatFlag(true).DynamicRankSupportFlag(true)
             .DynamicShapeSupportFlag(true).NeedCheckSupportFlag(false).PrecisionReduceFlag(false)
             .ExtendCfgInfo("coreType.value", "AiCore")
-            .ExtendCfgInfo("opFile.value", "inplace_gdn_recoverssm_commit_compact_fused")
-            .ExtendCfgInfo("opInterface.value", "inplace_gdn_recoverssm_commit_compact_fused");
+            .ExtendCfgInfo("opFile.value", "gdn_recoverssm_commit_compact_fused")
+            .ExtendCfgInfo("opInterface.value", "gdn_recoverssm_commit_compact_fused");
         this->AICore().AddConfig("ascend910b", config);
         this->AICore().AddConfig("ascend950", config);
     }
 };
-OP_ADD(InplaceGdnRecoverssmCommitCompactFused);
+OP_ADD(GdnRecoverssmCommitCompactFused);
 } // namespace ops

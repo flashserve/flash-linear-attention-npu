@@ -2,7 +2,7 @@
 #pragma once
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
-#include "inplace_gdn_recoverssm_commit_compact_fused_tiling.h"
+#include "gdn_recoverssm_commit_compact_fused_tiling.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/gdn_commit.h"

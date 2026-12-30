@@ -31,5 +31,5 @@ static ge::graphStatus InferGdnType(gert::InferDataTypeContext *ctx)
     }
     return ge::GRAPH_SUCCESS;
 }
-IMPL_OP_INFERSHAPE(InplaceGdnRecoverssmCommitCompactFused).InferShape(InferGdnCommit).InferDataType(InferGdnType);
+IMPL_OP_INFERSHAPE(GdnRecoverssmCommitCompactFused).InferShape(InferGdnCommit).InferDataType(InferGdnType);
 } // namespace ops

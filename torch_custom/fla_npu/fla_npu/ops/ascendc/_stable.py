@@ -1310,7 +1310,7 @@ def npu_gdn_recoverssm_commit_compact_fused(
             discard(state_indices, call)
             # Keep the public dtype exception after native descriptor validation.
             if isinstance(error, RuntimeError) and str(error).startswith(
-                "fla_npu(stable): aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize failed: 161002"
+                "fla_npu(stable): aclnnGdnRecoverssmCommitCompactFusedGetWorkspaceSize failed: 161002"
             ):
                 raise ValueError(str(error)) from error
             raise

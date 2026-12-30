@@ -98,7 +98,7 @@ std::tuple<> run_gdn_recoverssm_commit_compact_fused(
     if (!t) return std::nullopt;
     return checked(*t, name);
   };
-  FLA_STABLE_EXEC("aclnnInplaceGdnRecoverssmCommitCompactFused", device, stream,
+  FLA_STABLE_EXEC("aclnnGdnRecoverssmCommitCompactFused", device, stream,
                   GdnListArg(std::move(p[0]), index, "convstates"),
                   GdnListArg(std::move(p[1]), index, "state"),
                   GdnListArg(std::move(p[2]), index, "correction"),

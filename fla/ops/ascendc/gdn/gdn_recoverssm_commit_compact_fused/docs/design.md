@@ -4,7 +4,7 @@
 
 ## 1. 目标与结构
 
-在推测解码的 Verify 阶段结束后，`InplaceGdnRecoverssmCommitCompactFused` 用一次纯 Vector 启动完成两项工作。它从旧检查点回放已接受的 token，更新 GDN 状态，同时把扩展卷积缓存中对应的历史窗口移到目标块开头。跨块时还可以保留边界快照。两项工作共用一份提交计划，按层原地写回。
+在推测解码的 Verify 阶段结束后，`GdnRecoverssmCommitCompactFused` 用一次纯 Vector 启动完成两项工作。它从旧检查点回放已接受的 token，更新 GDN 状态，同时把扩展卷积缓存中对应的历史窗口移到目标块开头。跨块时还可以保留边界快照。两项工作共用一份提交计划，按层原地写回。
 
 输入、布局、属性和返回值见 [Python 与 ACLNN 接口](api.md)。Verify 负责生成修正向量、归一化 Key 和衰减系数。调用方完成采样并生成提交计划，再调用本算子。融合范围对应 `_commit_gdn_state_kernel` 与 `compact_conv_state_kernel`，不包含计划生成。
 
@@ -30,8 +30,8 @@ flowchart LR
 ### 1.2 调用链
 
 1. [Python 入口](../../../../../../torch_custom/fla_npu/fla_npu/ops/ascendc/_stable.py) 按层收集五组 Tensor。[Stable ABI](../../../../../../torch_custom/fla_npu/csrc/src/stable_gdn_recoverssm_commit_compact_fused.cpp) 检查设备和连续性，构造五个 ND TensorList，一次提交全部层。
-2. [InferShape](../op_host/inplace_gdn_recoverssm_commit_compact_fused_infershape.cpp) 让两组原地输出逐层沿用输入的形状和类型。[Host Tiling](../op_host/inplace_gdn_recoverssm_commit_compact_fused_tiling.cpp) 校验元数据，生成分核参数和工作区大小。设备上的计划值由内核按请求读取。
-3. [Kernel 入口](../op_kernel/inplace_gdn_recoverssm_commit_compact_fused.cpp) 启动一个 AIV-only Stage。[公共内核](../op_kernel/gdn_commit.h) 逐任务执行计划判断、状态回放和卷积整理。后续算子按同一 stream 的执行顺序读取更新后的缓存，跨 stream 时由调用方建立依赖。
+2. [InferShape](../op_host/gdn_recoverssm_commit_compact_fused_infershape.cpp) 让两组原地输出逐层沿用输入的形状和类型。[Host Tiling](../op_host/gdn_recoverssm_commit_compact_fused_tiling.cpp) 校验元数据，生成分核参数和工作区大小。设备上的计划值由内核按请求读取。
+3. [Kernel 入口](../op_kernel/gdn_recoverssm_commit_compact_fused.cpp) 启动一个 AIV-only Stage。[公共内核](../op_kernel/gdn_commit.h) 逐任务执行计划判断、状态回放和卷积整理。后续算子按同一 stream 的执行顺序读取更新后的缓存，跨 stream 时由调用方建立依赖。
 
 ## 2. Stage 0 完整详设
 
@@ -98,7 +98,7 @@ for task in range(first, first + count):
 
 ### 2.3 Stage 0：Vector，状态回放与卷积历史压缩
 
-Host 设置 `TilingKey=0`，通过 [GdnCommitTiling](../op_kernel/inplace_gdn_recoverssm_commit_compact_fused_tiling.h) 传递维度、任务数、空块标记、对齐开关、边界长度向量是否存在和状态类型。`bf16` 决定 `Process<T>` 的状态读写类型，架构在编译期选择。该 Stage 不使用 AIC、L1、L0 或核间协作组。
+Host 设置 `TilingKey=0`，通过 [GdnCommitTiling](../op_kernel/gdn_recoverssm_commit_compact_fused_tiling.h) 传递维度、任务数、空块标记、对齐开关、边界长度向量是否存在和状态类型。`bf16` 决定 `Process<T>` 的状态读写类型，架构在编译期选择。该 Stage 不使用 AIC、L1、L0 或核间协作组。
 
 #### 输入搬运与回放顺序
 

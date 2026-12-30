@@ -29,7 +29,7 @@ def gdn_recoverssm_commit_compact_fused(
 Python 返回 `None`。结果写回 `convstates` 和 `state`，两组张量都须满足 `requires_grad=False`。非空批次提交成功后，Python 递增两组张量的版本计数。其余输入只读。
 
 ```c
-aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
+aclnnStatus aclnnGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
     aclTensorList *convstatesRef,
     aclTensorList *stateRef,
     const aclTensorList *correction,
@@ -46,7 +46,7 @@ aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor);
 
-aclnnStatus aclnnInplaceGdnRecoverssmCommitCompactFused(
+aclnnStatus aclnnGdnRecoverssmCommitCompactFused(
     void *workspace,
     uint64_t workspaceSize,
     aclOpExecutor *executor,

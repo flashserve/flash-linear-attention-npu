@@ -5,7 +5,7 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
-#include "../op_kernel/inplace_gdn_recoverssm_commit_compact_fused_tiling.h"
+#include "../op_kernel/gdn_recoverssm_commit_compact_fused_tiling.h"
 
 // Shared metadata checks for the ACLNN workspace query and Host Tiling.
 // Each adapter reads its native descriptors without accessing device memory.

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
-#include "inplace_gdn_recoverssm_commit_compact_fused_tiling.h"
+#include "gdn_recoverssm_commit_compact_fused_tiling.h"
 #include "gdn_commit.h"
 
-extern "C" __global__ __aicore__ void inplace_gdn_recoverssm_commit_compact_fused(
+extern "C" __global__ __aicore__ void gdn_recoverssm_commit_compact_fused(
     GM_ADDR conv, GM_ADDR state, GM_ADDR correction, GM_ADDR key, GM_ADDR decay,
     GM_ADDR src, GM_ADDR dst, GM_ADDR length, GM_ADDR boundary, GM_ADDR recovery, GM_ADDR boundaryLength,
     GM_ADDR convOut, GM_ADDR stateOut, GM_ADDR workspace, GM_ADDR tiling)

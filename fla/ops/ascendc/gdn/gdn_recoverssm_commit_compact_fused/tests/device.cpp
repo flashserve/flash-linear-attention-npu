@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "../op_kernel/inplace_gdn_recoverssm_commit_compact_fused_tiling.h"
+#include "../op_kernel/gdn_recoverssm_commit_compact_fused_tiling.h"
 
 extern "C" void LaunchGdn(uint32_t, void *, uint8_t **);
 
