@@ -236,18 +236,99 @@ def _format_token_output(value: torch.Tensor, spec: dict[str, Any], *, gate=Fals
     return value
 
 
+def round_bfloat16(value):
+    """Round FP64 once, including subnormals; torch's cast can pass through FP32."""
+    _, exponent = torch.frexp(value)
+    step = (exponent - 8).clamp(min=-133)
+    rounded = torch.ldexp(torch.ldexp(value, -step).round(), step)
+    return rounded.bfloat16()
+
+
+def _paired_mm(a, b, *, split_rhs=True):
+    """BF16 products with FP32 accumulation, omitting the low-by-low term."""
+    if a.dtype == torch.float64:
+        return a @ b
+    ah = a.bfloat16().float()
+    al = (a - ah).bfloat16().float()
+    if not split_rhs:
+        # H and v_new are already BF16 caches.
+        return ah @ b + al @ b
+    bh = b.bfloat16().float()
+    bl = (b - bh).bfloat16().float()
+    return ah @ bl + al @ bh + ah @ bh
+
+
+def _gate_backward(dg, raw, log_a, lower_bound):
+    # Reverse the cumulative gate within this chunk.
+    suffix = torch.zeros_like(dg[0])
+    scan = torch.empty_like(dg)
+    for row in reversed(range(len(dg))):
+        suffix = suffix + dg[row]
+        scan[row] = suffix
+
+    # Split exp(log_a) across two factors to avoid FP32 overflow.
+    half_scale = (log_a * 0.5).exp()
+    u = -raw.abs() * half_scale * half_scale
+    r = ((log_a + u) * 0.5).exp() / (1 + u.exp())
+    return scan * r * r * lower_bound
+
+
+INTRA_ROWS = 16
+
+
+def _exp2(value):
+    return (value * math.log(2)).exp()
+
+
+def _intra_backward(q, k, g, beta, d_aqk, d_lower):
+    """Center the gate exponents in each row tile before forming products."""
+    rows = len(q)
+    aq_lower = d_aqk.tril(-1)
+    local_q, left, right = (torch.empty_like(k) for _ in range(3))
+    for start in range(0, rows, INTRA_ROWS):
+        end = min(start + INTRA_ROWS, rows)
+        center = (g[start] + g[end - 1]) * .5
+        factor = _exp2(g[start:end] - center)
+        neg = k[:end] * _exp2(center - g[:end])
+        pos = _exp2(g[start:] - center)
+        local_q[start:end] = _paired_mm(aq_lower[start:end, :end], neg) * factor
+        left[start:end] = _paired_mm(d_lower[start:end, :end], neg) * factor
+        right[start:end] = (
+            _paired_mm(aq_lower[start:, start:end].T, q[start:] * pos)
+            + _paired_mm(d_lower[start:, start:end].T, k[start:] * pos * beta[start:, None])
+        ) / factor
+    return local_q, left, right
+
+
+def _accumulate_gate(dg, raw, partial_a, partial_bias):
+    """Reduce each half chunk separately in the reference compute dtype."""
+    for lane, start in enumerate(range(0, len(dg), INTRA_ROWS)):
+        acc = dg.new_zeros(64)
+        dbias = dg.new_zeros(128)
+        for row in reversed(range(start, min(start + INTRA_ROWS, len(dg)))):
+            dbias += dg[row]
+            product = dg[row] * raw[row]
+            acc += product[::2]
+            acc += product[1::2]
+        partial_a[lane] += acc.sum()
+        partial_bias[lane] += dbias
+
+
 def cpu_reference(
     inputs: dict[str, Any], spec: dict[str, Any], high_precision: bool = True
 ):
     """Analytic full backward through Prepare, Dhu and Finalize semantics."""
 
-    if not high_precision:
-        return cpu_benchmark(inputs, spec)
+    calc_dtype = torch.float64 if high_precision else torch.float32
+
+    def mm(a, b):
+        if high_precision:
+            return a @ b
+        return a.bfloat16().float() @ b.bfloat16().float()
 
     x = inputs
     if not spec["disable_recompute"]:
         x = recompute_cpu_caches(inputs, spec, high_precision)
-    calc_dtype = torch.float64
     out = {
         name: torch.zeros_like(x[source], dtype=calc_dtype)
         for name, source in (
@@ -263,6 +344,8 @@ def cpu_reference(
     for batch, token_begin, token_end, chunk_begin in sequences(spec):
         for head in range(int(spec["H"])):
             dh = torch.zeros((128, 128), dtype=calc_dtype)
+            partial_a = torch.zeros(2, dtype=calc_dtype)
+            partial_bias = torch.zeros((2, 128), dtype=calc_dtype)
             spans = list(enumerate(range(token_begin, token_end, 32), chunk_begin))
             for chunk, start in reversed(spans):
                 end = min(start + 32, token_end)
@@ -274,68 +357,45 @@ def cpu_reference(
                         "v_new", "qg", "kg",
                     )
                 )
-                cumulative = x["gk"][index].to(calc_dtype) * math.log(2)
+                g = x["gk"][index].to(calc_dtype)
                 h = x["h"][batch, chunk, head].to(calc_dtype)
                 aqk = x["Aqk"][index][..., : end - start].to(calc_dtype)
                 inverse = x["Akk"][index][..., : end - start].to(calc_dtype)
-                _, kk, decay = _scores(q, k, cumulative)
 
-                # Prepare, P=no-W state scan and state contributions.
-                d_aqk = (d_o @ v_new.T).tril() * float(spec["scale"])
-                dv_local = aqk.T @ d_o
-                ds = dv_local + kg @ dh
-                p = inverse.T @ ds
-                term_w = (beta[:, None] * k * cumulative.exp()).T @ p
+                # Prepare and reverse state scan. Only the matmul view of dH is rounded.
+                e = _exp2(g)
+                d_aqk = mm(d_o, v_new.T).tril() * spec["scale"]
+                d_qg = mm(d_o, h.T)
+                dh_tile = dh if high_precision else dh.bfloat16().float()
+                ds = mm(aqk.T, d_o) + mm(kg, dh_tile)
+                p = mm(inverse.T, ds)
                 dh_previous = (
-                    cumulative[-1].exp()[:, None] * dh
-                    + qg.T @ d_o
-                    - term_w
+                    dh * e[-1, :, None] + mm(qg.T, d_o)
+                    - mm((k * e * beta[:, None]).T, p)
                 )
 
-                dw_source = -(p @ h.T)
-                d_lower = (-(p @ v_new.T)).tril(-1)
+                # Finalize state contributions and intra-chunk derivatives.
+                dkg = _paired_mm(p, h.T, split_rhs=False)
+                d_lower = -_paired_mm(p, v_new.T, split_rhs=False).tril(-1)
+                state = mm(v_new, dh_tile.T) * _exp2(g[-1] - g)
+                dq = spec["scale"] * d_qg * e
+                dk = state - dkg * e * beta[:, None]
                 dv = beta[:, None] * p
-                db = (
-                    (p * v + dw_source * k * cumulative.exp()).sum(-1)
-                    + (d_lower * kk).sum(-1)
-                )
-                dk = beta[:, None] * dw_source * cumulative.exp()
-                dg_cumulative = dk * k
-                dq = float(spec["scale"]) * (d_o @ h.T) * cumulative.exp()
-                dg_cumulative += dq * q
-                dk_state = (v_new @ dh.T) * (cumulative[-1] - cumulative).exp()
-                dk += dk_state
-                dg_cumulative -= dk_state * k
-                dg_cumulative[-1] += (
-                    (dk_state * k).sum(0) + (dh * h).sum(-1) * cumulative[-1].exp()
-                )
+                db = (v * p).sum(-1) - (dkg * e * k).sum(-1)
+                dg = -k * state - dkg * e * k * beta[:, None]
+                dg[-1] += (k * state).sum(0) + e[-1] * (h * dh_tile).sum(-1)
+                dg += q * dq
+                local_q, left, right = _intra_backward(q, k, g, beta, d_aqk, d_lower)
+                diag = d_aqk.diag()[:, None]
+                dq = dq + local_q + diag * k
+                dk = dk + beta[:, None] * left + right + diag * q
+                db = db + (left * k).sum(-1)
+                dg = dg + q * local_q + k * (beta[:, None] * left) - k * right
 
-                # Intra-chunk QK and strict-lower KK score derivatives.
-                pair_qk = d_aqk[..., None] * decay
-                dq += (pair_qk * k[None, :, :]).sum(1)
-                dk += (pair_qk * q[:, None, :]).sum(0)
-                gate_qk = pair_qk * q[:, None, :] * k[None, :, :]
-                pair_kk = (d_lower * beta[:, None])[..., None] * decay
-                dk += (
-                    (pair_kk * k[None, :, :]).sum(1)
-                    + (pair_kk * k[:, None, :]).sum(0)
-                )
-                gate_kk = pair_kk * k[:, None, :] * k[None, :, :]
-                pair_gate = gate_qk + gate_kk
-                dg_cumulative += pair_gate.sum(1) - pair_gate.sum(0)
-
-                # gk is log2 storage; gate_grad is dL/d natural-log gate.
-                gate_grad = dg_cumulative.flip(0).cumsum(0).flip(0)
                 bias = 0 if x["dt_bias"] is None else x["dt_bias"][head].to(calc_dtype)
                 raw_bias = raw_g + bias
-                eig = x["A_log"][head].to(calc_dtype).exp()
-                sigmoid = torch.sigmoid(eig * raw_bias)
-                d_raw = (
-                    gate_grad * float(spec["lower_bound"]) * eig * sigmoid * (1 - sigmoid)
-                )
-                out["dA"][head] += (d_raw * raw_bias).sum()
-                if out["dbias"] is not None:
-                    out["dbias"][head] += d_raw.sum(0)
+                d_raw = _gate_backward(dg, raw_bias, x["A_log"][head].to(calc_dtype), spec["lower_bound"])
+                _accumulate_gate(d_raw, raw_bias, partial_a, partial_bias)
 
                 if spec["with_l2"]:
                     dq = (
@@ -352,6 +412,10 @@ def cpu_reference(
                 ):
                     out[name][index] = value
                 dh = dh_previous
+            for lane in range(2):
+                out["dA"][head] += partial_a[lane]
+                if out["dbias"] is not None:
+                    out["dbias"][head] += partial_bias[lane]
 
     for name in ("dq", "dk", "dv", "db", "dg"):
         out[name] = _format_token_output(out[name], spec, gate=name in {"db", "dg"})
@@ -535,197 +599,3 @@ else:
                     outputs = _cast_cpu_outputs_to_abi(outputs, self.spec)
                 return _finite_outputs(outputs, probe_device=False)
             raise AssertionError("unreachable device branch")
-
-
-def cpu_benchmark(inputs, spec):
-    """FP32 dH recurrence and vector math with BF16 matmul inputs and FP32 accumulation."""
-    x = inputs if spec["disable_recompute"] else recompute_cpu_caches(inputs, spec, False)
-    def bf(value):
-        return value.bfloat16().float()
-    def mm(a, b):
-        # All backward benchmark MM operands are BF16; accumulation stays FP32.
-        return a.bfloat16().float() @ b.bfloat16().float()
-    daqk = torch.zeros_like(x["Aqk"], dtype=torch.float32)
-    dqraw = torch.zeros_like(x["q"], dtype=torch.float32)
-    products = torch.zeros_like(x["v"], dtype=torch.float32)
-    dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
-    chunks = []
-    for batch, begin, end, chunk_begin in sequences(spec):
-        spans = list(enumerate(range(begin, end, 32), chunk_begin))
-        # Reverse each sequence independently, retaining the packed H cache index.
-        for chunk, start in reversed(spans):
-            chunks.append((batch, chunk, start, min(32, end - start), chunk == chunk_begin))
-        for head in range(spec["H"]):
-            state = torch.zeros((128,128), dtype=torch.float32)
-            for chunk, start in reversed(spans):
-                stop = min(start+32,end)
-                ix = (batch,head,slice(start,stop))
-                do = x["d_o"][ix].float()
-                aq = x["Aqk"][ix][..., :stop-start].float()
-                daqk[ix][..., :stop-start] = mm(do, x["v_new"][ix].float().T).tril()*spec["scale"]
-                dqraw[ix] = mm(do, x["h"][batch,chunk,head].float().T)
-                dvlocal = mm(aq.T, do)
-                # Dhu outputs BF16 dh, while its persistent state remains FP32.
-                dh = bf(state)
-                dhout[batch,chunk,head] = dh
-                dvstate = mm(x["kg"][ix].float(), dh)
-                ds = bf(dvlocal + dvstate)
-                qg_scaled = x["qg"][ix]
-                termq = mm(qg_scaled.T, do)
-                p = mm(x["Akk"][ix][..., :stop-start].float().T, ds)
-                products[ix] = p
-                g = x["gk"][ix].float() * math.log(2)
-                bke = x["k"][ix].float() * g.exp() * x["beta"][ix].float()[:, None]
-                termw = mm(bke.T, p)
-                decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
-                state = state*decay[:,None] + termq - termw
-    packed = spec["mode"] == "varlen"
-    data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
-            for k,v in x.items() if v is not None}
-    data["a_log"] = data.pop("A_log").float()
-    data["beta"] = data["beta"].float()
-    data["raw_g"] = data["raw_g"].float()
-    data.setdefault("dt_bias", torch.zeros((spec["H"],128),dtype=torch.float32))
-    for key,value in (("dAqk",daqk),("dq_raw",dqraw),("dh",dhout),("p",products)):
-        data[key] = value.squeeze(0) if packed else value
-    fs = dict(B=spec["B"],H=spec["H"],T=spec["T"],lengths=spec.get("seqlens") if packed else None,
-              rank=3 if packed else 4,norm=spec["with_l2"],
-              beta_mode={"plain":0,"sigmoid":1,"two_sigmoid":2}[spec["beta_mode"]],
-              scale=spec["scale"],lower_bound=spec["lower_bound"],output_layout=spec["layout"])
-    result = list(_finalize_benchmark(data, fs, chunks))
-    result[0] = result[0].float()
-    result[1] = result[1].float()
-    return (*result[:5],None,result[5],result[6] if x["dt_bias"] is not None else None)
-
-
-FINALIZE_NAMES=("dq","dk","dv","db","dg","da_log","ddt_bias")
-
-def round_bfloat16(value):
-    """Round FP64 once, including subnormals; torch's cast can pass through FP32."""
-    _, exponent = torch.frexp(value)
-    step = (exponent - 8).clamp(min=-133)
-    rounded = torch.ldexp(torch.ldexp(value, -step).round(), step)
-    return rounded.bfloat16()
-
-def _paired_mm(a, b, *, split_rhs=True):
-    """BF16 products with FP32 accumulation, omitting the low-by-low term."""
-    ah = a.bfloat16().float()
-    al = (a - ah).bfloat16().float()
-    if not split_rhs:
-        # H and v_new are already BF16 caches.
-        return ah @ b + al @ b
-    bh = b.bfloat16().float()
-    bl = (b - bh).bfloat16().float()
-    return ah @ bl + al @ bh + ah @ bh
-
-
-def _gate_benchmark(dg, raw, log_a, lower_bound):
-    # The second 16-row band supplies the initial suffix for the first band.
-    suffix = torch.zeros_like(dg[0])
-    scan = torch.empty_like(dg)
-    for row in reversed(range(len(dg))):
-        suffix = suffix + dg[row]
-        scan[row] = suffix
-
-    # Split exp(log_a) across two factors to avoid FP32 overflow.
-    half_scale = (log_a * 0.5).exp()
-    u = -raw.abs() * half_scale * half_scale
-    r = ((log_a + u) * 0.5).exp() / (1 + u.exp())
-    return scan * r * r * lower_bound
-
-
-def _finalize_benchmark(data, spec, chunks):
-    """Model the fused 16-row Intra tiles and per-AIV gate partials."""
-    dtype = torch.float32
-    width = 16
-
-    def exp2(value):
-        return (value * math.log(2)).exp()
-
-    variable = spec['lengths'] is not None
-    heads = spec['H']
-    shape = data['q'].shape
-    out = {n: torch.empty(shape, dtype=torch.bfloat16) for n in ('dq', 'dk', 'dv')}
-    out['dg'] = torch.empty(shape, dtype=torch.float32)
-    out['db'] = torch.empty(shape[:-1], dtype=data['beta'].dtype)
-    da = torch.zeros(heads, dtype=dtype)
-    bias = torch.zeros(heads, 128, dtype=dtype)
-
-    partial_a = torch.zeros(heads, 2, dtype=dtype)
-    partial_bias = torch.zeros(heads, 2, 128, dtype=dtype)
-    for seq, chunk, first, rows, last_in_scan in chunks:
-        for head in range(heads):
-            region = (head, slice(first, first+rows)) if variable else (seq, head, slice(first, first+rows))
-            q, k, v, vn, p, g, beta, aq, qr = [data[n][region].to(dtype) for n in
-                ('q', 'k', 'v', 'v_new', 'p', 'gk', 'beta', 'dAqk', 'dq_raw')]
-            hh = (data['h'][chunk, head] if variable else data['h'][seq, chunk, head]).to(dtype)
-            dh = (data['dh'][chunk, head] if variable else data['dh'][seq, chunk, head]).to(dtype)
-            e = exp2(g)
-            dkg = _paired_mm(p, hh.T, split_rhs=False)
-            ak = -_paired_mm(p, vn.T, split_rhs=False).tril(-1)
-            state = (vn @ dh.T) * exp2(g[-1] - g)
-            dq = spec['scale'] * qr * e
-            dk = state - dkg * e * beta[:, None]
-            db = (v * p).sum(-1) - (dkg * e * k).sum(-1)
-            dg = -k * state - dkg * e * k * beta[:, None]
-            dg[-1] += (k * state).sum(0) + e[-1] * (hh * dh).sum(-1)
-            dg += q * dq
-            aq_lower = aq[:, :rows].tril(-1)
-            local_q, left, right = (torch.empty_like(k) for _ in range(3))
-            for start in range(0, rows, width):
-                end = min(start + width, rows)
-                center = (g[start] + g[end - 1]) * .5
-                factor = exp2(g[start:end] - center)
-                neg = k[:end] * exp2(center - g[:end])
-                pos = exp2(g[start:] - center)
-                local_q[start:end] = _paired_mm(aq_lower[start:end, :end], neg) * factor
-                left[start:end] = _paired_mm(ak[start:end, :end], neg) * factor
-                right[start:end] = (
-                    _paired_mm(aq_lower[start:, start:end].T, q[start:] * pos)
-                    + _paired_mm(ak[start:, start:end].T, k[start:] * pos * beta[start:, None])
-                ) / factor
-            diag = aq[:, :rows].diag()[:, None]
-            dq = dq + local_q + diag * k
-            dk = dk + beta[:, None] * left + right + diag * q
-            db = db + (left * k).sum(-1)
-            dg = dg + q * local_q + k * (beta[:, None] * left) - k * right
-            x = data['raw_g'][region].to(dtype) + data['dt_bias'][head].to(dtype)
-            dg = _gate_benchmark(dg, x, data['a_log'][head], spec['lower_bound'])
-            if spec['norm']:
-                dq = (dq - q * (dq * q).sum(-1, keepdim=True)) * data['q_rstd'][region].to(dtype)[:, None]
-                dk = (dk - k * (dk * k).sum(-1, keepdim=True)) * data['k_rstd'][region].to(dtype)[:, None]
-            if spec['beta_mode']:
-                db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
-            for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*p, db, dg)):
-                out[n][region] = value.to(out[n].dtype)
-            # Each AIV reduces its own rows before accumulating across chunks.
-            for lane, start in enumerate(range(0, rows, width)):
-                acc = torch.zeros(64, dtype=dtype)
-                dbias = torch.zeros(128, dtype=dtype)
-                for row in reversed(range(start, min(start + width, rows))):
-                    dbias += dg[row]
-                    product = dg[row] * x[row]
-                    acc += product[::2]
-                    acc += product[1::2]
-                partial_a[head, lane] += acc.sum()
-                partial_bias[head, lane] += dbias
-        if last_in_scan:
-            for lane in range(2):
-                da += partial_a[:, lane]
-                bias += partial_bias[:, lane]
-            partial_a.zero_()
-            partial_bias.zero_()
-    for n in ('dq', 'dk', 'dv'):
-        if spec['output_layout'] in ('BSND', 'TND'):
-            out[n] = out[n].transpose(-3, -2).contiguous()
-    out['dg'] = out['dg'].transpose(-3, -2).contiguous()
-    out['db'] = out['db'].transpose(-2, -1).contiguous()
-    out['da_log'], out['ddt_bias'] = da.float(), bias.float()
-    return interface_outputs(tuple(out[n] for n in FINALIZE_NAMES), spec)
-
-def interface_outputs(outputs, spec):
-    source_rank = 3 if spec['lengths'] is not None else 4
-    if source_rank == spec['rank']:
-        return outputs
-    return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x
-                 for i, x in enumerate(outputs))
