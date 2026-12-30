@@ -89,6 +89,11 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
 #endif
     static_assert(BT == Contract::ScoreChunk);
     a.directScores = !a.tiling.normMode && src.tokens <= Contract::DirectScoreTokens;
+#ifdef FLA_CP_IO
+    // A single panel may also use direct dots for exported scores.
+    // Check the requested outputs, not this pass's write permission.
+    if (src.tokens <= Contract::ScoreChunk / 4 && src.io && src.io->aqk) a.directScores = true;
+#endif
     a.tiling.hasDtBias = src.bias != nullptr;
     if (a.tiling.hasDtBias) a.dtBias = src.bias + uint64_t(h) * K * sizeof(float);
     a.gateFloat = (src.mode & Contract::GateFloat) != 0;

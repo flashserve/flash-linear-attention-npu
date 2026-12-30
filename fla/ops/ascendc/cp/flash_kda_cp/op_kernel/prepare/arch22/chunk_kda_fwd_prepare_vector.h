@@ -13,6 +13,9 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     Work w_; uint64_t base_;
     bool aLogCached_=false;
     bool intervals_=false;
+#ifdef FLA_CP_IO
+    bool boundedPrefix_=false;
+#endif
 #include "chunk_kda_fwd_prepare_interval.inc"
 #ifdef FLA_CP_OVERLAP_SCAN
     GM_ADDR scaledRows_ = nullptr;

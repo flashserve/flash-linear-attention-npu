@@ -21,6 +21,11 @@ __aicore__ __attribute__((noinline)) bool NeedsIntervals() {
     VBarrier();VToS();
     const float mn=work_.GetValue(256),mx=work_.GetValue(264);
     SToV();
+#ifdef FLA_CP_IO
+    // Leave room for a complete C64 prefix and its rounding correction.
+    // Avoid Inf - Inf when the public FP32 prefix really exceeds its range.
+    boundedPrefix_ = mn >= -1.0e36F && mx <= 1.0e36F;
+#endif
     return !(mn>=-8.0F && mx<=0.0F);
 }
 
@@ -28,8 +33,24 @@ __aicore__ __attribute__((noinline)) bool NeedsIntervals() {
 // The public prefix is consumed before work_[0:8192] becomes the RHS factor.
 __aicore__ __attribute__((noinline)) void IntervalPrefix() {
     Adds(work_,g_,0.0F,128);VBarrier();
-    for(uint32_t i=128;i<w_.rows*128;i+=128) {
-        Add(work_[i],work_[i-128],g_[i],128);VBarrier();
+#ifdef FLA_CP_IO
+    if (boundedPrefix_ && a_.io && a_.io->gk) {
+        // Upper Work is free until IntervalPayload. Keep g_ unchanged for
+        // the causal decay and exclusive suffix, including underflowed keys.
+        auto correction=work_[8192],step=work_[8320];
+        Duplicate(correction,0.0F,128);VBarrier();
+        for(uint32_t i=128;i<w_.rows*128;i+=128) {
+            Sub(step,g_[i],correction,128);VBarrier();
+            Add(work_[i],work_[i-128],step,128);VBarrier();
+            Sub(correction,work_[i],work_[i-128],128);VBarrier();
+            Sub(correction,correction,step,128);VBarrier();
+        }
+    } else
+#endif
+    {
+        for(uint32_t i=128;i<w_.rows*128;i+=128) {
+            Add(work_[i],work_[i-128],g_[i],128);VBarrier();
+        }
     }
     if(a_.tiling.useExp2) {
         Muls(work_,work_,1.4426950408889634F,w_.rows*128);VBarrier();
