@@ -61,7 +61,8 @@ inline bool PlanWorkspace(FlashGdnFwdTilingData &t, uint64_t chains, uint64_t sy
     const uint64_t perRow = (privateNorm ? 2 * t.keyHeads * FlashGdn::kHeadDim * sizeof(uint16_t) : 0) +
                             (privateGate ? t.valueHeads * sizeof(float) : 0);
     const uint64_t perBlock = (kScoreBytes + LINE) * t.keyHeads + FlashGdn::kChunkSize * perRow;
-    const uint64_t capacity = std::max<uint64_t>(1, budget / perBlock);
+    // 没有私有输入时切分仅节省打分空间，实测跨窗会合和状态交接超出性能预算。
+    const uint64_t capacity = perRow ? std::max<uint64_t>(1, budget / perBlock) : t.batch * t.chunks;
     t.windowChunks = std::min(t.batch * t.chunks, capacity);
     if (t.chunks > capacity) {
         // 相同窗数下均分，避免最后只跑少量块，同时降低最大单窗占用。
