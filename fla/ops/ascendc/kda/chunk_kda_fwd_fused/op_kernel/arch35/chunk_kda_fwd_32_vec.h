@@ -305,7 +305,7 @@ public:
     }
 
     // H1U2 indexes consecutive steps by slot. Multi-head schedules advance one step per head.
-    template <uint32_t id> __aicore__ inline void Prefetch(uint32_t step)
+    template <uint32_t id> __aicore__ inline void stage_prepare_g_prefetch(uint32_t step)
     {
         const uint64_t row = 64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid;
         const uint32_t rows = ValidRows(row, 32);
@@ -366,7 +366,7 @@ public:
     }
 
     template <uint32_t id>
-    __aicore__ inline void vec_prepare_g3(uint32_t step, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub,
+    __aicore__ inline void stage_prepare_g_compute(uint32_t step, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub,
                                           __ubuf__ void *qq2_ub, __ubuf__ void *kk2_ub)
     {
         const auto rows = ValidRows(64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid, 32);
@@ -578,7 +578,7 @@ public:
         }
     }
     template <uint32_t id>
-    __aicore__ inline void vec_prepare_qdkd_kikr(__ubuf__ void *qd_ub, __ubuf__ void *qd2_ub, __ubuf__ void *kd_ub,
+    __aicore__ inline void stage_prepare_qplus_kplus_kminus_kres(__ubuf__ void *qd_ub, __ubuf__ void *qd2_ub, __ubuf__ void *kd_ub,
                                                  __ubuf__ void *kd2_ub, __ubuf__ void *ki_ub, __ubuf__ void *kr_ub,
                                                  __ubuf__ void *gamma_ub, __ubuf__ void *kiFirst, __ubuf__ void *kOdd)
     {
@@ -765,7 +765,7 @@ public:
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(id);
     }
-    __aicore__ inline void vec_tril(__ubuf__ void *mqk_ub, __ubuf__ void *l_ub, __ubuf__ void *kdki_ub,
+    __aicore__ inline void stage_tril(__ubuf__ void *mqk_ub, __ubuf__ void *l_ub, __ubuf__ void *kdki_ub,
                                     __ubuf__ void *qdki_ub, __ubuf__ void *beta_ub)
     {
         __VEC_SCOPE__
@@ -894,7 +894,7 @@ public:
     }
 
     // The top rows of the inverse are [A^-1, 0]. Keep A^-1 in FP32 for the bottom rows.
-    __no_simd_vf_fusion__ __simd_vf__ static inline void InvertTop(__ubuf__ float *top, __ubuf__ float *lower,
+    __no_simd_vf_fusion__ __simd_vf__ static inline void stage_tril_inv_top(__ubuf__ float *top, __ubuf__ float *lower,
                                                                    __ubuf__ float *eye)
     {
         RegTensor<float> rows[16];
@@ -911,7 +911,7 @@ public:
     }
 
     // Solve C X = [-B A^-1, I] in FP32 and store the inverse as four BF16 NZ blocks.
-    __no_simd_vf_fusion__ __simd_vf__ static inline void InvertBottom(__ubuf__ uint32_t *dst, __ubuf__ float *top,
+    __no_simd_vf_fusion__ __simd_vf__ static inline void stage_tril_inv_bottom(__ubuf__ uint32_t *dst, __ubuf__ float *top,
                                                                       __ubuf__ float *lower, __ubuf__ float *eye)
     {
         RegTensor<float> rows[16], zero, x, scale;
@@ -958,7 +958,7 @@ public:
         }
     }
 
-    template <uint16_t slot> __aicore__ inline void load_v(uint32_t chunk)
+    template <uint16_t slot> __aicore__ inline void stage_v_corr_load(uint32_t chunk)
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot + 2);
         const uint64_t row = 32ULL * chunk + 16 * subid;
@@ -967,7 +967,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(slot + 2);
     }
     template <uint16_t unroll_id, uint16_t iter_id>
-    __aicore__ inline void vec_v_kds(__ubuf__ void *v_kds_ub, __ubuf__ void *kds_ub, __ubuf__ void *beta_ub)
+    __aicore__ inline void stage_v_corr(__ubuf__ void *v_kds_ub, __ubuf__ void *kds_ub, __ubuf__ void *beta_ub)
     {
         uint16_t vid = iter_id;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vid + 2);
@@ -1023,7 +1023,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vid + 2);
     }
     template <uint16_t part_id, uint64_t iter_id, int quarter = 2>
-    __aicore__ inline void vec_iter_half(__ubuf__ void *s_ub, __ubuf__ void *s1_delta_ub,
+    __aicore__ inline void stage_iter_half(__ubuf__ void *s_ub, __ubuf__ void *s1_delta_ub,
                                          __ubuf__ void *s2_delta_ub, __ubuf__ void *gamma_ub)
     {
         __ubuf__ float *resident = state32;
@@ -1302,7 +1302,7 @@ template <class Layout> class VectorDataMove : public ScheduleKernel
 {
 protected:
     using Head = VectorCompute<Layout>;
-    __aicore__ inline void ub_to_l1_v_kds(Head &head, uint32_t v_kds1, uint32_t v_kds1_ub)
+    __aicore__ inline void stage_v_corr_l1(Head &head, uint32_t v_kds1, uint32_t v_kds1_ub)
     {
         auto v_kds1_ub_addr = Ub(Layout::addrUB[v_kds1_ub] * 512);
         auto v_kds1_addr = L1b(Layout::addrL1[v_kds1] * 1024 + 16 * 16 * 2 * head.subid);
@@ -1311,7 +1311,7 @@ protected:
 
     // EarlyReady signals QD or KI as soon as its transfer completes, before the other operands.
     template <bool EarlyReady = false>
-    __aicore__ inline void ub_to_l1_qdkd(Head &head, uint32_t qd, uint32_t kd, uint32_t kd2, uint32_t qd2,
+    __aicore__ inline void stage_qplus_kplus(Head &head, uint32_t qd, uint32_t kd, uint32_t kd2, uint32_t qd2,
                                          uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub, uint32_t qd2_ub)
     {
         auto qd_ub_addr = Ub(Layout::addrUB[qd_ub] * 512);
@@ -1334,7 +1334,7 @@ protected:
     }
 
     template <bool EarlyReady = false>
-    __aicore__ inline void ub_to_l1_kikr(Head &head, uint32_t ki, uint32_t kr, uint32_t gamma, uint32_t beta,
+    __aicore__ inline void stage_kminus_kres(Head &head, uint32_t ki, uint32_t kr, uint32_t gamma, uint32_t beta,
                                          uint32_t ki_ub, uint32_t kr_ub, uint32_t gamma_pre_ub, uint32_t beta_ub)
     {
         auto ki_ub_addr = Ub(Layout::addrUB[ki_ub] * 512);
@@ -1359,19 +1359,19 @@ protected:
         ub_l1_single<1, 32, 4>(beta_ub_addr, beta_addr);
     }
 
-    __aicore__ inline void ub_to_l1_mqk(Head &head, uint32_t mqk, uint32_t mqk_ub)
+    __aicore__ inline void stage_masked_qk(Head &head, uint32_t mqk, uint32_t mqk_ub)
     {
         auto mqk_ub_addr = Ub(Layout::addrUB[mqk_ub] * 512);
         auto mqk_addr = L1b(Layout::addrL1[mqk] * 1024 + 32 * 32 * 2 * head.subid);
         ub_l1_single<32, 32, 2>(mqk_ub_addr, mqk_addr);
     }
 
-    __aicore__ inline void ub_to_gm_out(Head &head, int block, uint32_t src, uint32_t half)
+    __aicore__ inline void stage_out1(Head &head, int block, uint32_t src, uint32_t half)
     {
         head.StoreOutput(Layout::addrUB[src] * 512, block, half);
     }
 
-    __aicore__ inline void ub_to_l1_mm(Head &head, uint32_t mm, uint32_t m_ub)
+    __aicore__ inline void stage_tril_inv_l1(Head &head, uint32_t mm, uint32_t m_ub)
     {
         auto m_ub_addr = Ub(Layout::addrUB[m_ub] * 512);
         auto mm_addr = L1b(Layout::addrL1[mm] * 1024 + 32 * 32 * 2 * head.subid);
@@ -1380,7 +1380,7 @@ protected:
 
     // Only the first state read of a head can use the zero-initialized resident buffer.
     template <int Slot, bool Initial>
-    __aicore__ inline void ub_to_l1_state(Head &head, int step, uint32_t dst, uint32_t src)
+    __aicore__ inline void stage_s1(Head &head, int step, uint32_t dst, uint32_t src)
     {
         auto state = Ub(Layout::addrUB[src] * 512);
         if constexpr (Initial)
@@ -1407,25 +1407,31 @@ protected:
         return (__ubuf__ void *)Ub(Layout::addrUB[slot] * 512).GetPhyAddr();
     }
     template <int Slot>
-    __aicore__ inline void vec_prepare_g(Head &head, int loop_id, uint32_t gamma1_pre_ub, uint32_t beta1_ub,
+    __aicore__ inline void stage_prepare_g(Head &head, int loop_id, uint32_t gamma1_pre_ub, uint32_t beta1_ub,
                                          uint32_t qn1_ub, uint32_t kn1_ub)
     {
         auto gamma_ub_addr = Ptr(gamma1_pre_ub);
         auto beta_ub_addr = Ptr(beta1_ub);
         auto qq2_ub_addr = Ptr(qn1_ub);
         auto kk2_ub_addr = Ptr(kn1_ub);
-        head.template vec_prepare_g3<Slot>(loop_id, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+        head.template stage_prepare_g_compute<Slot>(loop_id, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
     }
 
-    // Final selects the second 64-column state part. Half selects the 32-token chunk.
-    // Quarter 0/1 updates 32 columns at a time. The default updates the whole part.
-    template <int Final, int Half, int Quarter = 2>
-    __aicore__ inline void vec_iter(Head &head, uint32_t state, uint32_t delta0, uint32_t delta1, uint32_t gamma)
+    // Partial and final update the first and second 64-column state parts.
+    // Half selects the 32-token chunk. Quarter optionally selects 32 columns.
+    template <int Half, int Quarter = 2>
+    __aicore__ inline void stage_iter_partial(Head &head, uint32_t state, uint32_t delta0, uint32_t delta1, uint32_t gamma)
     {
-        head.template vec_iter_half<Final, Half, Quarter>(Ptr(state), Ptr(delta0), Ptr(delta1), Ptr(gamma));
+        head.template stage_iter_half<0, Half, Quarter>(Ptr(state), Ptr(delta0), Ptr(delta1), Ptr(gamma));
     }
 
-    __aicore__ inline void vec_tril(Head &head, uint32_t mqk_ub, uint32_t l_ub, uint32_t kdki_ub, uint32_t qdki_ub,
+    template <int Half, int Quarter = 2>
+    __aicore__ inline void stage_iter_final(Head &head, uint32_t state, uint32_t delta0, uint32_t delta1, uint32_t gamma)
+    {
+        head.template stage_iter_half<1, Half, Quarter>(Ptr(state), Ptr(delta0), Ptr(delta1), Ptr(gamma));
+    }
+
+    __aicore__ inline void stage_tril(Head &head, uint32_t mqk_ub, uint32_t l_ub, uint32_t kdki_ub, uint32_t qdki_ub,
                                     uint32_t beta2_ub)
     {
         auto mqk_ub_addr = Ptr(mqk_ub);
@@ -1433,11 +1439,11 @@ protected:
         auto kdki_ub_addr = Ptr(kdki_ub);
         auto qdki_ub_addr = Ptr(qdki_ub);
         auto beta_ub_addr = Ptr(beta2_ub);
-        head.vec_tril(mqk_ub_addr, l_ub_addr, kdki_ub_addr, qdki_ub_addr, beta_ub_addr);
+        head.stage_tril(mqk_ub_addr, l_ub_addr, kdki_ub_addr, qdki_ub_addr, beta_ub_addr);
     }
 
     template <int Slot>
-    __aicore__ inline void vec_prepare_qdkd_kikr(Head &head, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub,
+    __aicore__ inline void stage_prepare_qplus_kplus_kminus_kres(Head &head, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub,
                                                  uint32_t qd2_ub, uint32_t ki_ub, uint32_t kr_ub,
                                                  uint32_t gamma_pre_ub, uint32_t qn_ub, uint32_t kn_ub)
     {
@@ -1450,7 +1456,7 @@ protected:
         auto gamma_ub_addr = Ptr(gamma_pre_ub);
         auto kiFirst = Layout::Unroll == 1 ? (__ubuf__ void *)Ub(Layout::KiAUb * 512).GetPhyAddr() : Ptr(qn_ub);
         auto kOdd = Ptr(kn_ub);
-        head.template vec_prepare_qdkd_kikr<Slot>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr,
+        head.template stage_prepare_qplus_kplus_kminus_kres<Slot>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr,
                                                   kr_ub_addr, gamma_ub_addr, kiFirst, kOdd);
         if constexpr (Layout::Unroll == 2) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(7);
@@ -1463,12 +1469,12 @@ protected:
     }
 
     template <int Slot, int Half>
-    __aicore__ inline void vec_v_kds(Head &head, uint32_t v_kds1_ub, uint32_t kds1_ub, uint32_t beta2_ub)
+    __aicore__ inline void stage_v_corr(Head &head, uint32_t v_kds1_ub, uint32_t kds1_ub, uint32_t beta2_ub)
     {
         auto beta_ub_addr = Ptr(beta2_ub);
         auto kds_ub_addr = Ptr(kds1_ub);
         auto v_kds_ub_addr = Ptr(v_kds1_ub);
-        head.template vec_v_kds<Slot, Half>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+        head.template stage_v_corr<Slot, Half>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
     }
 };
 } // namespace KdaForward::Chunk32

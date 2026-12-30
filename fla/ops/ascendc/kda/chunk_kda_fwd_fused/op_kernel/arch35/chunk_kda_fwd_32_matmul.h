@@ -125,7 +125,7 @@ public:
     }
 
 protected:
-    __aicore__ inline void matmul_y(uint32_t y1_c, uint32_t y1_a, uint32_t y1_b)
+    __aicore__ inline void stage_state_acc(uint32_t y1_c, uint32_t y1_a, uint32_t y1_b)
     {
         auto m_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[y1_a] * 1024);
         auto v_kds_l0b_addr = L0b<bfloat16_t>(Layout::addrL0B[y1_b] * 1024);
@@ -133,7 +133,7 @@ protected:
         Matmul<32, 32, 128>(y_l0c_addr, m_l0a_addr, v_kds_l0b_addr);
     }
 
-    __aicore__ inline void matmul_iter_out(uint32_t out1_c, uint32_t s1_delta_c1, uint32_t s1_delta_c2,
+    __aicore__ inline void stage_iter_out(uint32_t out1_c, uint32_t s1_delta_c1, uint32_t s1_delta_c2,
                                            uint32_t s1_delta_c3, uint32_t s1_delta_c4, uint32_t iter_out1_a,
                                            uint32_t iter_out1_b, uint32_t qds1_c)
     {
@@ -165,7 +165,7 @@ protected:
         Matmul<32, 32, 32, true>(out_l0c_addr4, mqk_l0a_addr, y_l0b_addr4);
     }
 
-    __aicore__ inline void matmul_dki(uint32_t kdki_c, uint32_t kdki_a, uint32_t kdki_b)
+    __aicore__ inline void stage_kplus_kminus(uint32_t kdki_c, uint32_t kdki_a, uint32_t kdki_b)
     {
         auto kd_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024);
         auto kd_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024 + 32 * 128 * 2);
@@ -188,7 +188,7 @@ protected:
 
     // H1U2 can release KDS to FIX before QDS finishes.
     template <bool SignalKds = false>
-    __aicore__ inline void matmul_kds_qds(uint32_t kds1_c, uint32_t qds1_c, uint32_t kds_qds1_a,
+    __aicore__ inline void stage_kplus_qplus_score(uint32_t kds1_c, uint32_t qds1_c, uint32_t kds_qds1_a,
                                           uint32_t kds_qds1_b)
     {
         auto kd_l0a_addr = L0a<bfloat16_t>(Layout::addrL0A[kds_qds1_a] * 1024);
@@ -204,7 +204,7 @@ protected:
         Matmul<32, 128, 128>(qds_l0c_addr, qd_l0a_addr, s_l0b_addr);
     }
 
-    __aicore__ inline void l1_to_l0ab_y1(uint32_t y1_a, uint32_t y1_b, uint32_t m, uint32_t v_kds1)
+    __aicore__ inline void stage_l0ab_y1(uint32_t y1_a, uint32_t y1_b, uint32_t m, uint32_t v_kds1)
     {
         auto m1_addr = L1b<bfloat16_t>(Layout::addrL1[m] * 1024);
         auto v_kds1_addr = L1b<bfloat16_t>(Layout::addrL1[v_kds1] * 1024);
@@ -214,7 +214,7 @@ protected:
         LoadL0<32, 128, 0, true>(v_kds1_addr, v_kds_l0b_addr);
     }
 
-    __aicore__ inline void l1_to_l0ab_iter_out1(uint32_t iter_out1_a, uint32_t iter_out1_b, uint32_t kr,
+    __aicore__ inline void stage_l0ab_iter_out_a(uint32_t iter_out1_a, uint32_t iter_out1_b, uint32_t kr,
                                                 uint32_t mqk, uint32_t y1)
     {
         auto kr1_addr = L1b<bfloat16_t>(Layout::addrL1[kr] * 1024);
@@ -238,7 +238,7 @@ protected:
     }
 
     template <bool EarlyQ = false, bool ReuseKi = false>
-    __aicore__ inline void l1_to_l0ab_dki(uint32_t kdki_a, uint32_t kdki_b, uint32_t kd, uint32_t kd2, uint32_t ki)
+    __aicore__ inline void stage_l0ab_kplus_kminus(uint32_t kdki_a, uint32_t kdki_b, uint32_t kd, uint32_t kd2, uint32_t ki)
     {
         auto kd_addr1 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024);
         auto kd_addr2 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024 + 32 * 128 * 2);
@@ -272,7 +272,7 @@ protected:
         }
     }
 
-    __aicore__ inline void prefetch_d2(uint32_t kds_qds2_a, uint32_t kd, uint32_t qd)
+    __aicore__ inline void stage_l0ab_kplus_qplus_score_b(uint32_t kds_qds2_a, uint32_t kd, uint32_t qd)
     {
         auto kd_addr2 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024 + 32 * 128 * 2);
         auto qd_addr2 = L1b<bfloat16_t>(Layout::addrL1[qd] * 1024 + 32 * 128 * 2);
@@ -282,7 +282,7 @@ protected:
         LoadL0<32, 128, 0>(qd_addr2, qd_l0a_addr);
     }
 
-    __aicore__ inline void l1_to_ub_gamma(uint32_t gamma_ub, uint32_t beta2_ub, uint32_t gamma, uint32_t beta)
+    __aicore__ inline void stage_ub_gamma(uint32_t gamma_ub, uint32_t beta2_ub, uint32_t gamma, uint32_t beta)
     {
         auto gamma_ub_addr = Ub<float>(Layout::addrUB[gamma_ub] * 512);
         auto beta_ub_addr = Ub<float>(Layout::addrUB[beta2_ub] * 512);
@@ -294,7 +294,7 @@ protected:
         AscendC::DataCopyL1ToUB<float, 1>(beta_ub_addr, beta_addr, 64);
     }
 
-    __aicore__ inline void l1_to_l0ab_y2(uint32_t y2_a, uint32_t y2_b, uint32_t m, uint32_t v_kds2)
+    __aicore__ inline void stage_l0ab_y2(uint32_t y2_a, uint32_t y2_b, uint32_t m, uint32_t v_kds2)
     {
         auto m2_addr = L1b<bfloat16_t>(Layout::addrL1[m] * 1024 + 32 * 32 * 2);
         auto v_kds2_addr = L1b<bfloat16_t>(Layout::addrL1[v_kds2] * 1024);
@@ -304,7 +304,7 @@ protected:
         LoadL0<32, 128, 0, true>(v_kds2_addr, v_kds_l0b_addr);
     }
 
-    __aicore__ inline void l1_to_l0ab_iter_out2(uint32_t iter_out2_a, uint32_t iter_out2_b, uint32_t kr,
+    __aicore__ inline void stage_l0ab_iter_out_b(uint32_t iter_out2_a, uint32_t iter_out2_b, uint32_t kr,
                                                 uint32_t mqk, uint32_t y2)
     {
         auto kr2_addr = L1b<bfloat16_t>(Layout::addrL1[kr] * 1024 + 32 * 128 * 2);
@@ -327,7 +327,7 @@ protected:
         LoadL0<32, 32, 0, true>(y2_addr4, y_l0b_addr4);
     }
 
-    __aicore__ inline void prefetch_d1(uint32_t kds_qds1_a, uint32_t kd, uint32_t qd)
+    __aicore__ inline void stage_l0ab_kplus_qplus_score_a(uint32_t kds_qds1_a, uint32_t kd, uint32_t qd)
     {
         auto kd_addr1 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024);
         auto qd_addr1 = L1b<bfloat16_t>(Layout::addrL1[qd] * 1024);
@@ -337,21 +337,21 @@ protected:
         LoadL0<32, 128, 0>(qd_addr1, qd_l0a_addr);
     }
 
-    __aicore__ inline void l0c_to_l1_y(uint32_t y1, uint32_t y1_c)
+    __aicore__ inline void stage_l1_y(uint32_t y1, uint32_t y1_c)
     {
         auto y1_l0c_addr = L0c<float>(Layout::addrL0C[y1_c] * 1024);
         auto y1_l1_addr = L1b<bfloat16_t>(Layout::addrL1[y1] * 1024);
         copy_l0c_to_l1_bf16<32, 128>(y1_l1_addr, y1_l0c_addr);
     }
 
-    __aicore__ inline void l0c_to_ub_delta(uint32_t s1_delta_ub1, uint32_t s1_delta_c1)
+    __aicore__ inline void stage_ub_1_iter(uint32_t s1_delta_ub1, uint32_t s1_delta_c1)
     {
         auto s_delta_l0c_addr1 = L0c<float>(Layout::addrL0C[s1_delta_c1] * 1024);
         auto s_delta_ub_addr1 = Ub<float>(Layout::addrUB[s1_delta_ub1] * 512);
         CopyNzPair<128>(s_delta_ub_addr1, s_delta_l0c_addr1);
     }
 
-    __aicore__ inline void l0c_to_ub_dki(uint32_t kdki_ub, uint32_t kdki_c)
+    __aicore__ inline void stage_ub_kplus_kminus(uint32_t kdki_ub, uint32_t kdki_c)
     {
         auto kdki_l0c_addr = L0c<float>(Layout::addrL0C[kdki_c] * 1024);
         auto kdki_ub_addr = Ub<float>(Layout::addrUB[kdki_ub] * 512);
@@ -381,7 +381,17 @@ protected:
         CopyHalf(dst, second, true);
     }
 
-    __aicore__ inline void load_state_l0b(uint32_t dst, uint32_t src)
+    __aicore__ inline void stage_ub_kds(uint32_t slot, uint32_t src)
+    {
+        l0c_to_ub_pair<float>(slot, src);
+    }
+
+    __aicore__ inline void stage_ub_out(uint32_t slot, uint32_t src)
+    {
+        l0c_to_ub_pair<bfloat16_t>(slot, src);
+    }
+
+    __aicore__ inline void stage_l0b_state(uint32_t dst, uint32_t src)
     {
         auto s = L1b<bfloat16_t>(Layout::addrL1[src] * 1024);
         auto b = L0b<bfloat16_t>(Layout::addrL0B[dst] * 1024);

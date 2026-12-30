@@ -221,33 +221,35 @@ NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 ### AIC/AIV Stage 职责
 
 入口 `chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 调用 `arch35/chunk_kda_fwd_32.h` 中的 `Run`。
-H1U2（`head1/`）和 H2U1（`head2/`）共用计算与搬运函数，各自的 `cube_schedule.h` 和
-`vector_schedule.h` 决定执行顺序。下表按数据依赖列出主要操作，独立的操作可以重叠执行。
+H1U2 和 H2U1 共用 `chunk_kda_fwd_32_matmul.h` 和 `chunk_kda_fwd_32_vec.h` 中的子任务。
+`schedule.h` 分别定义两种调度的缓存布局和执行顺序。
 
-| 执行侧 | 主要函数 | 职责 |
+| 子任务 | 执行侧 | 职责 |
 | --- | --- | --- |
-| AIV | `vec_prepare_g`、`vec_prepare_qdkd_kikr` | 计算门控前缀和、Q/K 归一化和缩放，生成供 AIC 使用的 BF16 矩阵。 |
-| AIC | `matmul_dki` | 计算块内 KDKI 和 QDKI，将 FP32 结果写入 UB。 |
-| AIV | `vec_tril` | 准备求逆所需的严格下三角部分，给 QK 加上因果掩码。 |
-| AIV | `InvertTop`、`InvertBottom`、`ub_to_l1_mm` | 用 FP32 完成整个 32×32 单位下三角矩阵求逆，将逆矩阵转为 BF16 并搬到 L1。 |
-| AIC | `matmul_kds_qds` | 用 state 快照计算 KDS 和 QDS。 |
-| AIV | `vec_v_kds`、`ub_to_l1_v_kds` | 根据 KDS 和 beta 修正 V，将结果送入 L1。 |
-| AIC | `matmul_y`、`matmul_iter_out` | 用逆矩阵乘修正后的 V 得到 Y，累加得到 attention 输出，并生成 FP32 state 增量。 |
-| AIV | `vec_iter`、`ub_to_l1_state`、`ub_to_gm_out` | 更新 FP32 常驻 state，向 L1 提交 BF16 快照，按有效行写回输出。 |
+| `stage_prepare_g*` | AIV | 预取 raw g、Q、K、beta，处理尾行，计算 safe gate、块内门控前缀和、beta sigmoid 和 Q/K 归一化系数。 |
+| `stage_prepare_qplus_kplus_kminus_kres`、`stage_qplus_kplus`、`stage_kminus_kres` | AIV | 完成 Q/K 归一化和门控变换，生成 qPlus、kPlus、kMinus、kRes，以 BF16 NZ 布局搬到 L1。 |
+| `stage_ub_gamma` | AIC | 将 L1 中的 FP32 gamma 和 beta 分发到两个 AIV 的 UB。 |
+| `stage_l0ab_kplus_kminus`、`stage_kplus_kminus`、`stage_ub_kplus_kminus` | AIC | 将操作数从 L1 搬到 L0A/L0B，计算 KDKI 和 QDKI，以 FP32 累积并写回 UB。 |
+| `stage_tril`、`stage_tril_inv_*`、`stage_masked_qk` | AIV | 构造严格下三角部分，完成 FP32 分块求逆和 QK 因果掩码处理，将后续矩阵乘所需的 BF16 操作数送到 L1。 |
+| `stage_kplus_qplus_score`、`stage_ub_kds` | AIC | 用 state 快照计算 KDS 和 QDS，将 FP32 KDS 写到 UB。 |
+| `stage_v_corr*` | AIV | 用 KDS 和 beta 修正 V，处理尾行，将结果送入 L1。 |
+| `stage_state_acc`、`stage_l1_y` | AIC | 用下三角逆矩阵乘修正后的 V，得到 Y，转为 BF16 写入 L1。 |
+| `stage_iter_out`、`stage_ub_1_iter`、`stage_ub_out` | AIC | 累加 masked QK 与 Y 的乘积，计算 kRes 与 Y 的乘积。将 BF16 输出和 FP32 state 增量写入 UB。 |
+| `stage_iter_partial`、`stage_iter_final`、`stage_s1` | AIV | 分两部分更新 FP32 常驻 state，将 BF16 快照送到 L1 供后续 score 计算使用。 |
+| `stage_out1` | AIV | 按有效行将 BF16 输出写回 GM，变长序列按 TND 布局寻址。 |
 
-AIC 和 AIV 按 `Fill`、`Steady`、`Drain` 三个阶段组织流水，在稳态重叠执行相邻 group 的计算与搬运。
+AIC 和 AIV 按 `Fill`、`Steady`、`Drain` 组织流水。`iter` 和 `iter - 1` 表示相邻 group 的生产与消费在稳态重叠。
 
 ### FP32 中间量与 BF16 cast 边界
 
-`vec_prepare_g` 计算归一化系数，`vec_prepare_qdkd_kikr` 在 FP32 寄存器内完成
+`stage_prepare_g` 计算归一化系数，`stage_prepare_qplus_kplus_kminus_kres` 在 FP32 寄存器内完成
 Q/K 归一化和门控变换，送往 Cube 时再转 BF16。
 
-`InvertTop` 求左上 16×16 子块的逆并保留 FP32 结果。`InvertBottom` 复用该结果，
+`stage_tril_inv_top` 求左上 16×16 子块的逆并保留 FP32 结果。`stage_tril_inv_bottom` 复用该结果，
 在 AIV 上求出左下和右下两个子块，最终按 NZ 布局写入 UB。
 
-AIC 接收 BF16 L0A/L0B 操作数，mmad 在 FP32 L0C 累积。跨回 AIV 时，kd/ki、qd/ki 乘积和
-state `score_delta` 采用 FP32 NoQuant fixpipe；attention out 与 k@state score 则在 fixpipe
-边界转为 BF16。
+AIC 接收 BF16 L0A/L0B 操作数，mmad 在 FP32 L0C 累积。跨回 AIV 时，KDKI、QDKI、KDS 和
+state 增量采用 FP32 NoQuant fixpipe，attention 输出在 fixpipe 边界转为 BF16。
 
 ### state、workspace 与跨核 flag 协议
 
@@ -262,7 +264,7 @@ K-first。
 | flag type | 方向 | 保护的资源/生命周期 |
 | --- | --- | --- |
 | `FIXtoMTE3_UBReady` (2) | AIC FIX → AIV MTE3 | out UB 已生成，可写 GM。 |
-| `FIXtoV_UBReady` (3) | AIC FIX → AIV V | FP32 乘积/score_delta 或 BF16 score UB 已可读。 |
+| `FIXtoV_UBReady` (3) | AIC FIX → AIV V | UB 中的 FP32 乘积、KDS 或 state 增量已可读。 |
 | `MTE1toV_UBReady` (5) | AIC MTE1 → AIV V | gamma/beta 已由 L1 送到 UB。 |
 | `VtoFIX_UBRelease` (6) | AIV V → AIC FIX | AIV 已消费 fixpipe UB，可复用。 |
 | `VtoMTE1_UBRelease` (8) | AIV V → AIC MTE1 | gamma/beta UB 已消费。 |
