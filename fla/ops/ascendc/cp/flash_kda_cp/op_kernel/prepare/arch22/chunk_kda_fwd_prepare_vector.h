@@ -351,6 +351,38 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),prefix,w_.rows*128,false);
         }
     }
+    // Only the rare extreme-alpha path rereads the raw logarithm. The common
+    // case still uses the cached exponential. No additional persistent UB.
+    __aicore__ __attribute__((noinline)) float LogScale() {
+        Read(small_[384],a_.aLog,OnePhysicalHead?0:w_.head[lane_],1,1,1,false);
+        Mte2ToV();VBarrier();VToS();
+        float z=small_.GetValue(384);
+        SToV();
+        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
+        return z;
+    }
+    __aicore__ __attribute__((noinline)) void LogSoftplus(float logScale) {
+        for(uint32_t begin=0;begin<w_.rows;begin+=32) {
+            const uint32_t n=(w_.rows-begin<32?w_.rows-begin:32)*128;
+            auto x=g_[begin*128],u=work_,v=work_[4096],tail=work_[8192];
+            // log softplus(x) = min(x,0) + correction(x). Below -16 the
+            // correction is less than a float ulp at 1. Keep x+logScale
+            // together to preserve cancellation even for very large logits.
+            Mins(tail,x,0.0F,n);
+            Maxs(v,x,-16.0F,n);VBarrier();
+            Adds(tail,tail,logScale,n);
+            Abs(u,v,n);VBarrier();Muls(u,u,-1.0F,n);VBarrier();
+            Exp(u,u,n);VBarrier();
+            auto sum=work_[12288],err=q_[8192].template ReinterpretCast<float>();
+            Adds(sum,u,1.0F,n);VBarrier();Adds(err,sum,-1.0F,n);VBarrier();
+            Sub(err,u,err,n);VBarrier();Div(err,err,sum,n);VBarrier();
+            Ln(u,sum,n);VBarrier();Add(u,u,err,n);
+            Maxs(sum,v,0.0F,n);VBarrier();Add(u,u,sum,n);VBarrier();
+            Ln(u,u,n);Mins(v,v,0.0F,n);VBarrier();
+            Sub(u,u,v,n);VBarrier();Add(u,u,tail,n);VBarrier();
+            Exp(u,u,n);VBarrier();Muls(x,u,-1.0F,n);VBarrier();
+        }
+    }
     __aicore__ inline void GatePrefix() {
         uint32_t count=w_.rows*128;
         if(a_.tiling.gateMode!=0) {
@@ -369,9 +401,28 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                 Add(g_[64],g_[64],bias_[64],64,w_.rows,p);VBarrier();
             }
             if(a_.tiling.gateMode==2) {
-                Muls(work_,g_,-a,count);VBarrier();Exp(work_,work_,count);VBarrier();
+                if(a>1.0e35F) {
+                    // Split before exponentiation: zero logits stay exactly
+                    // zero. At logScale>=160 even the least positive normal
+                    // FP32 input saturates the sigmoid.
+                    float z=LogScale();
+                    Duplicate(work_,(z<160.0F?z:160.0F)*0.5F,128);VBarrier();
+                    Exp(work_,work_,128);VBarrier();
+                    BinaryRepeatParams p{1,1,1,16,16,0};
+                    for(uint32_t half=0;half<128;half+=64)
+                        Mul(g_[half],g_[half],work_[half],64,w_.rows,p);
+                    VBarrier();
+                    for(uint32_t half=0;half<128;half+=64)
+                        Mul(g_[half],g_[half],work_[half],64,w_.rows,p);
+                    VBarrier();Muls(work_,g_,-1.0F,count);VBarrier();
+                } else {
+                    Muls(work_,g_,-a,count);VBarrier();
+                }
+                Exp(work_,work_,count);VBarrier();
                 Adds(work_,work_,1.0F,count);VBarrier();Duplicate(g_,a_.tiling.lowerBound,count);VBarrier();
                 Div(g_,g_,work_,count);VBarrier();
+            } else if(a>1.0e8F || a<1.0e-35F) {
+                LogSoftplus(LogScale());
             } else {
                 // Compensated log1p(exp(-abs(x))); preserve small Softplus steps.
                 for(uint32_t begin=0;begin<w_.rows;begin+=32) {
