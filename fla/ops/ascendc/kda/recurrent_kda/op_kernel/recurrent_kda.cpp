@@ -12,6 +12,7 @@
  * \brief
  */
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define K_MAX_SHAPE_DIM 0
 #include "arch92/recurrent_kda.h"
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/recurrent_kda.h"

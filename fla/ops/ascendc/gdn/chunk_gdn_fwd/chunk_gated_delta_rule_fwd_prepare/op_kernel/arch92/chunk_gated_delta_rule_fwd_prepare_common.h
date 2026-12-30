@@ -155,28 +155,24 @@ using namespace AscendC;
 
 // arch92 is selected by the kernel entry for A6 MIX 1:1.
 constexpr uint32_t PREPARE_AIV_COUNT = 1;
-constexpr int64_t kTasksPerRound = 3;
+constexpr int64_t kTasksPerRound = 4;
 
-// Mode 0x4, AIC <-> AIV0. t is the active task's slot (0..2).
+// Mode 0x4, AIC <-> AIV0. t is the active task's slot (0..3).
 // ID      Producer/set pipe     Consumer/wait pipe   Condition and reuse
 // t       S1 AIV/MTE3           S2 AIC/MTE1          Once per pack-local K owner.
 // t       S2 AIC/FIX            S3 AIV/V             After S2 takes the owner's ready flag,
 //                                                    signal each sharing task on its own ID.
-// 3+t     S3 AIV/MTE3           S4 AIC/MTE1          -L and leaves ready for this task.
-// 6+t     init or S4 AIC/FIX    next S1 AIV/default  One credit per slot. Take before reuse,
+// 4+t     S3 AIV/MTE3           S4 AIC/MTE1          -L and leaves ready for this task.
+// 8+t     init or S4 AIC/FIX    next S1 AIV/default  One credit per slot. Take before reuse,
 //                                                    return after S4 dump, drain all at exit.
-// 9+t     S6 AIV/MTE3           S7 AIC/MTE1          Kbg and Vb ready for this task.
-// 12..14  Unused.
-// 15      S7 AIC/FIX            AIV/default          Once per pack. Take before next S6,
-//                                                    or at exit, then drain the pack's W/U.
-// "default" is the wait pipe of CrossCoreWaitFlag<0x4> (PIPE_S).
-// Each row has at most one outstanding signal per ID and direction (4-bit count).
-// A partial pack uses only active task IDs; unused S4 credits carry over.
+// 4+t     S6 AIV/MTE3           S7 AIC/MTE1          Reuses S3 IDs (consumed in S4), matching arch35.
+// 12..14  Unused (avoid intra-block 12..14).
+// 15      S7 AIC/FIX            AIV/default          Once per pack. Take before next S6 or at exit.
 constexpr uint16_t kFlagS3DoneBase = kTasksPerRound;
 constexpr uint16_t kFlagS4DumpBase = kFlagS3DoneBase + kTasksPerRound;
-constexpr uint16_t kFlagS6DoneBase = kFlagS4DumpBase + kTasksPerRound;
+constexpr uint16_t kFlagS6DoneBase = kFlagS3DoneBase;
 constexpr uint16_t kFlagS7Done = 0xF; // mode 0x4, pack output completion
-static_assert(kFlagS6DoneBase + kTasksPerRound - 1 < kFlagS7Done, "S6 flags overlap S7");
+static_assert(kFlagS4DumpBase + kTasksPerRound <= 12, "S4 flags exceed 0..11");
 static_assert(kFlagS7Done < 16, "S7 exceeds the A6 flag ID range");
 
 // Intra-AIV HardEvent ids. Same numeric id is reused after Wait.
@@ -296,6 +292,17 @@ struct PrepareState {
 
     __aicore__ inline TaskRange CoreTaskRange() const
     {
+        // Align core ranges to HK groups (HRatio) whenever there are enough
+        // (chunk, hk) units to saturate all cores, avoiding redundant KKT/L2Norm
+        // across core boundaries.
+        const int64_t totalUnits = totalHeadTasks / HRatio;
+        if (HRatio > 1 && totalUnits >= numCore) {
+            const int64_t unitsPerCore = totalUnits / numCore;
+            const int64_t extraUnits = totalUnits % numCore;
+            const int64_t beginUnit = coreIdx * unitsPerCore + (coreIdx < extraUnits ? coreIdx : extraUnits);
+            const int64_t endUnit = beginUnit + unitsPerCore + (coreIdx < extraUnits ? 1 : 0);
+            return {beginUnit * HRatio, endUnit * HRatio};
+        }
         const int64_t perCore = totalHeadTasks / numCore;
         const int64_t extra = totalHeadTasks % numCore;
         const int64_t begin = coreIdx * perCore + (coreIdx < extra ? coreIdx : extra);
@@ -313,12 +320,14 @@ struct PrepareState {
     };
 
     // Keep K/KKT sharing local to one chunk within this core's task range.
+    // For G=3 use 3-task packs to align with HK; for G=1/2/4/8/16 use 4-task packs.
     __aicore__ inline PackWalk MakePackWalk(int64_t base, int64_t end) const
     {
+        const int64_t packCap = (HRatio == 3) ? 3 : kTasksPerRound;
         const int64_t chunkRemain = HV - base % HV;
         const int64_t remain = end - base;
         const int64_t count = remain < chunkRemain ? remain : chunkRemain;
-        return {base, count < kTasksPerRound ? count : kTasksPerRound};
+        return {base, count < packCap ? count : packCap};
     }
 
     // A split HK group is recomputed independently in each pack.
@@ -353,82 +362,82 @@ struct PrepareState {
 constexpr uint32_t kPrepareKb = 1024;
 constexpr uint32_t kVecFp32 = 64 * static_cast<uint32_t>(sizeof(float));
 
-// Three 112 KiB compute slots, followed by three 12 KiB state slots.
-// S1 Khat [C+64,C+80) remains live through every sibling's S6.
-// W/U [C+80,C+112) remain live across next-pack S1/S3 until drained.
-constexpr uint32_t kUbComputeBytes = 112 * kPrepareKb;
-constexpr uint32_t kUbStateBytes = 12 * kPrepareKb;
+// Four 80 KiB compute slots (W/U go directly L0C -> GM via FixpipeL0cToGmNd),
+// followed by shared I/indices (9 KiB) and four compact 1 KiB state slots.
+// Total UB = 320 + 9 + 4 = 333 KiB <= 376 KiB.
+constexpr uint32_t kUbComputeBytes = 80 * kPrepareKb;
+constexpr uint32_t kUbAuxBytes = 9 * kPrepareKb;
+constexpr uint32_t kUbStateSlotBytes = 1 * kPrepareKb;
 constexpr uint32_t kUbStateBase = kTasksPerRound * kUbComputeBytes;
-constexpr uint32_t kUbUsedBytes = kUbStateBase + kTasksPerRound * kUbStateBytes;
+constexpr uint32_t kUbStateDataBase = kUbStateBase + kUbAuxBytes;
+constexpr uint32_t kUbUsedBytes = kUbStateDataBase + kTasksPerRound * kUbStateSlotBytes;
 constexpr uint32_t kUbVcsIdx = kUbStateBase;
 constexpr uint32_t kUbIVcs = kUbStateBase + 512;
 constexpr uint32_t kUbS0Zero = 0; // released before C2
 
-// Slot bases: compute slots are 112 KiB apart; state slots are 12 KiB apart.
 constexpr uint32_t PREPARE_UB_COMPUTE_SLOT_BASE[kTasksPerRound] = {
-    0, kUbComputeBytes, 2 * kUbComputeBytes};
-constexpr uint32_t PREPARE_UB_STATE_SLOT_BASE[kTasksPerRound] = {
-    kUbStateBase, kUbStateBase + kUbStateBytes, kUbStateBase + 2 * kUbStateBytes};
-// g/beta/rstd start 9 KiB into each state slot; slot 0 also stores I/indices.
-constexpr uint32_t PREPARE_UB_STATE_DATA_OFFSET = 9 * kPrepareKb;
+    0, kUbComputeBytes, 2 * kUbComputeBytes, 3 * kUbComputeBytes};
 
 constexpr uint32_t kUbGPrime[kTasksPerRound] = {
-    PREPARE_UB_STATE_SLOT_BASE[0] + PREPARE_UB_STATE_DATA_OFFSET,
-    PREPARE_UB_STATE_SLOT_BASE[1] + PREPARE_UB_STATE_DATA_OFFSET,
-    PREPARE_UB_STATE_SLOT_BASE[2] + PREPARE_UB_STATE_DATA_OFFSET};
+    kUbStateDataBase + 0 * kUbStateSlotBytes,
+    kUbStateDataBase + 1 * kUbStateSlotBytes,
+    kUbStateDataBase + 2 * kUbStateSlotBytes,
+    kUbStateDataBase + 3 * kUbStateSlotBytes};
 constexpr uint32_t kUbBetaEff[kTasksPerRound] = {
-    PREPARE_UB_STATE_SLOT_BASE[0] + PREPARE_UB_STATE_DATA_OFFSET + kVecFp32,
-    PREPARE_UB_STATE_SLOT_BASE[1] + PREPARE_UB_STATE_DATA_OFFSET + kVecFp32,
-    PREPARE_UB_STATE_SLOT_BASE[2] + PREPARE_UB_STATE_DATA_OFFSET + kVecFp32};
+    kUbStateDataBase + 0 * kUbStateSlotBytes + kVecFp32,
+    kUbStateDataBase + 1 * kUbStateSlotBytes + kVecFp32,
+    kUbStateDataBase + 2 * kUbStateSlotBytes + kVecFp32,
+    kUbStateDataBase + 3 * kUbStateSlotBytes + kVecFp32};
 constexpr uint32_t kUbS1KRstd[kTasksPerRound] = {
-    PREPARE_UB_STATE_SLOT_BASE[0] + PREPARE_UB_STATE_DATA_OFFSET + 2 * kVecFp32,
-    PREPARE_UB_STATE_SLOT_BASE[1] + PREPARE_UB_STATE_DATA_OFFSET + 2 * kVecFp32,
-    PREPARE_UB_STATE_SLOT_BASE[2] + PREPARE_UB_STATE_DATA_OFFSET + 2 * kVecFp32};
+    kUbStateDataBase + 0 * kUbStateSlotBytes + 2 * kVecFp32,
+    kUbStateDataBase + 1 * kUbStateSlotBytes + 2 * kVecFp32,
+    kUbStateDataBase + 2 * kUbStateSlotBytes + 2 * kVecFp32,
+    kUbStateDataBase + 3 * kUbStateSlotBytes + 2 * kVecFp32};
 constexpr uint32_t kUbS1QRstd[kTasksPerRound] = {
-    PREPARE_UB_STATE_SLOT_BASE[0] + PREPARE_UB_STATE_DATA_OFFSET + 3 * kVecFp32,
-    PREPARE_UB_STATE_SLOT_BASE[1] + PREPARE_UB_STATE_DATA_OFFSET + 3 * kVecFp32,
-    PREPARE_UB_STATE_SLOT_BASE[2] + PREPARE_UB_STATE_DATA_OFFSET + 3 * kVecFp32};
+    kUbStateDataBase + 0 * kUbStateSlotBytes + 3 * kVecFp32,
+    kUbStateDataBase + 1 * kUbStateSlotBytes + 3 * kVecFp32,
+    kUbStateDataBase + 2 * kUbStateSlotBytes + 3 * kVecFp32,
+    kUbStateDataBase + 3 * kUbStateSlotBytes + 3 * kVecFp32};
 
-// Compute-slot offsets retain the A6 layout; aliases below share storage across stages.
+// Compute-slot offsets retain the 80 KiB per-slot layout; aliases share storage across stages.
 constexpr uint32_t kUbS1Q[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0] + 16 * kPrepareKb,
     PREPARE_UB_COMPUTE_SLOT_BASE[1] + 16 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 16 * kPrepareKb};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 16 * kPrepareKb,
+    PREPARE_UB_COMPUTE_SLOT_BASE[3] + 16 * kPrepareKb};
 constexpr uint32_t kUbS1K[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0] + 32 * kPrepareKb,
     PREPARE_UB_COMPUTE_SLOT_BASE[1] + 32 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 32 * kPrepareKb};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 32 * kPrepareKb,
+    PREPARE_UB_COMPUTE_SLOT_BASE[3] + 32 * kPrepareKb};
 constexpr uint32_t kUbS1QHat[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0] + 48 * kPrepareKb,
     PREPARE_UB_COMPUTE_SLOT_BASE[1] + 48 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 48 * kPrepareKb};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 48 * kPrepareKb,
+    PREPARE_UB_COMPUTE_SLOT_BASE[3] + 48 * kPrepareKb};
 constexpr uint32_t kUbS1KHat[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0] + 64 * kPrepareKb,
     PREPARE_UB_COMPUTE_SLOT_BASE[1] + 64 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 64 * kPrepareKb};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 64 * kPrepareKb,
+    PREPARE_UB_COMPUTE_SLOT_BASE[3] + 64 * kPrepareKb};
 constexpr uint32_t kUbS2Kkt[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0],
     PREPARE_UB_COMPUTE_SLOT_BASE[1],
-    PREPARE_UB_COMPUTE_SLOT_BASE[2]};
-constexpr uint32_t kUbS3LPacked[kTasksPerRound] = {kUbS1Q[0], kUbS1Q[1], kUbS1Q[2]};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2],
+    PREPARE_UB_COMPUTE_SLOT_BASE[3]};
+constexpr uint32_t kUbS3LPacked[kTasksPerRound] = {kUbS1Q[0], kUbS1Q[1], kUbS1Q[2], kUbS1Q[3]};
 constexpr uint32_t kUbS3ResVcs[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0] + 24 * kPrepareKb,
     PREPARE_UB_COMPUTE_SLOT_BASE[1] + 24 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 24 * kPrepareKb};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 24 * kPrepareKb,
+    PREPARE_UB_COMPUTE_SLOT_BASE[3] + 24 * kPrepareKb};
 constexpr uint32_t kUbS3LFull[kTasksPerRound] = {
     PREPARE_UB_COMPUTE_SLOT_BASE[0] + 40 * kPrepareKb,
     PREPARE_UB_COMPUTE_SLOT_BASE[1] + 40 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 40 * kPrepareKb};
-constexpr uint32_t kUbS6K[kTasksPerRound] = {kUbS1Q[0], kUbS1Q[1], kUbS1Q[2]};
-constexpr uint32_t kUbS6V[kTasksPerRound] = {kUbS1K[0], kUbS1K[1], kUbS1K[2]};
-constexpr uint32_t kUbS7W[kTasksPerRound] = {
-    PREPARE_UB_COMPUTE_SLOT_BASE[0] + 80 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[1] + 80 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 80 * kPrepareKb};
-constexpr uint32_t kUbS7U[kTasksPerRound] = {
-    PREPARE_UB_COMPUTE_SLOT_BASE[0] + 96 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[1] + 96 * kPrepareKb,
-    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 96 * kPrepareKb};
+    PREPARE_UB_COMPUTE_SLOT_BASE[2] + 40 * kPrepareKb,
+    PREPARE_UB_COMPUTE_SLOT_BASE[3] + 40 * kPrepareKb};
+constexpr uint32_t kUbS6K[kTasksPerRound] = {kUbS1Q[0], kUbS1Q[1], kUbS1Q[2], kUbS1Q[3]};
+constexpr uint32_t kUbS6V[kTasksPerRound] = {kUbS1K[0], kUbS1K[1], kUbS1K[2], kUbS1K[3]};
 
 // L1
 constexpr uint32_t kBytesA64 = 64 * 64 * 2;

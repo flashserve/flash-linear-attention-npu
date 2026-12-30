@@ -814,6 +814,146 @@ static __simd_vf__ inline void ComputeDbActivatedVf(
     StoreFloatPair(dbAddr, oldZero, oldOne, maskF32);
 }
 
+// Single-pass 4-row unrolled sliding-window step for W=4 B16 backward:
+// eliminates dyAct UB materialization (615 KiB/tile) and overlaps SiLU bwd
+// Exp/Div on row+3 with 7 independent dx/dw/db MulAddDst ops.
+template <typename T, uint32_t BD, bool HAS_ACT, bool HAS_BIAS>
+__simd_callee__ inline void FusedW4B16Step(
+    RegTensor<float> &r0, RegTensor<float> &r1, RegTensor<float> &r2, RegTensor<float> &r3,
+    __ubuf__ T *xAddr, __ubuf__ T *dyAddr, __ubuf__ T *yAddr, __ubuf__ float *dxAddr,
+    RegTensor<float> &w0, RegTensor<float> &w1, RegTensor<float> &w2, RegTensor<float> &w3,
+    RegTensor<float> &dw0, RegTensor<float> &dw1, RegTensor<float> &dw2, RegTensor<float> &dw3,
+    RegTensor<float> &dbAcc, uint32_t row, MaskReg &maskF32)
+{
+    RegTensor<float> x;
+    RegTensor<float> dx;
+    LoadB16AsFloat<T>(x, xAddr + row * BD, maskF32);
+    LoadB16AsFloat<T>(r3, dyAddr + (row + 3U) * BD, maskF32);
+    if constexpr (HAS_ACT) {
+        RegTensor<float> y3;
+        RegTensor<float> e;
+        RegTensor<float> d;
+        LoadB16AsFloat<T>(y3, yAddr + (row + 3U) * BD, maskF32);
+        Muls(e, y3, -1.0f, maskF32);
+        Exp(e, e, maskF32);
+        // Overlap independent r0/r1/r2 dx/dw/db FMAs with long-pipe Exp(e).
+        Mul(dx, r0, w3, maskF32);
+        MulAddDst(dx, r1, w2, maskF32);
+        MulAddDst(dx, r2, w1, maskF32);
+        MulAddDst(dw3, r0, x, maskF32);
+        MulAddDst(dw2, r1, x, maskF32);
+        MulAddDst(dw1, r2, x, maskF32);
+        if constexpr (HAS_BIAS) {
+            Add(dbAcc, dbAcc, r0, maskF32);
+        }
+        Adds(d, e, 1.0f, maskF32);
+        Mul(e, e, y3, maskF32);
+        Add(e, d, e, maskF32);
+        Mul(d, d, d, maskF32);
+        Div(d, e, d, maskF32);
+        Mul(r3, r3, d, maskF32);
+    } else {
+        (void)yAddr;
+        Mul(dx, r0, w3, maskF32);
+        MulAddDst(dx, r1, w2, maskF32);
+        MulAddDst(dx, r2, w1, maskF32);
+        MulAddDst(dw3, r0, x, maskF32);
+        MulAddDst(dw2, r1, x, maskF32);
+        MulAddDst(dw1, r2, x, maskF32);
+        if constexpr (HAS_BIAS) {
+            Add(dbAcc, dbAcc, r0, maskF32);
+        }
+    }
+    MulAddDst(dx, r3, w0, maskF32);
+    MulAddDst(dw0, r3, x, maskF32);
+    StoreFloatOne(dxAddr + row * BD, dx, maskF32);
+}
+
+template <typename T, uint32_t BD, bool HAS_ACT, bool HAS_BIAS>
+static __simd_vf__ inline void ComputeFusedW4B16Vf(
+    __ubuf__ T *xAddr, __ubuf__ T *dyAddr, __ubuf__ T *yAddr, __ubuf__ T *weightAddr,
+    __ubuf__ float *dxAddr, __ubuf__ float *dwAddr, __ubuf__ float *dbAddr, uint32_t rows)
+{
+    MaskReg maskF32 = MaskF32ForBd<BD>();
+    RegTensor<float> w0, w1, w2, w3;
+    RegTensor<float> dw0, dw1, dw2, dw3;
+    RegTensor<float> dbAcc;
+    RegTensor<float> dy0, dy1, dy2, dy3;
+
+    LoadB16AsFloat<T>(w0, weightAddr, maskF32);
+    LoadB16AsFloat<T>(w1, weightAddr + BD, maskF32);
+    LoadB16AsFloat<T>(w2, weightAddr + 2U * BD, maskF32);
+    LoadB16AsFloat<T>(w3, weightAddr + 3U * BD, maskF32);
+    Duplicate(dw0, 0.0f, maskF32);
+    Duplicate(dw1, 0.0f, maskF32);
+    Duplicate(dw2, 0.0f, maskF32);
+    Duplicate(dw3, 0.0f, maskF32);
+    if constexpr (HAS_BIAS) {
+        Duplicate(dbAcc, 0.0f, maskF32);
+    }
+
+    if (rows > 0U) {
+        LoadB16AsFloat<T>(dy0, dyAddr, maskF32);
+        LoadB16AsFloat<T>(dy1, dyAddr + BD, maskF32);
+        LoadB16AsFloat<T>(dy2, dyAddr + 2U * BD, maskF32);
+        if constexpr (HAS_ACT) {
+            RegTensor<float> yTmp;
+            LoadB16AsFloat<T>(yTmp, yAddr, maskF32);
+            ApplySiluBackwardOne(dy0, yTmp, maskF32);
+            LoadB16AsFloat<T>(yTmp, yAddr + BD, maskF32);
+            ApplySiluBackwardOne(dy1, yTmp, maskF32);
+            LoadB16AsFloat<T>(yTmp, yAddr + 2U * BD, maskF32);
+            ApplySiluBackwardOne(dy2, yTmp, maskF32);
+        } else {
+            (void)yAddr;
+        }
+
+        uint32_t row = 0U;
+        for (; row + 4U <= rows; row += 4U) {
+            FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                dy0, dy1, dy2, dy3, xAddr, dyAddr, yAddr, dxAddr,
+                w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row, maskF32);
+            FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                dy1, dy2, dy3, dy0, xAddr, dyAddr, yAddr, dxAddr,
+                w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row + 1U, maskF32);
+            FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                dy2, dy3, dy0, dy1, xAddr, dyAddr, yAddr, dxAddr,
+                w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row + 2U, maskF32);
+            FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                dy3, dy0, dy1, dy2, xAddr, dyAddr, yAddr, dxAddr,
+                w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row + 3U, maskF32);
+        }
+        if (row < rows) {
+            FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                dy0, dy1, dy2, dy3, xAddr, dyAddr, yAddr, dxAddr,
+                w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row, maskF32);
+            if (row + 1U < rows) {
+                FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                    dy1, dy2, dy3, dy0, xAddr, dyAddr, yAddr, dxAddr,
+                    w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row + 1U, maskF32);
+                if (row + 2U < rows) {
+                    FusedW4B16Step<T, BD, HAS_ACT, HAS_BIAS>(
+                        dy2, dy3, dy0, dy1, xAddr, dyAddr, yAddr, dxAddr,
+                        w0, w1, w2, w3, dw0, dw1, dw2, dw3, dbAcc, row + 2U, maskF32);
+                }
+            }
+        }
+    }
+
+    StoreDwSumOne<BD>(dwAddr, dw0, 0U, maskF32);
+    StoreDwSumOne<BD>(dwAddr, dw1, 1U, maskF32);
+    StoreDwSumOne<BD>(dwAddr, dw2, 2U, maskF32);
+    StoreDwSumOne<BD>(dwAddr, dw3, 3U, maskF32);
+    if constexpr (HAS_BIAS) {
+        RegTensor<float> oldDb;
+        LoadFloatOne(oldDb, dbAddr);
+        Add(oldDb, oldDb, dbAcc, maskF32);
+        StoreFloatOne(dbAddr, oldDb, maskF32);
+    } else {
+        (void)dbAddr;
+    }
+}
+
 template <typename T, uint32_t BD>
 __aicore__ inline void ComputeTileDirectRegbaseBd(
     LocalTensor<T> xRaw, LocalTensor<T> dyRaw, LocalTensor<T> yRaw, LocalTensor<T> weightRaw,
@@ -836,16 +976,20 @@ __aicore__ inline void ComputeTileDirectRegbaseBd(
     (void)computeDh0;
     if constexpr (std::is_same<T, half>() || std::is_same<T, bfloat16_t>()) {
         if (activation == 1U || activation == 2U) {
-            AscendC::VF_CALL<ComputeActivatedDyB16Vf<T, BD>>(dyAddr, yAddr, dyActAddr, dyRows);
-            if (width == 4U) {
-                AscendC::VF_CALL<ComputeDxActivatedB16Vf<T, BD, 4U>>(dyActAddr, weightAddr, dxAddr, rows, width);
-                AscendC::VF_CALL<ComputeDwOneActivatedB16Vf<T, BD, 4U>>(
-                    xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
-            } else {
-                AscendC::VF_CALL<ComputeDxActivatedB16Vf<T, BD>>(dyActAddr, weightAddr, dxAddr, rows, width);
-                AscendC::VF_CALL<ComputeDwOneActivatedB16Vf<T, BD>>(
-                    xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+            if (width == 4U && dyRows >= rows + 3U) {
+                if (hasBias != 0U) {
+                    AscendC::VF_CALL<ComputeFusedW4B16Vf<T, BD, true, true>>(
+                        xAddr, dyAddr, yAddr, weightAddr, dxAddr, dwAddr, dbAddr, rows);
+                } else {
+                    AscendC::VF_CALL<ComputeFusedW4B16Vf<T, BD, true, false>>(
+                        xAddr, dyAddr, yAddr, weightAddr, dxAddr, dwAddr, dbAddr, rows);
+                }
+                return;
             }
+            AscendC::VF_CALL<ComputeActivatedDyB16Vf<T, BD>>(dyAddr, yAddr, dyActAddr, dyRows);
+            AscendC::VF_CALL<ComputeDxActivatedB16Vf<T, BD>>(dyActAddr, weightAddr, dxAddr, rows, width);
+            AscendC::VF_CALL<ComputeDwOneActivatedB16Vf<T, BD>>(
+                xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
             if (hasBias != 0U) {
                 AscendC::VF_CALL<ComputeDbActivatedB16Vf<BD>>(dyActAddr, dbAddr, rows);
             }
@@ -854,20 +998,24 @@ __aicore__ inline void ComputeTileDirectRegbaseBd(
         if (activation != 0U) {
             return;
         }
-        if (width == 4U) {
-            AscendC::VF_CALL<ComputeDxDirectB16Vf<T, BD, 4U>>(dyAddr, weightAddr, dxAddr, rows, width);
-            AscendC::VF_CALL<ComputeDwOneDirectB16Vf<T, BD, 4U>>(
-                xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
-        } else {
-            AscendC::VF_CALL<ComputeDxDirectB16Vf<T, BD>>(dyAddr, weightAddr, dxAddr, rows, width);
-            AscendC::VF_CALL<ComputeDwOneDirectB16Vf<T, BD>>(
-                xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+        if (width == 4U && dyRows >= rows + 3U) {
+            if (hasBias != 0U) {
+                AscendC::VF_CALL<ComputeFusedW4B16Vf<T, BD, false, true>>(
+                    xAddr, dyAddr, yAddr, weightAddr, dxAddr, dwAddr, dbAddr, rows);
+            } else {
+                AscendC::VF_CALL<ComputeFusedW4B16Vf<T, BD, false, false>>(
+                    xAddr, dyAddr, yAddr, weightAddr, dxAddr, dwAddr, dbAddr, rows);
+            }
+            return;
         }
+        AscendC::VF_CALL<ComputeDxDirectB16Vf<T, BD>>(dyAddr, weightAddr, dxAddr, rows, width);
+        AscendC::VF_CALL<ComputeDwOneDirectB16Vf<T, BD>>(
+            xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
         if (hasBias != 0U) {
             AscendC::VF_CALL<ComputeDbDirectB16Vf<T, BD>>(dyAddr, dbAddr, rows);
         }
         return;
-    } else if constexpr (BD == 16U) {
+    } else if constexpr (std::is_same<T, float>::value) {
         if (activation == 1U || activation == 2U) {
             AscendC::VF_CALL<ComputeActivatedDyF32Vf<BD>>(dyAddr, yAddr, dyActAddr, dyRows);
             AscendC::VF_CALL<ComputeDxActivatedF32Vf<BD>>(dyActAddr, weightAddr, dxAddr, rows, width);
@@ -886,24 +1034,6 @@ __aicore__ inline void ComputeTileDirectRegbaseBd(
             xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
         if (hasBias != 0U) {
             AscendC::VF_CALL<ComputeDbDirectF32Vf<BD>>(dyAddr, dbAddr, rows);
-        }
-    } else {
-        if (activation == 1U) {
-            AscendC::VF_CALL<ComputeActivatedDyVf<T>>(dyAddr, yAddr, dyActAddr, dyRows);
-            AscendC::VF_CALL<ComputeDxActivatedVf<T>>(dyActAddr, weightAddr, dxAddr, rows, width);
-            AscendC::VF_CALL<ComputeDwOneActivatedVf<T>>(
-                xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
-            if (hasBias != 0U) {
-                AscendC::VF_CALL<ComputeDbActivatedVf>(dyActAddr, dbAddr, rows);
-            }
-            return;
-        }
-
-        AscendC::VF_CALL<ComputeDxDirectVf<T>>(dyAddr, weightAddr, dxAddr, rows, width);
-        AscendC::VF_CALL<ComputeDwOneDirectVf<T>>(
-            xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
-        if (hasBias != 0U) {
-            AscendC::VF_CALL<ComputeDbDirectVf<T>>(dyAddr, dbAddr, rows);
         }
     }
 }

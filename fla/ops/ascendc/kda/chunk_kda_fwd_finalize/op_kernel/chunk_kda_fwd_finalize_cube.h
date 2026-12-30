@@ -74,6 +74,9 @@ public:
         v_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.vNew));
         h_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.h));
         out_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.attnOut));
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+        h_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+#endif
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ != 2201)
         if ASCEND_IS_AIC {
             SetLoadDataPaddingValue<Element>(static_cast<Element>(0));
@@ -106,6 +109,11 @@ public:
             ? fullChunksPerCore + tailEnd - tailBegin : end - begin;
         uint32_t outputSlot = 0;
         bool outputSlotUsed[2] = {false, false};
+        bool hasPendingDirect = false;
+        FinalizeChunk pendingChunk{};
+        uint32_t pendingHead = 0;
+        uint32_t pendingL1Slot = 0;
+        uint32_t nextDirectL1Slot = 0;
         for (uint32_t index = 0; index < workCount; ++index) {
             const uint32_t work = begin + index;
             uint32_t chunkId = work / partitions;
@@ -135,11 +143,58 @@ public:
                 if (active > Shape::kHeadsPerGroup) {
                     active = Shape::kHeadsPerGroup;
                 }
-                for (uint32_t localHead = 0; localHead < active; ++localHead) {
-                    StageC0(chunk, group + localHead, localHead, outputSlot);
-                    outputSlotUsed[outputSlot] = true;
-                    outputSlot ^= 1;
+                if constexpr (!UseAivInputMover) {
+                    // Two-slot L1 ping-pong overlaps MTE2 of the next head (even across
+                    // chunk boundaries when active==1) with MTE1/Cube/Fixpipe of current head.
+                    for (uint32_t localHead = 0; localHead < active; ++localHead) {
+                        const uint32_t head = group + localHead;
+                        PrefetchDirectHead(chunk, head, nextDirectL1Slot,
+                                           static_cast<uint8_t>(nextDirectL1Slot));
+                        if (hasPendingDirect) {
+                            ConsumeDirectHead(pendingChunk, pendingHead, pendingL1Slot,
+                                              static_cast<uint8_t>(pendingL1Slot), outputSlot);
+                            outputSlotUsed[outputSlot] = true;
+                            outputSlot ^= 1;
+                        }
+                        pendingChunk = chunk;
+                        pendingHead = head;
+                        pendingL1Slot = nextDirectL1Slot;
+                        hasPendingDirect = true;
+                        nextDirectL1Slot ^= 1;
+                    }
+                } else {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+                    // A6(1:1) hybrid mover: AIC MTE2 prefetches even heads (0,2) into lanes 0,2
+                    // while AIV moves odd heads (1,3) into lanes 1,3.
+                    PrefetchDirectHead(chunk, group, 0, 0);
+                    if (active > 2) {
+                        PrefetchDirectHead(chunk, group + 2, 2, 1);
+                    }
+                    for (uint32_t localHead = 0; localHead < active; ++localHead) {
+                        if ((localHead & 1U) == 0U) {
+                            ConsumeDirectHead(chunk, group + localHead, localHead,
+                                              static_cast<uint8_t>(localHead >> 1U), outputSlot);
+                        } else {
+                            StageC0(chunk, group + localHead, localHead, outputSlot);
+                        }
+                        outputSlotUsed[outputSlot] = true;
+                        outputSlot ^= 1;
+                    }
+#else
+                    for (uint32_t localHead = 0; localHead < active; ++localHead) {
+                        StageC0(chunk, group + localHead, localHead, outputSlot);
+                        outputSlotUsed[outputSlot] = true;
+                        outputSlot ^= 1;
+                    }
+#endif
                 }
+            }
+        }
+        if constexpr (!UseAivInputMover) {
+            if (hasPendingDirect) {
+                ConsumeDirectHead(pendingChunk, pendingHead, pendingL1Slot,
+                                  static_cast<uint8_t>(pendingL1Slot), outputSlot);
+                outputSlotUsed[outputSlot] = true;
             }
         }
         if constexpr (kFinalizeA5) {
@@ -412,6 +467,48 @@ private:
 #endif
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ != 2201)
+    __aicore__ inline void PrefetchDirectHead(const FinalizeChunk &chunk,
+                                              uint32_t head, uint32_t l1LaneIdx,
+                                              uint8_t l1MutexId)
+    {
+        const uint32_t lane = l1LaneIdx * kL1HeadBytes;
+        const uint64_t qOffset = InputOffset(args_, chunk, head, Shape::kHeadDim);
+        const uint64_t aOffset = InputOffset(args_, chunk, head, Shape::kChunkRows);
+        const uint64_t hOffset = StateOffset(args_, chunk, head);
+        Mutex::Lock<PIPE_MTE2>(l1MutexId);
+        LoadOperands<TileCopyQH, HLayout>(
+            q_, h_, qOffset, hOffset, lane + kQOffset, lane + kHOffset,
+            chunk.validRows, Shape::kHeadDim, Shape::kHeadDim,
+            Shape::kHeadDim, Shape::kHeadDim);
+        LoadOperands<TileCopyAV, LayoutRM>(
+            a_, v_, aOffset, qOffset, lane + kAOffset, lane + kVOffset,
+            chunk.validRows, chunk.validRows, Shape::kChunkRows,
+            Shape::kChunkRows, Shape::kHeadDim);
+        Mutex::Unlock<PIPE_MTE2>(l1MutexId);
+    }
+
+    __aicore__ inline void ConsumeDirectHead(const FinalizeChunk &chunk,
+                                             uint32_t head, uint32_t l1LaneIdx,
+                                             uint8_t l1MutexId, uint32_t outputSlot)
+    {
+        const uint32_t lane = l1LaneIdx * kL1HeadBytes;
+        Mutex::Lock<PIPE_MTE1>(l1MutexId);
+        Mutex::Lock<PIPE_M>(static_cast<uint8_t>(kL0CMutexBase + outputSlot));
+        ComputeProduct<TileCopyQH, true>(lane + kQOffset, lane + kHOffset,
+                                         chunk.validRows, Shape::kHeadDim,
+                                         Shape::kHeadDim, Shape::kHeadDim,
+                                         Shape::kHeadDim, 0, outputSlot);
+        ComputeProduct<TileCopyAV, false>(lane + kAOffset, lane + kVOffset,
+                                          chunk.validRows, chunk.validRows,
+                                          Shape::kChunkRows, Shape::kChunkRows,
+                                          Shape::kHeadDim, 1, outputSlot);
+        Mutex::Unlock<PIPE_MTE1>(l1MutexId);
+        Mutex::Unlock<PIPE_M>(static_cast<uint8_t>(kL0CMutexBase + outputSlot));
+        StoreOutput(chunk, head, outputSlot);
+    }
+#endif
+
     __aicore__ inline void StageC0(const FinalizeChunk &chunk,
                                     uint32_t head, uint32_t localHead,
                                     uint32_t outputSlot)
@@ -448,7 +545,9 @@ private:
             // Q/H 先 ready，第一路 MTE1/MMAD 可与 AIV 的 Aqk/V 搬运重叠。
             CrossCoreWaitFlag<FinalizeSync::kCrossCoreMode, PIPE_MTE1>(
                 FinalizeSync::kAicQhReadyFlagId[localHead]);
+#if __NPU_ARCH__ != 9201
             Mutex::Lock<PIPE_MTE1>(0);
+#endif
 #endif
         }
         // 第一项初始化 L0C，第二项直接累加；两个槽仅用于跨 head 的 MMAD/Fixpipe 流水。
@@ -470,7 +569,9 @@ private:
                                           Shape::kChunkRows, Shape::kChunkRows,
                                           Shape::kHeadDim, 1, outputSlot);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ != 2201)
+#if __NPU_ARCH__ != 9201
         Mutex::Unlock<PIPE_MTE1>(0);
+#endif
         if constexpr (UseAivInputMover) {
             // Q/H 与 Aqk/V 均已离开 L1，AIV 可提前复用该 head 槽。
             CrossCoreSetFlag<FinalizeSync::kCrossCoreMode, PIPE_MTE1>(

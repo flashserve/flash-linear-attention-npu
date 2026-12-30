@@ -12,16 +12,21 @@ namespace optiling {
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context);
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context);
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *context);
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwd(gert::TilingContext *context)
 {
-    if (context == nullptr) {
+    if (context == nullptr || context->GetPlatformInfo() == nullptr) {
         OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid tiling context.");
         return ge::GRAPH_FAILED;
     }
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-    if (platform.GetCurNpuArch() == NpuArch::DAV_3510) {
+    const auto arch = platform.GetCurNpuArch();
+    if (arch == NpuArch::DAV_3510) {
         return Tiling4ChunkGatedDeltaRuleFwdArch35(context);
+    }
+    if (arch == NpuArch::DAV_9201) {
+        return TilingForChunkGatedDeltaRuleFwdChunk64(context);
     }
     return Tiling4ChunkGatedDeltaRuleFwdArch22(context);
 }

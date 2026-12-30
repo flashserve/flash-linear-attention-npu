@@ -49,6 +49,11 @@ static bool IsA2PrepareSoc()
     return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
 }
 
+static bool IsA6PrepareSoc()
+{
+    return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
+}
+
 struct ChunkGatedDeltaRuleFwdPrepareParams {
     const aclTensor *q = nullptr;
     const aclTensor *k = nullptr;
@@ -436,9 +441,10 @@ static aclnnStatus CheckShape(const ChunkGatedDeltaRuleFwdPrepareParams &params)
         return ACLNN_ERR_PARAM_INVALID;
     }
     const int64_t ratio = HV / HK;
-    if (!(ratio >= 1 && ratio <= 16)) {
+    const bool isA6Soc = IsA6PrepareSoc();
+    if (ratio < 1 || (!isA6Soc && ratio > 16)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "Hv/Hk", std::to_string(ratio),
-                                             "Hv/Hk must be in [1,16]");
+                                             isA6Soc ? "Hv/Hk must be >= 1" : "Hv/Hk must be in [1,16]");
         return ACLNN_ERR_PARAM_INVALID;
     }
 

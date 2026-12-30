@@ -195,7 +195,7 @@ private:
 
     uint32_t B_ = 0, T_ = 0, D_ = 0, W_ = 0;
     uint32_t activation_ = ACTIVATION_NONE;
-    uint32_t hasWeight_ = 1, hasBias_ = 0;
+    uint32_t hasWeight_ = 1, hasDwOut_ = 1, hasBias_ = 0;
     uint32_t useInitialState_ = 0;
     uint32_t useFinalState_ = 0;
     uint32_t hasDh0_ = 0;
@@ -238,7 +238,8 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::InitTilingData(
     D_ = tilingData->D;       W_ = tilingData->W;
     activation_ = tilingData->activation;
     hasWeight_ = tilingData->hasWeight;
-    hasBias_ = tilingData->hasBias;
+    hasDwOut_ = (tilingData->hasWeight != 0 && dw != nullptr) ? 1 : 0;
+    hasBias_ = (tilingData->hasBias != 0 && db != nullptr) ? 1 : 0;
     useInitialState_ = tilingData->useInitialState;
     useFinalState_ = tilingData->useFinalState;
     hasDh0_ = (dh0 != nullptr && useInitialState_) ? 1 : 0;
@@ -278,8 +279,12 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::InitTilingData(
     if (dht != nullptr && useFinalState_)
         dhtGm_.SetGlobalBuffer(reinterpret_cast<__gm__ inputT *>(dht));
     dxGm_.SetGlobalBuffer(reinterpret_cast<__gm__ inputT *>(dx));
-    dwGm_.SetGlobalBuffer(reinterpret_cast<__gm__ inputT *>(dw));
-    dbGm_.SetGlobalBuffer(reinterpret_cast<__gm__ inputT *>(db));
+    if (hasDwOut_) {
+        dwGm_.SetGlobalBuffer(reinterpret_cast<__gm__ inputT *>(dw));
+    }
+    if (hasBias_) {
+        dbGm_.SetGlobalBuffer(reinterpret_cast<__gm__ inputT *>(db));
+    }
     uint64_t partialDwElems = static_cast<uint64_t>(blockNum_) * numBlksD_ * wBdCount_;
     auto *partialBase = reinterpret_cast<__gm__ float *>(workspace);
     partialDwGm_.SetGlobalBuffer(partialBase, partialDwElems);
@@ -2056,14 +2061,14 @@ template <typename inputT, typename calT>
 __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::CopyOutDwDb(uint32_t i_d)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    if (!hasWeight_ && !hasBias_) return;
+    if (!hasDwOut_ && !hasBias_) return;
 
     if constexpr (IsSameType<inputT, float>::value) {
         event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
 
-        if (hasWeight_) {
+        if (hasDwOut_) {
             LocalTensor<float> dwLocal = dwBuf_.Get<float>();
             DataCopyExtParams dwOutParams{
                 static_cast<uint16_t>(W_),
@@ -2089,7 +2094,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::CopyOutDwDb(uint32_t
     } else {
         // A5（310）dw/db 使用各自独占 staging（dw→castBuf_、db→dbOutBuf_），两次 store 目标
         // 不同 buffer，之间无需排空；i_d 末一次排空即可覆盖本轮全部输出。
-        if (hasWeight_) {
+        if (hasDwOut_) {
             LocalTensor<inputT> dwOut = castBuf_.Get<inputT>();
             Cast(dwOut, dwBuf_.Get<float>(), RoundMode::CAST_RINT, wBdCount_);
             event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
@@ -2119,7 +2124,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::CopyOutDwDb(uint32_t
             DataCopyPad(dbGm_[dbOff], dbOut, dbParams);
         }
 
-        if (hasWeight_ || hasBias_) {
+        if (hasDwOut_ || hasBias_) {
             // 一次排空覆盖本轮全部输出 buffer（MTE3 为 FIFO）：保证下一轮 Cast 覆写前
             // MTE3 已读完；dw/db 使用各自独占 buffer 时，两次 store 之间无需再排空。
             event_t mte3ToV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
@@ -2128,14 +2133,14 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::CopyOutDwDb(uint32_t
         }
     }
 #else
-    if (!hasWeight_ && !hasBias_) return;
+    if (!hasDwOut_ && !hasBias_) return;
 
     if constexpr (IsSameType<inputT, float>::value) {
         event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
 
-        if (hasWeight_) {
+        if (hasDwOut_) {
             LocalTensor<float> dwLocal = dwBuf_.Get<float>();
             DataCopyExtParams dwOutParams{
                 static_cast<uint16_t>(W_),
@@ -2165,7 +2170,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::CopyOutDwDb(uint32_t
         } else {
             outputLocal = castBuf_.Get<inputT>();
         }
-        if (hasWeight_) {
+        if (hasDwOut_) {
             Cast(outputLocal, dwBuf_.Get<float>(), RoundMode::CAST_RINT, wBdCount_);
             PipeBarrier<PIPE_V>();
             event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
@@ -2260,6 +2265,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::ReducePartialDwDbSta
             WaitFlag<HardEvent::MTE2_V>(mte2ToV);
             for (uint32_t k = 1U; k < n; k++) {
                 Add(stage, stage, stage[k * wBdCount_], wBdCount_);
+                PipeBarrier<PIPE_V>();
             }
             Add(dwLocal, dwLocal, stage, wBdCount_);
             PipeBarrier<PIPE_V>();
@@ -2288,6 +2294,7 @@ __aicore__ inline void CausalConv1dBwdKernel<inputT, calT>::ReducePartialDwDbSta
             WaitFlag<HardEvent::MTE2_V>(mte2ToV);
             for (uint32_t k = 1U; k < n; k++) {
                 Add(stage, stage, stage[k * BD_], BD_);
+                PipeBarrier<PIPE_V>();
             }
             Add(dbLocal, dbLocal, stage, BD_);
             PipeBarrier<PIPE_V>();

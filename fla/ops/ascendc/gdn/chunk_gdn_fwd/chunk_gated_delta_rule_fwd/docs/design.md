@@ -1,10 +1,10 @@
-# Arch35 Chunk64 Sparse GDN Forward Design
+# Arch35 / Arch92 Chunk64 Sparse GDN Forward Design
 
 方案设计规则版本：V2。接口、shape、dtype 和支持范围以 [api.md](api.md) 为准。
 
 ## 1. 目标
 
-本实现只覆盖 Ascend 950 / arch35 的 chunk64 融合路径：BF16 Q/K/V，FP32 或 BF16 gate/beta，
+本设计覆盖 Ascend 950 / `arch35`（`MIX_AIC_1_2`）与 Ascend 960DT / `arch92`（原生 `MIX_AIC_1_1`）的 chunk64 融合路径：BF16 Q/K/V，FP32 或 BF16 gate/beta，
 `K=V=128`，`Hv/Hk` 为任意正整数，`a_log`/`dt_bias` 为空，`o` 连续；要求
 `useExp2=false`。Q/K L2Norm 和 beta sigmoid 可独立开关。关闭 L2Norm 时只执行 BF16 ND 到 NZ 的重排，关闭 sigmoid 时两个阶段均直接读取 beta。公开 ACLNN ABI 和
 Python 十元组返回不变；不匹配条件的调用保留 main 的 prepare/H/O 或 Phase6 分派。
@@ -241,3 +241,12 @@ KKT、QKT、gate 处理、gate ratio 和完整 inverse 保持 FP32；inverse cla
 QKMask 共享 ratio 不做 clamp。T 和 APrime 为 BF16；Consumer 的 W/U 及后续 Cube 使用 BF16 输入、
 FP32 累加。`Kbg` 的负号只改变表示：`U + (-trueW)@S` 与 `U - trueW@S` 代数等价，避免额外的
 Vector 减法。
+
+### 2.4 Arch92（Ascend 960DT）原生 `MIX_AIC_1_1` 适配要点
+
+Ascend 960DT 的硬件核比为 C:V = 1:1，若复用 `MIX_AIC_1_2` 会产生较高的跨核软同步开销。`op_kernel/internal/arch92/` 下提供原生 `KERNEL_TYPE_MIX_AIC_1_1` 的 key64 实现，与 `arch35` 共享同一套 Host tiling（`TilingForChunkGatedDeltaRuleFwdChunk64`）与 768 × P KiB 环形 GM workspace，核心差异如下：
+
+- **单 chunk 流水节拍（无 even/odd 双 AIV 拆分）**：Producer 与 Consumer 均为 1 AIC + 1 AIV，每次迭代处理完整 64 行 chunk，AIV 持有完整 `[128, 128]` 状态（FP32 `64 KiB` + BF16 mirror `32 KiB`），零 `CrossCore mode=0x2` 同步，全部本地 AIC↔AIV 同步仅使用 `mode=0x4`，全局 ring/wave 同步使用 `mode=0x0`。
+- **376 KiB 单 AIV UB 预算**：Producer AIV 使用 `248 KiB` UB 与 `96 KiB` L1（3 槽 K/Q 缓冲）；Consumer AIV 使用 `374 KiB <= 376 KiB` UB（双缓冲 64 行 V/Q/K/Right/O、三槽 gate、单 chunk `ubD` 与完整状态无重叠），以及 `272 KiB` L1。
+- **HardEvent 约束**：所有 `SetFlag`/`WaitFlag` 事件 ID 严格收敛在 `0..5`，全程保持 `--cce-auto-sync=off`。
+- **Fixpipe 写回**：Consumer/Producer 所有 `FixF32Full`/`FixB16Full`/`FixB16ScaledFull` 均单次发射（`subBlockId = 0`）写回目标 AIV UB 或 L1。

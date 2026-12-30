@@ -24,10 +24,10 @@ class CausalConv1dFn : public CausalConv1d<T, CAUSAL_CONV1D_TPL_RUN_MODE_FN, wid
 public:
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates, GM_ADDR queryStartLoc,
                                 GM_ADDR cacheIndices, GM_ADDR hasInitialState, GM_ADDR numAcceptedTokens, GM_ADDR y,
-                                GM_ADDR workspace, const CausalConv1dTilingData *tilingData)
+                                GM_ADDR workspace, const CausalConv1dTilingData *tilingData, TPipe *pipeIn)
     {
         (void)numAcceptedTokens;
-        this->ResetRuntimeState(tilingData);
+        this->ResetRuntimeState(tilingData, pipeIn);
         this->xGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(x));
 
         this->xGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -69,11 +69,11 @@ template <typename T, uint32_t widthKey>
 __aicore__ inline void RunCausalConv1dFn(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates,
                                          GM_ADDR queryStartLoc, GM_ADDR cacheIndices, GM_ADDR hasInitialState,
                                          GM_ADDR numAcceptedTokens, GM_ADDR y, GM_ADDR workspace,
-                                         const CausalConv1dTilingData *tilingData)
+                                         const CausalConv1dTilingData *tilingData, TPipe *pipeIn)
 {
     CausalConv1dFn<T, widthKey> op;
     op.Init(x, weight, bias, convStates, queryStartLoc, cacheIndices, hasInitialState, numAcceptedTokens, y, workspace,
-            tilingData);
+            tilingData, pipeIn);
     op.Process();
 }
 

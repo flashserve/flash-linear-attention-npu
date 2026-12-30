@@ -122,13 +122,6 @@ public:
         }
 
         for (int32_t db = 0; db < kTasksPerRound; ++db) {
-            ubS7W[db] = buf.template GetBuffer<BufferType::ASCEND_UB, InDtype>(kUbS7W[db]);
-            ubS7U[db] = buf.template GetBuffer<BufferType::ASCEND_UB, InDtype>(kUbS7U[db]);
-            ubS7W[db].SetSize(static_cast<uint32_t>(kChunk64 * K));
-            ubS7U[db].SetSize(kChunk64 * 128); // V256 is written directly to GM
-        }
-
-        for (int32_t db = 0; db < kTasksPerRound; ++db) {
             ubLPacked[db] = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbS3LPacked[db]);
             ubResVcs[db] = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbS3ResVcs[db]);
             ubLFull[db] = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbS3LFull[db]);
@@ -298,8 +291,10 @@ public:
             SetFlag<HardEvent::S_V>(kHeUb0);
             WaitFlag<HardEvent::S_V>(kHeUb0);
             GateSoftplusVF<GateDtype>(ubGRaw, ubGfp, aLog, dt, static_cast<uint32_t>(nValid));
+            PipeBarrier<PIPE_V>();
         } else if constexpr (!IsSameType<GateDtype, float>::value) {
             CastToFp32VF<GateDtype>(ubGRaw, ubGfp, static_cast<uint32_t>(nValid));
+            PipeBarrier<PIPE_V>();
         }
         float scale = (useExp2 != 0) ? kGdnRcpLn2 : 1.0f;
         CumsumScaleVF(ubGfp, scale, static_cast<uint32_t>(nValid));
@@ -488,19 +483,10 @@ public:
         WaitFlag<HardEvent::M_FIX>(bank);
         if (outputA != 0) {
             FixpipeL0cToGmNd<InDtype>(gmA[offA], l0CTask[taskIdx], m, n, n);
-            SetFlag<HardEvent::FIX_MTE2>(bank);
-            WaitFlag<HardEvent::FIX_MTE2>(bank);
-            if (m == n) {
-                CopyGmNdToL1Nz<InDtype>(l1A[taskIdx], gmA[offA], n, n);
-                SetFlag<HardEvent::MTE2_MTE1>(taskIdx);
-            } else {
-                DumpAL0cToL1(taskIdx, n);
-                SetFlag<HardEvent::FIX_MTE1>(taskIdx);
-            }
-        } else {
-            DumpAL0cToL1(taskIdx, n);
-            SetFlag<HardEvent::FIX_MTE1>(taskIdx);
         }
+        // Write L0C -> L1 directly without bouncing A through GM.
+        DumpAL0cToL1(taskIdx, n);
+        SetFlag<HardEvent::FIX_MTE1>(taskIdx);
         SetFlag<HardEvent::FIX_M>(bank);
     }
 
@@ -546,50 +532,38 @@ public:
     }
 
     // ========================= Stage 7 =========================
+    // Direct L0C -> GM Fixpipe for both W and U (eliminates 96 KiB UB retention
+    // and AIV DrainPackWuToGm stalls) with L0 bank 0/1 ping-pong overlap.
     __aicore__ inline void Stage7_AicOne(const ChunkRange &chunk, int64_t hv, int64_t taskIdx)
     {
         const uint32_t rows = static_cast<uint32_t>(chunk.M);
         const uint32_t nK = static_cast<uint32_t>(K);
         const uint32_t nV = static_cast<uint32_t>(V);
         const int32_t bt = static_cast<int32_t>(chunkSize);
-        const int32_t db = TaskSlot(taskIdx);
-        FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> wuFixpipeParams;
-        wuFixpipeParams.nSize = nK;
-        wuFixpipeParams.mSize = rows;
-        wuFixpipeParams.srcStride = kChunk64;
-        wuFixpipeParams.dstStride = nK;
-        wuFixpipeParams.quantPre = QuantMode_t::F322BF16;
-        wuFixpipeParams.dualDstCtl = 0;
-        wuFixpipeParams.subBlockId = 0;
-        wuFixpipeParams.isChannelSplit = false;
-        wuFixpipeParams.params.ndNum = 1;
-        wuFixpipeParams.params.srcNdStride = 0;
-        wuFixpipeParams.params.dstNdStride = 0;
+        const int64_t offW = OffsetBHTD(chunk.batch, hv, chunk.tokenStart, HV, T, K);
+        const int64_t offU = OffsetBHTD(chunk.batch, hv, chunk.tokenStart, HV, T, V);
+
         WaitFlag<HardEvent::M_MTE1>(0);
         WuMatmulToL0C<InDtype>(l1A[taskIdx], l1Kbg[taskIdx], l0AS7[0], l0BS7[0], l0CS7[0], bt, static_cast<int32_t>(nK),
                                bt, 0);
         SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        Fixpipe<InDtype, float, CFG_ROW_MAJOR_UB>(ubS7W[db], l0CS7[0], wuFixpipeParams);
-        SetFlag<HardEvent::FIX_M>(0);
         SetFlag<HardEvent::M_MTE1>(0);
 
-        wuFixpipeParams.nSize = kGdnHeadDimK;
-        wuFixpipeParams.dstStride = nV;
         WaitFlag<HardEvent::M_MTE1>(1);
         WuMatmulToL0C<InDtype>(l1A[taskIdx], l1Vb[taskIdx], l0AS7[1], l0BS7[1], l0CS7[1], bt,
                                static_cast<int32_t>(kGdnHeadDimK), bt, 1);
         SetFlag<HardEvent::M_FIX>(1);
         SetFlag<HardEvent::M_MTE1>(1);
+
+        WaitFlag<HardEvent::M_FIX>(0);
+        FixpipeL0cToGmNd<InDtype>(gmW[offW], l0CS7[0], rows, nK, nK);
+        SetFlag<HardEvent::FIX_M>(0);
+
         WaitFlag<HardEvent::M_FIX>(1);
-        // Each compute slot retains only 16 KiB for U. V256 uses two
-        // 128-column Fixpipe-to-GM writes; W and U128 stay in UB.
+        FixpipeL0cToGmNd<InDtype>(gmU[offU], l0CS7[1], rows, kGdnHeadDimK, nV);
+        SetFlag<HardEvent::FIX_M>(1);
+
         if (nV > kGdnHeadDimK) {
-            const int64_t offU = OffsetBHTD(chunk.batch, hv, chunk.tokenStart, HV, T, V);
-            FixpipeL0cToGmNd<InDtype>(gmU[offU], l0CS7[1], rows, kGdnHeadDimK, nV);
-            SetFlag<HardEvent::FIX_MTE2>(1);
-            WaitFlag<HardEvent::FIX_MTE2>(1);
-            SetFlag<HardEvent::FIX_M>(1);
             WaitFlag<HardEvent::M_MTE1>(1);
             WuMatmulToL0C<InDtype>(l1A[taskIdx], l1Vb1[taskIdx], l0AS7[1], l0BS7[1], l0CS7[1], bt,
                                    static_cast<int32_t>(kGdnHeadDimK), bt, 1);
@@ -597,11 +571,6 @@ public:
             SetFlag<HardEvent::M_MTE1>(1);
             WaitFlag<HardEvent::M_FIX>(1);
             FixpipeL0cToGmNd<InDtype>(gmU[offU + kGdnHeadDimK], l0CS7[1], rows, kGdnHeadDimK, nV);
-            SetFlag<HardEvent::FIX_MTE2>(1);
-            WaitFlag<HardEvent::FIX_MTE2>(1);
-            SetFlag<HardEvent::FIX_M>(1);
-        } else {
-            Fixpipe<InDtype, float, CFG_ROW_MAJOR_UB>(ubS7U[db], l0CS7[1], wuFixpipeParams);
             SetFlag<HardEvent::FIX_M>(1);
         }
     }
@@ -611,21 +580,6 @@ public:
         const int64_t workId = PackWorkId(base, nThis, taskIdx);
         hv = workId % HV;
         chunk = GetChunkRange(*this, gmCu, gmIdx, workId / HV);
-    }
-
-    __aicore__ inline void DrainPackWuToGm(int64_t base, int64_t nThis)
-    {
-        for (int64_t t = subBlock; t < nThis; t += PREPARE_AIV_COUNT) {
-            ChunkRange chunk;
-            int64_t hv;
-            DecodeTask(base, nThis, t, chunk, hv);
-            CopyUbToGmElems(gmW[OffsetBHTD(chunk.batch, hv, chunk.tokenStart, HV, T, K)],
-                            ubS7W[TaskSlot(t)], static_cast<uint32_t>(chunk.M * K));
-            if (V <= kGdnHeadDimK) {
-                CopyUbToGmElems(gmU[OffsetBHTD(chunk.batch, hv, chunk.tokenStart, HV, T, V)],
-                                ubS7U[TaskSlot(t)], static_cast<uint32_t>(chunk.M * V));
-            }
-        }
     }
 
     __aicore__ inline void ProcessAiv()
@@ -647,20 +601,19 @@ public:
             for (int64_t t = subBlock; t < cur.nThis; t += PREPARE_AIV_COUNT) {
                 Stage3_PrepareGate(t);
             }
+            // Ensure GateLowerLVF writes to ubLFull[db] complete before MulKktGateVF reads it
+            // under --cce-auto-sync=off (critical when cur.nThis == 1 and KKT is already ready).
+            PipeBarrier<PIPE_V>();
             for (int64_t t = subBlock; t < cur.nThis; t += PREPARE_AIV_COUNT) {
                 Stage3_AivOne(PackWorkId(cur.base, cur.nThis, t) % HV, t);
             }
-            // S1/S3 of this pack can overlap previous C5/C7 because their
-            // UB windows are disjoint from retained W/U. Drain before S6
-            // publishes readiness for C7 to overwrite those output windows.
-            if (prev.nThis > 0) {
-                WaitAicStage7Done();
-                DrainPackWuToGm(prev.base, prev.nThis);
-            }
+            // Protect ubS6V reuse of Stage 3 UB buffers, then wait only for AIC
+            // Stage 7 MTE1 reads of l1Kbg/l1Vb from the previous pack.
             SetFlag<HardEvent::MTE3_MTE2>(kHeUb0);
             WaitFlag<HardEvent::MTE3_MTE2>(kHeUb0);
-            SetFlag<HardEvent::MTE3_V>(kHeUb0);
-            WaitFlag<HardEvent::MTE3_V>(kHeUb0);
+            if (prev.nThis > 0) {
+                WaitAicStage7Done();
+            }
 
             for (int64_t t = subBlock; t < cur.nThis; t += PREPARE_AIV_COUNT) {
                 ChunkRange chunk;
@@ -674,7 +627,6 @@ public:
         }
         if (prev.nThis > 0) {
             WaitAicStage7Done();
-            DrainPackWuToGm(prev.base, prev.nThis);
         }
         // Every slot retains one free credit, including never-used tail slots.
         for (int64_t t = 0; t < kTasksPerRound; ++t) {
@@ -720,25 +672,27 @@ public:
                 Stage4_Dump(cur.nThis - 1);
             }
             if (cur.nThis > 0) {
-                for (int64_t t = 0; t < cur.nThis; ++t) {
+                WaitFlag<HardEvent::MTE2_MTE1>(0);
+                Stage5_Compute(0);
+                for (int64_t t = 1; t < cur.nThis; ++t) {
                     WaitFlag<HardEvent::MTE2_MTE1>(t);
                     Stage5_Compute(t);
                     ChunkRange chunk;
                     int64_t hv;
-                    DecodeTask(cur.base, cur.nThis, t, chunk, hv);
-                    Stage5_Dump(chunk, hv, t);
+                    DecodeTask(cur.base, cur.nThis, t - 1, chunk, hv);
+                    Stage5_Dump(chunk, hv, t - 1);
                 }
+                ChunkRange lastChunk;
+                int64_t lastHv;
+                DecodeTask(cur.base, cur.nThis, cur.nThis - 1, lastChunk, lastHv);
+                Stage5_Dump(lastChunk, lastHv, cur.nThis - 1);
             }
             for (int64_t t = 0; t < cur.nThis; ++t) {
                 WaitAivStage6Done(t);
                 ChunkRange chunk;
                 int64_t hv;
                 DecodeTask(cur.base, cur.nThis, t, chunk, hv);
-                if (outputA != 0 && chunk.M == chunkSize) {
-                    WaitFlag<HardEvent::MTE2_MTE1>(t);
-                } else {
-                    WaitFlag<HardEvent::FIX_MTE1>(t);
-                }
+                WaitFlag<HardEvent::FIX_MTE1>(t);
                 Stage7_AicOne(chunk, hv, t);
             }
             NotifyAivStage7Done();
@@ -793,7 +747,6 @@ private:
     LocalTensor<float> ubLPacked[kTasksPerRound], ubResVcs[kTasksPerRound], ubLFull[kTasksPerRound];
 
     LocalTensor<InDtype> ubS6K[kTasksPerRound], ubS6V[kTasksPerRound];
-    LocalTensor<InDtype> ubS7W[kTasksPerRound], ubS7U[kTasksPerRound];
 
     LocalTensor<float> l1I;
     LocalTensor<InDtype> l1KHat[kTasksPerRound], l1A[kTasksPerRound], l1Kbg[kTasksPerRound], l1Vb[kTasksPerRound], l1Vb1[kTasksPerRound];

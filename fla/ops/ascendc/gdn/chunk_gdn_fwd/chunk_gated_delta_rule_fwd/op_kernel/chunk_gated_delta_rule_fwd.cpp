@@ -4,6 +4,8 @@
  */
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "internal/arch35/chunk_gated_delta_rule_fwd_arch35.cpp"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "internal/arch92/chunk_gated_delta_rule_fwd_arch92.cpp"
 #else
 #include "internal/arch22/chunk_gated_delta_rule_fwd_arch22.cpp"
 #endif

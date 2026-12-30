@@ -247,6 +247,14 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
                 return ge::GRAPH_FAILED; };
     const uint64_t keyHeads = static_cast<uint64_t>(query.GetDim(1));
     const uint64_t valueHeads = static_cast<uint64_t>(value.GetDim(1));
+    if (keyHeads > std::numeric_limits<uint32_t>::max() ||
+        valueHeads > std::numeric_limits<uint32_t>::max() / (RGDR_REQUIRED_DIM * 2U)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "query.HK,value.HV",
+            "HK=" + std::to_string(keyHeads) + ", HV=" + std::to_string(valueHeads) +
+                "; head count exceeds kernel uint32 stride limit");
+        return ge::GRAPH_FAILED;
+    }
     if (valueHeads % keyHeads != 0 || valueHeads / keyHeads > 16) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "query.HK,value.HV", "HK="+std::to_string(keyHeads)+", HV="+std::to_string(valueHeads)+"; HV/HK must be an integer in [1,16]");
     return ge::GRAPH_FAILED; };
 
@@ -482,7 +490,6 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         // adaptively split V=128 into 64- or 32-row slices when doing so reduces
         // wave-quantization tail imbalance across A6 AIV cores.
         constexpr uint64_t tokenTile = 32;
-        constexpr uint64_t stateBanks = 3;
         constexpr uint64_t inputBuffers = 2;
         constexpr uint64_t dim = RGDR_REQUIRED_DIM;
         constexpr uint64_t bf16Bytes = 2;
@@ -490,6 +497,8 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         constexpr uint64_t dataBlockBytes = 32;
         constexpr uint64_t ubGuardBytes = 4U * 1024U;
         const bool stateIsFp32 = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT;
+        // FP32 state uses 4 UB banks (no stateIo_ buffers) to eliminate T=1 V-on-MTE3 stalls.
+        const uint64_t stateBanks = stateIsFp32 ? 4ULL : 3ULL;
         const uint64_t pipelineBytes =
             stateBanks * dim * dim * fp32Bytes +
             inputBuffers * tokenTile * 3U * dim * bf16Bytes +
@@ -507,18 +516,20 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         uint32_t selectedVStep = RGDR_REQUIRED_DIM;
         const uint64_t baseTasks = tilingData_.batchSize * tilingData_.valueHeads;
         const uint64_t maxDmaElements = std::numeric_limits<uint32_t>::max() / bf16Bytes;
+        const bool isPrefill = tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / 16ULL &&
+                               tilingData_.totalTokens >= tilingData_.batchSize * 16ULL;
         if (baseTasks > 0 &&
-            tilingData_.batchSize <= std::numeric_limits<uint64_t>::max() / 16ULL &&
-            tilingData_.totalTokens >= tilingData_.batchSize * 16ULL &&
-            baseTasks <= std::numeric_limits<uint64_t>::max() / 4ULL &&
-            tilingData_.valueStrides[0] >= 32ULL &&
-            tilingData_.valueStrides[0] - 32ULL <= maxDmaElements &&
-            tilingData_.valueHeads * dim - 32ULL <= maxDmaElements) {
-            // Per-token Q/K norm + gate/beta header equals ~14 V-rows of 4-row unrolled
-            // compute; require >=10% wave-adjusted cost reduction to avoid marginal splits.
-            constexpr uint64_t headerRowCost = 14;
+            isPrefill &&
+            baseTasks <= std::numeric_limits<uint64_t>::max() / 8ULL &&
+            tilingData_.valueStrides[0] >= 16ULL &&
+            tilingData_.valueStrides[0] - 16ULL <= maxDmaElements &&
+            tilingData_.valueHeads * dim - 16ULL <= maxDmaElements) {
+            // Only V-slice on prefill (T >= 16 per sequence) where Q/K/gate header
+            // (~14 V-rows) is amortized; Decode (T=1) keeps vStep=128 with 4 FP32
+            // state banks and dense DataCopy to avoid multiplying Q/K/scalar DMA.
+            constexpr uint64_t headerRowCost = 14ULL;
             uint64_t bestCost = ((baseTasks - 1) / compileInfo_.aivNum + 1) * (dim + headerRowCost);
-            for (uint32_t candidateVStep : {64U, 32U}) {
+            for (uint32_t candidateVStep : {64U, 32U, 16U}) {
                 const uint64_t slices = dim / candidateVStep;
                 const uint64_t subTasks = baseTasks * slices;
                 const uint64_t waves = (subTasks - 1) / compileInfo_.aivNum + 1;
@@ -531,8 +542,8 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         }
         const uint64_t selectedSlices = dim / selectedVStep;
         tilingData_.taskCount = baseTasks * selectedSlices;
-        const uint64_t tasksPerCore = (tilingData_.taskCount - 1) / compileInfo_.aivNum + 1;
-        tilingData_.vectorCoreNum = static_cast<uint32_t>((tilingData_.taskCount - 1) / tasksPerCore + 1);
+        tilingData_.vectorCoreNum = static_cast<uint32_t>(
+            tilingData_.taskCount < compileInfo_.aivNum ? tilingData_.taskCount : compileInfo_.aivNum);
         tilingData_.ubCalSize = static_cast<uint32_t>(pipelineBytes);
         tilingData_.ubRestBytes = 0;
         tilingData_.vStep = selectedVStep;

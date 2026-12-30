@@ -154,51 +154,78 @@ __simd_callee__ inline void LoadPair(RegTensor<float> &even, RegTensor<float> &o
     }
 }
 
-__simd_callee__ inline void NormalizePair(RegTensor<float> &even, RegTensor<float> &odd, MaskReg &mask)
+__simd_callee__ inline void NormalizePairDual(RegTensor<float> &qEven, RegTensor<float> &qOdd,
+                                              RegTensor<float> &kEven, RegTensor<float> &kOdd,
+                                              MaskReg &mask)
 {
-    RegTensor<float> work, norm, one;
+    RegTensor<float> qWork, kWork, qNorm, kNorm, one;
     MaskReg first = CreateMask<float, MaskPattern::VL1>();
-    Mul(work, even, even, mask);
-    MulAddDst(work, odd, odd, mask);
-    ReduceSum(norm, work, mask);
-    Adds(norm, norm, 1.0e-6f, first);
-    Sqrt(norm, norm, first);
+    Mul(qWork, qEven, qEven, mask);
+    Mul(kWork, kEven, kEven, mask);
+    MulAddDst(qWork, qOdd, qOdd, mask);
+    MulAddDst(kWork, kOdd, kOdd, mask);
+    ReduceSum(qNorm, qWork, mask);
+    ReduceSum(kNorm, kWork, mask);
+    Adds(qNorm, qNorm, 1.0e-6f, first);
+    Adds(kNorm, kNorm, 1.0e-6f, first);
+    Sqrt(qNorm, qNorm, first);
+    Sqrt(kNorm, kNorm, first);
     Duplicate(one, 1.0f, mask);
-    Div(norm, one, norm, first);
-    Duplicate(norm, norm, mask);
-    Mul(even, even, norm, mask);
-    Mul(odd, odd, norm, mask);
+    Div(qNorm, one, qNorm, first);
+    Div(kNorm, one, kNorm, first);
+    Duplicate(qNorm, qNorm, mask);
+    Duplicate(kNorm, kNorm, mask);
+    Mul(qEven, qEven, qNorm, mask);
+    Mul(kEven, kEven, kNorm, mask);
+    Mul(qOdd, qOdd, qNorm, mask);
+    Mul(kOdd, kOdd, kNorm, mask);
 }
 
-// alpha = exp(g)；raw gate 下 g = -exp(A_log)*softplus(g+bias)，
-// safe gate 下 g = lower_bound*sigmoid(exp(A_log)*(g+bias))。
-// softplus 用 max(x,0)+log(1+exp(-|x|)) 避免中间指数溢出。
-__simd_callee__ inline void Decay(RegTensor<float> &gate, RegTensor<float> &expA,
-                                  bool rawGate, bool safeGate, float lowerBound, MaskReg &mask)
+// Interleaved dual-half decay: overlaps long-pipe Exp/Ln/Div across even and odd halves.
+__simd_callee__ inline void DecayPair(RegTensor<float> &gate0, RegTensor<float> &gate1,
+                                      RegTensor<float> &expA,
+                                      bool rawGate, bool safeGate, float lowerBound, MaskReg &mask)
 {
     if (rawGate) {
-        RegTensor<float> work, positive, one;
         if (safeGate) {
-            Mul(gate, gate, expA, mask);
-            Muls(gate, gate, -1.0f, mask);
-            Exp(gate, gate, mask);
-            Adds(gate, gate, 1.0f, mask);
+            RegTensor<float> one;
             Duplicate(one, 1.0f, mask);
-            Div(gate, one, gate, mask);
-            Muls(gate, gate, lowerBound, mask);
+            Mul(gate0, gate0, expA, mask);
+            Mul(gate1, gate1, expA, mask);
+            Muls(gate0, gate0, -1.0f, mask);
+            Muls(gate1, gate1, -1.0f, mask);
+            Exp(gate0, gate0, mask);
+            Exp(gate1, gate1, mask);
+            Adds(gate0, gate0, 1.0f, mask);
+            Adds(gate1, gate1, 1.0f, mask);
+            Div(gate0, one, gate0, mask);
+            Div(gate1, one, gate1, mask);
+            Muls(gate0, gate0, lowerBound, mask);
+            Muls(gate1, gate1, lowerBound, mask);
         } else {
-            Maxs(positive, gate, 0.0f, mask);
-            Abs(work, gate, mask);
-            Muls(work, work, -1.0f, mask);
-            Exp(work, work, mask);
-            Adds(work, work, 1.0f, mask);
-            Ln(work, work, mask);
-            Add(gate, positive, work, mask);
-            Mul(gate, gate, expA, mask);
-            Muls(gate, gate, -1.0f, mask);
+            RegTensor<float> work0, work1, pos0, pos1;
+            Maxs(pos0, gate0, 0.0f, mask);
+            Maxs(pos1, gate1, 0.0f, mask);
+            Abs(work0, gate0, mask);
+            Abs(work1, gate1, mask);
+            Muls(work0, work0, -1.0f, mask);
+            Muls(work1, work1, -1.0f, mask);
+            Exp(work0, work0, mask);
+            Exp(work1, work1, mask);
+            Adds(work0, work0, 1.0f, mask);
+            Adds(work1, work1, 1.0f, mask);
+            Ln(work0, work0, mask);
+            Ln(work1, work1, mask);
+            Add(gate0, pos0, work0, mask);
+            Add(gate1, pos1, work1, mask);
+            Mul(gate0, gate0, expA, mask);
+            Mul(gate1, gate1, expA, mask);
+            Muls(gate0, gate0, -1.0f, mask);
+            Muls(gate1, gate1, -1.0f, mask);
         }
     }
-    Exp(gate, gate, mask);
+    Exp(gate0, gate0, mask);
+    Exp(gate1, gate1, mask);
 }
 
 template <typename State>
@@ -221,76 +248,11 @@ __simd_callee__ inline void StoreVFirstRows(__ubuf__ State *target, uint16_t row
     }
 }
 
-// 第二遍：逐四行重读源 bank，广播 residual，更新 State 并把 out 收集到 UB。
-// 四行一组是为了配合 A6 的一长两短三指令发射：两组两行之间没有依赖，
-// 归约长指令发射时另一组的乘法/搬出短指令可以填满其余发射槽。
-// 归约结果以 FP32 连续落到 staging，避免每行一条单元素 Cast。
+// Single-pass 4-row unrolled V-first update: reads each State row from UB ONCE
+// (cutting State UB reads & BF16 casts by 50% and eliminating 2 LocalMemBars/token).
 template <typename State>
-__simd_callee__ inline void RecurrentKdaVFirstUpdateRows(
-    __ubuf__ State *target, __ubuf__ State *source, __ubuf__ float *outputScalar,
-    __ubuf__ float *residual,
-    RegTensor<float> &queryEven, RegTensor<float> &queryOdd,
-    RegTensor<float> &decayEven, RegTensor<float> &decayOdd,
-    RegTensor<float> &updateKeyEven, RegTensor<float> &updateKeyOdd,
-    MaskReg &mask, MaskReg &mask16, UnalignRegForStore &outputStore)
-{
-    #pragma unroll 1
-    for (uint16_t row = 0; row < DIM; row += 4) {
-        RegTensor<float> s0, s1, s2, s3, s4, s5, s6, s7;
-        RegTensor<float> residual0, residual1, residual2, residual3;
-        RegTensor<float> dot0, dot1, dot2, dot3, out0, out1, out2, out3;
-        // 四行 residual 与 State 先全部载入，后面的计算只依赖寄存器。
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(residual0, residual + row);
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(residual1, residual + row + 1);
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(residual2, residual + row + 2);
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(residual3, residual + row + 3);
-        LoadPair(s0, s1, source + row * DIM, mask16);
-        LoadPair(s2, s3, source + (row + 1) * DIM, mask16);
-        LoadPair(s4, s5, source + (row + 2) * DIM, mask16);
-        LoadPair(s6, s7, source + (row + 3) * DIM, mask16);
-        // 衰减与更新：八条互相独立的短指令。
-        Mul(s0, s0, decayEven, mask);
-        Mul(s1, s1, decayOdd, mask);
-        Mul(s2, s2, decayEven, mask);
-        Mul(s3, s3, decayOdd, mask);
-        Mul(s4, s4, decayEven, mask);
-        Mul(s5, s5, decayOdd, mask);
-        Mul(s6, s6, decayEven, mask);
-        Mul(s7, s7, decayOdd, mask);
-        MulAddDst(s0, residual0, updateKeyEven, mask);
-        MulAddDst(s1, residual0, updateKeyOdd, mask);
-        MulAddDst(s2, residual1, updateKeyEven, mask);
-        MulAddDst(s3, residual1, updateKeyOdd, mask);
-        MulAddDst(s4, residual2, updateKeyEven, mask);
-        MulAddDst(s5, residual2, updateKeyOdd, mask);
-        MulAddDst(s6, residual3, updateKeyEven, mask);
-        MulAddDst(s7, residual3, updateKeyOdd, mask);
-        // out = <state, q>：四行各两条短指令。
-        Mul(dot0, s0, queryEven, mask);
-        Mul(dot1, s2, queryEven, mask);
-        Mul(dot2, s4, queryEven, mask);
-        Mul(dot3, s6, queryEven, mask);
-        MulAddDst(dot0, s1, queryOdd, mask);
-        MulAddDst(dot1, s3, queryOdd, mask);
-        MulAddDst(dot2, s5, queryOdd, mask);
-        MulAddDst(dot3, s7, queryOdd, mask);
-        // 四条归约长指令连续发射，前后的短指令可与之并行。
-        ReduceSum(out0, dot0, mask);
-        ReduceSum(out1, dot1, mask);
-        ReduceSum(out2, dot2, mask);
-        ReduceSum(out3, dot3, mask);
-        StoreVFirstRows(target, row, s0, s1, s2, s3, mask, mask16);
-        StoreVFirstRows(target, row + 2, s4, s5, s6, s7, mask, mask16);
-        StoreUnAlign(outputScalar, out0, outputStore, 1);
-        StoreUnAlign(outputScalar, out1, outputStore, 1);
-        StoreUnAlign(outputScalar, out2, outputStore, 1);
-        StoreUnAlign(outputScalar, out3, outputStore, 1);
-    }
-}
-
-template <typename State>
-__simd_callee__ inline void RecurrentKdaVFirstTwoPass(
-    __ubuf__ State *target, __ubuf__ State *source, __ubuf__ float *scratch,
+__simd_callee__ inline void RecurrentKdaVFirstSinglePass(
+    __ubuf__ State *target, __ubuf__ State *source, __ubuf__ float *valueScratch,
     __ubuf__ float *outputScalar, __ubuf__ bfloat16_t *valueRaw, __ubuf__ bfloat16_t *output,
     RegTensor<float> &queryEven, RegTensor<float> &queryOdd,
     RegTensor<float> &keyEven, RegTensor<float> &keyOdd,
@@ -301,17 +263,30 @@ __simd_callee__ inline void RecurrentKdaVFirstTwoPass(
     RegTensor<float> decayKeyEven, decayKeyOdd;
     Mul(decayKeyEven, decayEven, keyEven, mask);
     Mul(decayKeyOdd, decayOdd, keyOdd, mask);
-    UnalignRegForStore predictionStore;
-    __ubuf__ float *predictionAddress = scratch;
-    // 第一遍只归约 prediction，State 寄存器随即释放；同样按四行展开以填满发射槽。
+    {
+        // Pre-cast all 128 BF16 values to FP32 once in 2 vector casts so the 4-row
+        // loop uses 4-byte aligned DIST_BRC_B32 instead of 128 per-row BF16 casts.
+        RegTensor<float> valLow, valHigh;
+        LoadContiguous(valLow, valueRaw, mask);
+        LoadContiguous(valHigh, valueRaw + DIM / 2, mask);
+        StoreAlign(valueScratch, valLow, mask);
+        StoreAlign(valueScratch + DIM / 2, valHigh, mask);
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    }
+    MaskReg first = CreateMask<float, MaskPattern::VL1>();
+    UnalignRegForStore outputStore;
+
     #pragma unroll 1
     for (uint16_t row = 0; row < DIM; row += 4) {
         RegTensor<float> s0, s1, s2, s3, s4, s5, s6, s7;
-        RegTensor<float> dot0, dot1, dot2, dot3, prediction0, prediction1, prediction2, prediction3;
+        RegTensor<float> dot0, dot1, dot2, dot3;
+        RegTensor<float> pred0, pred1, pred2, pred3;
+
         LoadPair(s0, s1, source + row * DIM, mask16);
         LoadPair(s2, s3, source + (row + 1) * DIM, mask16);
         LoadPair(s4, s5, source + (row + 2) * DIM, mask16);
         LoadPair(s6, s7, source + (row + 3) * DIM, mask16);
+
         Mul(dot0, s0, decayKeyEven, mask);
         Mul(dot1, s2, decayKeyEven, mask);
         Mul(dot2, s4, decayKeyEven, mask);
@@ -320,35 +295,68 @@ __simd_callee__ inline void RecurrentKdaVFirstTwoPass(
         MulAddDst(dot1, s3, decayKeyOdd, mask);
         MulAddDst(dot2, s5, decayKeyOdd, mask);
         MulAddDst(dot3, s7, decayKeyOdd, mask);
-        ReduceSum(prediction0, dot0, mask);
-        ReduceSum(prediction1, dot1, mask);
-        ReduceSum(prediction2, dot2, mask);
-        ReduceSum(prediction3, dot3, mask);
-        StoreUnAlign(predictionAddress, prediction0, predictionStore, 1);
-        StoreUnAlign(predictionAddress, prediction1, predictionStore, 1);
-        StoreUnAlign(predictionAddress, prediction2, predictionStore, 1);
-        StoreUnAlign(predictionAddress, prediction3, predictionStore, 1);
+
+        ReduceSum(pred0, dot0, mask);
+        ReduceSum(pred1, dot1, mask);
+        ReduceSum(pred2, dot2, mask);
+        ReduceSum(pred3, dot3, mask);
+
+        // Reuse dot0..dot3 for broadcast FP32 value rows while ReduceSum drains.
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(dot0, valueScratch + row);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(dot1, valueScratch + row + 1);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(dot2, valueScratch + row + 2);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(dot3, valueScratch + row + 3);
+
+        Sub(pred0, dot0, pred0, first);
+        Sub(pred1, dot1, pred1, first);
+        Sub(pred2, dot2, pred2, first);
+        Sub(pred3, dot3, pred3, first);
+        Duplicate(pred0, pred0, mask);
+        Duplicate(pred1, pred1, mask);
+        Duplicate(pred2, pred2, mask);
+        Duplicate(pred3, pred3, mask);
+
+        Mul(s0, s0, decayEven, mask);
+        Mul(s1, s1, decayOdd, mask);
+        Mul(s2, s2, decayEven, mask);
+        Mul(s3, s3, decayOdd, mask);
+        Mul(s4, s4, decayEven, mask);
+        Mul(s5, s5, decayOdd, mask);
+        Mul(s6, s6, decayEven, mask);
+        Mul(s7, s7, decayOdd, mask);
+
+        MulAddDst(s0, pred0, updateKeyEven, mask);
+        MulAddDst(s1, pred0, updateKeyOdd, mask);
+        MulAddDst(s2, pred1, updateKeyEven, mask);
+        MulAddDst(s3, pred1, updateKeyOdd, mask);
+        MulAddDst(s4, pred2, updateKeyEven, mask);
+        MulAddDst(s5, pred2, updateKeyOdd, mask);
+        MulAddDst(s6, pred3, updateKeyEven, mask);
+        MulAddDst(s7, pred3, updateKeyOdd, mask);
+
+        Mul(dot0, s0, queryEven, mask);
+        Mul(dot1, s2, queryEven, mask);
+        Mul(dot2, s4, queryEven, mask);
+        Mul(dot3, s6, queryEven, mask);
+        MulAddDst(dot0, s1, queryOdd, mask);
+        MulAddDst(dot1, s3, queryOdd, mask);
+        MulAddDst(dot2, s5, queryOdd, mask);
+        MulAddDst(dot3, s7, queryOdd, mask);
+
+        ReduceSum(pred0, dot0, mask);
+        ReduceSum(pred1, dot1, mask);
+        ReduceSum(pred2, dot2, mask);
+        ReduceSum(pred3, dot3, mask);
+
+        StoreVFirstRows(target, row, s0, s1, s2, s3, mask, mask16);
+        StoreVFirstRows(target, row + 2, s4, s5, s6, s7, mask, mask16);
+        StoreUnAlign(outputScalar, pred0, outputStore, 1);
+        StoreUnAlign(outputScalar, pred1, outputStore, 1);
+        StoreUnAlign(outputScalar, pred2, outputStore, 1);
+        StoreUnAlign(outputScalar, pred3, outputStore, 1);
     }
-    StoreUnAlignPost(predictionAddress, predictionStore, 0);
-    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-
-    RegTensor<float> predictionEven, predictionOdd, residualEven, residualOdd;
-    LoadPair(predictionEven, predictionOdd, scratch, mask16);
-    LoadPair(residualEven, residualOdd, valueRaw, mask16);
-    Sub(residualEven, residualEven, predictionEven, mask);
-    Sub(residualOdd, residualOdd, predictionOdd, mask);
-    // residual 覆盖同一块 512 B scratch，供第二遍逐行广播。
-    StoreAlign<float, StoreDist::DIST_INTLV_B32>(scratch, residualEven, residualOdd, mask);
-    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-
-    UnalignRegForStore outputStore;
-    RecurrentKdaVFirstUpdateRows<State>(target, source, outputScalar, scratch,
-        queryEven, queryOdd, decayEven, decayOdd, updateKeyEven, updateKeyOdd,
-        mask, mask16, outputStore);
     StoreUnAlignPost(outputScalar, outputStore, 0);
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    // 一次把 128 个 FP32 归约结果转换成 bf16 输出：与逐元素 CAST_RINT 等价，
-    // 但把每 token 128 条单元素 Cast 降成两条向量 Cast。
     RegTensor<float> outputLow, outputHigh;
     LoadAlign<float>(outputLow, outputScalar);
     LoadAlign<float>(outputHigh, outputScalar + DIM / 2);
@@ -357,6 +365,7 @@ __simd_callee__ inline void RecurrentKdaVFirstTwoPass(
 }
 
 // K-first：lane 表示连续的 V，系数寄存器保存连续的 K，State 保持紧凑 [K,V]。
+// 2-row unroll hides UB load latency while preserving exact FP32 accumulation order.
 template <typename State>
 __simd_callee__ inline void PredictKFirstHalf(RegTensor<float> &predictionLow,
                                               RegTensor<float> &predictionHigh,
@@ -364,49 +373,68 @@ __simd_callee__ inline void PredictKFirstHalf(RegTensor<float> &predictionLow,
                                               MaskReg &mask)
 {
     #pragma unroll 1
-    for (uint16_t keyRow = 0; keyRow < DIM / 2; ++keyRow) {
-        RegTensor<float> coefficient, stateLow, stateHigh;
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(coefficient, decayKey + keyRow);
-        LoadContiguous(stateLow, source + keyRow * DIM, mask);
-        LoadContiguous(stateHigh, source + keyRow * DIM + DIM / 2, mask);
-        MulAddDst(predictionLow, stateLow, coefficient, mask);
-        MulAddDst(predictionHigh, stateHigh, coefficient, mask);
+    for (uint16_t keyRow = 0; keyRow < DIM / 2; keyRow += 2) {
+        RegTensor<float> coeff0, coeff1, s0Low, s0High, s1Low, s1High;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff0, decayKey + keyRow);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff1, decayKey + keyRow + 1);
+        LoadContiguous(s0Low, source + keyRow * DIM, mask);
+        LoadContiguous(s0High, source + keyRow * DIM + DIM / 2, mask);
+        LoadContiguous(s1Low, source + (keyRow + 1) * DIM, mask);
+        LoadContiguous(s1High, source + (keyRow + 1) * DIM + DIM / 2, mask);
+        MulAddDst(predictionLow, s0Low, coeff0, mask);
+        MulAddDst(predictionHigh, s0High, coeff0, mask);
+        MulAddDst(predictionLow, s1Low, coeff1, mask);
+        MulAddDst(predictionHigh, s1High, coeff1, mask);
     }
 }
 
+// Uses DIST_BRC_B32 from UB scratch instead of 384 Gather instructions/token,
+// with 2-row unrolling to saturate A6 load/ALU issue slots.
 template <typename State>
 __simd_callee__ inline void UpdateKFirstHalf(__ubuf__ State *target, __ubuf__ State *source,
                                              RegTensor<float> &deltaLow, RegTensor<float> &deltaHigh,
                                              RegTensor<float> &outputLow, RegTensor<float> &outputHigh,
-                                             RegTensor<float> &query, RegTensor<float> &key,
-                                             RegTensor<float> &decay, MaskReg &mask)
+                                             __ubuf__ float *queryScratch, __ubuf__ float *keyScratch,
+                                             __ubuf__ float *decayScratch, MaskReg &mask)
 {
-    RegTensor<uint32_t> coefficientLane;
-    Duplicate(coefficientLane, uint32_t(0));
     #pragma unroll 1
-    for (uint16_t keyRow = 0; keyRow < DIM / 2; ++keyRow) {
-        RegTensor<float> queryValue, keyValue, decayValue, stateLow, stateHigh;
-        Gather(decayValue, decay, coefficientLane);
-        Gather(keyValue, key, coefficientLane);
-        Gather(queryValue, query, coefficientLane);
-        LoadContiguous(stateLow, source + keyRow * DIM, mask);
-        LoadContiguous(stateHigh, source + keyRow * DIM + DIM / 2, mask);
-        Mul(stateLow, stateLow, decayValue, mask);
-        Mul(stateHigh, stateHigh, decayValue, mask);
-        MulAddDst(stateLow, deltaLow, keyValue, mask);
-        MulAddDst(stateHigh, deltaHigh, keyValue, mask);
+    for (uint16_t keyRow = 0; keyRow < DIM / 2; keyRow += 2) {
+        RegTensor<float> q0, k0, d0, q1, k1, d1;
+        RegTensor<float> s0Low, s0High, s1Low, s1High;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(d0, decayScratch + keyRow);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(d1, decayScratch + keyRow + 1);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(k0, keyScratch + keyRow);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(k1, keyScratch + keyRow + 1);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(q0, queryScratch + keyRow);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(q1, queryScratch + keyRow + 1);
+        LoadContiguous(s0Low, source + keyRow * DIM, mask);
+        LoadContiguous(s0High, source + keyRow * DIM + DIM / 2, mask);
+        LoadContiguous(s1Low, source + (keyRow + 1) * DIM, mask);
+        LoadContiguous(s1High, source + (keyRow + 1) * DIM + DIM / 2, mask);
+        Mul(s0Low, s0Low, d0, mask);
+        Mul(s0High, s0High, d0, mask);
+        Mul(s1Low, s1Low, d1, mask);
+        Mul(s1High, s1High, d1, mask);
+        MulAddDst(s0Low, deltaLow, k0, mask);
+        MulAddDst(s0High, deltaHigh, k0, mask);
+        MulAddDst(s1Low, deltaLow, k1, mask);
+        MulAddDst(s1High, deltaHigh, k1, mask);
         // out 使用 BF16 舍入前的 FP32 更新值。
-        MulAddDst(outputLow, stateLow, queryValue, mask);
-        MulAddDst(outputHigh, stateHigh, queryValue, mask);
-        StoreContiguous(target + keyRow * DIM, stateLow, mask);
-        StoreContiguous(target + keyRow * DIM + DIM / 2, stateHigh, mask);
-        Adds(coefficientLane, coefficientLane, uint32_t(1), mask);
+        MulAddDst(outputLow, s0Low, q0, mask);
+        MulAddDst(outputHigh, s0High, q0, mask);
+        MulAddDst(outputLow, s1Low, q1, mask);
+        MulAddDst(outputHigh, s1High, q1, mask);
+        StoreContiguous(target + keyRow * DIM, s0Low, mask);
+        StoreContiguous(target + keyRow * DIM + DIM / 2, s0High, mask);
+        StoreContiguous(target + (keyRow + 1) * DIM, s1Low, mask);
+        StoreContiguous(target + (keyRow + 1) * DIM + DIM / 2, s1High, mask);
     }
 }
 
 template <typename State>
 __simd_callee__ inline void RecurrentKdaKFirstTwoPass(__ubuf__ State *target, __ubuf__ State *source,
                                                       __ubuf__ float *coefficientScratch,
+                                                      __ubuf__ float *queryScratch,
                                                       __ubuf__ bfloat16_t *value,
                                                       __ubuf__ bfloat16_t *output,
                                                       RegTensor<float> &queryLow, RegTensor<float> &queryHigh,
@@ -437,10 +465,24 @@ __simd_callee__ inline void RecurrentKdaKFirstTwoPass(__ubuf__ State *target, __
     RegTensor<float> outputLow, outputHigh;
     Duplicate(outputLow, 0.0f);
     Duplicate(outputHigh, 0.0f);
+
+    // Spill low-half coefficients (decay, key in coefficientScratch; query in queryScratch).
+    StoreAlign(coefficientScratch, decayLow, mask);
+    StoreAlign(coefficientScratch + DIM / 2, keyLow, mask);
+    StoreAlign(queryScratch, queryLow, mask);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     UpdateKFirstHalf(target, source, predictionLow, predictionHigh, outputLow, outputHigh,
-        queryLow, keyLow, decayLow, mask);
+        queryScratch, coefficientScratch + DIM / 2, coefficientScratch, mask);
+
+    // Spill high-half coefficients.
+    StoreAlign(coefficientScratch, decayHigh, mask);
+    StoreAlign(coefficientScratch + DIM / 2, keyHigh, mask);
+    StoreAlign(queryScratch, queryHigh, mask);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     UpdateKFirstHalf(target + (DIM / 2) * DIM, source + (DIM / 2) * DIM,
-        predictionLow, predictionHigh, outputLow, outputHigh, queryHigh, keyHigh, decayHigh, mask);
+        predictionLow, predictionHigh, outputLow, outputHigh,
+        queryScratch, coefficientScratch + DIM / 2, coefficientScratch, mask);
+
     StoreContiguous(output, outputLow, mask);
     StoreContiguous(output + DIM / 2, outputHigh, mask);
 }
@@ -475,8 +517,7 @@ __simd_vf__ inline void RecurrentKdaTokenVf(__ubuf__ State *target, __ubuf__ Sta
         LoadContiguous(q1, queryRaw + DIM / 2, mask);
     }
     if (normalize) {
-        NormalizePair(q0, q1, mask);
-        NormalizePair(k0, k1, mask);
+        NormalizePairDual(q0, q1, k0, k1, mask);
     }
     Muls(q0, q0, scale, mask);
     Muls(q1, q1, scale, mask);
@@ -517,15 +558,14 @@ __simd_vf__ inline void RecurrentKdaTokenVf(__ubuf__ State *target, __ubuf__ Sta
             Add(decay1, decay1, work1, mask);
         }
     }
-    Decay(decay0, expA, rawGate, safe, lowerBound, mask);
-    Decay(decay1, expA, rawGate, safe, lowerBound, mask);
+    DecayPair(decay0, decay1, expA, rawGate, safe, lowerBound, mask);
     if constexpr (V_FIRST) {
         Mul(updateKey0, k0, beta, mask);
         Mul(updateKey1, k1, beta, mask);
-        RecurrentKdaVFirstTwoPass<State>(target, source, predictionScratch, outputScratch, valueRaw, output,
+        RecurrentKdaVFirstSinglePass<State>(target, source, predictionScratch, outputScratch, valueRaw, output,
             q0, q1, k0, k1, decay0, decay1, updateKey0, updateKey1, mask, mask16);
     } else {
-        RecurrentKdaKFirstTwoPass(target, source, predictionScratch, valueRaw, output,
+        RecurrentKdaKFirstTwoPass(target, source, predictionScratch, outputScratch, valueRaw, output,
             q0, q1, k0, k1, decay0, decay1, beta, mask);
     }
 }
@@ -550,6 +590,16 @@ public:
         betaGm_.SetGlobalBuffer((__gm__ Beta *)beta);
         stateGm_.SetGlobalBuffer((__gm__ State *)state);
         stateOutGm_.SetGlobalBuffer((__gm__ State *)stateOutput);
+        // Bypass L2 for one-shot streaming states when state footprint exceeds L2 capacity,
+        // preserving L2 residency for small batches while preventing eviction thrashing at large B.
+        const uint64_t statePoolBytes =
+            static_cast<uint64_t>(tiling_->b) * tiling_->nv * DIM * tiling_->dv * sizeof(State);
+        if (statePoolBytes > 64ULL * 1024ULL * 1024ULL) {
+            stateGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
+        if (statePoolBytes > 128ULL * 1024ULL * 1024ULL) {
+            stateOutGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         outputGm_.SetGlobalBuffer((__gm__ bfloat16_t *)output);
         aLogGm_.SetGlobalBuffer((__gm__ float *)aLog);
         biasGm_.SetGlobalBuffer((__gm__ float *)bias);
@@ -570,10 +620,10 @@ public:
         if (!ValidateSequences()) {
             return;
         }
-        const uint64_t taskCount = uint64_t(tiling_->b) * tiling_->nv;
-        // V=256 的 State 按 DIM 切片：每片独占一段 V 区间，bank 布局、逐 token VF
-        // 与同步模型都与 V=128 相同，因此不需要单独的兼容实现。
+        // Parallelize V=256 slices across AIV cores (each 128-wide slice writes
+        // disjoint output columns and state slices).
         const uint32_t valueSlices = tiling_->dv / DIM;
+        const uint64_t taskCount = uint64_t(tiling_->b) * tiling_->nv * valueSlices;
         uint32_t currentBank = 0;
         uint32_t tileIndex = 0;
         uint32_t parameterBuffer = 0;
@@ -581,8 +631,10 @@ public:
         bool stateReadyEvent = true;
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         for (uint64_t task = GetBlockIdx(); task < taskCount; task += GetBlockNum()) {
-            const uint64_t request = task / tiling_->nv;
-            const uint64_t head = task % tiling_->nv;
+            const uint32_t slice = (valueSlices > 1U) ? static_cast<uint32_t>(task & 1U) : 0U;
+            const uint64_t headTask = (valueSlices > 1U) ? (task >> 1U) : task;
+            const uint64_t request = headTask / tiling_->nv;
+            const uint64_t head = headTask % tiling_->nv;
             UpdateSequence(request);
             // 空请求不产生输出，跳过即可；元数据越界（slot 超出 state 池）说明入参
             // 非法，本核后续任务同属一份元数据，直接结束整个循环。
@@ -595,85 +647,94 @@ public:
             const uint64_t initialSlot = InitialSlot(request);
             const uint64_t keyHead = head / (tiling_->nv / tiling_->nk);
             const int64_t taskTokens = sequenceEnd_ - sequenceBegin_;
-            const bool hasFollowingTask = task + GetBlockNum() < taskCount;
+            const bool hasFollowingWork = task + GetBlockNum() < taskCount;
             const float aLog = tiling_->useGateInKernel ? aLogGm_.GetValue(head) : 0.0f;
-            // 参数槽只对真正执行的任务轮换，空请求不推进；dt_bias 是 head 级参数，
-            // 所有 V 片共用，因此搬入与锁都放在切片循环之外。
             if (usesBias) {
                 Mutex::Lock<PIPE_MTE2>(PARAMETER_MUTEX[parameterBuffer]);
                 DataCopy(biasUb_[parameterBuffer], biasGm_[head * DIM], DIM);
                 Mutex::Unlock<PIPE_MTE2>(PARAMETER_MUTEX[parameterBuffer]);
                 Mutex::Lock<PIPE_V>(PARAMETER_MUTEX[parameterBuffer]);
             }
-            for (uint32_t slice = 0; slice < valueSlices; ++slice) {
-                const uint32_t valueOffset = slice * DIM;
-                const bool hasFollowingWork = slice + 1 < valueSlices || hasFollowingTask;
-                // 不同 V 片写同一槽位的不同行/列区间，因此同槽写序记录按 V 片独立维护。
-                uint64_t pendingStateSlots[MAX_STATE_BANKS];
-                for (uint32_t bank = 0; bank < BANKS; ++bank) {
-                    pendingStateSlots[bank] = INVALID_STATE_SLOT;
+            const uint32_t valueOffset = slice * DIM;
+            uint64_t pendingStateSlots[MAX_STATE_BANKS];
+            for (uint32_t bank = 0; bank < BANKS; ++bank) {
+                pendingStateSlots[bank] = INVALID_STATE_SLOT;
+            }
+            currentBank = (currentBank + 1) % BANKS;
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            stateReadyEvent = false;
+            Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[currentBank]);
+            CopyStateIn(currentBank, initialSlot, head, valueOffset);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            Mutex::Unlock<PIPE_MTE2>(STATE_MUTEX[currentBank]);
+            const bool earlyPrefetch = hasFollowingWork && taskTokens < static_cast<int64_t>(BANKS - 1);
+            if (earlyPrefetch) {
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                stateReadyEvent = true;
+            }
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            // Prefetch tile 0 and overlap next-tile MTE2 with current-tile compute.
+            uint32_t buffer = tileIndex++ % INPUT_BUFFERS;
+            uint16_t rows = static_cast<uint16_t>(
+                (sequenceEnd_ - sequenceBegin_ < TOKEN_TILE) ? (sequenceEnd_ - sequenceBegin_) : TOKEN_TILE);
+            CopyInputTile(buffer, sequenceBegin_, rows, keyHead, head, valueOffset);
+            uint64_t curSlot = tiling_->hasSsmStateIndices ? StateSlot(request, sequenceBegin_) : request;
+            for (int64_t start = sequenceBegin_; start < sequenceEnd_; start += TOKEN_TILE) {
+                const int64_t nextStart = start + TOKEN_TILE;
+                uint32_t nextBuffer = buffer;
+                uint16_t nextRows = 0;
+                if (nextStart < sequenceEnd_) {
+                    nextBuffer = tileIndex++ % INPUT_BUFFERS;
+                    nextRows = static_cast<uint16_t>(
+                        (sequenceEnd_ - nextStart < TOKEN_TILE) ? (sequenceEnd_ - nextStart) : TOKEN_TILE);
+                    CopyInputTile(nextBuffer, nextStart, nextRows, keyHead, head, valueOffset);
                 }
-                currentBank = (currentBank + 1) % BANKS;
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                stateReadyEvent = false;
-                Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[currentBank]);
-                CopyStateIn(currentBank, initialSlot, head, valueOffset);
-                // 初态搬入（MTE2）与首个 token 的 VF 读之间没有共享 Mutex：
-                // V 侧只锁下一个 bank，因此必须显式建立 MTE2 -> V 的 RAW 依赖。
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
-                Mutex::Unlock<PIPE_MTE2>(STATE_MUTEX[currentBank]);
-                // 工作量不足 BANKS-1 个 token 时，下一段（下一个 V 片或下一个任务）
-                // 的 bank 从未被本段读取，可以在进入 token 循环前就发布握手；
-                // 否则在最后一次读取之后发布。
-                const bool earlyPrefetch = hasFollowingWork && taskTokens < static_cast<int64_t>(BANKS - 1);
-                if (earlyPrefetch) {
-                    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                    stateReadyEvent = true;
-                }
-                // 等待本段初态搬入完成后再启动第一个 token 的 VF。
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
-                for (int64_t start = sequenceBegin_; start < sequenceEnd_; start += TOKEN_TILE) {
-                    const uint16_t rows = static_cast<uint16_t>(
-                        (sequenceEnd_ - start < TOKEN_TILE) ? (sequenceEnd_ - start) : TOKEN_TILE);
-                    const uint32_t buffer = tileIndex++ % INPUT_BUFFERS;
-                    CopyInputTile(buffer, start, rows, keyHead, head, valueOffset);
-                    Mutex::Lock<PIPE_V>(INPUT_MUTEX[buffer]);
-                    Mutex::Lock<PIPE_V>(OUTPUT_MUTEX[buffer]);
-                    for (uint16_t token = 0; token < rows; ++token) {
-                        const uint32_t nextBank = (currentBank + 1) % BANKS;
-                        Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
-                        ComputeToken(buffer, token, currentBank, nextBank, aLog, parameterBuffer);
-                        Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
-                        const int64_t position = start + token;
-                        if (hasFollowingWork && position + static_cast<int64_t>(BANKS - 1) == sequenceEnd_) {
-                            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                            stateReadyEvent = true;
-                        }
-                        if ((tiling_->inplaceFinalState || tiling_->outputFinalState) &&
-                            (tiling_->hasSsmStateIndices || position + 1 == sequenceEnd_)) {
-                            const uint64_t slot = StateSlot(request, position);
-                            if (tiling_->hasSsmStateIndices) {
-                                OrderStateSnapshotWrites(nextBank, slot, pendingStateSlots);
-                            }
-                            Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
-                            CopyStateOut(nextBank, slot, head, valueOffset);
-                            Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
-                        }
-                        currentBank = nextBank;
+                Mutex::Lock<PIPE_V>(INPUT_MUTEX[buffer]);
+                Mutex::Lock<PIPE_V>(OUTPUT_MUTEX[buffer]);
+                for (uint16_t token = 0; token < rows; ++token) {
+                    const uint32_t nextBank = (currentBank + 1) % BANKS;
+                    Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
+                    ComputeToken(buffer, token, currentBank, nextBank, aLog, parameterBuffer);
+                    Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
+                    const int64_t position = start + token;
+                    if (hasFollowingWork && position + static_cast<int64_t>(BANKS - 1) == sequenceEnd_) {
+                        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                        stateReadyEvent = true;
                     }
-                    Mutex::Unlock<PIPE_V>(INPUT_MUTEX[buffer]);
-                    Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[buffer]);
-                    const uint64_t outOffset =
-                        (uint64_t(start) * tiling_->nv + head) * tiling_->dv + valueOffset;
-                    // out 的 token 跨度恒为 nv*dv，本片只写其中 DIM 列：行间隔是
-                    // nv*dv - DIM，而不是 (nv-1)*dv。只有 dv == DIM 时两者相等，
-                    // V=256 下少算 (dv-DIM) 会让每一行都左移，越界部分不写。
-                    const DataCopyExtParams outputParams{rows, DIM * sizeof(bfloat16_t), 0,
-                        uint32_t((uint64_t(tiling_->nv) * tiling_->dv - DIM) * sizeof(bfloat16_t)), 0};
-                    Mutex::Lock<PIPE_MTE3>(OUTPUT_MUTEX[buffer]);
-                    DataCopyPad(outputGm_[outOffset], outputTile_[buffer], outputParams);
-                    Mutex::Unlock<PIPE_MTE3>(OUTPUT_MUTEX[buffer]);
+                    const bool isLastToken = (position + 1 == sequenceEnd_);
+                    const uint64_t slot = curSlot;
+                    bool shouldStoreState = false;
+                    if (tiling_->inplaceFinalState || tiling_->outputFinalState) {
+                        if (tiling_->hasSsmStateIndices) {
+                            const uint64_t nextSlot = isLastToken ? slot : StateSlot(request, position + 1);
+                            curSlot = nextSlot;
+                            // Fold adjacent same-slot state checkpoints losslessly.
+                            shouldStoreState = isLastToken || (nextSlot != slot);
+                        } else {
+                            shouldStoreState = isLastToken;
+                        }
+                    }
+                    if (shouldStoreState) {
+                        if (tiling_->hasSsmStateIndices) {
+                            OrderStateSnapshotWrites(nextBank, slot, pendingStateSlots);
+                        }
+                        Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
+                        CopyStateOut(nextBank, slot, head, valueOffset);
+                        Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
+                    }
+                    currentBank = nextBank;
                 }
+                Mutex::Unlock<PIPE_V>(INPUT_MUTEX[buffer]);
+                Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[buffer]);
+                const uint64_t outOffset =
+                    (uint64_t(start) * tiling_->nv + head) * tiling_->dv + valueOffset;
+                const DataCopyExtParams outputParams{rows, DIM * sizeof(bfloat16_t), 0,
+                    uint32_t((uint64_t(tiling_->nv) * tiling_->dv - DIM) * sizeof(bfloat16_t)), 0};
+                Mutex::Lock<PIPE_MTE3>(OUTPUT_MUTEX[buffer]);
+                DataCopyPad(outputGm_[outOffset], outputTile_[buffer], outputParams);
+                Mutex::Unlock<PIPE_MTE3>(OUTPUT_MUTEX[buffer]);
+                buffer = nextBuffer;
+                rows = nextRows;
             }
             if (usesBias) Mutex::Unlock<PIPE_V>(PARAMETER_MUTEX[parameterBuffer]);
             parameterBuffer = (parameterBuffer + 1) % PARAMETER_BUFFERS;
@@ -861,6 +922,10 @@ private:
     {
         const uint64_t offset = slot * tiling_->stateOutStride0 + head * tiling_->stateOutStride1 +
             valueOffset * (V_FIRST ? tiling_->stateOutStride2 : tiling_->stateOutStride3);
+        if (tiling_->stateOutStride2 == DIM && (offset * sizeof(State)) % 32 == 0) {
+            DataCopy(stateOutGm_[offset], stateBanks_[bank], DIM * DIM);
+            return;
+        }
         const DataCopyExtParams params{DIM, DIM * sizeof(State), 0,
             uint32_t((tiling_->stateOutStride2 - DIM) * sizeof(State)), 0};
         DataCopyPad(stateOutGm_[offset], stateBanks_[bank], params);

@@ -113,7 +113,7 @@ protected:
     static constexpr bool kHasCompileTimeWidth =
         (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_FN) && (kTemplateWidth >= 2) && (kTemplateWidth <= MAX_WIDTH);
 
-    __aicore__ inline void ResetRuntimeState(const CausalConv1dTilingData *tilingData);
+    __aicore__ inline void ResetRuntimeState(const CausalConv1dTilingData *tilingData, TPipe *pipeIn);
     __aicore__ inline int32_t ResolveTileStep(const CausalConv1dTilingData *tilingData) const;
     __aicore__ inline void InitSharedBuffersAndEvents();
     __aicore__ inline void LoadWeightAndBias(int32_t channelStart, int32_t baseDim);
@@ -185,7 +185,7 @@ protected:
     __aicore__ inline bool IsUpdateSpecDecodingEnabled() const;
 
 protected:
-    TPipe pipe;
+    TPipe *pipe_{nullptr};
     TBuf<QuePosition::VECIN> inBuf;
     TBuf<QuePosition::VECOUT> outBuf;
     TBuf<QuePosition::VECCALC> calcBuf;
@@ -255,8 +255,9 @@ __aicore__ inline int32_t CAUSAL_CONV1D_CLASS::ResolveTileStep(const CausalConv1
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
-__aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1dTilingData *tilingData)
+__aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1dTilingData *tilingData, TPipe *pipeIn)
 {
+    pipe_ = pipeIn;
     tilingData_ = tilingData;
     tileStep_ = ResolveTileStep(tilingData);
 }
@@ -264,9 +265,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1d
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::InitSharedBuffersAndEvents()
 {
-    pipe.InitBuffer(inBuf, kRingSlotCnt * TileStep() * sizeof(T));
-    pipe.InitBuffer(outBuf, kOutSlotCnt * TileStep() * sizeof(T));
-    pipe.InitBuffer(calcBuf, kCalcSlotCnt * TileStep() * sizeof(float));
+    pipe_->InitBuffer(inBuf, kRingSlotCnt * TileStep() * sizeof(T));
+    pipe_->InitBuffer(outBuf, kOutSlotCnt * TileStep() * sizeof(T));
+    pipe_->InitBuffer(calcBuf, kCalcSlotCnt * TileStep() * sizeof(float));
     AllocEvents();
 }
 

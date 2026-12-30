@@ -206,7 +206,6 @@ private:
         const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk, const FwdHHeadBinding &head,
         uint32_t wSlot)
     {
-        // W has a dedicated L1 slot. The combined operand-ready is published after H.
         AscendC::GlobalTensor<bfloat16_t> gmW;
         const uint64_t offset = FwdHInputOffset(args_.tiling, unit.sequence.physicalBatch, head.hv,
                                                 chunk.tokenBegin, FWD_H_K);
@@ -223,26 +222,8 @@ private:
         auto tensorL1W = tla::MakeTensor(l1W, L1_W_LAYOUT, Catlass::Arch::PositionL1{});
         CopyGmToL1AS0<decltype(blockW)> copyW;
         copyW(tensorL1W, blockW);
-    }
-
-    __aicore__ inline void LoadStage0H(
-        const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk, const FwdHHeadBinding &head,
-        uint32_t hSlot)
-    {
-        AscendC::GlobalTensor<bfloat16_t> gmH;
-        AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(FwdHArch92::H_FLAG + head.localSlot);
-        const uint64_t offset = FwdHHOffset(args_.tiling, unit.sequence, head.hv, chunk.globalChunk);
-        gmH.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.h) + offset);
-        auto gmHLayout = tla::MakeLayout<bfloat16_t, LayoutH>(FWD_H_K, FWD_H_V);
-        auto tensorH = tla::MakeTensor(gmH, gmHLayout, Catlass::Arch::PositionGM{});
-        auto blockH = tla::GetTile(tensorH, tla::MakeCoord(0, 0),
-                                   tla::MakeShape(FWD_H_K, FWD_H_V));
-        auto l1H = L1At(hSlot, FwdHArch92::L1_H_BASE, FWD_H_STATE_BF16_BYTES);
-        auto tensorL1H = tla::MakeTensor(l1H, L1_H_LAYOUT, Catlass::Arch::PositionL1{});
-        CopyGmToL1BS0<decltype(blockH)> copyH;
-        copyH(tensorL1H, blockH);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(
-            static_cast<AscendC::TEventID>(L1_OPERAND_EVENT_BASE + hSlot));
+            static_cast<AscendC::TEventID>(L1_OPERAND_EVENT_BASE + wSlot));
     }
 
     __aicore__ inline void ComputeStage0Head(
@@ -250,6 +231,7 @@ private:
         uint32_t pipelineSlot, uint32_t wSlot, uint32_t hSlot)
     {
         // Stage0 计算：Pacc_c,h = W_c,h @ H_c,h，BF16 x BF16 -> FP32；
+        // H 已由 AIV 通过 UB->L1 直接写入 l1H，无需经 GM 往返；
         // 随后按 StateT 转为 PType，Fixpipe 直接写入该 head 所属 AIV 的 local slot。
         const uint32_t m = FwdHAlignCube(chunk.validTokens);
         auto l1W = L1At(wSlot, FwdHArch92::L1_W_BASE, FWD_H_TOKEN_MATRIX_BF16_BYTES);
@@ -267,7 +249,8 @@ private:
         const auto bankEvent = static_cast<AscendC::TEventID>(chunk.chunk & 1U);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(
-            static_cast<AscendC::TEventID>(L1_OPERAND_EVENT_BASE + hSlot));
+            static_cast<AscendC::TEventID>(L1_OPERAND_EVENT_BASE + wSlot));
+        AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE1>(FwdHArch92::H_FLAG + head.localSlot);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(slotEvent);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEvent);
         CopyL1ToL0AS0 copyA;
@@ -313,22 +296,18 @@ private:
         if (chunk.first && args_.tiling.useInitialState == 0) {
             return;
         }
+        if (chunk.first) {
+            for (uint32_t roundHead = 0; roundHead < unit.headRound.activeHeadCount; ++roundHead) {
+                const FwdHHeadBinding &head = unit.headRound.heads[roundHead];
+                const uint32_t slot = FwdHArch92::BankSlot(chunk.chunk, roundHead);
+                LoadStage0W(unit, chunk, head, slot);
+            }
+        }
         for (uint32_t roundHead = 0; roundHead < unit.headRound.activeHeadCount; ++roundHead) {
             const FwdHHeadBinding &head = unit.headRound.heads[roundHead];
             const uint32_t slot = FwdHArch92::BankSlot(chunk.chunk, roundHead);
-            // Startup keeps W/H contiguous for each head. Later W was prefetched.
-            if (chunk.first) {
-                LoadStage0W(unit, chunk, head, slot);
-            }
-            LoadStage0H(unit, chunk, head, slot);
-            if (roundHead > 0) {
-                ComputeStage0Head(unit, chunk, unit.headRound.heads[roundHead - 1],
-                                  (roundHead - 1) & 1U, slot - 1, slot - 1);
-            }
+            ComputeStage0Head(unit, chunk, head, roundHead & 1U, slot, slot);
         }
-        const uint32_t last = unit.headRound.activeHeadCount - 1;
-        const uint32_t slot = FwdHArch92::BankSlot(chunk.chunk, last);
-        ComputeStage0Head(unit, chunk, unit.headRound.heads[last], last & 1U, slot, slot);
     }
 
     __aicore__ inline void LoadKg(
@@ -377,47 +356,13 @@ private:
         }
     }
 
-    __aicore__ inline void LoadRight(
-        const FwdHChunkSpan &chunk, const FwdHHeadBinding &head, uint32_t hSlot)
-    {
-        // The right slot is separate from H, and its ready belongs to this bank/head.
-        AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(
-            FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, head.localSlot));
-        auto l1Right = L1At(hSlot, FwdHArch92::L1_RIGHT_BASE, FWD_H_TOKEN_MATRIX_BF16_BYTES);
-        if (chunk.validTokens < FWD_H_CHUNK) {
-            ClearL1(l1Right, FWD_H_TOKEN_MATRIX_BF16_BYTES);
-        }
-        AscendC::GlobalTensor<bfloat16_t> gmRight;
-        const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
-            FwdHArch92::RightOffset(coreIdx_, chunk.chunk, head.localSlot);
-        gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
-        if constexpr (!STATE_V_FIRST) {
-            auto gmLayout = tla::MakeLayout<bfloat16_t, LayoutRightS2>(chunk.validTokens, FWD_H_V);
-            auto tensorGm = tla::MakeTensor(gmRight, gmLayout, Catlass::Arch::PositionGM{});
-            auto blockGm = tla::GetTile(tensorGm, tla::MakeCoord(0, 0),
-                                        tla::MakeShape(chunk.validTokens, FWD_H_V));
-            auto tensorL1 = tla::MakeTensor(l1Right, L1_RIGHT_S2_LAYOUT, Catlass::Arch::PositionL1{});
-            CopyGmToL1BS2<decltype(blockGm)> copy;
-            copy(tensorL1, blockGm);
-        } else {
-            auto gmLayout = tla::MakeLayout<bfloat16_t, LayoutLeftS2>(FWD_H_V, chunk.validTokens);
-            auto tensorGm = tla::MakeTensor(gmRight, gmLayout, Catlass::Arch::PositionGM{});
-            auto blockGm = tla::GetTile(tensorGm, tla::MakeCoord(0, 0),
-                                        tla::MakeShape(FWD_H_V, chunk.validTokens));
-            auto tensorL1 = tla::MakeTensor(l1Right, L1_LEFT_S2_LAYOUT, Catlass::Arch::PositionL1{});
-            CopyGmToL1AS2<decltype(blockGm)> copy;
-            copy(tensorL1, blockGm);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(
-            static_cast<AscendC::TEventID>(L1_OPERAND_EVENT_BASE + hSlot));
-    }
-
     __aicore__ inline void ComputeStage2Head(
         const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk, const FwdHHeadBinding &head,
         const FwdHKgBinding &binding, uint32_t hSlot, uint32_t pipelineSlot, bool stage0Ran)
     {
         // Stage2 计算：state_v_first=false 时 D=kg^T@right，输出 [K,V]；
         // state_v_first=true 时交换两个输入，计算 right^T@kg，输出物理 [V,K]。
+        // right 已由 AIV 通过 UB->L1 直接写入 l1Right，无需经 GM 往返。
         const uint32_t m = FWD_H_K;
         const uint32_t k = FwdHAlignCube(chunk.validTokens);
         auto layoutL0A = tla::MakeLayout<bfloat16_t, typename TileS2::LayoutTagL0A>(m, k);
@@ -435,8 +380,8 @@ private:
         if (head.roundHead == 0) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(bankEvent);
         }
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(
-            static_cast<AscendC::TEventID>(L1_OPERAND_EVENT_BASE + hSlot));
+        AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE1>(
+            FwdHArch92::RIGHT_FLAG + FwdHArch92::BankSlot(chunk.chunk, head.localSlot));
         const uint32_t kgSlot = FwdHArch92::BankSlot(chunk.chunk, binding.slot);
         auto l1Kg = L1At(kgSlot, FwdHArch92::L1_K_BASE, FWD_H_TOKEN_MATRIX_BF16_BYTES);
         auto l1Right = L1At(hSlot, FwdHArch92::L1_RIGHT_BASE, FWD_H_TOKEN_MATRIX_BF16_BYTES);
@@ -523,21 +468,11 @@ private:
     {
         for (uint32_t roundHead = 0; roundHead < unit.headRound.activeHeadCount; ++roundHead) {
             const FwdHHeadBinding &head = unit.headRound.heads[roundHead];
-            LoadRight(chunk, head, FwdHArch92::BankSlot(chunk.chunk, roundHead));
-            if (roundHead > 0) {
-                const FwdHHeadBinding &previous = unit.headRound.heads[roundHead - 1];
-                const FwdHKgBinding binding =
-                    FwdHBuildKgBinding(unit.headRound, previous.kgSlot);
-                ComputeStage2Head(unit, chunk, previous, binding,
-                                  FwdHArch92::BankSlot(chunk.chunk, previous.roundHead),
-                                  (roundHead - 1) & 1U, stage0Ran);
-            }
+            const FwdHKgBinding binding = FwdHBuildKgBinding(unit.headRound, head.kgSlot);
+            ComputeStage2Head(unit, chunk, head, binding,
+                              FwdHArch92::BankSlot(chunk.chunk, head.roundHead), roundHead & 1U,
+                              stage0Ran);
         }
-        const uint32_t last = unit.headRound.activeHeadCount - 1;
-        const FwdHHeadBinding &head = unit.headRound.heads[last];
-        const FwdHKgBinding binding = FwdHBuildKgBinding(unit.headRound, head.kgSlot);
-        ComputeStage2Head(unit, chunk, head, binding,
-                          FwdHArch92::BankSlot(chunk.chunk, head.roundHead), last & 1U, stage0Ran);
     }
 
     __aicore__ inline void SyncNextWorkUnit(bool hasNextWorkUnit)

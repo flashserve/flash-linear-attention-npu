@@ -30,10 +30,10 @@ class CausalConv1dUpdate
 public:
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates, GM_ADDR queryStartLoc,
                                 GM_ADDR convStateIndices, GM_ADDR, GM_ADDR numAcceptedTokens, GM_ADDR y,
-                                GM_ADDR workspace, const CausalConv1dTilingData *tilingData)
+                                GM_ADDR workspace, const CausalConv1dTilingData *tilingData, TPipe *pipeIn)
     {
         (void)workspace;
-        this->ResetRuntimeState(tilingData);
+        this->ResetRuntimeState(tilingData, pipeIn);
         this->xGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(x));
         this->weightGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(weight));
         this->biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(bias));
@@ -46,7 +46,7 @@ public:
         this->numAcceptedTokensI32Gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(numAcceptedTokens));
         this->yGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(y));
 #if defined(CAUSAL_CONV1D_USE_REGBASE)
-        this->pipe.InitBuffer(this->inBuf, kTotalRows * this->TileStep() * sizeof(T));
+        this->pipe_->InitBuffer(this->inBuf, kTotalRows * this->TileStep() * sizeof(T));
         AllocUpdateEvents();
 #else
         this->InitSharedBuffersAndEvents();
@@ -385,6 +385,10 @@ private:
                         WaitFlag<HardEvent::MTE3_MTE2>(updateMte3ToMte2Event_);
                         pendingStateMte3 = false;
                     }
+                    if (pendingOutMte3) {
+                        WaitFlag<HardEvent::MTE3_V>(updateMte3ToVEvent_);
+                        pendingOutMte3 = false;
+                    }
                 }
                 LoadUpdateWindow(winIndex, start, winStart, winLen, cacheIdx, stateTokenOffset, channelStart,
                                  curBaseDim);
@@ -398,8 +402,6 @@ private:
                 SetFlag<HardEvent::V_MTE3>(updateVToMte3Event_);
                 WaitFlag<HardEvent::V_MTE3>(updateVToMte3Event_);
                 WriteUpdateY(start + winStart, winLen, channelStart, curBaseDim, dim);
-                SetFlag<HardEvent::MTE3_V>(updateMte3ToVEvent_);
-                pendingOutMte3 = true;
                 SetFlag<HardEvent::V_MTE2>(updateVToMte2Event_);
                 pendingV = true;
 
@@ -413,6 +415,11 @@ private:
                     SetFlag<HardEvent::MTE3_MTE2>(updateMte3ToMte2Event_);
                     pendingStateMte3 = true;
                 }
+                // Place MTE3->V after both WriteUpdateY and specLayout state writes
+                // so ShiftUpdateHistoryFromPreviousWindow (PIPE_V) cannot race with
+                // WriteUpdateSpecShift (PIPE_MTE3) on region[1..2].
+                SetFlag<HardEvent::MTE3_V>(updateMte3ToVEvent_);
+                pendingOutMte3 = true;
                 lastWinLen = winLen;
             }
 
@@ -443,11 +450,11 @@ __aicore__ inline void RunCausalConv1dUpdate(GM_ADDR x, GM_ADDR weight, GM_ADDR 
                                              GM_ADDR queryStartLoc, GM_ADDR convStateIndices,
                                              GM_ADDR hasInitialState, GM_ADDR numAcceptedTokens, GM_ADDR y,
                                              GM_ADDR workspace,
-                                             const CausalConv1dTilingData *tilingData)
+                                             const CausalConv1dTilingData *tilingData, TPipe *pipeIn)
 {
     CausalConv1dUpdate<T, strideKey> op;
     op.Init(x, weight, bias, convStates, queryStartLoc, convStateIndices, hasInitialState, numAcceptedTokens, y,
-            workspace, tilingData);
+            workspace, tilingData, pipeIn);
     op.Process();
 }
 

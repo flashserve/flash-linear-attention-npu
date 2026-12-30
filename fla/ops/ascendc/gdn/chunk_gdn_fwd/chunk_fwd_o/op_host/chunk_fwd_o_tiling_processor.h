@@ -336,7 +336,7 @@ public:
         return ge::GRAPH_SUCCESS;
     }
 
-    ge::graphStatus OptimizedShapeCheck(const char *arch)
+    ge::graphStatus OptimizedShapeCheck(const char *arch, bool capGvaRatio = true)
     {
         if (tiling_.chunkSize != CHUNK_FWD_O_A5_BT) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -366,12 +366,16 @@ public:
             return ge::GRAPH_FAILED;
         }
         const int64_t headRatio = tiling_.vNumHead / tiling_.kNumHead;
-        if (headRatio < CHUNK_FWD_O_A5_MIN_GVA_RATIO || headRatio > CHUNK_FWD_O_A5_MAX_GVA_RATIO) {
+        if (headRatio < CHUNK_FWD_O_A5_MIN_GVA_RATIO ||
+            (capGvaRatio && headRatio > CHUNK_FWD_O_A5_MAX_GVA_RATIO)) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                 ctx_.nodeName, "HV/HK", std::to_string(headRatio),
-                std::string(arch) + " chunk_fwd_o requires HV/HK in [" +
-                        std::to_string(CHUNK_FWD_O_A5_MIN_GVA_RATIO) + "," +
-                    std::to_string(CHUNK_FWD_O_A5_MAX_GVA_RATIO) + "]");
+                capGvaRatio
+                    ? (std::string(arch) + " chunk_fwd_o requires HV/HK in [" +
+                       std::to_string(CHUNK_FWD_O_A5_MIN_GVA_RATIO) + "," +
+                       std::to_string(CHUNK_FWD_O_A5_MAX_GVA_RATIO) + "]")
+                    : (std::string(arch) + " chunk_fwd_o requires HV/HK >= " +
+                       std::to_string(CHUNK_FWD_O_A5_MIN_GVA_RATIO)));
             return ge::GRAPH_FAILED;
         }
         return ge::GRAPH_SUCCESS;
@@ -379,12 +383,12 @@ public:
 
     ge::graphStatus A5ShapeCheck()
     {
-        return OptimizedShapeCheck("A5");
+        return OptimizedShapeCheck("A5", true);
     }
 
     ge::graphStatus A6ShapeCheck()
     {
-        return OptimizedShapeCheck("A6");
+        return OptimizedShapeCheck("A6", false);
     }
 
     ge::graphStatus LayoutCheck()
@@ -467,7 +471,7 @@ public:
         if (OptimizedChunkTiling() != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
-        tiling_.taskGroupSize = GDN::CHUNK_FWD_O_A6_HEAD_COUNT;
+        tiling_.taskGroupSize = tiling_.hvPerHk == 3 ? 3 : GDN::CHUNK_FWD_O_A6_HEAD_COUNT;
         return ge::GRAPH_SUCCESS;
     }
 
@@ -487,7 +491,10 @@ public:
 
     ge::graphStatus WorkspaceTilingA6()
     {
-        return WorkspaceTilingOptimized();
+        // A6 BSND/TND keeps A_prime in UB->L1 and does not touch user workspace.
+        tiling_.aPrimeWorkspaceOffset = 0;
+        workspaceSize_ = ctx_.sysWorkspaceSize;
+        return ge::GRAPH_SUCCESS;
     }
 
     ge::graphStatus WorkspaceTiling()

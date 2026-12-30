@@ -14,6 +14,7 @@
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/recurrent_gated_delta_rule.h"
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define K_MAX_SHAPE_DIM 0
 #include "arch92/recurrent_gated_delta_rule.h"
 #else
 #include "arch22/recurrent_gated_delta_rule.h"

@@ -12,6 +12,10 @@
  * \brief Causal Conv1D backward kernel entry point (FP32/FP16/BF16)
  */
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define K_MAX_SHAPE_DIM 0
+#endif
+
 #include "causal_conv1d_bwd_input_layout.h"
 
 extern "C" __global__ __aicore__ void causal_conv1d_bwd(
