@@ -1,9 +1,7 @@
 #pragma once
-#include "../common_headers.h"
 
-#include "cube_sync.h"
+#include "chunk_kda_bwd_32_common.h"
 
-#include "layout.h"
 namespace KdaBackward {
 template <bool Wide>
 class Cube : public Layout {
