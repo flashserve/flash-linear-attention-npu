@@ -461,6 +461,9 @@ private:
             reinterpret_cast<__ubuf__ bfloat16_t *>(aPrime.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(raw.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(gateA.GetPhyAddr()), static_cast<uint16_t>(loc.chunkLen));
+        // Drain PIPE_V reads of single-slot gateA before the next head's Stage1Gate64VF
+        // overwrites gateA/gClean under --cce-auto-sync=off.
+        PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(aPrimeReady_);
         WaitFlag<HardEvent::V_MTE3>(aPrimeReady_);
         auto l1 = l1Buf_.GetWithOffset<bfloat16_t>(bt * bt, ChunkFwdOL1APrimeOffset(slot));

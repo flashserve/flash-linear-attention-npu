@@ -291,8 +291,10 @@ public:
             SetFlag<HardEvent::S_V>(kHeUb0);
             WaitFlag<HardEvent::S_V>(kHeUb0);
             GateSoftplusVF<GateDtype>(ubGRaw, ubGfp, aLog, dt, static_cast<uint32_t>(nValid));
+            PipeBarrier<PIPE_V>();
         } else if constexpr (!IsSameType<GateDtype, float>::value) {
             CastToFp32VF<GateDtype>(ubGRaw, ubGfp, static_cast<uint32_t>(nValid));
+            PipeBarrier<PIPE_V>();
         }
         float scale = (useExp2 != 0) ? kGdnRcpLn2 : 1.0f;
         CumsumScaleVF(ubGfp, scale, static_cast<uint32_t>(nValid));
@@ -599,6 +601,9 @@ public:
             for (int64_t t = subBlock; t < cur.nThis; t += PREPARE_AIV_COUNT) {
                 Stage3_PrepareGate(t);
             }
+            // Ensure GateLowerLVF writes to ubLFull[db] complete before MulKktGateVF reads it
+            // under --cce-auto-sync=off (critical when cur.nThis == 1 and KKT is already ready).
+            PipeBarrier<PIPE_V>();
             for (int64_t t = subBlock; t < cur.nThis; t += PREPARE_AIV_COUNT) {
                 Stage3_AivOne(PackWorkId(cur.base, cur.nThis, t) % HV, t);
             }

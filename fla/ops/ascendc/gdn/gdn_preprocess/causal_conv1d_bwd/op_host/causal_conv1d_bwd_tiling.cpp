@@ -125,6 +125,9 @@ static ge::graphStatus CheckDtypes(gert::TilingContext *context, ge::DataType xD
 
 static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
 {
+    OP_CHECK_IF(context == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "context", "tiling context is null"),
+                return ge::GRAPH_FAILED);
     CausalConv1dBwdTilingData *tiling = context->GetTilingData<CausalConv1dBwdTilingData>();
     OP_CHECK_IF(
         tiling == nullptr,
@@ -139,9 +142,15 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     "failed to initialize tiling data"),
                 return ge::GRAPH_FAILED);
 
-    auto xShape = context->GetInputShape(X_INPUT_INDEX)->GetStorageShape();
-    auto dyShape = context->GetInputShape(DY_INPUT_INDEX)->GetStorageShape();
-    auto wShape = context->GetInputShape(WEIGHT_INPUT_INDEX)->GetStorageShape();
+    const auto *xShapePtr = context->GetInputShape(X_INPUT_INDEX);
+    const auto *dyShapePtr = context->GetInputShape(DY_INPUT_INDEX);
+    const auto *wShapePtr = context->GetInputShape(WEIGHT_INPUT_INDEX);
+    OP_CHECK_IF(xShapePtr == nullptr || dyShapePtr == nullptr || wShapePtr == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "tiling", "required input shape is unavailable"),
+                return ge::GRAPH_FAILED);
+    auto xShape = xShapePtr->GetStorageShape();
+    auto dyShape = dyShapePtr->GetStorageShape();
+    auto wShape = wShapePtr->GetStorageShape();
     auto xDesc = context->GetInputDesc(X_INPUT_INDEX);
     OP_CHECK_IF(xDesc == nullptr,
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -300,11 +309,12 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
             OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "y"),
             return ge::GRAPH_FAILED);
     }
-    uint32_t W = wShape.GetDim(DIM_INDEX0);
-    OP_CHECK_IF(wShape.GetDimNum() != 2 || static_cast<uint32_t>(wShape.GetDim(DIM_INDEX1)) != D,
+    OP_CHECK_IF(wShape.GetDimNum() != 2 || wShape.GetDim(DIM_INDEX0) <= 0 ||
+                    static_cast<uint32_t>(wShape.GetDim(DIM_INDEX1)) != D,
                 OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "weight", ShapeToString(wShape),
-                                                      "expected rank 2 [W, D_total] with D_total=" + std::to_string(D)),
+                                                      "expected rank 2 [W>0, D_total] with D_total=" + std::to_string(D)),
                 return ge::GRAPH_FAILED);
+    uint32_t W = static_cast<uint32_t>(wShape.GetDim(DIM_INDEX0));
 
     uint32_t numChunks = 0;
     if (inputMode == 0) {
@@ -437,10 +447,10 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     ubSize = (ubSize - RESERVED_UB) / BYTE_BLOCK * BYTE_BLOCK;
 
     uint32_t alignDim = (inputLayout == INPUT_LAYOUT_BNSD || inputLayout == INPUT_LAYOUT_NTD) ? inputHeadDim : D;
-    OP_CHECK_IF(alignDim % 16 != 0,
+    OP_CHECK_IF(D == 0 || alignDim == 0 || alignDim % 16 != 0,
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "D/headDim", std::to_string(alignDim),
-                    std::string("expected dimension divisible by 16 for inputLayout=") + inputLayoutStr),
+                    std::string("expected positive dimension divisible by 16 for inputLayout=") + inputLayoutStr),
                 return ge::GRAPH_FAILED);
     uint32_t BD = (D % 64 == 0) ? 64 : 16;
     bool wideBlockLayoutSupported =
@@ -780,7 +790,10 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
 
     constexpr uint32_t RED_STAGE_ELEMS = 2048U; // 2048 个 fp32 = 8KB，与 kernel 侧同一上限
     uint32_t redStageRows = 0;
-    if (useRegbaseVfBudget && mainCoreNum > 1U && !useIdSplit && !use2DSplit) {
+    const uint64_t stagedSrcGap =
+        (numBlksD > 1U) ? (static_cast<uint64_t>(numBlksD - 1U) * W * BD / BLOCK_ALIGN_NUM) : 0ULL;
+    if (useRegbaseVfBudget && mainCoreNum > 1U && !useIdSplit && !use2DSplit &&
+        stagedSrcGap <= static_cast<uint64_t>(std::numeric_limits<uint16_t>::max())) {
         uint32_t rowsCap = RED_STAGE_ELEMS / (W * BD);
         if (rowsCap < 1U) {
             rowsCap = 1U;
@@ -814,8 +827,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     tiling->D = D;
     tiling->W = W;
     tiling->activation = activation;
+    const auto *dbOutDesc = context->GetOutputDesc(2);
     tiling->hasWeight = 1;
-    tiling->hasBias = 1;
+    tiling->hasBias = (dbOutDesc != nullptr && dbOutDesc->IsExist()) ? 1 : 0;
     tiling->useInitialState = useInitialState ? 1 : 0;
     tiling->useFinalState = useFinalState ? 1 : 0;
     tiling->inputMode = inputMode;
@@ -847,6 +861,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
     tiling->workspaceSize = sysWorkspaceSize;
 
     size_t *ws = context->GetWorkspaceSizes(1);
+    OP_CHECK_IF(ws == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "workspace", "workspace sizes buffer is null"),
+                return ge::GRAPH_FAILED);
     ws[0] = wsSize;
 
     OP_LOGD(context,

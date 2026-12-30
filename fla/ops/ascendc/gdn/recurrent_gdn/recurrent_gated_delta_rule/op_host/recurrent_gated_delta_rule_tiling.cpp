@@ -247,6 +247,14 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
                 return ge::GRAPH_FAILED; };
     const uint64_t keyHeads = static_cast<uint64_t>(query.GetDim(1));
     const uint64_t valueHeads = static_cast<uint64_t>(value.GetDim(1));
+    if (keyHeads > std::numeric_limits<uint32_t>::max() ||
+        valueHeads > std::numeric_limits<uint32_t>::max() / (RGDR_REQUIRED_DIM * 2U)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context_->GetNodeName(), "query.HK,value.HV",
+            "HK=" + std::to_string(keyHeads) + ", HV=" + std::to_string(valueHeads) +
+                "; head count exceeds kernel uint32 stride limit");
+        return ge::GRAPH_FAILED;
+    }
     if (valueHeads % keyHeads != 0 || valueHeads / keyHeads > 16) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "query.HK,value.HV", "HK="+std::to_string(keyHeads)+", HV="+std::to_string(valueHeads)+"; HV/HK must be an integer in [1,16]");
     return ge::GRAPH_FAILED; };
 

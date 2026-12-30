@@ -4,7 +4,7 @@
 
 | 路径 | 输出 | 主 dtype / g dtype | K / V / BT | 属性 |
 | --- | --- | --- | --- | --- |
-| A5/A6 优化 | BSND / TND | BF16 / BF16 或 FP32 | 128 / 128 / 64 | use_exp2、state_v_first 均支持 true/false；HV/HK=1..16 |
+| A5/A6 优化 | BSND / TND | BF16 / BF16 或 FP32 | 128 / 128 / 64 | use_exp2、state_v_first 均支持 true/false；A5 要求 HV/HK=1..16，A6 支持任意正整数 HV/HK（HV % HK == 0） |
 | A5/A6 兼容 | BNSD / NTD | BF16 或 FP16 / FP32 或与主 dtype 相同 | 128 / 128 或 256 / 64 或 128 | use_exp2=false、state_v_first=false |
 
 输入 q/k=[B,HK,T,K]，v=[B,HV,T,V]，g=[B,HV,T]，HV 是 HK 的整数倍。

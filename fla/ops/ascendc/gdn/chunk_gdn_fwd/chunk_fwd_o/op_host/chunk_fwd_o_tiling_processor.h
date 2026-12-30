@@ -491,7 +491,10 @@ public:
 
     ge::graphStatus WorkspaceTilingA6()
     {
-        return WorkspaceTilingOptimized();
+        // A6 BSND/TND keeps A_prime in UB->L1 and does not touch user workspace.
+        tiling_.aPrimeWorkspaceOffset = 0;
+        workspaceSize_ = ctx_.sysWorkspaceSize;
+        return ge::GRAPH_SUCCESS;
     }
 
     ge::graphStatus WorkspaceTiling()

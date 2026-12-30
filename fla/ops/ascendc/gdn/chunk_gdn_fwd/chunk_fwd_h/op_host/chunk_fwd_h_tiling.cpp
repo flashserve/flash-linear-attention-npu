@@ -184,6 +184,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
     tilingCtx.cpStateFp32 = resolvedStateDataType == ge::DT_FLOAT;
     tilingCtx.cpEligible = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
+    tilingCtx.noUserWorkspace = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
 
     // 均衡分区与链摊满支持 DAV_2201 与 DAV_9201（超 coreBoundCount 容量自动回退均分）。
     tilingCtx.seqChunkCounts = nullptr;
@@ -207,6 +208,13 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
+    if (tilingCtx.hasCuSeqlens && tilingCtx.cuSeqlensDim0 < 2) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            context->GetNodeName(), "cu_seqlens",
+            std::to_string(tilingCtx.cuSeqlensDim0),
+            "cu_seqlens length must be at least 2");
+        return ge::GRAPH_FAILED;
+    }
     if (logicalBatch <= 0 || logicalSeqlen <= 0 || logicalKHeads <= 0 || logicalVHeads <= 0) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             context->GetNodeName(), "B,T,HK,HV",

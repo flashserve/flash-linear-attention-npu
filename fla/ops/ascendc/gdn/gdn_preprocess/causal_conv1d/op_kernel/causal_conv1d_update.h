@@ -385,6 +385,10 @@ private:
                         WaitFlag<HardEvent::MTE3_MTE2>(updateMte3ToMte2Event_);
                         pendingStateMte3 = false;
                     }
+                    if (pendingOutMte3) {
+                        WaitFlag<HardEvent::MTE3_V>(updateMte3ToVEvent_);
+                        pendingOutMte3 = false;
+                    }
                 }
                 LoadUpdateWindow(winIndex, start, winStart, winLen, cacheIdx, stateTokenOffset, channelStart,
                                  curBaseDim);
@@ -398,8 +402,6 @@ private:
                 SetFlag<HardEvent::V_MTE3>(updateVToMte3Event_);
                 WaitFlag<HardEvent::V_MTE3>(updateVToMte3Event_);
                 WriteUpdateY(start + winStart, winLen, channelStart, curBaseDim, dim);
-                SetFlag<HardEvent::MTE3_V>(updateMte3ToVEvent_);
-                pendingOutMte3 = true;
                 SetFlag<HardEvent::V_MTE2>(updateVToMte2Event_);
                 pendingV = true;
 
@@ -413,6 +415,11 @@ private:
                     SetFlag<HardEvent::MTE3_MTE2>(updateMte3ToMte2Event_);
                     pendingStateMte3 = true;
                 }
+                // Place MTE3->V after both WriteUpdateY and specLayout state writes
+                // so ShiftUpdateHistoryFromPreviousWindow (PIPE_V) cannot race with
+                // WriteUpdateSpecShift (PIPE_MTE3) on region[1..2].
+                SetFlag<HardEvent::MTE3_V>(updateMte3ToVEvent_);
+                pendingOutMte3 = true;
                 lastWinLen = winLen;
             }
 

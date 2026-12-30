@@ -78,6 +78,7 @@ struct ChunkFwdHTilingContext {
     bool cpStateFp32 = true;
     // 链摊满 soc 门控：由 tiling.cpp 注入（DAV_2201 白名单，A5 恒 false）。
     bool spreadChainsAllowed = false;
+    bool noUserWorkspace = false;
 };
 
 class ChunkFwdHTilingProcessor {
@@ -153,40 +154,49 @@ public:
             *cpMinChunks = minChunks;
         }
 
-        const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
-        size_t workspaceOffset = ctx_.libApiWorkSpaceSize;
-        workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
+        if (ctx_.noUserWorkspace && tiling.cpSegments == 0) {
+            tiling.vWorkspaceOffset = 0;
+            tiling.vUpdateWorkspaceOffset = 0;
+            tiling.kDecayWorkspaceOffset = 0;
+            tiling.hWorkspaceOffset = 0;
+            tiling.cpWorkspaceOffset = 0;
+            workspaceSize = ctx_.libApiWorkSpaceSize;
+        } else {
+            const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
+            size_t workspaceOffset = ctx_.libApiWorkSpaceSize;
+            workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
 
-        tiling.vWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
-        workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
-                                                        chunkSize * vHeadDim * sizeof(float)));
+            tiling.vWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
+            workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
+                                                            chunkSize * vHeadDim * sizeof(float)));
 
-        tiling.vUpdateWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
-        workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
-                                                        chunkSize * vHeadDim * sizeof(uint16_t)));
+            tiling.vUpdateWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
+            workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
+                                                            chunkSize * vHeadDim * sizeof(uint16_t)));
 
-        tiling.kDecayWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
-        workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
-                                                        kHeadDim * vHeadDim * sizeof(float)));
+            tiling.kDecayWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
+            workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
+                                                            kHeadDim * vHeadDim * sizeof(float)));
 
-        tiling.hWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
-        workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
-                                                        kHeadDim * vHeadDim * sizeof(float)));
+            tiling.hWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
+            workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
+                                                            kHeadDim * vHeadDim * sizeof(float)));
 
-        tiling.cpWorkspaceOffset = static_cast<int64_t>(AlignUp(workspaceOffset));
-        if (tiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS) {
-            const size_t segments = tiling.cpSegments;
-            const size_t chainBytes = static_cast<size_t>(tiling.batch) * ctx_.vNumHead *
-                kHeadDim * vHeadDim * sizeof(float);
-            // FP32: M, B and seeds per segment, plus identity and product.
-            // BF16: M/B for internal segments, FP32 seeds, identity and product.
-            const size_t matrices = ctx_.cpStateFp32 ? (3 * segments + 2) * chainBytes
-                : (2 * (segments - 2) + (segments - 1) + 2) * chainBytes;
-            const size_t zeroUBytes = ctx_.cpStateFp32 ? chunkSize * vHeadDim * sizeof(uint16_t) : 0;
-            workspaceOffset = static_cast<size_t>(tiling.cpWorkspaceOffset) + matrices + zeroUBytes;
+            tiling.cpWorkspaceOffset = static_cast<int64_t>(AlignUp(workspaceOffset));
+            if (tiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS) {
+                const size_t segments = tiling.cpSegments;
+                const size_t chainBytes = static_cast<size_t>(tiling.batch) * ctx_.vNumHead *
+                    kHeadDim * vHeadDim * sizeof(float);
+                // FP32: M, B and seeds per segment, plus identity and product.
+                // BF16: M/B for internal segments, FP32 seeds, identity and product.
+                const size_t matrices = ctx_.cpStateFp32 ? (3 * segments + 2) * chainBytes
+                    : (2 * (segments - 2) + (segments - 1) + 2) * chainBytes;
+                const size_t zeroUBytes = ctx_.cpStateFp32 ? chunkSize * vHeadDim * sizeof(uint16_t) : 0;
+                workspaceOffset = static_cast<size_t>(tiling.cpWorkspaceOffset) + matrices + zeroUBytes;
+            }
+            workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
+            workspaceSize = workspaceOffset;
         }
-        workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
-        workspaceSize = workspaceOffset;
 
         tiling.seqlen = ctx_.seqlen;
         tiling.kNumHead = ctx_.kNumHead;

@@ -112,8 +112,8 @@ A6（`ascend960dt`，DAV_9201）由 `__NPU_ARCH__ == 9201` 编译期选择
 
 - 输入/输出和标量槽使用 `TOKEN_TILE=32`，摊薄 tile 级 descriptor、事件和 Mutex 开销；
 - FP32/BF16 State 均使用 4 个 bank，提高跨任务和跨 V 分块预取深度；
-- V-first 热循环按四行展开，匹配一长两短的向量发射结构。
+- V-first 热循环按四行单遍展开，匹配一长两短的向量发射结构。
 
-V=256 在 arch92 engine 内按 128 切片串行处理，与 V=128 共用 bank、VF 和同步路径。
+V=256 在 arch92 engine 内沿 V 切片为 2 个 128 列任务并行分发到 AIV 核，与 V=128 共用 bank、VF 和同步路径。
 布局常量与 UB 字节公式统一定义在 [recurrent_kda_struct.h](op_kernel/recurrent_kda_struct.h)，
 host 的 `PlanA6Ub()` 与 kernel 使用同一份定义。

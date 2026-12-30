@@ -79,7 +79,19 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
 
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicCoreNum = ascendcPlatform.GetCoreNumAic();
+    if (aicCoreNum == 0) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            context->GetNodeName(), "aicCoreNum", "0",
+            "platform must report at least one AIC core");
+        return ge::GRAPH_FAILED;
+    }
     size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    const double *scalePtr = attrPtr->GetAttrPointer<double>(CHUNK_FWD_O_ATTR_SCALE_IDX);
+    const int64_t *chunkSizePtr = attrPtr->GetAttrPointer<int64_t>(CHUNK_FWD_O_ATTR_CHUNK_SIZE_IDX);
+    if (scalePtr == nullptr || chunkSizePtr == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "attrs");
+        return ge::GRAPH_FAILED;
+    }
     const bool *useExp2Ptr = attrPtr->GetAttrPointer<bool>(CHUNK_FWD_O_ATTR_USE_EXP2_IDX);
     const bool useExp2 = useExp2Ptr != nullptr ? *useExp2Ptr : false;
     const bool *stateVFirstPtr = attrPtr->GetAttrPointer<bool>(CHUNK_FWD_O_ATTR_STATE_V_FIRST_IDX);
@@ -103,8 +115,8 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
         context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_G_IDX),
         context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_SEQLENS_IDX),
         context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_CHUNK_OFFSETS_IDX),
-        *(attrPtr->GetAttrPointer<double>(CHUNK_FWD_O_ATTR_SCALE_IDX)),
-        *(attrPtr->GetAttrPointer<int64_t>(CHUNK_FWD_O_ATTR_CHUNK_SIZE_IDX)),
+        *scalePtr,
+        *chunkSizePtr,
         dataType,
         gDataType,
         useExp2,
@@ -128,6 +140,10 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
 
     context->SetBlockDim(aicCoreNum);
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
+    if (currentWorkspace == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "workspace");
+        return ge::GRAPH_FAILED;
+    }
     currentWorkspace[0] = processor.GetWorkspaceSize();
     OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
 
