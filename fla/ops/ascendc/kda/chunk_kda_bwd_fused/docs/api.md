@@ -34,4 +34,4 @@ For mixed precision, the wrapper promotes raw G when needed and returns db and d
 
 For a short last chunk the first AIV stages a padded tile in workspace, repeats the final valid gate prefix and synchronizes with Cube and the second AIV. Varlen and partial-chunk launches reserve 94,720 bytes per task plus runtime workspace. Only valid rows are stored. For an odd chunk count the inactive lane of the last pair contributes no stores or atomic updates.
 
-See [L2Norm backward](l2norm_backward.md) for the row reduction. Public tests live in `tests/atk/chunk_kda_bwd_fused/`.
+Public tests live in `tests/atk/chunk_kda_bwd_fused/`.
