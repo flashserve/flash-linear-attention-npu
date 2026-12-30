@@ -315,6 +315,10 @@ def _prepare_inputs(
     )
 
 
+def _use_exp2(spec: dict) -> bool:
+    return _as_bool(spec.get("use_exp2", True))
+
+
 def _gate_cumsum(inputs: _PreparedInputs, spec: dict) -> torch.Tensor:
     layout = str(spec["layout"])
     g = _layout_to_bsnd(inputs.g, layout).to(
@@ -333,6 +337,7 @@ def _gate_cumsum(inputs: _PreparedInputs, spec: dict) -> torch.Tensor:
     else:
         gate = g
 
+    use_exp2 = _use_exp2(spec)
     gk = torch.empty_like(gate)
     cu = inputs.cu_seqlens
     chunk_size = int(spec["chunk_size"])
@@ -340,7 +345,8 @@ def _gate_cumsum(inputs: _PreparedInputs, spec: dict) -> torch.Tensor:
     for seq_start, seq_end in spans:
         for start in range(seq_start, seq_end, chunk_size):
             end = min(start + chunk_size, seq_end)
-            gk[:, start:end] = torch.cumsum(gate[:, start:end], dim=1) / math.log(2.0)
+            cumulative = torch.cumsum(gate[:, start:end], dim=1)
+            gk[:, start:end] = cumulative / math.log(2.0) if use_exp2 else cumulative
     return gk
 
 
@@ -366,11 +372,20 @@ def _stable_causal_scores(
     g: torch.Tensor,
     scale: float,
     operand_dtype: Optional[torch.dtype] = None,
+    *,
+    use_exp2: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     head_num, length, _ = q.shape
     qk = torch.zeros((head_num, length, length), dtype=q.dtype, device=q.device)
     kk = torch.zeros_like(qk)
     column_ids = torch.arange(length, device=q.device)
+
+    exp = torch.exp2 if use_exp2 else torch.exp
+    # A 16-row tile can span 75 natural-log units. The FP16 path uses
+    # BF16 for the two score operands only, matching the wide exponent range
+    # of the device score workspace. WY/state rounding stays in the input dtype.
+    if operand_dtype == torch.float16:
+        operand_dtype = torch.bfloat16
 
     # A safe gate step is bounded by 5. Shifting each 16-row query tile by
     # its final cumulative gate keeps both factors finite in float32 while
@@ -378,8 +393,8 @@ def _stable_causal_scores(
     for row_start in range(0, length, 16):
         row_end = min(row_start + 16, length)
         shift = g[:, row_end - 1 : row_end]
-        left_factor = torch.exp2(g[:, row_start:row_end] - shift)
-        right_factor = torch.exp2(shift - g[:, :row_end])
+        left_factor = exp(g[:, row_start:row_end] - shift)
+        right_factor = exp(shift - g[:, :row_end])
         right = k[:, :row_end] * right_factor
         q_left = q[:, row_start:row_end] * left_factor
         k_left = k[:, row_start:row_end] * left_factor
@@ -408,6 +423,7 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
     v = _layout_to_bsnd(inputs.v, layout)
     beta = _layout_to_bsnd(inputs.beta, layout, beta=True)
     gk = _gate_cumsum(inputs, spec)
+    exp = torch.exp2 if _use_exp2(spec) else torch.exp
     compute_dtype = torch.float64 if any(
         tensor is not None and tensor.dtype == torch.float64
         for tensor in (q, k, v, beta, inputs.A_log, inputs.dt_bias, inputs.initial_state)
@@ -464,10 +480,12 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
             beta_block = torch.sigmoid(beta_block)
         g_block = gk[batch_id, start:end].permute(1, 0, 2).to(compute_dtype)
 
-        exp_g = torch.exp2(g_block)
+        exp_g = exp(g_block)
         qg_block = q_block * exp_g
         k_exp = k_block * exp_g
-        qk, kk = _stable_causal_scores(q_block, k_block, g_block, float(spec["scale"]))
+        qk, kk = _stable_causal_scores(
+            q_block, k_block, g_block, float(spec["scale"]), use_exp2=_use_exp2(spec)
+        )
         strict = torch.ones((length, length), dtype=torch.bool, device=q.device).tril(-1)
         lhs = kk.mul(beta_block.unsqueeze(-1)).masked_fill(~strict, 0.0)
         eye = eye_cache.get(length)
@@ -479,11 +497,11 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
         w_block = torch.bmm(inverse, k_block * beta_block.unsqueeze(-1) * exp_g)
         u_block = torch.bmm(inverse, v_block * beta_block.unsqueeze(-1))
         last_g = g_block[:, -1]
-        kg_block = k_block * torch.exp2(last_g.unsqueeze(1) - g_block)
+        kg_block = k_block * exp(last_g.unsqueeze(1) - g_block)
         previous = state[seq_id if cu is not None else batch_id].clone()
         v_new_block = u_block - torch.bmm(w_block, previous)
         state[seq_id if cu is not None else batch_id] = (
-            torch.exp2(last_g).unsqueeze(-1) * previous
+            exp(last_g).unsqueeze(-1) * previous
             + torch.bmm(kg_block.transpose(1, 2), v_new_block)
         )
         out_block = (
@@ -545,6 +563,7 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
     v = _layout_to_bsnd(inputs.v, layout)
     beta = _layout_to_bsnd(inputs.beta, layout, beta=True)
     gk = _gate_cumsum(inputs, spec)
+    exp = torch.exp2 if _use_exp2(spec) else torch.exp
     compute_dtype = torch.float64 if any(
         tensor is not None and tensor.dtype == torch.float64
         for tensor in (
@@ -636,6 +655,7 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
                 g_block.unsqueeze(0),
                 float(spec["scale"]),
                 operand_dtype=operand_dtype,
+                use_exp2=_use_exp2(spec),
             )
             qk = qk.squeeze(0)
             kk = kk.squeeze(0)
@@ -644,7 +664,7 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
                 lhs + eyes[length], eyes[length], upper=False
             )
 
-            exp_g = torch.exp2(g_block)
+            exp_g = exp(g_block)
             inverse_typed = quantize_intermediate(inverse)
             qk_typed = quantize_intermediate(qk)
             k_weighted = quantize_intermediate(
@@ -656,7 +676,7 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
             last_g = g_block[-1]
             qg_block = quantize_intermediate(q_block * exp_g)
             kg_block = quantize_intermediate(
-                k_block * torch.exp2(last_g[None, :] - g_block)
+                k_block * exp(last_g[None, :] - g_block)
             )
             state_index = seq_id if cu is not None else batch_id
             previous = state[state_index].clone()
@@ -666,7 +686,7 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
             v_new_block = u_typed - w_typed @ previous_typed
             v_new_typed = quantize_intermediate(v_new_block)
             state[state_index] = (
-                torch.exp2(last_g)[:, None] * previous
+                exp(last_g)[:, None] * previous
                 + kg_block.T @ v_new_typed
             )
             out_block = (
@@ -831,6 +851,7 @@ def _public_kwargs(inputs: _PreparedInputs, spec: dict) -> dict:
         "disable_recompute": _as_bool(spec["disable_recompute"]),
         "return_intermediate_states": _as_bool(spec["return_intermediate_states"]),
         "state_v_first": _as_bool(spec["state_v_first"]),
+        "use_exp2": _use_exp2(spec),
         "epsilon": float(spec.get("epsilon", 1e-6)),
         "use_qk_l2norm_in_kernel": _as_bool(spec.get("use_qk_l2norm_in_kernel", False)),
         "use_beta_sigmoid_in_kernel": _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)),
@@ -852,6 +873,8 @@ def _run_positive_npu(inputs: _PreparedInputs, spec: dict):
 
         return npu_chunk_kda_fwd(*args, **_public_kwargs(inputs, spec))
     if route == "direct_launch":
+        if not _use_exp2(spec):
+            raise ValueError("direct_launch requires use_exp2=True")
         import ascend_ops  # noqa: F401
 
         gk = _gate_cumsum(inputs, spec).permute(0, 2, 1, 3).contiguous()
