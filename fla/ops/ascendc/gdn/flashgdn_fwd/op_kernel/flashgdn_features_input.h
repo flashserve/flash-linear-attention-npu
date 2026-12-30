@@ -127,10 +127,14 @@ __aicore__ inline void PrepareQk(const __gm__ FlashGdnFwdTilingData &t, const Bu
             Normalize(raw, rstd, rows);
             Fence<HardEvent::V_MTE3>();
             auto hat = Gm<bfloat16_t>(kind == 0 ? x.qHat : x.kHat);
-            CopyRows<true>(hat[bth * 128], raw, rows, 128, heads * 128, 128);
             if (t.features & kKeep) {
+                CopyRows<true>(hat[bth * 128], raw, rows, 128, heads * 128, 128);
                 auto dst = Gm<float>(kind == 0 ? x.qRstd : x.kRstd);
                 CopyRows<true>(dst[bht], rstd, 1, rows, rows, kRows);
+            } else {
+                // 私有结果按窗口实际长度紧排。打分 AIC 和 AIV 随后都按头连续读。
+                const uint64_t local = (batch * heads + head) * tokens + row;
+                DataCopy(hat[local * 128], raw, rows * 128);
             }
         }
     }

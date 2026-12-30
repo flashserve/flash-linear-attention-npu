@@ -81,9 +81,9 @@ inline bool PlanWorkspace(FlashGdnFwdTilingData &t, uint64_t chains, uint64_t sy
         if (!AppendRegion(end, t.normQOffset, bytes) || !AppendRegion(end, t.normKOffset, bytes)) return false;
     }
     if (privateGate && !AppendRegion(end, t.gateOffset, rows * t.valueHeads * sizeof(float))) return false;
-    // 切口只可能落在一条序列中。导出 h 时直接用下一块首态，否则另存一份 BF16 状态。
+    // 导出 h 时复用下一块首态；否则按头暂存。packed 窗首和窗尾可能是两条不同的链。
     if (t.windowChunks < t.chunks && !(t.features & kHistory) &&
-        !AppendRegion(end, t.carryOffset, t.valueHeads * kSeedBytes)) return false;
+        !AppendRegion(end, t.carryOffset, (t.isVarlen ? 2 : 1) * t.valueHeads * kSeedBytes)) return false;
     if (t.features & (kVFirst | kBf16State)) {
         const uint64_t bytes = chains * FlashGdn::kHeadDim * FlashGdn::kHeadDim * sizeof(float);
         if (t.hasInitialState && !AppendRegion(end, t.seedKvOffset, bytes)) return false;

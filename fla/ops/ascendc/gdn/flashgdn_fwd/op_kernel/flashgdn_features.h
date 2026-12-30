@@ -25,12 +25,12 @@ struct Buffers {
 // stay unchanged, even when the private token-major buffers cover fewer rows.
 struct Window {
     uint64_t first, sequences, batches, start, rows, skip;
-    bool spill;
+    bool spill, odd;
 
     __aicore__ inline uint64_t Select(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x, uint64_t pos)
     {
         first = start = skip = 0;
-        spill = false;
+        spill = odd = false;
         batches = t.batch;
         sequences = t.sequenceCount;
         rows = t.tokens;
@@ -52,6 +52,7 @@ struct Window {
             return spill ? capacity : t.chunks - skip;
         }
         AscendC::GlobalTensor<int64_t> cu, indices;
+        odd = (pos / capacity) & 1U;
         cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(x.cu));
         indices.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(x.indices));
         const uint64_t end = pos + capacity < t.chunks ? pos + capacity : t.chunks;

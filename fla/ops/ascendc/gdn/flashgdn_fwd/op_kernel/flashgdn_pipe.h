@@ -56,9 +56,9 @@ struct Plan {
     AscendC::GlobalTensor<int64_t> historyBases;
     DeviceAddress history = nullptr;
     uint64_t chunks;
-    uint32_t rowBase, windowRows, skip;
+    uint32_t rowBase, windowRows, skip, keyPitch;
     bool spill, prefixed;
-    DeviceAddress carry;
+    DeviceAddress carryIn, carryOut;
     uint32_t mask;
     float scale;
 
@@ -77,14 +77,28 @@ struct Plan {
         windowRows = w.rows;
         skip = w.skip;
         spill = w.spill;
-        carry = user + t.carryOffset;
+        carryIn = user + t.carryOffset;
+        carryOut = carryIn;
+        if (t.isVarlen && t.carryOffset) {
+            // 两条被截断的链可能在不同核并发，读前一窗和写下一窗不可共用地址。
+            const uint64_t bank = uint64_t(hv) * kSeedBytes;
+            if (w.odd) carryIn += bank;
+            else carryOut += bank;
+        }
         chains = uint64_t(seqs) * hv;
         packed = t.isVarlen;
         hasSeed = t.hasInitialState;
         scale = t.scale;
         mask = t.tokenMajorMask;
-        if (t.features & Features::kNorm) mask |= 3;
+        keyPitch = tokens;
         prefixed = t.features & Features::kKeep;
+        if (t.features & Features::kNorm) {
+            if (prefixed) mask |= 3;
+            else {
+                mask &= ~3U;
+                keyPitch = windowRows;
+            }
+        }
         if (prefixed || (t.features & Features::kGate)) mask |= 8;
         if (t.features & Features::kSigmoid) mask |= 16;
         if (packed) cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(seq) + w.first);
@@ -130,8 +144,9 @@ struct Plan {
     }
     __aicore__ inline uint64_t Row(uint64_t batch, uint32_t row, uint32_t head, uint32_t heads, uint32_t bit) const
     {
-        return batch * tokens * heads + ((mask & bit) ? uint64_t(row) * heads + head :
-                                                        uint64_t(head) * tokens + row);
+        const uint32_t pitch = bit <= 2 ? keyPitch : tokens;
+        return batch * pitch * heads + ((mask & bit) ? uint64_t(row) * heads + head :
+                                                        uint64_t(head) * pitch + row);
     }
     __aicore__ inline void Bind(Job &j, uint32_t s, uint32_t h, uint32_t start,
                                uint32_t length, uint32_t c) const
@@ -320,12 +335,12 @@ struct Plan {
                     // Only one sequence straddles a cut. Its next block reads the
                     // same BF16 state the old in-window L1 hand-off would use.
                     if (j.first && skip && s == 0) {
-                        j.seed = snapshot ? snapshot : carry + uint64_t(head) * kSeedBytes;
+                        j.seed = snapshot ? snapshot : carryIn + uint64_t(head) * kSeedBytes;
                     }
                     if (j.last && spill && s + 1 == seqs) {
                         j.ht = nullptr;
                         j.nextHistory = snapshot ? snapshot + uint64_t(hv) * kSeedBytes :
-                                                   carry + uint64_t(head) * kSeedBytes;
+                                                   carryOut + uint64_t(head) * kSeedBytes;
                     } else if (snapshot && !j.last) {
                         snapshot += uint64_t(hv) * kSeedBytes;
                         j.nextHistory = snapshot;
