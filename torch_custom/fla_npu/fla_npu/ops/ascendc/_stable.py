@@ -1306,8 +1306,13 @@ def npu_gdn_recoverssm_commit_compact_fused(
             launch(call, state_indices, final_state_indices, state_commit_lens,
                    boundary_state_indices, boundary_recovery_lens, boundary_commit_lens,
                    null_block_id, align_mode, _current_stream_ptr())
-        except BaseException:
+        except BaseException as error:
             discard(state_indices, call)
+            # Keep the public dtype exception after native descriptor validation.
+            if isinstance(error, RuntimeError) and str(error).startswith(
+                "fla_npu(stable): aclnnInplaceGdnRecoverssmCommitCompactFusedGetWorkspaceSize failed: 161002"
+            ):
+                raise ValueError(str(error)) from error
             raise
     # Empty plans also require Host validation, but do not mutate either state.
     if state_indices.shape != (0,):

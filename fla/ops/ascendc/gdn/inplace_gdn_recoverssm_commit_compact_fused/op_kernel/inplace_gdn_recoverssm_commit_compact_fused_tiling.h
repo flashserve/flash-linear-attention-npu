@@ -8,4 +8,7 @@ struct GdnCommitTiling {
     int32_t nullId;
     uint32_t bf16, hasBoundaryLength;
     uint32_t tasks, keyHeads;
+    // Keep the following TensorList descriptors aligned for 64-bit GM loads.
+    uint32_t reserved;
 };
+static_assert(sizeof(GdnCommitTiling) % sizeof(uint64_t) == 0, "TensorList alignment");

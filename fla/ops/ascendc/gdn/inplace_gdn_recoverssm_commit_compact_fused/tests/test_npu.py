@@ -53,13 +53,15 @@ class InstalledTest(unittest.TestCase):
         self.assertTrue(np.all(ratios <= [10, 2, 2, 2]), ratios)
         # Both invalid plans must be rejected by the native call before mutation.
         versions = [x._version for group in groups[:2] for x in group]
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(ValueError, "161002"):
             commit(*groups, vectors[0].long(), *vectors[1:], 0, align)
-        with self.assertRaises(RuntimeError):
-            commit(*groups, *vectors, 2**31, align)
+        # Repeating the same failed query must not hit a cached executor.
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "(?s)561002.*null_block_id"):
+                commit(*groups, *vectors, 2**31, align)
         empty = [x[:0] if x is not None else None for x in vectors]
         self.assertIsNone(commit(*groups, *empty, 0, align))
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(ValueError, "161002"):
             commit(*groups, empty[0].long(), *empty[1:], 0, align)
         self.assertEqual([x._version for group in groups[:2] for x in group], versions)
 
