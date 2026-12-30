@@ -160,10 +160,11 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     context->SetBlockDim(blocks);
     auto *workspace = context->GetWorkspaceSizes(1);
     if (!workspace) return ge::GRAPH_FAILED;
-    workspace[0] = 0;
-    if (ranges || seqLen % 32 != 0) {
-        workspace[0] = platform.GetLibApiWorkSpaceSize() + size_t(tasks) * 94720;
-    }
+    // Multi-sequence heads require one partial per AIV (padded dA + 128 dBias).
+    const size_t partialBytes = sequences > 1 ? 2 * 144 * sizeof(float) : 0;
+    const size_t tailBytes = (ranges || seqLen % 32 != 0) ? 94720 : 0;
+    const size_t bytes = size_t(tasks) * (partialBytes + tailBytes);
+    workspace[0] = bytes ? platform.GetLibApiWorkSpaceSize() + bytes : 0;
 
     ChunkKdaBwdFusedTilingData tiling;
     tiling.set_seqLen(seqLen);

@@ -33,6 +33,7 @@ public:
     uint64_t rawG_gm = 0, beta_gm = 0, aLog_gm = 0, dtBias_gm = 0;
     uint64_t q_rstd_gm = 0, k_rstd_gm = 0;
     uint64_t dq_gm = 0, dk_gm = 0, dv_gm = 0, db_gm = 0, dg_gm = 0;
+    __gm__ float *gatePartial = nullptr;
     uint64_t dA_gm = 0, dBias_gm = 0;
 
     // Shared AIV buffer/layout helpers and V2 Prepare vector microtasks.
@@ -355,7 +356,13 @@ public:
     static constexpr uint32_t FQ_RSTD = 27232;
     static constexpr uint32_t FK_RSTD = 27296;
     static constexpr uint32_t FV_RSTD_BYTES = 27360;
-    static_assert(FV_RSTD_BYTES <= 27 * 1024, "rstd must fit the existing fin_vec_in slot");
+    // Each 27 KiB Finalize slot has 288 free bytes. Keep the even and odd
+    // dBias channels separately and accumulate dA after the even channels.
+    static_assert(FV_RSTD_BYTES + 72 * sizeof(float) <= 27 * 1024);
+    __aicore__ inline AscendC::LocalTensor<float> GateSum(uint32_t slot)
+    {
+        return KdaUB<float>(slot, 27 * 1024)[FV_RSTD_BYTES / sizeof(float)];
+    }
 
     template <typename T>
     __aicore__ inline __ubuf__ T *KdaVecPtr(AscendC::LocalTensor<uint8_t> &base, uint32_t offset)
@@ -1170,7 +1177,8 @@ public:
     {
         auto base = KdaUB<uint8_t>(fin_vec_in, FV_BYTES);
         auto *out = KdaUBPtr<float>(gate_out, 1024);
-        const int64_t chunk = KdaChunk(loop_id, LANE);
+        auto *even = reinterpret_cast<__ubuf__ float *>(GateSum(Layout::fin_vec_in).GetPhyAddr());
+        auto *odd = reinterpret_cast<__ubuf__ float *>(GateSum(fin_vec_in_u1).GetPhyAddr());
         auto *remote = KdaUBPtr<float>(gate_suffix_remote, 512);
         auto *dgPre = KdaUBPtr<float>(fin_dg_intra, 8 * 1024);
         auto *dg = KdaUBPtr<bfloat16_t>(fin_dg, 4 * 1024);
@@ -1264,7 +1272,19 @@ public:
             }
             RegTensor<float> sumA;
             ReduceSum(sumA, totalA, full);
-            DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(out, sumA, full);
+            RegTensor<float> prevEven, prevOdd, prevA;
+            LoadAlign(prevEven, even);
+            LoadAlign(prevOdd, odd);
+            LoadIn<float, true>(prevA, even + 64);
+            Add(dbias0, dbias0, prevEven, full);
+            Add(dbias1, dbias1, prevOdd, full);
+            Add(sumA, sumA, prevA, full);
+            StoreAlign(even, dbias0, full);
+            StoreAlign(odd, dbias1, full);
+            DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(even + 64, sumA, full);
+            uint32_t count = 16;
+            MaskReg first = UpdateMask<float>(count);
+            StoreAlign(out, sumA, first);
             KdaStoreF32(out + 16, dbias0, dbias1, full);
         }
     }
@@ -1350,9 +1370,18 @@ public:
     template <int LANE>
     __aicore__ inline void store_gate_impl(int loop_id, uint32_t gate_out)
     {
-        if (2 * loop_id + LANE >= chunkNum)
+        // Reverse scan: only chunk 0 holds the complete sum for this AIV.
+        if (2 * loop_id + LANE != chunkNum - 1)
             return;
         auto src = KdaUB<float>(gate_out, 1024);
+        if (gatePartial != nullptr) {
+            AscendC::GlobalTensor<float> dst;
+            dst.SetGlobalBuffer(gatePartial + KdaSubBlock() * GateWidth);
+            AscendC::DataCopy(dst, src, GateWidth);
+            return;
+        }
+        // One sequence: exactly two FP32 contributions to each zeroed output.
+        // Swapping the two operands leaves their sum unchanged.
         AscendC::GlobalTensor<float> dA, dbias;
         dA.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dA_gm) + KdaHead());
         dbias.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dBias_gm) + KdaHead() * 128);

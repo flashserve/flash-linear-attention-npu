@@ -100,14 +100,25 @@ __aicore__ inline void RunTask(uint64_t task, const __gm__ ChunkKdaBwdFusedTilin
     kernel.dv_gm = reinterpret_cast<uint64_t>(dv);
     kernel.db_gm = reinterpret_cast<uint64_t>(db);
     kernel.dg_gm = reinterpret_cast<uint64_t>(dg);
-    kernel.dA_gm = reinterpret_cast<uint64_t>(dA);
-    kernel.dBias_gm = reinterpret_cast<uint64_t>(dBias);
-    kernel.seq.Init(task, kernel.headNum, kernel.seqlen, ranges, workspace);
+    GM_ADDR tail = workspace;
+    if (td->taskCount > td->headNum)
+        tail += td->taskCount * 2 * GateWidth * sizeof(float);
+    kernel.seq.Init(task, kernel.headNum, kernel.seqlen, ranges, tail);
     kernel.chunkNum = ranges ? (kernel.seq.length + 31) / 32 : td->chunkNum;
     if (kernel.chunkNum == 0) return;
     if (kernel.seq.tail)
         StageTail<Wide>(kernel);
 #ifdef __DAV_C310_VEC__
+    if (td->taskCount == td->headNum) {
+        kernel.dA_gm = reinterpret_cast<uint64_t>(dA);
+        kernel.dBias_gm = reinterpret_cast<uint64_t>(dBias);
+    } else {
+        const uint64_t sequences = td->taskCount / td->headNum;
+        const uint64_t slot = kernel.seq.head * sequences + task / td->headNum;
+        kernel.gatePartial = reinterpret_cast<__gm__ float *>(workspace) + slot * 2 * GateWidth;
+    }
+    AscendC::Duplicate(kernel.GateSum(kernel.fin_vec_in), 0.0f, 72);
+    AscendC::Duplicate(kernel.GateSum(kernel.fin_vec_in_u1), 0.0f, 64);
     // Zero the persistent dH once per head before the reverse scan.
     AscendC::Duplicate(kernel.template KdaUB<float>(30, 32 * 1024), 0.0f, 8192);
     AscendC::Duplicate(kernel.template KdaUB<bfloat16_t>(kernel.dhu_state, 16 * 1024), static_cast<bfloat16_t>(0),
@@ -121,6 +132,40 @@ __aicore__ inline void RunTask(uint64_t task, const __gm__ ChunkKdaBwdFusedTilin
 #endif
     kernel.Process((kernel.chunkNum + 1) / 2);
 }
+
+#ifdef __DAV_C310_VEC__
+// One writer per head, always reducing in (sequence, subblock) order.
+__aicore__ inline void ReduceGate(GM_ADDR partials, GM_ADDR dA, GM_ADDR dBias,
+                                  const __gm__ ChunkKdaBwdFusedTilingData *td)
+{
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::SyncAll<true>();
+    AscendC::GlobalTensor<float> src, da, bias;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(partials));
+    da.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dA));
+    bias.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dBias));
+    constexpr uint32_t tile = 64;
+    AscendC::LocalTensor<float> sum(AscendC::TPosition::VECCALC, 0, GateWidth);
+    AscendC::LocalTensor<float> buf(AscendC::TPosition::VECCALC, 1024, tile * GateWidth);
+    const uint64_t rows = 2 * (td->taskCount / td->headNum);
+    for (uint64_t h = AscendC::GetBlockIdx(); h < td->headNum; h += 2 * td->blockNum) {
+        AscendC::Duplicate(sum, 0.0f, GateWidth);
+        for (uint64_t start = 0; start < rows; start += tile) {
+            const uint32_t n = rows - start < tile ? rows - start : tile;
+            AscendC::DataCopy(buf, src[(h * rows + start) * GateWidth], n * GateWidth);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            for (uint32_t i = 0; i < n; ++i) {
+                AscendC::Add(sum, sum, buf[i * GateWidth], GateWidth);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        AscendC::DataCopyPad(da[h], sum, AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0});
+        AscendC::DataCopy(bias[h * 128], sum[16], 128);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+}
+#endif
 } // namespace
 #endif
 
@@ -158,6 +203,11 @@ chunk_kda_bwd_fused(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk, G
                            h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
         }
     }
+#ifdef __DAV_C310_VEC__
+    if (tilingData->taskCount > tilingData->headNum) {
+        ReduceGate(scratch, dA, dBias, tilingData);
+    }
+#endif
 #else
     (void)tiling;
 #endif

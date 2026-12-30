@@ -2,6 +2,8 @@
 #include "kernel_operator.h"
 
 namespace KdaBackward {
+// One FP32 dA (padded to 16) and 128 FP32 dBias values per AIV.
+constexpr uint32_t GateWidth = 144;
 // One task owns one sequence/head. Only its last partial chunk uses scratch.
 enum Tile : uint32_t {
     Q = 0,
