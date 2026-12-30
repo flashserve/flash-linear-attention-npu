@@ -26,11 +26,13 @@ class ChunkKdaBwdPrepareCube {
 public:
     __aicore__ inline void Init(
         GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
-        GM_ADDR cu, GM_ADDR indices, const ChunkKdaBwdPrepareTilingData *tiling)
+        GM_ADDR cu, GM_ADDR indices, const ChunkKdaBwdPrepareTilingData *tiling,
+        bool doTokenMajor = false)
     {
         tiling_ = tiling;
         cu_ = cu;
         indices_ = indices;
+        doTokenMajor_ = doTokenMajor;
         aqk_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(aqk));
         vNew_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(vNew));
         dO_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dO));
@@ -116,9 +118,13 @@ private:
         const uint32_t rows = static_cast<uint32_t>(chunk.validRows);
         const uint32_t s = work.slot;
         const int64_t tokenOffset = TokenOutputOffset(*tiling_, chunk, work.head, kDim);
+        const int64_t doOffset = doTokenMajor_
+            ? ((chunk.batchIndex * tiling_->T + chunk.tokenStart) * tiling_->NV + work.head) * kDim
+            : tokenOffset;
+        const uint32_t doGmCols = doTokenMajor_ ? static_cast<uint32_t>(tiling_->NV * kDim) : kDim;
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ownerFree_[s]);
         CopyInput<LayoutRM, typename TileCopyA::LayoutTagL1A>(
-            Owner(resource, s, kDoOffset), dO_[tokenOffset], rows, kDim, kRows, kDim, kRows, kDim);
+            Owner(resource, s, kDoOffset), dO_[doOffset], rows, kDim, kRows, doGmCols, kRows, kDim);
         // Column-major [128,M] describes vNew[M,128].T without a GM transpose.
         CopyInput<LayoutCM, typename TileCopyA::LayoutTagL1B>(
             Owner(resource, s, kVNewOffset), vNew_[tokenOffset], kDim, rows, kDim, kRows, kDim, kRows);
@@ -268,6 +274,7 @@ private:
     const ChunkKdaBwdPrepareTilingData *tiling_ = nullptr;
     GM_ADDR cu_ = nullptr;
     GM_ADDR indices_ = nullptr;
+    bool doTokenMajor_ = false;
     uint64_t matmulStep_ = 0;
     AscendC::GlobalTensor<bfloat16_t> aqk_, vNew_, dO_, h_;
     AscendC::TEventID ownerFree_[kSlots], inputReady_[kSlots];

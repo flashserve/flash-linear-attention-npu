@@ -32,11 +32,11 @@ __global__ __aicore__ void chunk_kda_bwd_prepare(
     if ASCEND_IS_AIC {
         if (tilingData.stateVFirst != 0) {
             KDA::Arch92::ChunkKdaBwdPrepareCube<true> cube;
-            cube.Init(aqk, vNew, dO, h, cuSeqlens, chunkIndices, &tilingData);
+            cube.Init(aqk, vNew, dO, h, cuSeqlens, chunkIndices, &tilingData, DO_TOKEN_MAJOR);
             cube.Process();
         } else {
             KDA::Arch92::ChunkKdaBwdPrepareCube<false> cube;
-            cube.Init(aqk, vNew, dO, h, cuSeqlens, chunkIndices, &tilingData);
+            cube.Init(aqk, vNew, dO, h, cuSeqlens, chunkIndices, &tilingData, DO_TOKEN_MAJOR);
             cube.Process();
         }
     }

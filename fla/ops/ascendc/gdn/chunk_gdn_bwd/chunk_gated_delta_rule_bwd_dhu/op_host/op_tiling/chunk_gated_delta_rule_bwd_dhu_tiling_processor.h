@@ -404,22 +404,7 @@ private:
             dOShape.GetDim(DIM_2) == dvShape.GetDim(DIM_1) &&
             dOShape.GetDim(DIM_3) == dvShape.GetDim(DIM_3) &&
             dvShape.GetDim(DIM_1) != dvShape.GetDim(DIM_2);
-        if (ctx_.isArch92 && tokenMajorLayout) {
-            const std::string actualLayout =
-                "dO=[" + std::to_string(dOShape.GetDim(DIM_0)) + "," +
-                std::to_string(dOShape.GetDim(DIM_1)) + "," +
-                std::to_string(dOShape.GetDim(DIM_2)) + "," +
-                std::to_string(dOShape.GetDim(DIM_3)) + "],dv=[" +
-                std::to_string(dvShape.GetDim(DIM_0)) + "," +
-                std::to_string(dvShape.GetDim(DIM_1)) + "," +
-                std::to_string(dvShape.GetDim(DIM_2)) + "," +
-                std::to_string(dvShape.GetDim(DIM_3)) + "]";
-            OP_LOGE_FOR_INVALID_FORMATS_WITH_REASON(
-                ctx_.nodeName, "dO,dv", actualLayout.c_str(),
-                "Ascend960DT requires matching non-token-major [B,HV,T,V] layouts");
-            return ge::GRAPH_FAILED;
-        }
-        doTokenMajor_ = ctx_.isArch35 && tokenMajorLayout;
+        doTokenMajor_ = (ctx_.isArch35 || ctx_.isArch92) && tokenMajorLayout;
         if (doTokenMajor_) {
             dOShape = dvShape;
         }

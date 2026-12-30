@@ -80,7 +80,7 @@ public:
             dOShape.GetDim(base + 1) == vNewShape.GetDim(base) &&
             dOShape.GetDim(base + 2) == vNewShape.GetDim(base + 2) &&
             vNewShape.GetDim(base) != vNewShape.GetDim(base + 1);
-        ctx_.doTokenMajor = ctx_.isA5 && transposedNonSquare &&
+        ctx_.doTokenMajor = (ctx_.isA5 || ctx_.isA6) && transposedNonSquare &&
             ((tiling_.inputLayout == KDA::BNSD && !variable) ||
              (tiling_.inputLayout == KDA::NTD && variable));
         KDA::TokenShape a, v, o;
@@ -109,15 +109,15 @@ public:
         if (variable && a.B != 1) {
             return FailValue("B", std::to_string(a.B), "variable-length inputs require B=1");
         }
-        if (ctx_.isA5 && (KDA::SequenceMajorLayout(tiling_.inputLayout) || variable != rank3))
+        if ((ctx_.isA5 || ctx_.isA6) && (KDA::SequenceMajorLayout(tiling_.inputLayout) || variable != rank3))
             return FailCapability("layout",
                                   KDA::SequenceMajorLayout(tiling_.inputLayout) ? "sequence-major" : "batch-major",
-                                  "A5 supports fixed BNSD or variable NTD only");
-        // CATLASS A5 TileCopy currently narrows the GM row stride to uint32_t.
-        if (ctx_.isA5 && (KDA::SequenceMajorLayout(tiling_.inputLayout) || ctx_.doTokenMajor) &&
+                                  "A5/A6 supports fixed BNSD or variable NTD only");
+        // CATLASS A5/A6 TileCopy currently narrows the GM row stride to uint32_t.
+        if ((ctx_.isA5 || ctx_.isA6) && (KDA::SequenceMajorLayout(tiling_.inputLayout) || ctx_.doTokenMajor) &&
              a.H > std::numeric_limits<uint32_t>::max() / 128) {
             return FailValue("HK", std::to_string(a.H),
-                             "token row stride exceeds the uint32 range on A5");
+                             "token row stride exceeds the uint32 range on A5/A6");
         }
         auto h = ctx_.hShape->GetStorageShape();
         if (h.GetDimNum() != (rank3 ? 4 : 5)) {
