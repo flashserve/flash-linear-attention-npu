@@ -185,8 +185,13 @@ static bool UseChunk64FusedPath(const ChunkGatedDeltaRuleFwdParams &params)
 
 static bool UsePreparePath(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    if (IsAscend950() || IsAscend960DT()) {
-        // A5 and A6 use the same shape contract to select Prepare/H/O.
+    if (IsAscend960DT()) {
+        // A6 Prepare/H/O supports any positive integer GVA ratio Hv % Hk == 0.
+        int64_t hq = 0;
+        int64_t hv = 0;
+        return GetA5Chunk64Heads(params, hq, hv) && hv >= hq && hv % hq == 0;
+    }
+    if (IsAscend950()) {
         int64_t hq = 0;
         int64_t hv = 0;
         return GetA5Chunk64Heads(params, hq, hv) &&
@@ -633,7 +638,7 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
     if (isAscend960DT && !usePrepare) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "unsupported combination",
-            "DAV_9201 Prepare/H/O requires rank-4 BF16 q/k/v, K=V=128, chunkSize=64 and Hv/Hk in [1,16]");
+            "DAV_9201 Prepare/H/O requires rank-4 BF16 q/k/v, K=V=128, chunkSize=64 and Hv divisible by Hk");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (usePrepare) {

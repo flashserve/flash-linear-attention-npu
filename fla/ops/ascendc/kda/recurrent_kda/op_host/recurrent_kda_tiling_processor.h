@@ -694,7 +694,8 @@ private:
                     OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "scale",
                         std::to_string(tiling.scale), "must be a finite FP32 value"),
                     return ge::GRAPH_FAILED);
-        OP_CHECK_IF(tiling.safeGate && (ctx_.isA5 ? !(tiling.lowerBound >= -5.0f && tiling.lowerBound < 0.0f) :
+        OP_CHECK_IF(tiling.safeGate && ((ctx_.isA5 != 0 || ctx_.isA6 != 0) ?
+                                             !(tiling.lowerBound >= -5.0f && tiling.lowerBound < 0.0f) :
                                              (tiling.lowerBound < -5.0f || tiling.lowerBound >= 0.0f)),
                     OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "lower_bound",
                         std::to_string(tiling.lowerBound), "must be in [-5, 0) when safe_gate is true"),

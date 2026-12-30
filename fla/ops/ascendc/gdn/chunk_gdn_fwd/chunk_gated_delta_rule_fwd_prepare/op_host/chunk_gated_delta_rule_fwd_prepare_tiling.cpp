@@ -180,9 +180,10 @@ static ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepare(gert::TilingContext 
         return ge::GRAPH_FAILED;
     }
     const int64_t hRatio = HV / HK;
-    if (hRatio < 1 || hRatio > 16) {
+    if (hRatio < 1 || (!isAscend9201 && hRatio > 16)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "Hv/Hk", std::to_string(hRatio), "Hv/Hk must be in [1,16]");
+            OP_NAME, "Hv/Hk", std::to_string(hRatio),
+            isAscend9201 ? "Hv/Hk must be >= 1" : "Hv/Hk must be in [1,16]");
         return ge::GRAPH_FAILED;
     }
     if (qDtype != ge::DT_BF16) {
