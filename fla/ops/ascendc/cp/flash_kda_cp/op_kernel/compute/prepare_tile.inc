@@ -2,6 +2,25 @@
 // Included inside FlashKdaCp by flash_kda_cp.h. Keep declaration order.
 // Prepare accesses only the current worker's scratch. Its local task
 // and workspace indices start at zero, independent of the physical block.
+// Keep the bounded-gate hot path free of per-tile fallback decisions.
+// Both variants use the same TPipe, Cube code, message order and GM slots.
+template<uint32_t Gate, bool OnePhysicalHead, bool NegateRhsK, bool aligned>
+__aicore__ __attribute__((noinline)) void PrepareUnbounded(
+    const KdaPrepare::PrepareKernelArgs& args, TPipe *pipe
+#ifdef FLA_CP_OVERLAP_SCAN
+    , GM_ADDR rows, uint32_t rowHeads
+#endif
+) {
+    using PrepareVector = KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK>;
+#ifdef FLA_CP_OVERLAP_SCAN
+    PrepareVector vector(args, rows, rowHeads);
+#else
+    PrepareVector vector(args);
+#endif
+    vector.Init(args, pipe, true);
+    vector.template Process<aligned>();
+}
+
 template<uint32_t Gate, bool OnePhysicalHead = false, bool NegateRhsK = false>
 #ifdef FLA_CP_OVERLAP_SCAN
 __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args, GM_ADDR rows = nullptr, uint32_t rowHeads = 0)
@@ -16,7 +35,17 @@ __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
     constexpr bool aligned = false;
 #endif
     if ASCEND_IS_AIV {
-        using PrepareVector = KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK>;
+#ifdef FLA_CP_EXTENDED
+        if (args.tiling.gateMode != 2) {
+            PrepareUnbounded<Gate,OnePhysicalHead,NegateRhsK,aligned>(args,&pipe
+#ifdef FLA_CP_OVERLAP_SCAN
+                , rows,rowHeads
+#endif
+            );
+            return;
+        }
+#endif
+        using PrepareVector = KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK, true>;
 #ifdef FLA_CP_OVERLAP_SCAN
         PrepareVector vector(args, rows, rowHeads);
 #else

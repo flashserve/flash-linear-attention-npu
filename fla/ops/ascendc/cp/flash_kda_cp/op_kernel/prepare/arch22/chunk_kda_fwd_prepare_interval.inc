@@ -4,7 +4,7 @@
 // nonpositive steps no smaller than -8 the positive factor is at most
 // exp(64). Earlier keys can only attenuate. A signed gate can also amplify
 // earlier keys, so use the interval path if any positive step is present.
-__aicore__ inline bool NeedsIntervals() {
+__aicore__ __attribute__((noinline)) bool NeedsIntervals() {
     const uint32_t rows=w_.rows;
     auto lo=work_,hi=work_[128];
     WholeReduceMin(lo,g_,64,2*rows,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);
@@ -26,7 +26,7 @@ __aicore__ inline bool NeedsIntervals() {
 
 // Preserve natural log steps in g_ through both RHS and score construction.
 // The public prefix is consumed before work_[0:8192] becomes the RHS factor.
-__aicore__ inline void IntervalPrefix() {
+__aicore__ __attribute__((noinline)) void IntervalPrefix() {
     Adds(work_,g_,0.0F,128);VBarrier();
     for(uint32_t i=128;i<w_.rows*128;i+=128) {
         Add(work_[i],work_[i-128],g_[i],128);VBarrier();
@@ -39,7 +39,7 @@ __aicore__ inline void IntervalPrefix() {
 // Both lanes must still publish the same Cube slots and early notification.
 // Unscaled operands keep the speculative score task finite. Its result is
 // replaced after the usual Raw handoff, before any inverse or cache store.
-__aicore__ inline void IntervalPayload(uint32_t slot) {
+__aicore__ __attribute__((noinline)) void IntervalPayload(uint32_t slot) {
     const uint32_t bands=(w_.rows+15)/16;
     VToMte3();
     Store(a_.workspace+base_+Payload,0,q_,bands*2048);
@@ -54,7 +54,7 @@ __aicore__ inline void IntervalPayload(uint32_t slot) {
     DrainStores();
 }
 
-__aicore__ inline void IntervalSuffix() {
+__aicore__ __attribute__((noinline)) void IntervalSuffix() {
     uint32_t last=(w_.rows-1)*128;
     Duplicate(work_[last],0.0F,128);VBarrier();
     for(uint32_t i=last;i>0;i-=128) {
@@ -77,7 +77,7 @@ __aicore__ inline void IntervalDot(LocalTensor<float> dst, LocalTensor<float> ro
 // Each live key sees precisely steps j+1..i, never a difference of saturated
 // prefixes. Work[8192:16384] holds 64 keys. The upper halves of Q and K are
 // free after DrainStores. Raw rows retain the Cube band packing and masks.
-__aicore__ inline void IntervalScores() {
+__aicore__ __attribute__((noinline)) void IntervalScores() {
     auto live=work_[8192],query=v_.template ReinterpretCast<float>();
     Exp(g_,g_,w_.rows*128);
     Duplicate(work_,0.0F,5120);VBarrier();

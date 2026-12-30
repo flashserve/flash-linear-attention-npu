@@ -4,7 +4,7 @@
 
 namespace KdaPrepare::Arch22 {
 template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHead = false,
-         bool NegateRhsK = false> class Vector {
+         bool NegateRhsK = false, bool Bounded = false> class Vector {
     const PrepareKernelArgs &a_; TPipe *pipe_; uint32_t core_,lane_;
     TBuf<TPosition::VECCALC> ub_;
     LocalTensor<bfloat16_t> q_,k_,v_;
@@ -129,7 +129,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         }
         Normalize(k_,kr_,true);
         GatePrefix();
-        if(intervals_) {
+        if(!Bounded && intervals_) {
             const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
 #ifdef FLA_CP_SCAN_VARIANT
             if (a_.w) Write(a_.gk,tile*128,work_[63*128],128,false);
@@ -342,7 +342,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
-        if(intervals_) {
+        if(!Bounded && intervals_) {
 #ifdef FLA_CP_IO
             if (a_.io && a_.io->gk)
                 Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,work_,w_.rows*128);
@@ -386,7 +386,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
         return z;
     }
-    __aicore__ inline void LogSoftplus(float logScale) {
+    __aicore__ __attribute__((noinline)) void LogSoftplus(float logScale) {
         for(uint32_t begin=0;begin<w_.rows;begin+=32) {
             const uint32_t n=(w_.rows-begin<32?w_.rows-begin:32)*128;
             auto x=g_[begin*128],u=work_,v=work_[4096],tail=work_[8192];
@@ -408,9 +408,24 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Exp(u,u,n);VBarrier();Muls(x,u,-1.0F,n);VBarrier();
         }
     }
+    __aicore__ __attribute__((noinline)) void ExtremeSafe(uint32_t count) {
+        // Split before exponentiation: zero logits stay exactly
+        // zero. At logScale>=160 even the least positive normal
+        // FP32 input saturates the sigmoid.
+        float z=LogScale();
+        Duplicate(work_,(z<160.0F?z:160.0F)*0.5F,128);VBarrier();
+        Exp(work_,work_,128);VBarrier();
+        BinaryRepeatParams p{1,1,1,16,16,0};
+        for(uint32_t half=0;half<128;half+=64)
+            Mul(g_[half],g_[half],work_[half],64,w_.rows,p);
+        VBarrier();
+        for(uint32_t half=0;half<128;half+=64)
+            Mul(g_[half],g_[half],work_[half],64,w_.rows,p);
+        VBarrier();Muls(work_,g_,-1.0F,count);VBarrier();
+    }
     __aicore__ inline void GatePrefix() {
         uint32_t count=w_.rows*128;
-        if(a_.tiling.gateMode!=0) {
+        if(Bounded || a_.tiling.gateMode!=0) {
             float a;
             if(aLogCached_)a=small_.GetValue(ALogCacheSmall+(OnePhysicalHead ? 0 : w_.head[lane_]));
             else {
@@ -425,22 +440,9 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                 Add(g_,g_,bias_,64,w_.rows,p);
                 Add(g_[64],g_[64],bias_[64],64,w_.rows,p);VBarrier();
             }
-            if(a_.tiling.gateMode==2) {
-                if(a>1.0e35F) {
-                    // Split before exponentiation: zero logits stay exactly
-                    // zero. At logScale>=160 even the least positive normal
-                    // FP32 input saturates the sigmoid.
-                    float z=LogScale();
-                    Duplicate(work_,(z<160.0F?z:160.0F)*0.5F,128);VBarrier();
-                    Exp(work_,work_,128);VBarrier();
-                    BinaryRepeatParams p{1,1,1,16,16,0};
-                    for(uint32_t half=0;half<128;half+=64)
-                        Mul(g_[half],g_[half],work_[half],64,w_.rows,p);
-                    VBarrier();
-                    for(uint32_t half=0;half<128;half+=64)
-                        Mul(g_[half],g_[half],work_[half],64,w_.rows,p);
-                    VBarrier();Muls(work_,g_,-1.0F,count);VBarrier();
-                } else {
+            if(Bounded || a_.tiling.gateMode==2) {
+                if(a>1.0e35F) ExtremeSafe(count);
+                else {
                     Muls(work_,g_,-a,count);VBarrier();
                 }
                 Exp(work_,work_,count);VBarrier();
@@ -462,13 +464,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                 }
             }
         }
-        intervals_=a_.tiling.gateMode!=2 && NeedsIntervals();
-        if(intervals_) {
+        if constexpr(!Bounded) intervals_=NeedsIntervals();
+        if(!Bounded && intervals_) {
             IntervalPrefix();
             return;
         }
 #ifdef FLA_CP_EXTENDED
-        if (a_.gateFloat && a_.tiling.gateMode == 0) {
+        if (!Bounded && a_.gateFloat && a_.tiling.gateMode == 0) {
 #else
         if constexpr(Gate==0 && sizeof(GateT)==sizeof(float)) {
 #endif
@@ -562,7 +564,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         return k_[8192];
     }
     template<bool Exp2> __aicore__ inline void ScorePayload(uint32_t slot) {
-        if(intervals_) {
+        if(!Bounded && intervals_) {
             IntervalPayload(slot);
             return;
         }
@@ -687,7 +689,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             LoadValue(qg,h);
         } else {
 #endif
-        if(intervals_) {
+        if(!Bounded && intervals_) {
             if constexpr(Exp2) {Muls(factor,factor,0.6931471805599453F,count);VBarrier();}
             Exp(factor,factor,count);VBarrier();
         } else {
@@ -745,7 +747,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         // Qg has drained. V can occupy its UB slice while Kg uses lower K.
         LoadValue(qg,h);
 #endif
-        if(intervals_) IntervalSuffix();
+        if(!Bounded && intervals_) IntervalSuffix();
         else {
             Difference(factor,0,w_.rows-1,w_.rows,true);Factor<Exp2>(factor,count,-80,80);
         }
@@ -856,7 +858,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     __aicore__ inline void LowerAndAqk(uint32_t slot) {
         uint32_t bands=(w_.rows+15)/16;
         Mte2ToV();DrainStores(); // kg uses v_, which becomes the Aqk buffer below.
-        if(intervals_) IntervalScores();
+        if(!Bounded && intervals_) IntervalScores();
         Duplicate(v_,bfloat16_t(0),8192);
         if(bands<4)Duplicate(g_[bands*1024],0.0F,4096-bands*1024);
         VBarrier();
