@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // BSD-3-Clause. A2/A3 FlashGdnFwd 单次 MIX 发射，特性计算与 Stream32 共享生命周期。
 #include "kernel_operator.h"
+#include "flashgdn_fwd_tiling_key.h"
 #include "flashgdn_fwd_tiling_data.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
@@ -54,21 +55,7 @@ __aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, G
     }
 }
 
-__aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
-{
-    if (t.abiVersion != kAbiVersion || !t.batch || !t.tokens || !t.sequenceCount || !t.keyHeads ||
-        !t.valueHeads || t.valueHeads % t.keyHeads || t.tokens > UINT32_MAX - 31 ||
-        t.sequenceCount > UINT32_MAX / t.valueHeads || !t.chunks || t.chunks > t.tokens ||
-        !t.windowChunks || t.windowChunks > t.batch * t.chunks ||
-        (!t.isVarlen && t.windowChunks > t.chunks && t.windowChunks % t.chunks != 0) ||
-        t.streamBytes > t.userWorkspaceBytes || t.tokenMajorMask > 31 || (t.features & ~Features::kAll)) return false;
-    if (t.isVarlen ? t.batch != 1 : t.batch != t.sequenceCount || t.hasEmptySequences ||
-        t.chunks != (t.tokens + kChunkSize - 1) / kChunkSize) return false;
-    if (!t.scoreCores || !t.stateCores || t.cubeCores != AscendC::GetBlockNum()) return false;
-    return t.cubeCores == 1 ? t.scoreCores == 1 && t.stateCores == 1 :
-        t.scoreCores < t.cubeCores && t.stateCores == t.cubeCores - t.scoreCores;
-}
-
+template<bool Keep>
 __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features::Buffers &x,
                                 GM_ADDR v, GM_ADDR initialState, GM_ADDR output, GM_ADDR finalState, GM_ADDR user)
 {
@@ -82,7 +69,7 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
     const uint64_t chains = t.sequenceCount * t.valueHeads;
     GM_ADDR seed = initialState;
     GM_ADDR ht = storeFinal ? finalState : nullptr;
-    const bool keep = flags & kKeep;
+    constexpr bool keep = Keep;
     if ((flags & kGate) && !keep) x.gEff = user + t.gateOffset;
     if ((flags & kNorm) && !keep) {
         x.qHat = user + t.normQOffset;
@@ -99,14 +86,14 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
             if (bf16) ConvertStates<true, false>(initialState, seed, chains, vk);
             else ConvertStates<false, false>(initialState, seed, chains, true);
         }
-        if (keep) PrepareInputs(t, x, t.batch, t.tokens);
+        if constexpr (keep) PrepareInputs(t, x, t.batch, t.tokens);
 #endif
         AscendC::SyncAll<false>();
     }
 #if defined(__DAV_C220_VEC__)
     // A 只导出给调用方，递推不读它。ProcessTile 已用 MTE3→V 交出本核 UB，
     // 全核会合延至 Stream32 初始化完成，不能推迟输入变换后的同步。
-    if (keep) ExportA(t, x);
+    if constexpr (keep) ExportA(t, x);
 #endif
     if (storeFinal && t.hasEmptySequences) StoreEmptyStates(t, x.cu, seed, ht);
     const uint64_t total = t.batch * t.chunks;
@@ -161,20 +148,21 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
 
 } // namespace FlashGdn
 
-REGISTER_TILING_DEFAULT(FlashGdn::FlashGdnFwdTilingData);
-extern "C" __global__ __aicore__ void flashgdn_fwd(
+template<bool KEEP_INTERMEDIATES>
+__global__ __aicore__ void flashgdn_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
     GM_ADDR cu_seqlens, GM_ADDR initial_state, GM_ADDR chunk_indices, GM_ADDR a_log, GM_ADDR dt_bias,
     GM_ADDR o, GM_ADDR final_state, GM_ADDR g_cumsum, GM_ADDR a, GM_ADDR beta_eff, GM_ADDR h,
     GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd,
     GM_ADDR workspace, GM_ADDR tiling)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(FlashGdn::FlashGdnFwdTilingData);
     const auto &t = *reinterpret_cast<const __gm__ FlashGdn::FlashGdnFwdTilingData *>(tiling);
-    if (!FlashGdn::ValidContract(t) || (t.isVarlen && (!cu_seqlens || !chunk_indices)) ||
-        (t.hasInitialState && !initial_state)) return;
+    // 用户参数由 Host 拦截。这里仅防御混装或实际发射核数不一致，避免部分核进入等待。
+    if (t.abiVersion != FlashGdn::kAbiVersion || t.cubeCores != AscendC::GetBlockNum()) return;
     FlashGdn::Features::Buffers x{q, k, g, beta, cu_seqlens, chunk_indices, a_log, dt_bias,
                                  g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd, nullptr};
-    FlashGdn::RunStream(t, x, v, initial_state, o, final_state, AscendC::GetUserWorkspace(workspace));
+    FlashGdn::RunStream<KEEP_INTERMEDIATES>(t, x, v, initial_state, o, final_state,
+                                           AscendC::GetUserWorkspace(workspace));
 }
 #endif

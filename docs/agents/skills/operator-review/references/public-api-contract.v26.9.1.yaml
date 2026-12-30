@@ -462,12 +462,14 @@ operators:
       keyword_only:
         cu_seqlens:
           default: null
+        chunk_indices:
+          default: null
         initial_state:
           default: null
         scale:
           default: null
         layout:
-          default: null
+          default: BNSD
         chunk_size:
           default: 32
         use_exp2:
@@ -481,7 +483,7 @@ operators:
         allow_neg_eigval:
           default: false
         disable_recompute:
-          default: false
+          default: true
         return_intermediate_states:
           default: false
         state_v_first:
@@ -491,8 +493,8 @@ operators:
         dt_bias:
           default: null
         output_final_state:
-          default: true
-    # 默认 Python 调用只返回前两项；扩展模式保留以下十槽。
+          default: false
+    # 所有调用固定十个槽，未启用的输出为 None。
     returns:
     - Tensor
     - Tensor?

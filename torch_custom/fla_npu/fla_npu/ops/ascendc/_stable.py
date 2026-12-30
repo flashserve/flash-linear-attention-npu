@@ -1103,7 +1103,7 @@ def _flashgdn_metadata(values, name):
     if isinstance(values, torch.Tensor):
         if values.dtype != torch.int64 or values.dim() != 1:
             raise ValueError(f"{name} must be a flat int64 array")
-        return values.detach().to(device="cpu").contiguous()
+        return values.detach().to(device="cpu")
     try:
         items = tuple(operator.index(value) if not isinstance(value, bool) else None for value in values)
     except TypeError as exc:

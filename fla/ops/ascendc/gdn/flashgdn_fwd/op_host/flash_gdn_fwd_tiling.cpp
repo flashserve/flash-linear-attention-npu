@@ -6,6 +6,7 @@
 #include "tiling/platform/platform_ascendc.h"
 #include "err/ops_err.h"
 #include "flash_gdn_fwd_plan.h"
+#include "../op_kernel/flashgdn_fwd_tiling_key.h"
 #include "opdev/platform.h"
 namespace optiling {
 namespace {
@@ -82,9 +83,10 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     }
     const auto *qs = ctx->GetInputShape(0), *vs = ctx->GetInputShape(2);
     if (!qs || !vs || LogicalShape(*qs).GetDimNum() != 4 || LogicalShape(*vs).GetDimNum() != 4) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx->GetNodeName(), "q/v",
-                qs ? std::to_string(LogicalShape(*qs).GetDimNum()) : "missing",
-                "q and v must be normalized to rank-4 head-major [B,H,T,128]");
+        OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(ctx->GetNodeName(), "q,v",
+                (qs ? std::to_string(LogicalShape(*qs).GetDimNum()) : "missing") + "," +
+                (vs ? std::to_string(LogicalShape(*vs).GetDimNum()) : "missing"),
+                "expected two rank-4 head-major descriptors [B,H,T,128]");
         return ge::GRAPH_FAILED;
     }
     // L0 的逻辑形状固定为 BHTD；原始存储方向由 token_major_mask 逐输入指示。
@@ -104,8 +106,9 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         ((flags & kAllowNeg) && !(flags & kSigmoid)) || ((flags & kBf16State) && !initial) ||
         ((flags & kGate) ? !HasShape(aLog, {hv}) : aLog != nullptr) ||
         ((flags & kBias) ? !HasShape(dtBias, {hv}) : dtBias != nullptr)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "chunk_size/features",
-                "expected chunk_size=32 and valid feature bits, state and gate inputs");
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx->GetNodeName(), "chunk_size,features",
+                std::to_string(chunk) + "," + std::to_string(flags),
+                "expected BT32, valid feature bits, compatible state and gate inputs of shape [Hv]");
         return ge::GRAPH_FAILED;
     }
     if ((cu != nullptr) != (indices != nullptr) ||
@@ -138,8 +141,8 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         const auto expected = (input < 3 || (input == 6 && (flags & kBf16State))) ? ge::DT_BF16 :
             ((input == 5 || input == 7) ? ge::DT_INT64 : ge::DT_FLOAT);
         if (!desc || desc->GetDataType() != expected) {
-            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx->GetNodeName(), "q/k/v/g/beta/metadata",
-                    "missing or unexpected", "input dtype does not match the FlashGdnFwd contract");
+            OP_LOGE_FOR_INVALID_DTYPE(ctx->GetNodeName(), "input[" + std::to_string(input) + "]",
+                    desc ? std::to_string(desc->GetDataType()) : "missing", std::to_string(expected));
             return ge::GRAPH_FAILED;
         }
     }
@@ -187,8 +190,23 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
                                    static_cast<uint64_t>((indexSize - bases) / 2),
                                    mask ? static_cast<uint64_t>(*mask) : 0, chunk, flags)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "tiling",
-                "BuildPlan rejected the normalized shapes, resources or workspace contract");
+                "BuildPlan: B,T,N,Hk,Hv=" + std::to_string(b) + "," + std::to_string(tokens) + "," +
+                std::to_string(n) + "," + std::to_string(hk) + "," + std::to_string(hv) +
+                "; mask=" + std::to_string(mask ? *mask : 0) + "; AIC/AIV=" + std::to_string(cubes) + "/" +
+                std::to_string(vectors) + "; expected mask 0..31, at least 1 AIC/2 AIV, consistent BT32 counts, "
+                "uint32 cursors and representable workspace");
         return ge::GRAPH_FAILED;
+    }
+    if (cu) {
+        const auto *bounds = ctx->GetOptionalInputTensor(5);
+        const auto *pairs = ctx->GetOptionalInputTensor(7);
+        std::string reason;
+        if (!flashgdn_detail::CheckPackedValues(t, bounds ? bounds->GetData<int64_t>() : nullptr,
+                                               pairs ? pairs->GetData<int64_t>() : nullptr,
+                                               seqChunks->GetData(), reason)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "cu_seqlens/chunk_indices", reason);
+            return ge::GRAPH_FAILED;
+        }
     }
     if (!CheckFeatureOutputs(ctx, t)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(ctx->GetNodeName(), "outputs",
@@ -204,7 +222,9 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         return ge::GRAPH_FAILED;
     }
     raw->SetDataSize(sizeof(t)); ws[0]=sys+t.userWorkspaceBytes;
-    ctx->SetBlockDim(static_cast<uint32_t>(t.cubeCores)); ctx->SetTilingKey(0);
+    ctx->SetBlockDim(t.cubeCores);
+    using namespace FlashGdn;
+    ctx->SetTilingKey(GET_TPL_TILING_KEY(static_cast<uint64_t>((flags & kKeep) != 0)));
     return ge::GRAPH_SUCCESS;
 }
 }

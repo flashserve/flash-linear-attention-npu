@@ -64,6 +64,12 @@ int main() {
     empty(flashgdn_output_shapes(single, invalid, {}, false, 32));
   }
   empty(flashgdn_output_shapes({1, 32, 2, 128}, {1, 32, 3, 128}, {}, false, 32));
+  // Large expanded views do not imply that similarly large destinations
+  // should be allocated before the backend can reject their cursor sizes.
+  for (const auto& shape : {Shape{1, UINT32_MAX, 1, 128}, Shape{1, 1, 16777217, 128},
+                            Shape{65536, 33, 32768, 128}}) {
+    empty(flashgdn_output_shapes(shape, shape, {}, false, 32));
+  }
   empty(flashgdn_output_shapes({0, 1, 128}, {0, 1, 128}, {0, 0}, true, 32));
   for (const int64_t chunk : {-1, 0, 1, 64, 96, 128}) {
     empty(flashgdn_output_shapes(single, single, {}, false, chunk));

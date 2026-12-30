@@ -286,6 +286,33 @@ class FlashGdnWrapperTest(unittest.TestCase):
 
 
 class FlashGdnStableContractTest(unittest.TestCase):
+    def test_public_contract_matches_wrapper(self):
+        import yaml
+
+        path = ROOT / "docs/agents/skills/operator-review/references/public-api-contract.v26.9.1.yaml"
+        spec = yaml.safe_load(path.read_text(encoding="utf-8"))["operators"]["flashgdn_fwd"]
+        stable = load_module("_flashgdn_public", PACKAGE / "fla_npu/ops/ascendc/_stable.py")
+        params = inspect.signature(stable.npu_flashgdn_fwd).parameters
+        pos = spec["signature"]["positional_or_keyword"]
+        kw = spec["signature"]["keyword_only"]
+        self.assertEqual(list(params), [*pos, *kw])
+        for name, item in pos.items():
+            self.assertTrue(item["required"])
+            self.assertEqual(params[name].kind, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            self.assertIs(params[name].default, inspect.Parameter.empty)
+        for name, item in kw.items():
+            self.assertEqual(params[name].kind, inspect.Parameter.KEYWORD_ONLY)
+            self.assertEqual(params[name].default, item["default"], name)
+        self.assertEqual(spec["returns"], ["Tensor"] + ["Tensor?"] * 9)
+
+    @unittest.skipUnless(CXX, "需要 CPU C++17 编译器，不需要 CANN/NPU")
+    def test_packed_values_match_actual_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "packed_values.exe"
+            subprocess.run([CXX, "-std=c++17", "-I", str(OP_API.parent),
+                            str(Path(__file__).with_name("packed_values.cpp")), "-o", str(executable)], check=True)
+            subprocess.run([str(executable)], check=True)
+
     def test_stable_calls_only_native_entry_with_matching_header(self):
         abi = load_module("_flashgdn_abi", PACKAGE / "tools/op_abi_validate.py")
         calls = abi.filter_adapters(abi.adapter_calls(CSRC / "src"), "flashgdn_fwd")

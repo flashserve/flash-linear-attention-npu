@@ -11,7 +11,7 @@
 - `cu_seqlens`：packed 输入必选的 INT64 序列边界。
 - `chunk_indices` 为可选的变长块索引，省略时根据序列边界自动生成。
 - `initial_state`：可选 FP32 或 BF16 `[N,Hv,128,128]` 初始状态。
-- `a_log/dt_bias`：仅启用核内 gate 时提供，形状均为 `[Hv]`；`dt_bias` 可省略。
+- `a_log/dt_bias`：仅启用核内 gate 时提供，形状均为 `[Hv]`，每个可用 FP32、BF16 或 FP16；`dt_bias` 可省略。
 
 ## 输出
 
@@ -41,3 +41,7 @@
 `use_exp2=True` 在本架构报参数错误；`allow_neg_eigval` 要求同时开启 beta sigmoid。
 
 示例和验证矩阵见 [docs/api.md](docs/api.md)、[docs/design.md](docs/design.md) 及 `tests/atk/flashgdn_fwd/`。
+
+## 形状符号
+
+`B` 是物理批数，`T` 是每批 token 数，变长时 B=1、T 是拼接后的总长度。`N` 是独立序列数，包含空段，定长时等于 B。`Hk` 是 Q/K 头数，`Hv` 是 V 头数；布局名字中的 `N` 表示头轴，不是此处的序列数。`NT` 是每批 32 行块数，变长时对每段独立向上取整后相加。`K`、`V` 表示状态矩阵的两个特征维，均为 128。

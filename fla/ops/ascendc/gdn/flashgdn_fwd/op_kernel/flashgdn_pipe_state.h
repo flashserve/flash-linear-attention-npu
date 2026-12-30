@@ -140,7 +140,7 @@ struct StateCube {
         Fence<AscendC::HardEvent::FIX_MTE1>();
         AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(static_cast<event_t>(0));
 
-        // Qplus·H 与 Gamma·H 独立于三角求解，先发给 Cube。
+        // 先计算 QG 高位乘 H 并装入 γ，γ·H 的两次乘法与后面的 Vnew 写回重叠。
         // 两份 QG 使用同一个 L0B H，依次累加到同一个 FP32 L0C。
         Multiply(0, 8 * KB, 0, 32, 128, true);
         // Corr 已通过 M→FIX→MTE1 交出 NEGK，低位与 QG 高位乘法并行装入。

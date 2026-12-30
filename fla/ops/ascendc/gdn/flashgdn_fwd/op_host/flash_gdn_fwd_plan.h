@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include "../op_kernel/flashgdn_fwd_tiling_data.h"
 
 namespace optiling::flashgdn_detail {
@@ -46,6 +47,50 @@ inline bool PlanChunks(FlashGdnFwdTilingData &t, const int64_t *counts, int64_t 
         t.chunks += counts[i];
     }
     return t.chunks == pairs;
+}
+
+// 不信任图入口给出的下标值。调用前已核实两个张量的秩、dtype 和实际元素数。
+inline bool CheckPackedValues(const FlashGdnFwdTilingData &t, const int64_t *cu, const int64_t *indices,
+                              const int64_t *counts, std::string &reason)
+{
+    if (!cu || !indices || !counts) {
+        reason = "packed metadata unavailable: expected host-readable boundaries, pairs and counts";
+        return false;
+    }
+    if (cu[0] != 0 || cu[t.sequenceCount] != static_cast<int64_t>(t.tokens)) {
+        reason = "actual first,last=" + std::to_string(cu[0]) + "," + std::to_string(cu[t.sequenceCount]) +
+                 "; expected 0," + std::to_string(t.tokens);
+        return false;
+    }
+    uint64_t pair = 0;
+    for (uint64_t s = 0; s < t.sequenceCount; ++s) {
+        const int64_t begin = cu[s], end = cu[s + 1];
+        if (end < begin || end > static_cast<int64_t>(t.tokens)) {
+            reason = "sequence " + std::to_string(s) + " has invalid interval [" + std::to_string(begin) + "," +
+                     std::to_string(end) + "); expected nondecreasing boundaries within T=" + std::to_string(t.tokens);
+            return false;
+        }
+        const uint64_t blocks = CeilDiv(end - begin, FlashGdn::kChunkSize);
+        if (static_cast<uint64_t>(counts[s]) != blocks || blocks > t.chunks - pair) {
+            reason = "sequence " + std::to_string(s) + " has count=" + std::to_string(counts[s]) +
+                     "; expected " + std::to_string(blocks) + " BT32 pairs within the index table";
+            return false;
+        }
+        if ((t.features & FlashGdn::Features::kHistory) && indices[2 * t.chunks + s] != static_cast<int64_t>(pair)) {
+            reason = "history base for sequence " + std::to_string(s) + " is " +
+                     std::to_string(indices[2 * t.chunks + s]) + "; expected " + std::to_string(pair);
+            return false;
+        }
+        for (uint64_t c = 0; c < blocks; ++c, ++pair) {
+            if (indices[2 * pair] != static_cast<int64_t>(s) || indices[2 * pair + 1] != static_cast<int64_t>(c)) {
+                reason = "pair " + std::to_string(pair) + " is (" + std::to_string(indices[2 * pair]) + "," +
+                         std::to_string(indices[2 * pair + 1]) + "); expected (" + std::to_string(s) + "," +
+                         std::to_string(c) + ")";
+                return false;
+            }
+        }
+    }
+    return true; // PlanChunks 已验证 sum(counts) == t.chunks。
 }
 
 inline bool PlanWorkspace(FlashGdnFwdTilingData &t, uint64_t chains, uint64_t sys)

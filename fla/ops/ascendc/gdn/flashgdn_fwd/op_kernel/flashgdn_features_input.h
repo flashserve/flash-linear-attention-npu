@@ -216,9 +216,26 @@ __aicore__ inline void ActivateGate(LocalTensor<float> g, uint32_t rows)
     PipeBarrier<PIPE_V>();
     Exp(softplus, softplus, count);
     PipeBarrier<PIPE_V>();
-    Adds(softplus, softplus, 1.0f, count);
+    // x=exp(-|z|)∈[0,1]。1+x 在负尾可能舍入成 1，放大后会丢掉整个门控。
+    // 用 log1p 交错级数的二、三阶界夹住 Ln 的结果；常规区间仍取原 Ln。
+    // 原始 BHT 输入已完成 Gather，这两片 UB 在下次搬入前可以复用。
+    auto lower = Ub<float>(kRawG, kCount);
+    auto upper = Ub<float>(kRawBeta, kCount);
+    Mul(lower, softplus, softplus, count);
+    Adds(g, softplus, 1.0f, count);
     PipeBarrier<PIPE_V>();
-    Ln(softplus, softplus, count);
+    Ln(g, g, count);
+    Mul(upper, lower, softplus, count);
+    PipeBarrier<PIPE_V>();
+    Muls(lower, lower, 0.5f, count);
+    Muls(upper, upper, 1.0f / 3.0f, count);
+    PipeBarrier<PIPE_V>();
+    Sub(lower, softplus, lower, count);
+    PipeBarrier<PIPE_V>();
+    Add(upper, lower, upper, count);
+    Max(softplus, g, lower, count);
+    PipeBarrier<PIPE_V>();
+    Min(softplus, softplus, upper, count);
     PipeBarrier<PIPE_V>();
     Add(softplus, softplus, positive, count);
     PipeBarrier<PIPE_V>();

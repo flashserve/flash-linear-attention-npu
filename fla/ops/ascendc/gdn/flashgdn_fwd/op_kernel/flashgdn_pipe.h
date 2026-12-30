@@ -116,7 +116,7 @@ struct Plan {
         flags = user;
         ready = flags + slots * 3 * LINE;
         flagsBytes = (slots * 3 + scoreCount) * LINE;
-        // ValidContract 已限定链数与总块头数，按实际布局计算最后一个分数槽的末端。
+        // Host 已限定链数与总块头数；防御旧版二进制误用，核对实际切出的末端。
         const uint64_t required = flagsBytes + kSeedBytes + kEyeBytes + (hasSeed ? chains * kSeedBytes : 0) +
                                   slots * RECORD + scoreCount * kScoreBytes;
         if (required > t.streamBytes) return false;

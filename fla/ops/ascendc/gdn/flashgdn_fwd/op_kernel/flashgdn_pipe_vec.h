@@ -17,7 +17,7 @@ struct PrepareVec {
     static constexpr uint32_t TokenIndex = 4736, GateRows = 4864, Input = 5120, Fp = 13312, Output = 29696;
     static constexpr uint32_t Kk = 31744, Qk = 35840, Delta = 39936, Work = 44032;
     static constexpr uint32_t X = 48128, Packed = 53248, PackedIndex = 55552;
-    static constexpr uint32_t Coeff = 57856, Eye = 76288, GammaEye = 80384;
+    static constexpr uint32_t Coeff = 57856, GammaEye = 80384;
     static constexpr uint32_t Strict = 81408, Causal = 85504, MatrixTmp = 89600;
     // 保留 Input 供 K、短 stride 标量暂存及后续 L 舍入；V/Q 原始 BF16 独立存放。
     static constexpr uint32_t VInput = MatrixTmp + 32 * 128 * sizeof(float);
@@ -77,12 +77,10 @@ struct PrepareVec {
         auto tokenIndex = Ub<int32_t>(TokenIndex, 32);
         CreateVecIndex(tokenIndex, int32_t{0}, 32);
         auto index = Ub<uint32_t>(PackedIndex, PackedCount);
-        auto eye = Ub<float>(Eye, 1024);
         auto gamma = Ub<float>(GammaEye, 256);
         auto strict = Ub<uint32_t>(Strict, 1024);
         auto causal = Ub<uint32_t>(Causal, 1024);
         Duplicate(index, uint32_t{0}, PackedCount);
-        Duplicate(eye, 0.0f, 1024);
         Duplicate(gamma, 0.0f, 256);
         Duplicate(strict, uint32_t{0}, 1024);
         Duplicate(causal, uint32_t{0}, 1024);
@@ -119,10 +117,8 @@ struct PrepareVec {
         }
         PipeBarrier<PIPE_V>();
         for (uint32_t row = 0; row < 32; ++row) {
-            uint64_t diag[2] = {uint64_t{1} << row, 0};
             uint64_t lower[2] = {(uint64_t{1} << row) - 1, 0};
             uint64_t inclusive[2] = {(uint64_t{1} << (row + 1)) - 1, 0};
-            Duplicate(eye[row * 32], 1.0f, diag, 1, 1, 4);
             if (row != 0) Duplicate(strict[row * 32], uint32_t{0xffffffff}, lower, 1, 1, 4);
             Duplicate(causal[row * 32], uint32_t{0xffffffff}, inclusive, 1, 1, 4);
         }
@@ -270,7 +266,7 @@ struct PrepareVec {
 
     __aicore__ inline void CastInputs(bool hit)
     {
-        static_assert(Coeff + 4096 * sizeof(float) <= Eye);
+        static_assert(Coeff + PackedCount * 8 * sizeof(float) <= GammaEye);
         // 旧解只剩 Output 的 GM 写出。Coeff 在下一次 Solve 的 Brcb 前空闲。
         Cast(Ub<float>(Coeff, 4096), Ub<bfloat16_t>(VInput, 4096), RoundMode::CAST_NONE, 4096);
         if (!hit) {
@@ -544,9 +540,15 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Sub(delta, gRows, delta, uint64_t{32}, uint8_t{32}, {1, 0, 1, 4, 1, 4});
         PipeBarrier<PIPE_V>();
-        Mins(work, delta, 0.0f, 1024);
+        // 只屏蔽非因果位置，不裁掉外部门控合法的正增量。对角差为 0。
+        auto diffBits = delta.template ReinterpretCast<uint16_t>();
+        And(diffBits, diffBits, Ub<uint16_t>(Strict, 2048), 2048);
+        if (valid < 32) {
+            PipeBarrier<PIPE_V>();
+            Duplicate(delta[valid * 32], 0.0f, (32 - valid) * 32);
+        }
         PipeBarrier<PIPE_V>();
-        Exp(work, work, 1024);
+        Exp(work, delta, 1024);
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
         PublishFactor(j);
@@ -557,14 +559,8 @@ struct PrepareVec {
             WaitScore(j);
             QueuePublished(j);
         }
-        // 只读本头门控，在原分数读完成事件前排入三角系数计算。
-        Maxs(delta, delta, -50.0f, 1024);
-        PipeBarrier<PIPE_V>();
-        Mins(delta, delta, 50.0f, 1024);
-        PipeBarrier<PIPE_V>();
-        Exp(delta, delta, 1024);
-        PipeBarrier<PIPE_V>();
-        Mul(delta, delta, betaRows, uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
+        // 两路复用同一份衰减值。先读出构造 L，再用 QK 覆盖 work。
+        Mul(delta, work, betaRows, uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
         PipeBarrier<PIPE_V>();
         if (!hit) WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
@@ -610,7 +606,7 @@ struct PrepareVec {
         Fence<HardEvent::MTE3_V>();
         Cast(Ub<bfloat16_t>(Output, 1024), Ub<float>(X, 1024), RoundMode::CAST_RINT, 1024);
         Fence<HardEvent::V_MTE3>();
-        DataCopy(Gm<bfloat16_t>(j.rec + 36864), Ub<bfloat16_t>(Output, 1024), 1024);
+        DataCopy(Gm<bfloat16_t>(j.rec + SOL), Ub<bfloat16_t>(Output, 1024), 1024);
         if constexpr (Pair) {
             SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
             pendingFlag = j.flag + LINE;

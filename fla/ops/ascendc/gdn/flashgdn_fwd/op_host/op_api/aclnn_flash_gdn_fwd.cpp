@@ -273,6 +273,16 @@ bool CheckShapes(const Params &p, Dimensions &d)
     if (!CheckMetadata(p, d)) {
         return false;
     }
+    // Reject impossible extents before reserving the host pair table or
+    // asking Contiguous to materialize a potentially huge broadcast view.
+    if (d.hv - 1 > UINT32_MAX / (HEAD_DIM * sizeof(uint16_t)) ||
+        d.sequences > UINT32_MAX / d.hv || d.chunks > UINT32_MAX / d.hv / d.batch) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "B,N,NT,Hv", std::to_string(d.batch) + "," + std::to_string(d.sequences) + "," +
+                std::to_string(d.chunks) + "," + std::to_string(d.hv),
+            "expected (Hv-1)*256, N*Hv and B*NT*Hv to fit uint32; tiling also reserves cursor headroom");
+        return false;
+    }
     const auto qkv = [packed, &d](int64_t heads) {
         return packed ? ShapeOf({d.tokens, heads, HEAD_DIM}) : ShapeOf({d.batch, d.tokens, heads, HEAD_DIM});
     };

@@ -19,7 +19,7 @@ npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None,
 
 ## 布局和边界
 
-`layout` 只描述 Q/K/V。省略时为 `BNSD`，显式传 `None` 按是否提供 `cu_seqlens` 选择 `BSND` 或 `TND`。H 对于 Q/K 为 Hk，对于 V 为 Hv。
+`layout` 只描述 Q/K/V。省略时为 `BNSD`，显式传 `None` 按是否提供 `cu_seqlens` 选择 `BSND` 或 `TND`。H 对于 Q/K 为 Hk，对于 V 为 Hv。见[形状符号](../README.md#形状符号)。
 
 | 场景 | layout | Q/K/V | g/beta | O |
 | --- | --- | --- | --- | --- |
@@ -36,7 +36,9 @@ npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None,
 
 公开 API 校验可选块索引。ACLNN 依据序列边界构造设备索引。四维变长调用通过视图移除首维 1 后进入三维 ACLNN 接口，返回时恢复 O 的首维。
 
-BNSD/NTD 通过 Python 交换 token/head 轴的 view 适配到 BSND/TND ABI，保留 storage、offset 和 stride。连续 head-major Q/K/V 由 kernel 直接读取，其他不规则 stride 由 ACLNN 处理。
+Python 不转置 Q/K/V。Stable 为 BNSD/NTD 交换描述符中的轴长与步长，保留 storage 和 offset；连续的两种布局均由 kernel 直接读取。尾维跨步等无法直接搬入的输入由 ACLNN 连续化，可能出现额外的设备任务。Host 侧只复制 `cu_seqlens` 视图中可见的元素，不读取底层存储的其他边界。
+
+直接调用 ACLNN 时，`layout` 取 −1（自动）、0（BSND）、1（BNSD）、2（TND）或 3（NTD）。无论物理排列如何，Q/K/V 描述符的逻辑轴均为 `[B,T,H,128]` 或 `[T,H,128]`；例如连续 BNSD 应给出逻辑步长 `[H*T*128,128,T*128,1]`。`g` 和 `beta` 逻辑轴仍为 `[B,T,Hv]` 或 `[T,Hv]`。输出以 ND 兼容的连续地址提供，归一化输出的 ACLNN 描述符为 `[B,T,Hk,128]`。`cu` 是主机侧整型数组，不包含 `chunk_indices`；Python 的可选索引是同一分段的冗余描述，必须与边界一致方可无损转换。
 
 ## 数学语义和开关
 
@@ -50,7 +52,7 @@ BNSD/NTD 通过 Python 交换 token/head 轴的 view 适配到 BSND/TND ABI，�
 
 固定返回 `(O, HT, g_cumsum, A, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)`。未请求的槽位为 `None`。默认保存中间量并关闭 HT。变长时中间量保留 `B=1`，HT 的首维为序列数。
 
-直接调用 ACLNN 时只要求 `o` 必传；`ht` 传 `nullptr` 表示不写末态。其余输出指针必须与下表开关匹配，
+直接调用 ACLNN 时，输出中 `o` 始终必传；`ht` 传 `nullptr` 表示不写末态。其余输出指针必须与下表开关匹配，
 关闭时传 `nullptr`。未开启归一化时，`q_hat`、`k_hat` 的输入别名由 Python 入口返回，ACLNN 不写这两个槽。
 
 仅取 O 和 HT 时显式指定开关。以下示例的输入为定长 BSND。
@@ -72,3 +74,28 @@ O, HT, *_ = npu_flashgdn_fwd(q, k, v, g, beta, layout="BSND",
 | q_rstd、k_rstd | FP32 `[B,Hk,T]` | `disable_recompute` 且开启 L2Norm |
 
 定长 `NT=ceil(T/chunk_size)`，packed 为各段块数之和。块内 `A=(I+L)⁻¹`，严格下三角 `L[i,j]=beta_eff[i] * dot(k[i],k[j]) * exp(g_cumsum[i]-g_cumsum[j])`。没有开启 sigmoid 时这里的有效系数是输入 beta。
+
+## 返回码与使用限制
+
+- 查询成功后按返回字节数申请工作区，并将同一执行器及 stream 交给发射函数。两阶段成功均返回 `ACLNN_SUCCESS`（0）。形状、类型、开关、布局、边界或可选输出不匹配时，L2 返回 `ACLNN_ERR_PARAM_INVALID`（161002）；用 `aclGetRecentErrMsg()` 查看参数名及具体原因。创建执行器失败或构造内部张量失败返回相应的 `ACLNN_ERR_INNER_*`；下发或执行失败保留底层状态。
+- `T+31` 与 `(Hv-1)*256` 必须可由 uint32 表示。设实际发射组数为 P，`N*Hv <= UINT32_MAX-P`，`B*NT*Hv <= UINT32_MAX-2*P`。这只保证寻址和游标范围，不保证有足够设备内存。私有工作区预算不包含调用者要求保留的中间量。
+- `g` 关闭核内门控时是自然对数增量，允许正常可表示的正增量。指数、点积和前缀按有限精度计算；极端值可能溢出。块间内部状态按 BF16 接续；即使 HT 的输出类型是 FP32，也不是全程 FP32 递推。
+
+### 可运行示例
+
+在安装了匹配版本 Stable、OPP 和 torch_npu 的 A2/A3 上执行：
+
+```py
+import torch
+import torch_npu
+from fla_npu.ops.ascendc import npu_flashgdn_fwd
+
+q = torch.ones((1, 2, 33, 128), dtype=torch.bfloat16, device="npu") / 16
+k = q.clone()
+v = torch.ones((1, 4, 33, 128), dtype=q.dtype, device=q.device)
+g = torch.full((1, 33, 4), -0.1, dtype=torch.float32, device=q.device)
+beta = torch.full_like(g, 0.5)
+out = npu_flashgdn_fwd(q, k, v, g, beta)
+assert len(out) == 10 and out[1] is None and out[0].shape == (1, 33, 4, 128)
+assert out[3].shape == (1, 4, 33, 32)
+```

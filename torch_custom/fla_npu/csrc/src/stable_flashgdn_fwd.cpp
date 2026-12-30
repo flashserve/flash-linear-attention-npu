@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -13,6 +14,25 @@
 namespace {
 using torch::stable::Tensor;
 using fla_npu_stable::stable::TensorMeta;
+
+// int_values() copies an entire allocation. FlashGdn accepts a logical
+// slice of that allocation; even a contiguous slice can have both a prefix
+// and a suffix outside the view. Never dereference a device pointer here.
+std::vector<int64_t> flashgdn_boundaries(const std::optional<Tensor>& cu) {
+  if (!cu) return {};
+  const auto m = fla_npu_stable::stable::meta_of(*cu);
+  constexpr int32_t kCpu = 0;
+  if (m.device_type != kCpu || m.scalar_type != fla_npu_stable::stable::at_shim::kLong || m.ndim != 1) {
+    throw std::runtime_error("cu_seqlens: the Stable int-array transport requires a 1D CPU int64 tensor");
+  }
+  const auto size = m.sizes[0];
+  if (!size) return {};
+  const auto* first = static_cast<const int64_t*>(m.data) + m.storage_offset;
+  if (m.strides[0] == 1) return std::vector<int64_t>(first, first + size);
+  std::vector<int64_t> values(static_cast<size_t>(size));
+  for (int64_t i = 0; i < size; ++i) values[i] = first[i * m.strides[0]];
+  return values;
+}
 
 // ACLNN describes logical [B,]T,H,D. Reorder descriptor axes only: no
 // tensor operation, new storage or change to the caller's pointer/offset.
@@ -58,7 +78,7 @@ run_npu_flashgdn_fwd(
   const auto k_meta = token_descriptor(meta_of(k), head_first);
   const auto v_meta = token_descriptor(meta_of(v), head_first);
   const auto state_meta = meta_or_undefined(initial_state);
-  const auto boundaries = int_values(cu_seqlens);
+  const auto boundaries = flashgdn_boundaries(cu_seqlens);
   const auto shapes = flashgdn_output_shapes(q_meta.sizes, v_meta.sizes,
       boundaries, cu_seqlens.has_value(), chunk_size);
   const auto optional_output = [&](bool enabled, const std::vector<int64_t>& shape,

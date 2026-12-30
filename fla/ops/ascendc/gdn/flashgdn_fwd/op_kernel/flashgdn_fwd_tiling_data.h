@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace FlashGdn {
-constexpr uint64_t kAbiVersion = 14;
+constexpr uint64_t kAbiVersion = 15;
 constexpr uint32_t kChunkSize = 32;
 constexpr uint32_t kHeadDim = 128;
 

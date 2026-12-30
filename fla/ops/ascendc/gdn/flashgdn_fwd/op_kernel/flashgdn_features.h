@@ -22,7 +22,7 @@ struct Buffers {
 
 // Whole batches, one dense subsequence, or a run of complete packed BT32 tiles.
 // Only the first/last sequence can have a continuation. Original head pitches
-// stay unchanged, even when the private token-major buffers cover fewer rows.
+// stay unchanged; private normalized Q/K use the window's own head pitch.
 struct Window {
     uint64_t first, sequences, batches, start, rows, skip;
     bool spill, odd;

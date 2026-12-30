@@ -41,7 +41,10 @@ inline FlashGdnOutputShapes flashgdn_output_shapes(
   const int64_t tokens = value_sizes[rank - 3];
   const int64_t hk = query_sizes[rank - 2];
   const int64_t hv = value_sizes[rank - 2];
-  if (hk <= 0 || hv % hk != 0) {
+  // Never allocate for geometry that cannot be represented by the device
+  // cursors. Leave parameter diagnostics to ACLNN with the original inputs.
+  if (hk <= 0 || hv % hk != 0 || tokens > UINT32_MAX - 31 ||
+      hv - 1 > UINT32_MAX / (128 * sizeof(uint16_t))) {
     return shapes;
   }
   if (has_cu_seqlens &&
@@ -63,6 +66,9 @@ inline FlashGdnOutputShapes flashgdn_output_shapes(
     for (std::size_t i = 1; i < cu_seqlens.size(); ++i) {
       nt += chunks(cu_seqlens[i] - cu_seqlens[i - 1]);
     }
+  }
+  if (sequences > UINT32_MAX / hv || nt > UINT32_MAX / hv / batch) {
+    return shapes;
   }
   shapes.o = value_sizes;
   shapes.ht = {sequences, hv, 128, 128};
