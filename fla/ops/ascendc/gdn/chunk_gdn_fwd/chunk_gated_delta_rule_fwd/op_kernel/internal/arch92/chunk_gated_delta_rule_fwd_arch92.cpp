@@ -7,7 +7,7 @@
 #include "chunk_gated_delta_rule_fwd_arch92_tiling_key.h"
 #include "chunk_gated_delta_rule_fwd_arch92_splitv.h"
 
-template <int D_T_Q, int ROUTE, bool SPLIT_V>
+template <int D_T_Q, int ROUTE, bool DUAL_CONSUMER>
 __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR a_storage, GM_ADDR raw_g,
     GM_ADDR gk, GM_ADDR initial_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
@@ -25,7 +25,7 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
         if (workspace == nullptr) {
             return;
         }
-        if constexpr (SPLIT_V) {
+        if constexpr (DUAL_CONSUMER) {
             if ASCEND_IS_AIC {
                 ChunkGatedDeltaRuleFwdArch92::RunChunk64SplitVPipelineAic(
                     q, k, v, raw_g, beta, nullptr, nullptr, cu_seqlens, g_cumsum_bth, A,
