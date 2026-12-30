@@ -2,6 +2,7 @@
 
 #include "kda_recoverssm_commit_compact_fused_common.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -49,17 +50,24 @@ ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::init
     return ge::GRAPH_SUCCESS;
 }
 
-// 校验输入为标准行优先连续排布（stride=1，conv 为 PCW 布局）且连续步长不溢出 UINT64_MAX。
-// GE 可能省略连续视图的步长，此时直接按标准连续步长校验溢出。
-ge::graphStatus CheckContiguousStrides(gert::TilingContext *context, size_t input)
+uint64_t ElementBytes(ge::DataType dtype)
 {
-    const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
+    return dtype == ge::DT_FLOAT || dtype == ge::DT_INT32 ? 4ULL : 2ULL;
+}
+
+// 读取并校验单层张量的步长：允许非尾轴任意非负步长，要求尾轴 stride == 1 且字节寻址不溢出 UINT64_MAX。
+// GE 省略步长时按标准行优先连续步长补齐。
+ge::graphStatus ReadLayerStrides(gert::TilingContext *context, size_t input, size_t layer,
+                                 const std::string &paramName, uint64_t elemBytes, std::array<uint64_t, 4> &outStrides)
+{
+    outStrides = {0, 0, 0, 0};
+    const auto &shape = context->GetDynamicInputShape(input, layer)->GetOriginShape();
     const auto rank = shape.GetDimNum();
-    const auto *strides = context->GetDynamicInputStride(input, 0);
+    const auto *strides = context->GetDynamicInputStride(input, layer);
     const bool dense = strides == nullptr || strides->GetDimNum() == 0;
     if (!dense && strides->GetDimNum() != rank) {
         OP_LOGE_FOR_INVALID_STRIDE(
-            context->GetNodeName(), Names[input],
+            context->GetNodeName(), paramName,
             "rank " + std::to_string(strides->GetDimNum()), "rank " + std::to_string(rank));
         return ge::GRAPH_FAILED;
     }
@@ -70,35 +78,53 @@ ge::graphStatus CheckContiguousStrides(gert::TilingContext *context, size_t inpu
             break;
         }
     }
-    uint64_t next = 1;
-    for (size_t n = rank; n > 0; --n) {
-        const size_t i = n - 1;
-        const int64_t dim = shape.GetDim(i);
-        const uint64_t size = std::max<int64_t>(1, dim);
-        if (!dense) {
+    if (dense) {
+        uint64_t next = 1;
+        for (size_t n = rank; n > 0; --n) {
+            const size_t i = n - 1;
+            const uint64_t size = std::max<int64_t>(1, shape.GetDim(i));
+            outStrides[i] = next;
+            if (next > std::numeric_limits<uint64_t>::max() / size) {
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                    context->GetNodeName(), paramName, ActualShape(shape),
+                    "dense stride overflows UINT64_MAX on axis " + std::to_string(i));
+                return ge::GRAPH_FAILED;
+            }
+            next *= size;
+        }
+    } else {
+        for (size_t i = 0; i < rank; ++i) {
             const int64_t actual = strides->GetStride(i);
             if (actual < 0) {
                 OP_LOGE_FOR_INVALID_STRIDE(
-                    context->GetNodeName(), Names[input],
+                    context->GetNodeName(), paramName,
                     "axis " + std::to_string(i) + "=" + std::to_string(actual),
-                    "non-negative contiguous stride " + std::to_string(next));
+                    "non-negative stride");
                 return ge::GRAPH_FAILED;
             }
-            if (!empty && dim > 1 && static_cast<uint64_t>(actual) != next) {
-                OP_LOGE_FOR_INVALID_STRIDE(
-                    context->GetNodeName(), Names[input],
-                    "axis " + std::to_string(i) + "=" + std::to_string(actual),
-                    "contiguous row-major stride " + std::to_string(next));
-                return ge::GRAPH_FAILED;
-            }
+            outStrides[i] = static_cast<uint64_t>(actual);
         }
-        if (next > std::numeric_limits<uint64_t>::max() / size) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-                context->GetNodeName(), Names[input], ActualShape(shape),
-                "dense stride overflows UINT64_MAX on axis " + std::to_string(i));
+        if (rank > 0 && outStrides[rank - 1] != 1ULL) {
+            OP_LOGE_FOR_INVALID_STRIDE(
+                context->GetNodeName(), paramName,
+                "tail axis " + std::to_string(rank - 1) + "=" + std::to_string(outStrides[rank - 1]),
+                "tail stride 1");
             return ge::GRAPH_FAILED;
         }
-        next *= size;
+    }
+    if (!empty) {
+        const uint64_t maxElems = std::numeric_limits<uint64_t>::max() / elemBytes;
+        uint64_t maxOffset = 0;
+        for (size_t i = 0; i < rank; ++i) {
+            const uint64_t span = static_cast<uint64_t>(shape.GetDim(i) - 1);
+            if (span > 0 && outStrides[i] > (maxElems - maxOffset) / span) {
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                    context->GetNodeName(), paramName, ActualShape(shape),
+                    "strided byte offset overflows UINT64_MAX on axis " + std::to_string(i));
+                return ge::GRAPH_FAILED;
+            }
+            maxOffset += span * outStrides[i];
+        }
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -115,8 +141,9 @@ ge::graphStatus CheckFormat(gert::TilingContext *context, const gert::CompileTim
     return ge::GRAPH_SUCCESS;
 }
 
-// 统一校验单个动态 TensorList 的层数、层 0 与跨层描述符/dtype/格式、维度秩与连续行优先步长。
-ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint64_t &layers, size_t expectedRank)
+// 统一校验单个动态 TensorList 的层数、各层格式/dtype/shape 与逐轴 stride 一致性（尾轴必须为 1）。
+ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint64_t &layers, size_t expectedRank,
+                                std::array<uint64_t, 4> &outStrides)
 {
     const auto *info = context->GetIrInputInstanceInfo(group);
     if (!info) {
@@ -154,10 +181,21 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
             rule.description);
         return ge::GRAPH_FAILED;
     }
+    const auto &shape0 = firstShape->GetOriginShape();
+    if (shape0.GetDimNum() != expectedRank) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(
+            context->GetNodeName(), Names[group], std::to_string(shape0.GetDimNum()), std::to_string(expectedRank));
+        return ge::GRAPH_FAILED;
+    }
+    const uint64_t elemBytes = ElementBytes(firstType);
+    if (ReadLayerStrides(context, group, 0, Names[group], elemBytes, outStrides) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     for (size_t layer = 1; layer < layers; ++layer) {
+        const auto *layerShape = context->GetDynamicInputShape(group, layer);
         const auto *desc = context->GetDynamicInputDesc(group, layer);
         const std::string layerParam = std::string(Names[group]) + "[" + std::to_string(layer) + "]";
-        if (!desc) {
+        if (!layerShape || !desc) {
             OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), layerParam);
             return ge::GRAPH_FAILED;
         }
@@ -171,17 +209,35 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
                 "GE dtype " + std::to_string(static_cast<int>(firstType)) + " (same as layer 0)");
             return ge::GRAPH_FAILED;
         }
+        const auto &curShape = layerShape->GetOriginShape();
+        bool sameShape = curShape.GetDimNum() == expectedRank;
+        for (size_t axis = 0; sameShape && axis < expectedRank; ++axis) {
+            sameShape = curShape.GetDim(axis) == shape0.GetDim(axis);
+        }
+        if (!sameShape) {
+            OP_LOGE_FOR_INVALID_SHAPE(
+                context->GetNodeName(), layerParam, ActualShape(curShape),
+                ActualShape(shape0) + " (same as layer 0)");
+            return ge::GRAPH_FAILED;
+        }
+        std::array<uint64_t, 4> curStrides{};
+        if (ReadLayerStrides(context, group, layer, layerParam, elemBytes, curStrides) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
+        }
+        for (size_t axis = 0; axis < expectedRank; ++axis) {
+            if (curStrides[axis] != outStrides[axis]) {
+                OP_LOGE_FOR_INVALID_STRIDE(
+                    context->GetNodeName(), layerParam,
+                    "axis " + std::to_string(axis) + "=" + std::to_string(curStrides[axis]),
+                    "axis " + std::to_string(axis) + "=" + std::to_string(outStrides[axis]) + " (same as layer 0)");
+                return ge::GRAPH_FAILED;
+            }
+        }
     }
-    const auto &shape = firstShape->GetOriginShape();
-    if (shape.GetDimNum() != expectedRank) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(
-            context->GetNodeName(), Names[group], std::to_string(shape.GetDimNum()), std::to_string(expectedRank));
-        return ge::GRAPH_FAILED;
-    }
-    return CheckContiguousStrides(context, group);
+    return ge::GRAPH_SUCCESS;
 }
 
-// 统一校验单个一维请求向量的描述符、格式、dtype、秩、长度与连续步长。
+// 统一校验单个一维请求向量的描述符、格式、dtype、秩、长度与尾轴 stride == 1。
 ge::graphStatus CheckRequestVector(gert::TilingContext *context, size_t input, int64_t expectedRequests)
 {
     const auto *shape = context->GetDynamicInputShape(input, 0);
@@ -208,7 +264,8 @@ ge::graphStatus CheckRequestVector(gert::TilingContext *context, size_t input, i
     if (expectedRequests > 0 && CheckShape(context, input, {expectedRequests}) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    return CheckContiguousStrides(context, input);
+    std::array<uint64_t, 4> vecStrides{};
+    return ReadLayerStrides(context, input, 0, Names[input], sizeof(int32_t), vecStrides);
 }
 
 // 按架构确定状态矩阵的行划分，并按 State 数据类型选择 kernel 特化。
@@ -227,9 +284,10 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     constexpr size_t PageRanks[StateIndicesInput] = {4, 4, 3, 4, 4};
+    std::array<std::array<uint64_t, 4>, StateIndicesInput> pageStrides{};
     uint64_t layers = 0;
     for (size_t group = 0; group < StateIndicesInput; ++group) {
-        if (CheckTensorList(context, group, layers, PageRanks[group]) != ge::GRAPH_SUCCESS) {
+        if (CheckTensorList(context, group, layers, PageRanks[group], pageStrides[group]) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
     }
@@ -319,6 +377,20 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.valueHeadsPerKeyHead = heads / keyHeads;
     tiling.alignMode = *align;
     tiling.nullBlockId = *sentinel;
+    tiling.stateBlockStride = pageStrides[StateRefInput][0];
+    tiling.stateHeadStride = pageStrides[StateRefInput][1];
+    tiling.stateRowStride = pageStrides[StateRefInput][2];
+    tiling.convBlockStride = pageStrides[ConvRefInput][0];
+    tiling.convChannelStride = pageStrides[ConvRefInput][1];
+    tiling.corrRecordStride = pageStrides[CorrectionRefInput][0];
+    tiling.corrHeadStride = pageStrides[CorrectionRefInput][1];
+    tiling.corrTokenStride = pageStrides[CorrectionRefInput][2];
+    tiling.keyRecordStride = pageStrides[KeyInput][0];
+    tiling.keyHeadStride = pageStrides[KeyInput][1];
+    tiling.keyTokenStride = pageStrides[KeyInput][2];
+    tiling.decayRecordStride = pageStrides[DecayInput][0];
+    tiling.decayHeadStride = pageStrides[DecayInput][1];
+    tiling.decayTokenStride = pageStrides[DecayInput][2];
     uint64_t l2Bytes = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
     if (a5) {

@@ -8,8 +8,8 @@
 
 | 参数 | 类型与形状 | dtype | 说明 |
 | --- | --- | --- | --- |
-| `conv` | `Sequence[Tensor]`，D 层 `[P, C, W]` | FP16 / BF16 | 连续行优先 PCW 卷积历史池，原位更新 |
-| `state` | `Sequence[Tensor]`，D 层 `[P, HV, V, K]` | FP32 / BF16 | 连续行优先 KDA 状态池，原位更新 |
+| `conv` | `Sequence[Tensor]`，D 层 `[P, C, W]` | FP16 / BF16 | 逻辑 PCW 卷积历史池（`W` 轴 `stride=1`），原位更新 |
+| `state` | `Sequence[Tensor]`，D 层 `[P, HV, V, K]` | FP32 / BF16 | KDA 状态池（`K` 轴 `stride=1`），原位更新 |
 | `correction` | `Sequence[Tensor]`，D 层 `[R, HV, S, V]` | FP32 | Verify 阶段保存的校正量缓存 |
 | `normalized_key` | `Sequence[Tensor]`，D 层 `[R, HK, S, K]` | BF16 | Verify 阶段保存的归一化 key 缓存 |
 | `decay` | `Sequence[Tensor]`，D 层 `[R, HK, S, K]` | BF16 | Verify 阶段保存的逐列衰减系数缓存 |
@@ -34,12 +34,12 @@
 ## 支持范围
 
 - 支持平台：A2/A3（`DAV_2201`）与 A5（`DAV_3510`）。
-- 布局与格式：全部输入要求 ND 存储且满足标准行优先连续排布（`stride=1`，`conv` 为连续 PCW `[P, C, W]`）。
+- 布局与格式：全部输入要求 ND 存储且满足尾轴连续（`stride[-1] == 1`、`conv` 逻辑维度 `[P, C, W]` 且 `W` 轴 `stride == 1`），允许非尾轴非连续 stride（如外维切片、行/通道 padding、交错缓冲区等）；同一 TensorList 内各层的 shape 与每维 stride 必须完全一致。
 - 维度约束：`1 <= D <= UINT32_MAX`，`R >= B > 0`，`P, HK, HV > 0`，`HV % HK == 0`，`1 <= C, W <= INT32_MAX`，`0 <= S <= W`，固定 `K = V = 128`。
 
 ## 已知限制
 
-- 不支持转置视图或其他非连续 stride 视图，Host tiling 会以 `561002` 及结构化错误信息拒绝。
+- 不支持尾轴 `stride != 1`（例如 `conv` 的 PWC 转置视图）或跨层 shape/stride 不一致的输入，Host tiling 会以 `561002` 及结构化错误信息拒绝。
 - 跨请求的写回目标块须互不重叠并避开其他请求的源块；同一请求内仅当 `L == T` 时允许边界与最终目标同址。
 - 内部 Inner ACLNN 入口不导出至公开 SDK 头文件，推荐通过 Python 公开入口 `fla_npu.ops.ascendc.kda_recoverssm_commit_compact_fused` 调用。
 

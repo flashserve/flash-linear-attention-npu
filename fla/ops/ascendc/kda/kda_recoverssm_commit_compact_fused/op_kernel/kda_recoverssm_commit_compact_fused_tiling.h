@@ -97,6 +97,11 @@ constexpr uint32_t PlanVectors = 6;
 struct CommitTiling {
     uint64_t layers, blocks, heads, requests, workCount, groups, valueHeadsPerKeyHead;
     int64_t nullBlockId;
+    uint64_t stateBlockStride, stateHeadStride, stateRowStride;
+    uint64_t convBlockStride, convChannelStride;
+    uint64_t corrRecordStride, corrHeadStride, corrTokenStride;
+    uint64_t keyRecordStride, keyHeadStride, keyTokenStride;
+    uint64_t decayRecordStride, decayHeadStride, decayTokenStride;
     uint32_t channels, history, cacheTokens, rowsPerAiv, tokensPerSlot;
     uint32_t alignMode;
     uint32_t streamStates;
