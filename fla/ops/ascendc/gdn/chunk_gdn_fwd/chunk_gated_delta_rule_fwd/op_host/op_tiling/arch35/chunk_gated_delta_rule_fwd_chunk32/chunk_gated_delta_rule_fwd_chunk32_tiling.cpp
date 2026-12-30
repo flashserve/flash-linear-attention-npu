@@ -5,7 +5,7 @@
 #include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "chunk_gated_delta_rule_fwd_32_tiling_data.h"
-#include "../../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
+#include "../../../../op_kernel/chunk_gated_delta_rule_fwd_tiling_key.h"
 
 #include "platform/platform_ascendc.h"
 #include "register/op_impl_registry.h"

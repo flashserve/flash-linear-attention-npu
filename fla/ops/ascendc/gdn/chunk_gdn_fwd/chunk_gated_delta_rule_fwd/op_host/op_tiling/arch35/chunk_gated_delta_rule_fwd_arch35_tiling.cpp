@@ -11,7 +11,7 @@
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
 #include "../../../op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
-#include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
+#include "../../../op_kernel/chunk_gated_delta_rule_fwd_tiling_key.h"
 
 #include "securec.h"
 #include "tiling/tiling_api.h"

@@ -248,7 +248,7 @@ Ascend 960DT 的硬件核比为 C:V = 1:1，若复用 `MIX_AIC_1_2` 会产生较
 
 - **核函数模板分支（`ASCENDC_TPL_BOOL_DECL(DUAL_CONSUMER, 0, 1)`，零 `mode=0x2`）**：
   - **`DUAL_CONSUMER = 1`（`2P+2C` 双 Consumer 模板分支）**：当 `4 * chainCount <= aicCoreNum` 且 `maxChunks >= 2` 时，Host 通过 `GET_TPL_TILING_KEY(GDN_TPL_BF16, 64, 1)` 选中 `DUAL_CONSUMER = 1` 独立核函数实例，为每条链分配 4 个核组（2 个 Producer 分担偶/奇 chunk + 2 个 Consumer 沿状态输出维二分各持半块状态与输出，`launchGroups = 4 * chainCount`，单波次执行）。两半 Consumer 间零通信，每核串行状态递推环的 Cube GEMM（6→3）、AIV Vector 行数（256→128）、`l1H` 搬运与跨核同步数（12→7）同步减半，且 `O_h` 借双缓冲 `ubO_[2]` 完全重叠于 AIV `Right64NzVF` 之后；Consumer UB 仅 `262 KiB <= 376 KiB`，L1 `192 KiB`。
-  - **`DUAL_CONSUMER = 0`（单 Consumer 常规模板分支）**：当 `4 * chainCount > aicCoreNum` 或 `maxChunks == 1` 时路由至 `DUAL_CONSUMER = 0`（`3 * chainCount <= aicCoreNum` 走 `2P+1C`，其余走 `1P+1C`），避免小头数分支污染大头数热路径 icache 与寄存器分配；A5（`arch35`）仅通过 `ASCENDC_TPL_BOOL_SEL(DUAL_CONSUMER, 0)` 保持原有编译组合，零新增二进制。
+  - **`DUAL_CONSUMER = 0`（单 Consumer 常规模板分支）**：当 `4 * chainCount > aicCoreNum` 或 `maxChunks == 1` 时路由至 `DUAL_CONSUMER = 0`（`3 * chainCount <= aicCoreNum` 走 `2P+1C`，其余走 `1P+1C`），避免小头数分支污染大头数热路径 icache 与寄存器分配；`chunk_gated_delta_rule_fwd_tiling_key.h` 统一基于功能组合声明模板，不按平台拆分模板选择，平台不支持的分支由 Host tiling 路由跳过。
 - **Consumer AIV 状态更新融合与关键路径重排**：将 `StateAdd` 与下一 chunk 的 `StateDecay` 融合为单遍寄存器内 `StateAddDecayD64VF`（每 chunk 省去 128 KiB UB 读写），并将下一 chunk 的 `ConsumeNormalizedQ` 移至 `kConsS1` 发布之后以与 Cube `O`/`W`/`U` 重叠；全部 64/128 行热向量核采用 2× 行展开，`Inverse64VF` 合并为单 `__VEC_SCOPE__` + `LocalMemBar`。
 - **376 KiB 单 AIV UB 预算**：Producer AIV 使用 `248 KiB` UB 与 `96 KiB` L1（3 槽 K/Q 缓冲）；Consumer AIV 使用 `374 KiB <= 376 KiB` UB（双缓冲 64 行 V/Q/K/Right/O、三槽 gate、单 chunk `ubD` 与完整状态无重叠），以及 `272 KiB` L1。
 - **HardEvent 约束**：所有 `SetFlag`/`WaitFlag` 事件 ID 严格收敛在 `0..5`，全程保持 `--cce-auto-sync=off`。

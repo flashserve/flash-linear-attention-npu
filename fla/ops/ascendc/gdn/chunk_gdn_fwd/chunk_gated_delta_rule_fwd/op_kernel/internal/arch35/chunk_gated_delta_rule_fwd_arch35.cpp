@@ -6,7 +6,7 @@
 #include "ho_pipeline_context.h"
 #include "chunk_gated_delta_rule_fwd_chunk_64_pipeline.h"
 #include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32.h"
-#include "chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
+#include "../../chunk_gated_delta_rule_fwd_tiling_key.h"
 #include <type_traits>
 
 #include "../gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output.cpp"
@@ -485,7 +485,11 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(GDN::Arch35ChunkGatedDeltaRuleFwdTrailer);
-    if constexpr (ROUTE == 64) {
+    constexpr bool matchQ = (D_T_Q == GDN_TPL_FP16 && std::is_same_v<DTYPE_Q, half>) ||
+                            (D_T_Q == GDN_TPL_BF16 && std::is_same_v<DTYPE_Q, bfloat16_t>);
+    if constexpr (!matchQ) {
+        return;
+    } else if constexpr (ROUTE == 64 && !DUAL_CONSUMER && D_T_Q == GDN_TPL_BF16) {
         // One producer and one consumer group per chain, paired on adjacent
         // cores (2g, 2g+1) for L2 locality.
         GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwdChunk64::FusedTilingData, fusedTiling, tiling);
@@ -500,7 +504,7 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
                 q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
                 workspace, fusedTiling);
         }
-    } else if constexpr (ROUTE == 32) {
+    } else if constexpr (ROUTE == 32 && !DUAL_CONSUMER && D_T_Q == GDN_TPL_BF16) {
         GET_TILING_DATA_WITH_STRUCT(
             ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
         const bool fastInfer = chunk32Tiling.stateVFirst == 0 && chunk32Tiling.allowNegEigval == 0 &&
@@ -518,15 +522,17 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
                     chunk32Tiling);
             op.Process();
         }
-    } else if constexpr (ROUTE == 1) {
+    } else if constexpr (ROUTE == 1 && !DUAL_CONSUMER) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
-    } else if constexpr (ROUTE == 2) {
+    } else if constexpr (ROUTE == 2 && !DUAL_CONSUMER) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
-    } else if constexpr (ROUTE == 301) {
+    } else if constexpr (ROUTE == 301 && !DUAL_CONSUMER && D_T_Q == GDN_TPL_BF16 &&
+                         (std::is_same_v<DTYPE_INITIAL_STATE, float> ||
+                          std::is_same_v<DTYPE_INITIAL_STATE, bfloat16_t>)) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128,
                       GDN::Arch35GdnSyncVariant::B30, DTYPE_INITIAL_STATE>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,

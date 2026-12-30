@@ -4,7 +4,7 @@
  *
  * Ascend960DT (arch92) entry point for ChunkGatedDeltaRuleFwd (native MIX_AIC_1_1 key64).
  */
-#include "chunk_gated_delta_rule_fwd_arch92_tiling_key.h"
+#include "../../chunk_gated_delta_rule_fwd_tiling_key.h"
 #include "chunk_gated_delta_rule_fwd_arch92_splitv.h"
 
 template <int D_T_Q, int ROUTE, bool DUAL_CONSUMER>
@@ -20,7 +20,7 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     (void)chunk_indices;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
     REGISTER_TILING_DEFAULT(ChunkGatedDeltaRuleFwdChunk64::FusedTilingData);
-    if constexpr (D_T_Q == GDN_TPL_BF16 && ROUTE == 64) {
+    if constexpr (D_T_Q == GDN_TPL_BF16 && ROUTE == 64 && std::is_same_v<DTYPE_Q, bfloat16_t>) {
         GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwdChunk64::FusedTilingData, fusedTiling, tiling);
         if (workspace == nullptr) {
             return;
