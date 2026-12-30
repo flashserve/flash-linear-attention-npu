@@ -147,7 +147,9 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         args.kgOut,     args.vNewOut,  args.hOut,     args.qHatOut,
         args.kHatOut,   args.qRstdOut, args.kRstdOut, args.betaEffOut};
     for (const aclTensor *tensor : contiguousTensors) {
-        NormalizeTensorMeta(tensor);
+        if (tensor != nullptr && IsContiguous(tensor)) {
+            NormalizeTensorMeta(tensor);
+        }
     }
 
     const int64_t chunkSize = args.chunkSize;
@@ -261,6 +263,10 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     // ---- Stage 2: ChunkFwdH ----------------------------------------------
     // state_v_first 由 ChunkFwdH 原生解释，不做 host 侧转置。
     const bool outputFinalState = args.finalStateOut != nullptr;
+    const aclTensor *finalStateCompute = outputFinalState
+        ? ReuseOrAlloc(args.finalStateOut, args.finalStateOut->GetViewShape(),
+                       args.finalStateOut->GetDataType(), executor)
+        : nullptr;
     const aclTensor *hCompute = AllocTensor(
         executor, MakeShape({args.batch, args.totalChunks, valueHeads, args.kDim, args.vDim}),
         DataType::DT_BF16);
@@ -268,7 +274,8 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         ReuseOrAlloc(args.vNewOut,
                      MakeShape({args.batch, valueHeads, args.seqLen, args.vDim}), DataType::DT_BF16,
                      executor);
-    if (!(hCompute != nullptr && vNewCompute != nullptr)) {
+    if (!(hCompute != nullptr && vNewCompute != nullptr &&
+          (!outputFinalState || finalStateCompute != nullptr))) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "alloc",
             "ChunkKdaFwdV2: failed to allocate FwdH output tensors");
@@ -278,7 +285,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     const auto fwdHResult = l0op::ChunkFwdH(
         kgHead, wHead, uHead, nullptr, gkHead, args.initialState, args.cuSeqlens, args.chunkIndices,
         outputFinalState, chunkSize, true, args.useExp2, args.stateVFirst, hCompute,
-        vNewCompute, outputFinalState ? args.finalStateOut : nullptr, executor);
+        vNewCompute, finalStateCompute, executor);
     if (!(fwdHResult[0] != nullptr && fwdHResult[1] != nullptr &&
                    (!outputFinalState || fwdHResult[2] != nullptr))) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -289,9 +296,17 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     // ---- Stage 3: ChunkKdaFwdFinalize ------------------------------------
     // Finalize 自己完成 attnOut 的布局落盘，rank-3 输入同样原生支持。
+    const aclTensor *attnCompute = ReuseOrAlloc(
+        args.attnOut, args.attnOut->GetViewShape(), args.attnOut->GetDataType(), executor);
+    if (attnCompute == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "alloc",
+            "ChunkKdaFwdV2: failed to allocate Finalize output tensor");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
     const aclTensor *finalizeResult = l0op::ChunkKdaFwdFinalize(
         qgScaledCompute, aqkCompute, vNewCompute, hCompute, args.cuSeqlens, args.chunkIndices,
-        args.attnLayout, args.stateVFirst, args.attnOut, executor);
+        args.attnLayout, args.stateVFirst, attnCompute, executor);
     if (!(finalizeResult != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "ChunkKdaFwdFinalize",
@@ -299,7 +314,38 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
-    // ---- 回写：只处理无法直接复用的公开输出 ------------------------------
+    // ---- 回写：处理所有无法直接复用的公开输出（如非连续视图） -------------
+    struct OutputWriteback {
+        const aclTensor *src;
+        const aclTensor *dst;
+        const char *name;
+    };
+    const OutputWriteback writebacks[] = {
+        {attnCompute, args.attnOut, "attnOut"},
+        {finalStateCompute, args.finalStateOut, "finalStateOut"},
+        {gkCompute, args.gkOut, "gkOut"},
+        {aqkCompute, args.aqkOut, "aqkOut"},
+        {akkCompute, args.akkOut, "akkOut"},
+        {wCompute, args.wOut, "wOut"},
+        {uCompute, args.uOut, "uOut"},
+        {qgCompute, args.qgOut, "qgOut"},
+        {kgCompute, args.kgOut, "kgOut"},
+        {qHatCompute, args.qHatOut, "qHatOut"},
+        {kHatCompute, args.kHatOut, "kHatOut"},
+        {qRstdCompute, args.qRstdOut, "qRstdOut"},
+        {kRstdCompute, args.kRstdOut, "kRstdOut"},
+        {betaEffCompute, args.betaEffOut, "betaEffOut"},
+    };
+    for (const auto &wb : writebacks) {
+        if (wb.dst != nullptr && wb.src != nullptr && wb.src != wb.dst) {
+            if (CopyToOutput(wb.src, wb.dst, executor) != ACLNN_SUCCESS) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, wb.name,
+                    "internal stage output writeback failed");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+    }
     if (args.vNewOut != nullptr && vNewCompute != args.vNewOut) {
         const aclTensor *vNewDst = args.vNewOut;
         if (packed && Rank(vNewDst) == 3) {

@@ -76,7 +76,7 @@ host 会先收成连续再读。两者的 storage/view format 必须是非私有
 
 ## 支持范围
 
-- SoC：A2 (`ascend910b`)、A3 (`ascend910_93`)、A5 (`ascend950`)。
+- SoC：A2 (`ascend910b`)、A3 (`ascend910_93`)、A5 (`ascend950`)、A6 (`ascend960dt`)。
 - `S ∈ [1, 1024]`，`HV ∈ [1, 256]`，`K = V = 128`。
 - `forward=true` 要求 `rank >= N`；`forward=false` 要求 `rank + N < S`
   （`S = N = 1`、`rank = 0` 的单段特例除外）。

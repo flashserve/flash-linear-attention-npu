@@ -84,7 +84,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
 
 ## 支持范围
 
-- A2/A3/A5。
+- A2/A3/A5/A6（`ascend910b`、`ascend910_93`、`ascend950`、`ascend960dt`）。
 - FP16/BF16 数据路径，gate 支持 FP16/BF16/FP32，状态支持 FP16/BF16/FP32。
 - V=128/256，chunk_size=64/128。
 - dense 与 `cu_seqlens/chunk_indices` 变长模式。

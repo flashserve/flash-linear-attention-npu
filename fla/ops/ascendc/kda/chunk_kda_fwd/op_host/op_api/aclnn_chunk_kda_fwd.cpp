@@ -780,21 +780,7 @@ const aclTensor *AsRank4(const aclTensor *tensor, const op::Shape &shape, aclOpE
     return l0op::Reshape(tensor, shape, executor);
 }
 
-bool AllOutputsContiguous(const ChunkKdaFwdParams &params)
-{
-    const aclTensor *outputs[] = {
-        params.attnOut,     params.finalStateOut, params.gkOut, params.aqkOut,
-        params.akkOut,      params.wOut,          params.uOut,  params.qgOut,
-        params.kgOut,       params.vNewOut,       params.hOut};
-    for (const aclTensor *output : outputs) {
-        if (output != nullptr && !IsContiguous(output)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// V2 场景判据：三个独立算子的公共约束（BF16、K=V=128、chunk=64、输出可直接写回、
+// V2 场景判据：三个独立算子的公共约束（BF16、K=V=128、chunk=64、
 // cu_seqlens 严格递增）全部满足时才允许走组合实现。
 bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
@@ -817,7 +803,8 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
         }
     }
     // 状态的 shape 与 FP32 约束已由 CheckParams 校验；三算子链沿用同一契约。
-    return AllOutputsContiguous(params);
+    // 非连续公开输出由 KdaFwdV2 通过临时连续缓冲 + ViewCopy 回写承载。
+    return true;
 }
 
 l0op::KdaFwdV2Args MakeKdaFwdV2Args(const ChunkKdaFwdParams &params,
@@ -1389,7 +1376,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "combination unsupported",
             "ChunkKdaFwdV2 只支持三算子组合场景：q/k/v 为 BF16、K=V=128、chunkSize=64、"
-            "公开输出连续且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
+            "且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclnnStatus kdaFwdV2Status =
