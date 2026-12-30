@@ -16,6 +16,14 @@ namespace GDN {
 
 constexpr float FWD_H_ARCH22_LN2 = 0.69314718055994530942f;
 
+template <AscendC::HardEvent E>
+__aicore__ inline void FwdHFence()
+{
+    const auto id = GetTPipePtr()->FetchEventID(E);
+    AscendC::SetFlag<E>(id);
+    AscendC::WaitFlag<E>(id);
+}
+
 // All arch22 schedulers skip zero-length sequences. Their state still has
 // an output slot at the original sequence index, in the input's physical order.
 template <typename StateT>
@@ -43,17 +51,21 @@ __aicore__ inline void FwdHStoreEmptyStates(const FwdHKernelArgs &args)
         auto state = buffer.Get<StateT>();
         if (!args.tiling.useInitialState) {
             AscendC::Duplicate(state, static_cast<StateT>(0), elements);
-            AscendC::PipeBarrier<PIPE_ALL>();
+            FwdHFence<AscendC::HardEvent::V_MTE3>();
         }
         for (uint32_t hv = 0; hv < args.tiling.vNumHead; ++hv) {
             const uint64_t offset = (static_cast<uint64_t>(seq) * args.tiling.vNumHead + hv) * elements;
             if (args.tiling.useInitialState) {
+                if (hv != 0) {
+                    FwdHFence<AscendC::HardEvent::MTE3_MTE2>();
+                }
                 AscendC::DataCopy(state, initial[offset], elements);
-                AscendC::PipeBarrier<PIPE_ALL>();
+                FwdHFence<AscendC::HardEvent::MTE2_MTE3>();
             }
             AscendC::DataCopy(out[offset], state, elements);
-            AscendC::PipeBarrier<PIPE_ALL>();
         }
+        // The zero tile is read-only across heads. Drain the last store before reusing UB.
+        FwdHFence<AscendC::HardEvent::MTE3_S>();
     }
 }
 

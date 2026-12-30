@@ -55,24 +55,29 @@ public:
             AscendC::Duplicate(state_, 0.0f, HALF);
             if constexpr (!SUMMARY) {
                 AscendC::Duplicate(snapshot_, static_cast<bfloat16_t>(0), HALF);
-                Fence<AscendC::HardEvent::V_MTE3>();
+                FwdHFence<AscendC::HardEvent::V_MTE3>();
                 AscendC::DataCopy(h[hBase], snapshot_, HALF);
             }
         } else {
             if constexpr (KIND == FwdHCpScanKind::FIRST) {
                 AscendC::DataCopy(snapshot_, FwdHCpGm<bfloat16_t>(args.initialState, state + half), HALF);
-                Fence<AscendC::HardEvent::MTE2_V>();
+                FwdHFence<AscendC::HardEvent::MTE2_V>();
                 AscendC::Cast(state_, snapshot_, AscendC::RoundMode::CAST_NONE, HALF);
             } else {
                 AscendC::DataCopy(state_, FwdHCpGm<float>(args.initialState, state + half), HALF);
-                Fence<AscendC::HardEvent::MTE2_V>();
+                FwdHFence<AscendC::HardEvent::MTE2_V>();
                 AscendC::Cast(snapshot_, state_, AscendC::RoundMode::CAST_RINT, HALF);
             }
-            Fence<AscendC::HardEvent::V_MTE3>();
+            FwdHFence<AscendC::HardEvent::V_MTE3>();
             AscendC::DataCopy(h[hBase], snapshot_, HALF);
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FWD_H_H_READY_FLAG);
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        // Only scans that publish H0 must wait before overwriting snapshot_.
+        if (args.tiling.useInitialState || !SUMMARY) {
+            FwdHFence<AscendC::HardEvent::MTE3_V>();
+        } else {
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         for (uint32_t c = 0; c < seq.chunkCount; ++c) {
             const auto chunk = FwdHBuildChunk(seq, c);
             const uint32_t valid = chunk.validTokens;
@@ -91,10 +96,10 @@ public:
             if (hasP) {
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FWD_H_P_READY_FLAG);
                 if (count) {
-                    AscendC::DataCopy(data_, p, count);
+                    AscendC::DataCopy(p_, p, count);
                 }
             }
-            Fence<AscendC::HardEvent::MTE2_V>();
+            FwdHFence<AscendC::HardEvent::MTE2_V>();
             PrepareGate(valid);
             if (count) {
                 ComputeRight(hasP, args.tiling.cpZeroU, count, row);
@@ -102,7 +107,7 @@ public:
             if (hasP) {
                 AscendC::CrossCoreSetFlag<0x2, PIPE_V>(FWD_H_P_FREE_FLAG);
             }
-            Fence<AscendC::HardEvent::V_MTE3>();
+            FwdHFence<AscendC::HardEvent::V_MTE3>();
             if (count) {
                 AscendC::DataCopy(right, right_, count);
                 if constexpr (!SUMMARY) {
@@ -111,8 +116,8 @@ public:
             }
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FWD_H_RIGHT_READY_FLAG);
             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FWD_H_D_READY_FLAG);
-            AscendC::DataCopy(data_, d, HALF);
-            Fence<AscendC::HardEvent::MTE2_V>();
+            AscendC::DataCopy(d_, d, HALF);
+            FwdHFence<AscendC::HardEvent::MTE2_V>();
             UpdateState(sub);
             AscendC::CrossCoreSetFlag<0x2, PIPE_V>(FWD_H_D_FREE_FLAG);
             // Only H and the requested public final state need a BF16 copy.
@@ -120,7 +125,7 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(snapshot_, state_, AscendC::RoundMode::CAST_RINT, HALF);
             }
-            Fence<AscendC::HardEvent::V_MTE3>();
+            FwdHFence<AscendC::HardEvent::V_MTE3>();
             if (!chunk.last) {
                 const uint64_t next = SUMMARY ? ((c + 1) & 1U) * DIM * DIM : hBase + (c + 1) * hStride;
                 AscendC::DataCopy(h[next], snapshot_, HALF);
@@ -130,26 +135,21 @@ public:
             } else if (args.tiling.storeFinalState) {
                 AscendC::DataCopy(FwdHCpGm<bfloat16_t>(args.finalState, state + half), snapshot_, HALF);
             }
-            Fence<AscendC::HardEvent::MTE3_MTE2>();
+            FwdHFence<AscendC::HardEvent::MTE3_MTE2>();
         }
         AscendC::CrossCoreWaitFlag<0x2, PIPE_V>(FWD_H_RIGHT_FREE_FLAG);
     }
 
 private:
-    template <AscendC::HardEvent E>
-    __aicore__ inline void Fence()
-    {
-        auto id = GetTPipePtr()->FetchEventID(E);
-        AscendC::SetFlag<E>(id);
-        AscendC::WaitFlag<E>(id);
-    }
-
     __aicore__ inline void InitBuffers()
     {
         constexpr uint32_t KB = 1024;
-        GetTPipePtr()->InitBuffer(buffer_, 120 * KB);
+        // Keep P and D disjoint across the two MTE2 loads in each chunk.
+        constexpr uint32_t P_OFFSET = 120 * KB;
+        GetTPipePtr()->InitBuffer(buffer_, P_OFFSET + SLICE * sizeof(float));
         auto ub = buffer_.Get<uint8_t>();
-        data_ = ub.template ReinterpretCast<float>();
+        d_ = ub.template ReinterpretCast<float>();
+        p_ = ub[P_OFFSET].template ReinterpretCast<float>();
         u_ = ub[32 * KB].template ReinterpretCast<bfloat16_t>();
         right_ = ub[40 * KB].template ReinterpretCast<bfloat16_t>();
         calc_ = ub[48 * KB].template ReinterpretCast<float>();
@@ -186,9 +186,9 @@ private:
         }
         AscendC::PipeBarrier<PIPE_V>();
         if constexpr (SCALAR) {
-            Fence<AscendC::HardEvent::V_S>();
+            FwdHFence<AscendC::HardEvent::V_S>();
             const float last = gate_.GetValue(valid - 1);
-            Fence<AscendC::HardEvent::S_V>();
+            FwdHFence<AscendC::HardEvent::S_V>();
             AscendC::Duplicate(alpha_, last, 1);
             AscendC::Duplicate(broadcast_, last, n);
             AscendC::PipeBarrier<PIPE_V>();
@@ -226,7 +226,7 @@ private:
         }
         if (hasP) {
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Sub(calc_, calc_, data_, count);
+            AscendC::Sub(calc_, calc_, p_, count);
         }
         AscendC::PipeBarrier<PIPE_V>();
         if constexpr (SCALAR) {
@@ -241,9 +241,9 @@ private:
     __aicore__ inline void UpdateState(uint32_t sub)
     {
         if constexpr (SCALAR) {
-            Fence<AscendC::HardEvent::V_S>();
+            FwdHFence<AscendC::HardEvent::V_S>();
             const float alpha = alpha_.GetValue(0);
-            Fence<AscendC::HardEvent::S_V>();
+            FwdHFence<AscendC::HardEvent::S_V>();
             AscendC::Muls(state_, state_, alpha, HALF);
             AscendC::PipeBarrier<PIPE_V>();
         } else if constexpr (VK) {
@@ -254,11 +254,11 @@ private:
         } else {
             ScaleRows(state_, sub * (DIM / 2), DIM / 2);
         }
-        AscendC::Add(state_, state_, data_, HALF);
+        AscendC::Add(state_, state_, d_, HALF);
     }
 
     AscendC::TBuf<AscendC::TPosition::VECCALC> buffer_{};
-    AscendC::LocalTensor<float> data_, calc_, state_, gate_, alpha_, broadcast_;
+    AscendC::LocalTensor<float> p_, d_, calc_, state_, gate_, alpha_, broadcast_;
     AscendC::LocalTensor<bfloat16_t> u_, right_, snapshot_;
     AscendC::LocalTensor<GateT> raw_;
 };

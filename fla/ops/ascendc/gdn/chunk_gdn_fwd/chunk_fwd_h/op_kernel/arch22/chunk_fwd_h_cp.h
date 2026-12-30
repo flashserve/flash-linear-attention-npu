@@ -129,8 +129,6 @@ __aicore__ inline void FwdHCpSetSequence(FwdHWorkUnit &unit, uint32_t totalChunk
     unit.sequence.totalChunks = totalChunks;
 }
 
-// Short, infrequent prefix stages use explicit full-pipe fences. They run
-// outside the production pipeline and cannot alias its resident UB state.
 class FwdHCpVector {
     static constexpr uint32_t STATE_ELEMENTS = FWD_H_K * FWD_H_V;
     static constexpr uint32_t SLICE_ELEMENTS = STATE_ELEMENTS / FWD_H_AIV_COUNT;
@@ -149,23 +147,21 @@ public:
         for (uint32_t offset = 0; offset < 128 * 128; offset += 8192) {
             AscendC::Duplicate(x_[offset], 0.0f, 8192);
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::V_S>();
         for (uint32_t row = 0; row < 128; ++row) {
             x_.SetValue(row * 128 + row, 1.0f);
         }
-        const auto scalarReady = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_MTE3);
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(scalarReady);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(scalarReady);
+        FwdHFence<AscendC::HardEvent::S_MTE3>();
         WriteFloat(mem.identity + chain * FwdHCpMemory::HEAD_BYTES, x_, STATE_ELEMENTS);
         if (chain == 0) {
             auto zeroU = y_.ReinterpretCast<bfloat16_t>();
             AscendC::Duplicate(zeroU, static_cast<bfloat16_t>(0), FWD_H_CHUNK * FWD_H_V);
-            AscendC::PipeBarrier<PIPE_ALL>();
+            FwdHFence<AscendC::HardEvent::V_MTE3>();
             AscendC::GlobalTensor<bfloat16_t> zero;
             zero.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(mem.zero));
             AscendC::DataCopy(zero, zeroU, FWD_H_CHUNK * FWD_H_V);
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::MTE3_S>();
     }
 
     __aicore__ inline void Add(const FwdHCpMemory &mem, uint32_t segment, uint32_t chain, uint32_t subblock)
@@ -175,9 +171,11 @@ public:
         const uint64_t slice = chain * FwdHCpMemory::HEAD_BYTES + subblock * SLICE_ELEMENTS * sizeof(float);
         ReadSlice(mem.product + slice, x_);
         ReadSlice(mem.b + segment * mem.headsBytes + slice, y_);
+        FwdHFence<AscendC::HardEvent::MTE2_V>();
         AscendC::Add(x_, x_, y_, SLICE_ELEMENTS);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::V_MTE3>();
         WriteFloat(mem.seed + (segment + 1) * mem.headsBytes + slice, x_, SLICE_ELEMENTS);
+        FwdHFence<AscendC::HardEvent::MTE3_MTE2>();
     }
 
 private:
@@ -186,7 +184,6 @@ private:
         AscendC::GlobalTensor<float> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(address));
         AscendC::DataCopy(tensor, gm, SLICE_ELEMENTS);
-        AscendC::PipeBarrier<PIPE_ALL>();
     }
 
     __aicore__ inline void WriteFloat(GM_ADDR address, AscendC::LocalTensor<float> tensor, uint32_t elements)
@@ -194,7 +191,6 @@ private:
         AscendC::GlobalTensor<float> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(address));
         AscendC::DataCopy(gm, tensor, elements);
-        AscendC::PipeBarrier<PIPE_ALL>();
     }
 
     AscendC::TBuf<AscendC::TPosition::VECCALC> buffer_{};
@@ -210,6 +206,8 @@ __aicore__ inline void FwdHCpPass(const FwdHKernelArgs &args,
         ChunkFwdHCubeArch22<Policy, STATE_V_FIRST> cube;
         cube.Init(args);
         cube.ProcessCp(unit);
+        // The next scan may immediately reload the same scratch slots.
+        FwdHFence<AscendC::HardEvent::FIX_MTE2>();
     }
     if ASCEND_IS_AIV {
         // Cube emits D in the state's physical order for either layout.
@@ -228,7 +226,6 @@ __aicore__ inline void FwdHCpPass(const FwdHKernelArgs &args,
             vec.ProcessCp(unit);
         }
     }
-    AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 struct FwdHCpMixedMemory {
@@ -265,27 +262,25 @@ public:
     __aicore__ inline void Constants(const FwdHCpMixedMemory &mem, uint32_t sub)
     {
         AscendC::Duplicate(x_, 0.0f, HALF);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::V_S>();
         for (uint32_t r = 0; r < FWD_H_K / 2; ++r) {
             x_.SetValue(r * (FWD_H_K + 1) + sub * (FWD_H_K / 2), 1.0f);
         }
-        auto id = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_MTE3);
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(id);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(id);
+        FwdHFence<AscendC::HardEvent::S_MTE3>();
         AscendC::DataCopy(FwdHCpGm<float>(mem.identity, offset_), x_, HALF);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::MTE3_S>();
     }
 
     __aicore__ inline void Add(const FwdHCpMixedMemory &mem, uint32_t p)
     {
         AscendC::DataCopy(x_, FwdHCpGm<float>(mem.product, offset_), HALF);
         AscendC::DataCopy(y_, FwdHCpGm<float>(mem.response + (p - 1) * mem.stride, offset_), HALF);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::MTE2_V>();
         AscendC::Add(x_, x_, y_, HALF);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::V_MTE3>();
         // Slot p holds S_{p+1} for both the next prefix product and replay.
         AscendC::DataCopy(FwdHCpGm<float>(mem.seed + p * mem.stride, offset_), x_, HALF);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        FwdHFence<AscendC::HardEvent::MTE3_MTE2>();
     }
 
 private:
@@ -306,6 +301,7 @@ __aicore__ inline void FwdHCpMixedScan(const FwdHKernelArgs &args, const FwdHWor
         if constexpr (HANDOFF) {
             AscendC::CrossCoreWaitFlag<0x2, PIPE_FIX>(FWD_H_ROUND_DONE_FLAG);
             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FWD_H_ROUND_ACK_FLAG);
+            FwdHFence<AscendC::HardEvent::FIX_MTE2>();
         }
     }
     if ASCEND_IS_AIV {
@@ -314,9 +310,9 @@ __aicore__ inline void FwdHCpMixedScan(const FwdHKernelArgs &args, const FwdHWor
         if constexpr (HANDOFF) {
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FWD_H_ROUND_DONE_FLAG);
             AscendC::CrossCoreWaitFlag<0x2, PIPE_V>(FWD_H_ROUND_ACK_FLAG);
+            FwdHFence<AscendC::HardEvent::V_MTE2>();
         }
     }
-    AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 template <typename GateT, typename Policy, bool VK>
@@ -383,7 +379,6 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
                 ChunkFwdHCubeArch22<ScanPolicy, VK> cube;
                 cube.Init(args);
                 cube.MergeCpFp32(VK ? s : m, VK ? m : s, mem.product + offset);
-                AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FWD_H_CP_PRODUCT_READY);
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FWD_H_CP_SEED_READY);
             }
@@ -493,7 +488,6 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
                 cube.Init(args);
                 // VK stores both operands transposed, so compute S^T @ M^T.
                 cube.MergeCpFp32(STATE_V_FIRST ? s : m, STATE_V_FIRST ? m : s, mem.product + head);
-                AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FWD_H_CP_PRODUCT_READY);
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FWD_H_CP_SEED_READY);
             }
