@@ -54,10 +54,18 @@ protected:
         auto ki_ub_addr = Ptr(ki_ub);
         auto kr_ub_addr = Ptr(kr_ub);
         auto gamma_ub_addr = Ptr(gamma_pre_ub);
-        auto qOdd = Ptr(qn_ub);
+        auto kiFirst = Layout::Unroll == 1 ? (__ubuf__ void *)Ub(Layout::KiAUb * 512).GetPhyAddr() : Ptr(qn_ub);
         auto kOdd = Ptr(kn_ub);
         head.template vec_prepare_qdkd_kikr<Slot>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr,
-                                                  kr_ub_addr, gamma_ub_addr, qOdd, kOdd);
+                                                  kr_ub_addr, gamma_ub_addr, kiFirst, kOdd);
+        if constexpr (Layout::Unroll == 2) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(7);
+            CopyNz<16, 128, 1, 0>(Ub(Layout::addrUB[qn_ub] * 512),
+                                  L1b((Layout::KiAOffset(Slot == 0 ? Layout::ki_h0 : Layout::ki_h1) + head.subid * 4) * 1024));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(7);
+        }
     }
 
     template <int Slot, int Half>

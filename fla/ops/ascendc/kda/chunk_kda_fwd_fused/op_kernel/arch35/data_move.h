@@ -69,6 +69,10 @@ protected:
         auto kr_addr = L1b(Layout::addrL1[kr] * 1024 + 32 * 128 * 2 * head.subid);
         auto gamma_addr = L1b(Layout::addrL1[gamma] * 1024 + 512 * head.subid);
         auto beta_addr = L1b(Layout::addrL1[beta] * 1024 + 128 * head.subid);
+        if constexpr (Layout::Unroll == 1) {
+            CopyNz<16, 128, 1, 0>(Ub(Layout::KiAUb * 512),
+                                  L1b((Layout::KiAOffset(ki) + head.subid * 4) * 1024));
+        }
         CopyNz<32, 128, 1, 0>(ki_ub_addr, ki_addr);
         if constexpr (EarlyReady)
         {

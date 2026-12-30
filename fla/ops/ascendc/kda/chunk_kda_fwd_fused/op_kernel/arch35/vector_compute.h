@@ -402,10 +402,6 @@ public:
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq2, vreg_q1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_qq3, vreg_q2, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq4, vreg_q2, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64, vreg_qq1, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64 + 64, vreg_qq3, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64, vreg_qq2, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64 + 64, vreg_qq4, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk1, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_kk2, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk3, vreg_k2, preg_all);
@@ -488,10 +484,6 @@ public:
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq2, vreg_q1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_qq3, vreg_q2, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq4, vreg_q2, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64, vreg_qq1, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64 + 64, vreg_qq3, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64, vreg_qq2, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64 + 64, vreg_qq4, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk1, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_kk2, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk3, vreg_k2, preg_all);
@@ -587,7 +579,7 @@ public:
     template <uint32_t id>
     __aicore__ inline void vec_prepare_qdkd_kikr(__ubuf__ void *qd_ub, __ubuf__ void *qd2_ub, __ubuf__ void *kd_ub,
                                                  __ubuf__ void *kd2_ub, __ubuf__ void *ki_ub, __ubuf__ void *kr_ub,
-                                                 __ubuf__ void *gamma_ub, __ubuf__ void *qOdd, __ubuf__ void *kOdd)
+                                                 __ubuf__ void *gamma_ub, __ubuf__ void *kiFirst, __ubuf__ void *kOdd)
     {
         const float scale = __builtin_bit_cast(float, static_cast<uint32_t>(scale16) << 16);
         __VEC_SCOPE__
@@ -638,8 +630,10 @@ public:
                 Mul(keyAEven, keyAEven, keyANorm, preg_all);
                 Mul(keyAOdd, keyAOdd, keyANorm, preg_all);
                 RegTensor<float> queryAEven, queryAOdd, queryANorm;
-                DataCopy(queryAEven, (__ubuf__ float *)q_ub[id] + i * 64);
-                DataCopy(queryAOdd, (__ubuf__ float *)qOdd + i * 64);
+                RegTensor<bfloat16_t> rawQA;
+                DataCopy(rawQA, (__ubuf__ bfloat16_t *)q_ub[id] + i * 128);
+                Cast<float, bfloat16_t, f2bfZero>(queryAEven, rawQA, preg_all);
+                Cast<float, bfloat16_t, f2bfOne>(queryAOdd, rawQA, preg_all);
                 DataCopy<float, LoadDist::DIST_BRC_B32>(queryANorm, (__ubuf__ float *)tmp_ub[id] + 0 + i);
                 Mul(queryAEven, queryAEven, queryANorm, preg_all);
                 Mul(queryAOdd, queryAOdd, queryANorm, preg_all);
@@ -650,8 +644,10 @@ public:
                 Mul(keyBEven, keyBEven, keyBNorm, preg_all);
                 Mul(keyBOdd, keyBOdd, keyBNorm, preg_all);
                 RegTensor<float> queryBEven, queryBOdd, queryBNorm;
-                DataCopy(queryBEven, (__ubuf__ float *)q_ub[id] + (i + 16) * 64);
-                DataCopy(queryBOdd, (__ubuf__ float *)qOdd + (i + 16) * 64);
+                RegTensor<bfloat16_t> rawQB;
+                DataCopy(rawQB, (__ubuf__ bfloat16_t *)q_ub[id] + (i + 16) * 128);
+                Cast<float, bfloat16_t, f2bfZero>(queryBEven, rawQB, preg_all);
+                Cast<float, bfloat16_t, f2bfOne>(queryBOdd, rawQB, preg_all);
                 DataCopy<float, LoadDist::DIST_BRC_B32>(queryBNorm, (__ubuf__ float *)tmp_ub[id] + 0 + (i + 16));
                 Mul(queryBEven, queryBEven, queryBNorm, preg_all);
                 Mul(queryBOdd, queryBOdd, queryBNorm, preg_all);
@@ -670,6 +666,14 @@ public:
                 Mul(minusAOdd, keyAOdd, vreg_ngs2_exp, preg_all);
                 Mul(resAEven, minusAEven, anchorEven, preg_all);
                 Mul(resAOdd, minusAOdd, anchorOdd, preg_all);
+                // B pairs the local second-half Q/K with K[j] * exp(G[15] - G[j]).
+                RegTensor<bfloat16_t> crossEven, crossOdd;
+                Cast<bfloat16_t, float, f2bfZero>(crossEven, resAEven, preg_all);
+                Cast<bfloat16_t, float, f2bfOne>(crossOdd, resAOdd, preg_all);
+                Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)crossEven,
+                   (RegTensor<uint16_t> &)crossOdd, preg_all);
+                DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                    (__ubuf__ bfloat16_t *)ki_ub + i * 16, packed, 33, preg_all);
                 Mul(resAEven, resAEven, vreg_gamma_exp2, preg_all);
                 Mul(resAOdd, resAOdd, vreg_gamma_exp3, preg_all);
                 Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)minusAEven, minusAEven, preg_all);
@@ -677,7 +681,7 @@ public:
                 Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)minusAEven,
                    (RegTensor<uint16_t> &)minusAOdd, preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
-                    (__ubuf__ bfloat16_t *)ki_ub + i * 16, packed, 33, preg_all);
+                    (__ubuf__ bfloat16_t *)kiFirst + i * 16, packed, 17, preg_all);
                 Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)resAEven, resAEven, preg_all);
                 Cast<bfloat16_t, float, f2bfOne>((RegTensor<bfloat16_t> &)resAOdd, resAOdd, preg_all);
                 Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)resAEven, (RegTensor<uint16_t> &)resAOdd,
@@ -823,12 +827,12 @@ public:
                            (RegTensor<float> &)vreg_beta1, (RegTensor<float> &)vreg_beta1);
                 DataCopy(vreg_kk1, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 3 + j * 16 * 8);
                 DataCopy(vreg_kk2, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 3 + j * 16 * 8 + 16 * 4);
-                DataCopy(vreg_kkk1, (__ubuf__ float *)kdki_ub + i * 16 * 16 + j * 16 * 8);
-                DataCopy(vreg_kkk2, (__ubuf__ float *)kdki_ub + i * 16 * 16 + j * 16 * 8 + 16 * 4);
+                DataCopy(vreg_kkk1, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 2 + j * 16 * 8);
+                DataCopy(vreg_kkk2, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 2 + j * 16 * 8 + 16 * 4);
                 DataCopy(vreg_qk1, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8);
                 DataCopy(vreg_qk2, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8 + 16 * 4);
-                DataCopy(vreg_qk3, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 1 + j * 16 * 8);
-                DataCopy(vreg_qk4, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 1 + j * 16 * 8 + 16 * 4);
+                DataCopy(vreg_qk3, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 2 + j * 16 * 8);
+                DataCopy(vreg_qk4, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 2 + j * 16 * 8 + 16 * 4);
                 Mul(vreg_kk1, vreg_kk1, vreg_beta1, preg_all);
                 Muls(vreg_kk1, vreg_kk1, -1.0f, preg_all);
                 Mul(vreg_kk2, vreg_kk2, vreg_beta2, preg_all);

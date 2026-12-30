@@ -113,7 +113,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(qdki_c_h0);
             AscendC::Mutex::Lock<PIPE_MTE1>(kd2_h0);
             AscendC::Mutex::Lock<PIPE_MTE1>(ki_h0);
-            l1_to_l0ab_dki(kdki_a_h0, kdki_b_h0, kd_h0, kd2_h0, ki_h0);
+            l1_to_l0ab_dki<false, true>(kdki_a_h0, kdki_b_h0, kd_h0, kd2_h0, ki_h0);
         }
         if constexpr (phase == Steady) {
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
@@ -132,7 +132,6 @@ public:
         }
         if constexpr (phase != Fill) {
             AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h0);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(qdki_a_h0);
         }
         if constexpr (phase == Steady) {
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(kd2_h0);
@@ -148,8 +147,9 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kdki_a_h0);
             AscendC::Mutex::Lock<PIPE_MTE1>(mm_h1);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kdki_c_h0);
+            matmul_dki(kdki_c_h0, kdki_a_h0, qdki_b_h0);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(qdki_a_h0);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(y2_a_h1);
-            matmul_dki(kdki_c_h0, kdki_a_h0, kdki_b_h0);
             l1_to_l0ab_y2(y2_a_h1, y2_b_h1, mm_h1, v_kds2_h1);
             AscendC::Mutex::Unlock<PIPE_MTE1>(v_kds2_h1);
             AscendC::Mutex::Unlock<PIPE_MTE1>(mm_h1);
@@ -385,8 +385,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(kd_h1);
         if constexpr (phase != Drain) {
             matmul_dki(qdki_c_h1, qdki_a_h1, qdki_b_h1);
-            l1_to_l0ab_dki(kdki_a_h1, kdki_b_h1, kd_h1, kd2_h1, ki_h1);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(qdki_a_h1);
+            l1_to_l0ab_dki<false, true>(kdki_a_h1, kdki_b_h1, kd_h1, kd2_h1, ki_h1);
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(qdki_c_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h1);
@@ -414,7 +413,8 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(gamma_h1);
         if constexpr (phase != Drain) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kdki_a_h1);
-            matmul_dki(kdki_c_h1, kdki_a_h1, kdki_b_h1);
+            matmul_dki(kdki_c_h1, kdki_a_h1, qdki_b_h1);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(qdki_a_h1);
             l1_to_ub_gamma(gamma_ub_h1, beta2_ub_h1, gamma_h1, beta_h1);
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(kdki_c_h1);
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(beta_h1);

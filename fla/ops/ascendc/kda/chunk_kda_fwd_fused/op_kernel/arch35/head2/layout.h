@@ -6,6 +6,8 @@ namespace KdaForward::Chunk32::H2U1
 struct Slots {
     // Resident state, input staging and scratch use the same 512-byte unit as addrUB.
     static constexpr uint32_t Unroll = 1;
+    // KI for A shares the upper half of the state snapshot slot between transfers.
+    static constexpr uint32_t KiAUb = 16;
     static constexpr uint32_t Scratch = 160;
     static constexpr uint32_t InputBase = 354;
     static constexpr uint32_t InputSlots = 2;
@@ -149,6 +151,11 @@ struct Slots {
     static constexpr uint32_t s2_h1 = 0;
     static constexpr uint32_t v_kds2_h1 = 4;
     static constexpr uint32_t y2_h1 = 2;
+    __aicore__ static inline uint32_t KiAOffset(uint32_t ki)
+    {
+        return ki == ki_h0 ? 488 : 504;
+    }
+
     static constexpr uint32_t addrL0A[9] = {0, 24, 24, 40, 64, 64, 64, 64};
     static constexpr uint32_t kdki_a_h0 = 0;
     static constexpr uint32_t qdki_a_h0 = 3;

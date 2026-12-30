@@ -6,6 +6,7 @@ namespace KdaForward::Chunk32::H1U2
 struct Slots {
     // Resident state, input staging and scratch use the same 512-byte unit as addrUB.
     static constexpr uint32_t Unroll = 2;
+    static constexpr uint32_t KiAUb = 0; // H1 uses qn_ub instead.
     static constexpr uint32_t Scratch = 0;
     static constexpr uint32_t InputBase = 354;
     static constexpr uint32_t InputSlots = 2;
@@ -150,6 +151,11 @@ struct Slots {
     static constexpr uint32_t s2_h1 = 4;
     static constexpr uint32_t v_kds2_h1 = 9;
     static constexpr uint32_t y2_h1 = 6;
+    __aicore__ static inline uint32_t KiAOffset(uint32_t ki)
+    {
+        return ki == ki_h0 ? 480 : 488;
+    }
+
     static constexpr uint32_t addrL0A[9] = {0, 0, 24, 24, 24, 24, 40, 64};
     static constexpr uint32_t kdki_a_h0 = 1;
     static constexpr uint32_t qdki_a_h0 = 6;
@@ -167,16 +173,16 @@ struct Slots {
     static constexpr uint32_t kds_qds2_a_h1 = 5;
     static constexpr uint32_t y2_a_h1 = 5;
     static constexpr uint32_t iter_out2_a_h1 = 1;
-    static constexpr uint32_t addrL0B[9] = {0, 0, 16, 16, 16, 16, 48, 64};
+    static constexpr uint32_t addrL0B[9] = {0, 0, 16, 16, 16, 16, 48, 40};
     static constexpr uint32_t kdki_b_h0 = 1;
-    static constexpr uint32_t qdki_b_h0 = 6;
+    static constexpr uint32_t qdki_b_h0 = 7;
     static constexpr uint32_t kds_qds1_b_h0 = 5;
     static constexpr uint32_t y1_b_h0 = 1;
     static constexpr uint32_t iter_out1_b_h0 = 5;
     static constexpr uint32_t kds_qds2_b_h0 = 5;
     static constexpr uint32_t y2_b_h0 = 5;
     static constexpr uint32_t iter_out2_b_h0 = 5;
-    static constexpr uint32_t kdki_b_h1 = 6;
+    static constexpr uint32_t kdki_b_h1 = 7;
     static constexpr uint32_t qdki_b_h1 = 1;
     static constexpr uint32_t kds_qds1_b_h1 = 5;
     static constexpr uint32_t y1_b_h1 = 6;

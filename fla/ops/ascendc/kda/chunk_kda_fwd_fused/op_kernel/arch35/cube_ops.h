@@ -171,17 +171,18 @@ protected:
         auto kd2_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024 + 2 * 32 * 128 * 2);
         auto kd2_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024 + 2 * 32 * 128 * 2 + 16 * 128 * 2);
         auto ki1_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024);
-        auto ki2_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 128 * 2);
-        auto ki1_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 32 * 128 * 2);
-        auto ki2_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 128 * 2 + 32 * 128 * 2);
+        auto ki2_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 8 * 1024);
+        auto ki1_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 4 * 1024);
+        auto ki2_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 1024);
+        // Each AIV receives [A, unused, B, C]. B and C share the same 16 query rows.
         auto kdki1_l0c_addr1 = L0c<float>(Layout::addrL0C[kdki_c] * 1024);
         auto kdki1_l0c_addr2 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 32 * 16 * 4);
-        auto kdki2_l0c_addr1 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 64 * 16 * 4 + 16 * 16 * 4 * 1);
-        auto kdki2_l0c_addr2 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 64 * 16 * 4 + 16 * 16 * 4 * 3);
-        Matmul<32, 128, 16>(kdki1_l0c_addr1, kd_l0a_addr1, ki1_l0b_addr1);
-        Matmul<32, 128, 16>(kdki1_l0c_addr2, kd_l0a_addr2, ki1_l0b_addr2);
-        Matmul<16, 128, 16>(kdki2_l0c_addr1, kd2_l0a_addr1, ki2_l0b_addr1);
-        Matmul<16, 128, 16>(kdki2_l0c_addr2, kd2_l0a_addr2, ki2_l0b_addr2);
+        auto kdki2_l0c_addr1 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 64 * 16 * 4);
+        auto kdki2_l0c_addr2 = L0c<float>(Layout::addrL0C[kdki_c] * 1024 + 64 * 16 * 4 + 16 * 16 * 4 * 2);
+        Matmul<16, 128, 16>(kdki1_l0c_addr1, kd_l0a_addr1, ki1_l0b_addr1);
+        Matmul<16, 128, 16>(kdki1_l0c_addr2, kd_l0a_addr2, ki1_l0b_addr2);
+        Matmul<16, 128, 32>(kdki2_l0c_addr1, kd2_l0a_addr1, ki2_l0b_addr1);
+        Matmul<16, 128, 32>(kdki2_l0c_addr2, kd2_l0a_addr2, ki2_l0b_addr2);
     }
 
     // H1U2 can release KDS to FIX before QDS finishes.
@@ -235,27 +236,25 @@ protected:
         LoadL0<32, 32, 0, true>(y1_addr4, y_l0b_addr4);
     }
 
-    template <bool EarlyQ = false>
+    template <bool EarlyQ = false, bool ReuseKi = false>
     __aicore__ inline void l1_to_l0ab_dki(uint32_t kdki_a, uint32_t kdki_b, uint32_t kd, uint32_t kd2, uint32_t ki)
     {
         auto kd_addr1 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024);
         auto kd_addr2 = L1b<bfloat16_t>(Layout::addrL1[kd] * 1024 + 32 * 128 * 2);
         auto kd2_addr1 = L1b<bfloat16_t>(Layout::addrL1[kd2] * 1024);
         auto kd2_addr2 = L1b<bfloat16_t>(Layout::addrL1[kd2] * 1024 + 16 * 128 * 2);
-        auto ki1_addr1 = L1b<bfloat16_t>(Layout::addrL1[ki] * 1024);
-        auto ki2_addr1 = L1b<bfloat16_t>(Layout::addrL1[ki] * 1024 + 16 * 16 * 2);
-        auto ki1_addr2 = L1b<bfloat16_t>(Layout::addrL1[ki] * 1024 + 32 * 128 * 2);
-        auto ki2_addr2 = L1b<bfloat16_t>(Layout::addrL1[ki] * 1024 + 16 * 16 * 2 + 32 * 128 * 2);
+        auto kiBC_addr1 = L1b<bfloat16_t>(Layout::addrL1[ki] * 1024);
+        auto kiBC_addr2 = L1b<bfloat16_t>(Layout::addrL1[ki] * 1024 + 32 * 128 * 2);
         auto kd_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024);
         auto kd_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024 + 32 * 128 * 2);
         auto kd2_l0a_addr1 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024 + 2 * 32 * 128 * 2);
         auto kd2_l0a_addr2 = L0a<bfloat16_t>(Layout::addrL0A[kdki_a] * 1024 + 2 * 32 * 128 * 2 + 16 * 128 * 2);
         auto ki1_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024);
-        auto ki2_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 128 * 2);
-        auto ki1_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 32 * 128 * 2);
-        auto ki2_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 128 * 2 + 32 * 128 * 2);
-        LoadL0<32, 128, 0>(kd_addr1, kd_l0a_addr1);
-        LoadL0<32, 128, 0>(kd_addr2, kd_l0a_addr2);
+        auto ki2_l0b_addr1 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 8 * 1024);
+        auto ki1_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 4 * 1024);
+        auto ki2_l0b_addr2 = L0b<bfloat16_t>(Layout::addrL0B[kdki_b] * 1024 + 16 * 1024);
+        LoadL0<16, 128, 16>(kd_addr1, kd_l0a_addr1);
+        LoadL0<16, 128, 16>(kd_addr2, kd_l0a_addr2);
         LoadL0<16, 128, 0>(kd2_addr1, kd2_l0a_addr1);
         LoadL0<16, 128, 0>(kd2_addr2, kd2_l0a_addr2);
         if constexpr (EarlyQ) {
@@ -263,10 +262,13 @@ protected:
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
-        LoadL0<16, 128, 16>(ki1_addr1, ki1_l0b_addr1);
-        LoadL0<16, 128, 16>(ki2_addr1, ki2_l0b_addr1);
-        LoadL0<16, 128, 16>(ki1_addr2, ki1_l0b_addr2);
-        LoadL0<16, 128, 16>(ki2_addr2, ki2_l0b_addr2);
+        if constexpr (!ReuseKi) {
+            auto kiA = L1b<bfloat16_t>(Layout::KiAOffset(ki) * 1024);
+            LoadL0<16, 128, 0>(kiA, ki1_l0b_addr1);
+            LoadL0<16, 128, 0>(kiA[2048], ki1_l0b_addr2);
+            LoadL0<32, 128, 0>(kiBC_addr1, ki2_l0b_addr1);
+            LoadL0<32, 128, 0>(kiBC_addr2, ki2_l0b_addr2);
+        }
     }
 
     __aicore__ inline void prefetch_d2(uint32_t kds_qds2_a, uint32_t kd, uint32_t qd)

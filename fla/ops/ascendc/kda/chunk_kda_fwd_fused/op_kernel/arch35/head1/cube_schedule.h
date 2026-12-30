@@ -21,6 +21,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(kd_h1);
         if constexpr (phase != Fill) {
             l0c_to_ub_pair<float>(kds2_ub_h0, kds2_c_h0);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             l1_to_l0ab_dki(kdki_a_h1, kdki_b_h1, kd_h1, kd2_h1, ki_h1);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(kds2_c_h0);
         }
@@ -37,6 +38,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kdki_a_h1);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kdki_c_h1);
             matmul_dki(kdki_c_h1, kdki_a_h1, kdki_b_h1);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kdki_a_h1);
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(kdki_c_h1);
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
@@ -276,6 +278,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(ki_h0);
         if constexpr (phase != Drain) {
             // The three waits inside the helper cover KD, KD2 and KI before loading KI.
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             l1_to_l0ab_dki<true>(qdki_a_h0, qdki_b_h0, qd_h0, qd2_h0, ki_h0);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(ki_h0);
@@ -290,6 +293,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(s2_h1);
         if constexpr (phase != Drain) {
             matmul_dki(qdki_c_h0, qdki_a_h0, qdki_b_h0);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
         }
         // Steady consumes KR, gamma, beta and state here. Drain only consumes state.
         if constexpr (phase != Fill) {
@@ -301,6 +305,7 @@ public:
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
         }
         if constexpr (phase != Fill) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             load_state_l0b(kds_qds2_b_h1, s2_h1);
         }
         if constexpr (phase != Drain) {
@@ -342,6 +347,7 @@ public:
         }
         if constexpr (phase != Fill) {
             matmul_kds_qds<true>(kds2_c_h1, qds2_c_h1, kds_qds2_a_h1, kds_qds2_b_h1);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(gamma_h0);
         AscendC::Mutex::Unlock<PIPE_MTE1>(beta_h0);
@@ -365,6 +371,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(kds2_c_h1);
         }
         if constexpr (phase != Drain) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             l1_to_l0ab_dki(kdki_a_h0, kdki_b_h0, kd_h0, kd2_h0, ki_h0);
         }
         if constexpr (phase != Fill) {
@@ -388,6 +395,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(kdki_a_h0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(kdki_c_h0);
             matmul_dki(kdki_c_h0, kdki_a_h0, kdki_b_h0);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(kdki_c_h0);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(kdki_a_h0);
         }
@@ -657,6 +665,7 @@ public:
         }
         AscendC::Mutex::Lock<PIPE_MTE1>(ki_h1);
         if constexpr (phase != Drain) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
             l1_to_l0ab_dki<true>(qdki_a_h1, qdki_b_h1, qd_h1, qd2_h1, ki_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(qd_h1);
@@ -678,8 +687,10 @@ public:
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
             Wait<PIPE_MTE1, MTE3toMTE1_L1Ready>();
-            load_state_l0b(kds_qds2_b_h0, s2_h0);
             matmul_dki(qdki_c_h1, qdki_a_h1, qdki_b_h1);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(7);
+            load_state_l0b(kds_qds2_b_h0, s2_h0);
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(s1_h1);
             syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds2_h0);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(qdki_a_h1);
@@ -713,6 +724,7 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE1>(beta_h1);
         if constexpr (phase != Drain) {
             matmul_kds_qds<true>(kds2_c_h0, qds2_c_h0, kds_qds2_a_h0, kds_qds2_b_h0);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(7);
             l1_to_ub_gamma(gamma_ub_h1, beta2_ub_h1, gamma_h1, beta_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE1>(gamma_h1);
