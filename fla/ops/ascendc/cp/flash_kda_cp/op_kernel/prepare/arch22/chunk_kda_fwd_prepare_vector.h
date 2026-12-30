@@ -129,12 +129,20 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         }
         Normalize(k_,kr_,true);
         GatePrefix();
-        auto prefix=intervals_?work_:g_;
+        if(intervals_) {
+            const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
+#ifdef FLA_CP_SCAN_VARIANT
+            if (a_.w) Write(a_.gk,tile*128,work_[63*128],128,false);
+#else
+            Write(a_.gk,tile*128,work_[63*128],128,false);
+#endif
+            return;
+        }
         const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
 #ifdef FLA_CP_SCAN_VARIANT
-        if (a_.w) Write(a_.gk,tile*128,prefix[63*128],128,false);
+        if (a_.w) Write(a_.gk,tile*128,g_[63*128],128,false);
 #else
-        Write(a_.gk,tile*128,prefix[63*128],128,false);
+        Write(a_.gk,tile*128,g_[63*128],128,false);
 #endif
     }
 #endif
@@ -334,26 +342,43 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
-        auto prefix=intervals_?work_:g_;
+        if(intervals_) {
+#ifdef FLA_CP_IO
+            if (a_.io && a_.io->gk)
+                Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,work_,w_.rows*128);
+#endif
+            if constexpr (OnePhysicalHead) {
+                // The batched CP consumer reads only the decay at the last valid row.
+                const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
+#ifdef FLA_CP_SCAN_VARIANT
+                if (a_.w) Write(a_.gk,tile*128,work_[(w_.rows-1)*128],128,false);
+#else
+                Write(a_.gk,tile*128,work_[(w_.rows-1)*128],128,false);
+#endif
+            } else {
+                Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),work_,w_.rows*128,false);
+            }
+            return;
+        }
 #ifdef FLA_CP_IO
         if (a_.io && a_.io->gk)
-            Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,prefix,w_.rows*128);
+            Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,g_,w_.rows*128);
 #endif
         if constexpr (OnePhysicalHead) {
             // The batched CP consumer reads only the decay at the last valid row.
             const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
 #ifdef FLA_CP_SCAN_VARIANT
-            if (a_.w) Write(a_.gk,tile*128,prefix[(w_.rows-1)*128],128,false);
+            if (a_.w) Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
 #else
-            Write(a_.gk,tile*128,prefix[(w_.rows-1)*128],128,false);
+            Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
 #endif
         } else {
-            Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),prefix,w_.rows*128,false);
+            Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
         }
     }
     // Only the rare extreme-alpha path rereads the raw logarithm. The common
     // case still uses the cached exponential. No additional persistent UB.
-    __aicore__ __attribute__((noinline)) float LogScale() {
+    __aicore__ inline float LogScale() {
         Read(small_[384],a_.aLog,OnePhysicalHead?0:w_.head[lane_],1,1,1,false);
         Mte2ToV();VBarrier();VToS();
         float z=small_.GetValue(384);
@@ -361,7 +386,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
         return z;
     }
-    __aicore__ __attribute__((noinline)) void LogSoftplus(float logScale) {
+    __aicore__ inline void LogSoftplus(float logScale) {
         for(uint32_t begin=0;begin<w_.rows;begin+=32) {
             const uint32_t n=(w_.rows-begin<32?w_.rows-begin:32)*128;
             auto x=g_[begin*128],u=work_,v=work_[4096],tail=work_[8192];
@@ -675,7 +700,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
 #else
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
 #endif
-        Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();Cast(values,rhs,RoundMode::CAST_NONE,count);VBarrier();
+        // Apply beta in FP32. Round only the final Cube operand.
         RowMultiply(values,values,blocks_,w_.rows,128);
         // Private CP buffer stores -W. All CP consumers add its products.
         if constexpr (SignedBeta) {
@@ -687,9 +712,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.workspace+base_+RhsK,0,rhs,8192,false);
         Cast(values,q_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
-        Cast(qg,values,RoundMode::CAST_RINT,count);VBarrier();
-        if(t.outputMode==2)Write(a_.qg,Out(t,w_,h,t.valueHeadNum,128),qg,count,false);
-        Cast(values,qg,RoundMode::CAST_NONE,count);VBarrier();Muls(values,values,t.scale,count);VBarrier();
+        if(t.outputMode==2) {
+            Cast(qg,values,RoundMode::CAST_RINT,count);VBarrier();
+            Write(a_.qg,Out(t,w_,h,t.valueHeadNum,128),qg,count,false);
+        }
+        // The separate unscaled output must not round the scaled product.
+        Muls(values,values,t.scale,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
 #ifdef FLA_CP_IO
         if (a_.io && a_.io->qg)
