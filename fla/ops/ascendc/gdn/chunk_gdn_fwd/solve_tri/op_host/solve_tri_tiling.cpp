@@ -190,44 +190,43 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
          return ge::GRAPH_FAILED;
      }
  
-     // Get layout attribute to determine shape parsing
-     auto attrs = context->GetAttrs();
-    if constexpr (IsA2A3) {
-        if (attrs == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                context->GetNodeName(), "layout",
-                "SolveTri layout attributes are unavailable");
-            return ge::GRAPH_FAILED;
-        }
+    const bool isA6 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
+    const bool strictHostCheck = IsA2A3 || isA6;
+
+    // Get layout attribute to determine shape parsing
+    auto attrs = context->GetAttrs();
+    if (strictHostCheck && attrs == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "layout",
+            "SolveTri layout attributes are unavailable");
+        return ge::GRAPH_FAILED;
     }
-     const char *layoutStr = attrs->GetStr(ATTR_LAYOUT_IDX);
-     std::string layout = layoutStr ? layoutStr : "bsnd";
- 
-     // layoutMode: 0=BNSD, 1=BSND, 2=TND, 3=NTD
-     // "bhtd" 保留为 mode 0 的兼容别名（等价于 bnsd）
-     int64_t layoutMode = 1;  // default to BSND
-     if (layout == "bnsd" || layout == "bhtd") {
-         layoutMode = 0;
-     } else if (layout == "bsnd") {
-         layoutMode = 1;
-     } else if (layout == "tnd") {
-         layoutMode = 2;
-     } else if (layout == "ntd") {
-         layoutMode = 3;
-    } else if constexpr (IsA2A3) {
+    const char *layoutStr = attrs ? attrs->GetStr(ATTR_LAYOUT_IDX) : nullptr;
+    std::string layout = layoutStr ? layoutStr : "bsnd";
+
+    // layoutMode: 0=BNSD, 1=BSND, 2=TND, 3=NTD
+    // "bhtd" 保留为 mode 0 的兼容别名（等价于 bnsd）
+    int64_t layoutMode = 1;  // default to BSND
+    if (layout == "bnsd" || layout == "bhtd") {
+        layoutMode = 0;
+    } else if (layout == "bsnd") {
+        layoutMode = 1;
+    } else if (layout == "tnd") {
+        layoutMode = 2;
+    } else if (layout == "ntd") {
+        layoutMode = 3;
+    } else if (strictHostCheck) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             context->GetNodeName(), "layout", layout,
             "layout must be one of bsnd, bnsd, bhtd, tnd, ntd");
         return ge::GRAPH_FAILED;
     }
-    if constexpr (IsA2A3) {
-        if ((layoutMode == 0 || layoutMode == 1) != (ndim == 4)) {
-            OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
-                context->GetNodeName(), "layout,x",
-                "layout=" + layout + ",rank=" + std::to_string(ndim),
-                "bnsd/bsnd require rank 4 and tnd/ntd require rank 3");
-            return ge::GRAPH_FAILED;
-        }
+    if (strictHostCheck && ((layoutMode == 0 || layoutMode == 1) != (ndim == 4))) {
+        OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
+            context->GetNodeName(), "layout,x",
+            "layout=" + layout + ",rank=" + std::to_string(ndim),
+            "bnsd/bsnd require rank 4 and tnd/ntd require rank 3");
+        return ge::GRAPH_FAILED;
     }
  
      int64_t B, H, T, BT;
@@ -263,7 +262,7 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
      }
  
      int64_t chunkSize = BT;
-    if constexpr (IsA2A3) {
+    if (strictHostCheck) {
         if (B <= 0 || H <= 0 || T <= 0 ||
             !(chunkSize == 16 || chunkSize == 32 || chunkSize == 64 || chunkSize == 128)) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -271,6 +270,18 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
                 "B=" + std::to_string(B) + ",H=" + std::to_string(H) +
                     ",T=" + std::to_string(T) + ",chunkSize=" + std::to_string(chunkSize),
                 "B/H/T must be positive and chunkSize must be 16, 32, 64 or 128");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    if (isA6) {
+        const int64_t rowStride = (layoutMode == 0 || layoutMode == 3) ? chunkSize : (H * chunkSize);
+        const bool strideExceedsNd2Nz = (chunkSize >= 32) && (rowStride > 65535);
+        const bool strideExceedsDataCopy = (rowStride / 16 - 1) > 65535;
+        if (strideExceedsNd2Nz || strideExceedsDataCopy) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                context->GetNodeName(), "H,chunkSize",
+                "H=" + std::to_string(H) + ",chunkSize=" + std::to_string(chunkSize),
+                "A6 BSND/TND row stride H*chunkSize exceeds hardware uint16 stride limit");
             return ge::GRAPH_FAILED;
         }
     }
@@ -288,12 +299,16 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
     int64_t lastChunkValidSize = 0;
 
     if (isVarlen) {
-        if constexpr (IsA2A3) {
+        if (strictHostCheck) {
             if (ValidateVarlenMetadata(context, T, chunkSize, totalChunks) != ge::GRAPH_SUCCESS) {
                 return ge::GRAPH_FAILED;
             }
         } else {
             auto chunkIndicesShape = context->GetInputShape(INPUT_CHUNK_INDICES_IDX);
+            if (chunkIndicesShape == nullptr) {
+                OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "chunk_indices");
+                return ge::GRAPH_FAILED;
+            }
             int64_t chunkIndicesLen = chunkIndicesShape->GetStorageShape().GetDim(0);
             totalChunks = chunkIndicesLen / 2;
         }
@@ -308,14 +323,15 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
         lastChunkValidSize = (remainder == 0) ? chunkSize : remainder;
     }
 
-    // chunk=16：每个 AIC 一轮处理 8 个 tile（2 Vector × 4 leaves）
+    // chunk=16：A5 MIX 1:2 每 AIC 一轮处理 8 个 tile（2 Vector × 4 leaves）；
+    //           A6 MIX 1:1 每 AIC 一轮处理 4 个 tile（1 Vector × 4 leaves）。
     // chunk=32：每个 AIC 一轮处理 2 个 tile（单 Vector × 4 个 16×16 叶子）
-    constexpr int64_t kTilesPerAicBatch16 = 8;
+    const int64_t tilesPerAicBatch16 = isA6 ? 4 : 8;
     constexpr int64_t kTilesPerAicBatch32 = 2;
     int64_t tilesPerCore = 0;
     int64_t usedCoreNum = 0;
     if (chunkSize == 16 || chunkSize == 32) {
-        int64_t tilesPerBatch = (chunkSize == 16) ? kTilesPerAicBatch16 : kTilesPerAicBatch32;
+        int64_t tilesPerBatch = (chunkSize == 16) ? tilesPerAicBatch16 : kTilesPerAicBatch32;
         int64_t totalBatches = (totalTiles + tilesPerBatch - 1) / tilesPerBatch;
         if (totalBatches < 1) {
             totalBatches = 1;
@@ -328,6 +344,9 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
         usedCoreNum = (totalBatches + batchesPerCore - 1) / batchesPerCore;
     } else {
         tilesPerCore = (totalTiles + coreNum - 1) / coreNum;
+        if (tilesPerCore < 1) {
+            tilesPerCore = 1;
+        }
         usedCoreNum = (totalTiles + tilesPerCore - 1) / tilesPerCore;
     }
     if (usedCoreNum > coreNum) {
@@ -339,7 +358,7 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
 
     // Get input dtype: 0=fp16, 1=bf16
     const auto *inputDesc = context->GetInputDesc(INPUT_X_IDX);
-    if constexpr (IsA2A3) {
+    if (strictHostCheck) {
         const auto *outputDesc = context->GetOutputDesc(OUTPUT_X_OUT_IDX);
         if (inputDesc == nullptr || outputDesc == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -359,12 +378,15 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
                 "input and output dtype must match");
             return ge::GRAPH_FAILED;
         }
+    } else if (inputDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "x");
+        return ge::GRAPH_FAILED;
     }
     auto inputDtype = inputDesc->GetDataType();
     int64_t dtypeMode = 0;  // default fp16
     if (inputDtype == ge::DT_BF16) {
         dtypeMode = 1;
-    } else if (IsA2A3 && inputDtype != ge::DT_FLOAT16) {
+    } else if (strictHostCheck && inputDtype != ge::DT_FLOAT16) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             context->GetNodeName(), "x",
             ge::TypeUtils::DataTypeToSerialString(static_cast<ge::DataType>(inputDtype)),
@@ -400,15 +422,23 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
          }
      }
      context->SetTilingKey(tilingKey);
-     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
-                         context->GetRawTilingData()->GetCapacity());
-     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+     auto *rawTilingData = context->GetRawTilingData();
+     if (rawTilingData == nullptr) {
+         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "rawTilingData");
+         return ge::GRAPH_FAILED;
+     }
+     tiling.SaveToBuffer(rawTilingData->GetData(), rawTilingData->GetCapacity());
+     rawTilingData->SetDataSize(tiling.GetDataSize());
  
      context->SetBlockDim(usedCoreNum);
  
      // Use the optimized A2/A3 workspace and preserve upstream sizing elsewhere.
      uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
      size_t* ws = context->GetWorkspaceSizes(1);
+     if (ws == nullptr) {
+         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "workspace");
+         return ge::GRAPH_FAILED;
+     }
      if constexpr (IsA2A3) {
          size_t userWorkspaceSize = 0;
          if (chunkSize == 64) {
@@ -422,7 +452,8 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
          }
          ws[0] = ((userWorkspaceSize + 511) / 512) * 512 + sysWorkspaceSize;
      } else {
-    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510) {
+    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 ||
+        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201) {
     // FP32 MBH：每 AIC 核一块 side×side FP32 NZ 中转（Fixpipe ChannelSplit L0C→GM→L1）
     // chunk16 纯 Vector，不需要中转；chunk32 把两个 32×32 打进 64×64 工作区
     size_t mbhSide = static_cast<size_t>(chunkSize);
@@ -455,6 +486,9 @@ static ge::graphStatus ValidateVarlenMetadata(gert::TilingContext *context, int6
 
  static ge::graphStatus SolveTriTilingFunc(gert::TilingContext* context)
  {
+     if (context == nullptr || context->GetPlatformInfo() == nullptr) {
+         return ge::GRAPH_FAILED;
+     }
      auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
      const auto soc = platform.GetSocVersion();
      const bool isA2A3 = soc == platform_ascendc::SocVersion::ASCEND910B ||

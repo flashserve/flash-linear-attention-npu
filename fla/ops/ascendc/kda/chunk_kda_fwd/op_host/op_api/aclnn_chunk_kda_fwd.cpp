@@ -592,6 +592,50 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
         return ACLNN_ERR_PARAM_INVALID;
     }
     }
+    const aclTensor *qkHatOutputs[] = {params.qHatOut, params.kHatOut};
+    for (const aclTensor *output : qkHatOutputs) {
+        if (output == nullptr) {
+            continue;
+        }
+        const bool valid = info.isRank3
+                               ? HasShape(output, {info.hNum, info.seqlen, info.kDim})
+                               : HasShape(output, {info.batch, info.hNum, info.seqlen, info.kDim});
+        if (!(valid && output->GetDataType() == dataType)) {
+            OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+                OP_NAME, "qHat/kHat",
+                ge::TypeUtils::DataTypeToSerialString(output->GetDataType()),
+                "qHat/kHat must match q dtype and use fixed head-major NTD/BNSD layout");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    const aclTensor *rstdOutputs[] = {params.qRstdOut, params.kRstdOut};
+    for (const aclTensor *output : rstdOutputs) {
+        if (output == nullptr) {
+            continue;
+        }
+        const bool valid = info.isRank3
+                               ? HasShape(output, {info.hNum, info.seqlen})
+                               : HasShape(output, {info.batch, info.hNum, info.seqlen});
+        if (!(valid && output->GetDataType() == DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                OP_NAME, "qRstd/kRstd",
+                ge::TypeUtils::DataTypeToSerialString(output->GetDataType()),
+                "qRstd/kRstd must be float32 and use fixed head-major NTD/BNSD layout");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (params.betaEffOut != nullptr) {
+        const bool valid = info.isRank3
+                               ? HasShape(params.betaEffOut, {info.hvNum, info.seqlen})
+                               : HasShape(params.betaEffOut, {info.batch, info.hvNum, info.seqlen});
+        if (!(valid && params.betaEffOut->GetDataType() == DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                OP_NAME, "betaEffOut",
+                ge::TypeUtils::DataTypeToSerialString(params.betaEffOut->GetDataType()),
+                "betaEffOut must be float32 and use fixed head-major NTD/BNSD layout");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     return ACLNN_SUCCESS;
 }
 
@@ -780,21 +824,7 @@ const aclTensor *AsRank4(const aclTensor *tensor, const op::Shape &shape, aclOpE
     return l0op::Reshape(tensor, shape, executor);
 }
 
-bool AllOutputsContiguous(const ChunkKdaFwdParams &params)
-{
-    const aclTensor *outputs[] = {
-        params.attnOut,     params.finalStateOut, params.gkOut, params.aqkOut,
-        params.akkOut,      params.wOut,          params.uOut,  params.qgOut,
-        params.kgOut,       params.vNewOut,       params.hOut};
-    for (const aclTensor *output : outputs) {
-        if (output != nullptr && !IsContiguous(output)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// V2 场景判据：三个独立算子的公共约束（BF16、K=V=128、chunk=64、输出可直接写回、
+// V2 场景判据：三个独立算子的公共约束（BF16、K=V=128、chunk=64、
 // cu_seqlens 严格递增）全部满足时才允许走组合实现。
 bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
@@ -817,7 +847,8 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
         }
     }
     // 状态的 shape 与 FP32 约束已由 CheckParams 校验；三算子链沿用同一契约。
-    return AllOutputsContiguous(params);
+    // 非连续公开输出由 KdaFwdV2 通过临时连续缓冲 + ViewCopy 回写承载。
+    return true;
 }
 
 l0op::KdaFwdV2Args MakeKdaFwdV2Args(const ChunkKdaFwdParams &params,
@@ -1389,7 +1420,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "combination unsupported",
             "ChunkKdaFwdV2 只支持三算子组合场景：q/k/v 为 BF16、K=V=128、chunkSize=64、"
-            "公开输出连续且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
+            "且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclnnStatus kdaFwdV2Status =

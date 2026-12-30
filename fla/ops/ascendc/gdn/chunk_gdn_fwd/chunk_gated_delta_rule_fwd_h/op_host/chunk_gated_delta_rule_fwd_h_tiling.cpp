@@ -74,15 +74,23 @@ static void ChunkGatedDeltaRuleFwdHTilingDataPrint(gert::TilingContext *context,
     OP_LOGD(nodeName, "=== dataType: %ld", tiling.get_dataType());
     OP_LOGD(nodeName, "=== isVariedLen: %ld", tiling.get_isVariedLen());
     OP_LOGD(nodeName, "=== shapeBatch: %ld", tiling.get_shapeBatch());
-    OP_LOGD(nodeName, "=== tokenBatch: %f", tiling.get_tokenBatch());
+    OP_LOGD(nodeName, "=== tokenBatch: %ld", tiling.get_tokenBatch());
     OP_LOGD(nodeName, ">>>>>>>>>>>>>>> Print ChunkGatedDeltaRuleFwdH tiling data end <<<<<<<<<<<<<<<<");
 }
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
 {
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     OP_LOGD(context->GetNodeName(), "Tiling4ChunkGatedDeltaRuleFwdH start.");
     ChunkGatedDeltaRuleFwdHTilingData tiling;
 
+    auto kTensor = context->GetInputTensor(0);
+    if (kTensor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "k");
+        return ge::GRAPH_FAILED;
+    }
     auto cuSeqlensTensor = context->GetOptionalInputTensor(INPUT_SEQLENS_IDX);
     auto initialStateTensor = context->GetOptionalInputTensor(INPUT_INITIAL_STATE_IDX);
     bool useInitialState = initialStateTensor != nullptr;
@@ -98,15 +106,37 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
     auto gateTensor = useGk ? gkTensor : gTensor;
 
     auto attrPtr = context->GetAttrs();
-    bool storeFinalState = *(attrPtr->GetAttrPointer<bool>(ATTR_STORE_FINAL_STATE_IDX));
-    int64_t chunkSize = *(attrPtr->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE_IDX));
-    int64_t logicalBatch = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_BATCH_IDX));
-    int64_t logicalSeqlen = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_SEQLEN_IDX));
-    int64_t logicalKHeads = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_K_HEADS_IDX));
-    int64_t logicalVHeads = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_V_HEADS_IDX));
-    int64_t logicalKDim = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_K_DIM_IDX));
-    int64_t logicalVDim = *(attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_V_DIM_IDX));
+    if (attrPtr == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "attrs");
+        return ge::GRAPH_FAILED;
+    }
+    const bool *storeFinalStatePtr = attrPtr->GetAttrPointer<bool>(ATTR_STORE_FINAL_STATE_IDX);
+    const int64_t *chunkSizePtr = attrPtr->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE_IDX);
+    const int64_t *logicalBatchPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_BATCH_IDX);
+    const int64_t *logicalSeqlenPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_SEQLEN_IDX);
+    const int64_t *logicalKHeadsPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_K_HEADS_IDX);
+    const int64_t *logicalVHeadsPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_V_HEADS_IDX);
+    const int64_t *logicalKDimPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_K_DIM_IDX);
+    const int64_t *logicalVDimPtr = attrPtr->GetAttrPointer<int64_t>(ATTR_LOGICAL_V_DIM_IDX);
+    if (storeFinalStatePtr == nullptr || chunkSizePtr == nullptr || logicalBatchPtr == nullptr ||
+        logicalSeqlenPtr == nullptr || logicalKHeadsPtr == nullptr || logicalVHeadsPtr == nullptr ||
+        logicalKDimPtr == nullptr || logicalVDimPtr == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "attrs");
+        return ge::GRAPH_FAILED;
+    }
+    bool storeFinalState = *storeFinalStatePtr;
+    int64_t chunkSize = *chunkSizePtr;
+    int64_t logicalBatch = *logicalBatchPtr;
+    int64_t logicalSeqlen = *logicalSeqlenPtr;
+    int64_t logicalKHeads = *logicalKHeadsPtr;
+    int64_t logicalVHeads = *logicalVHeadsPtr;
+    int64_t logicalKDim = *logicalKDimPtr;
+    int64_t logicalVDim = *logicalVDimPtr;
 
+    if (context->GetPlatformInfo() == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "platformInfo");
+        return ge::GRAPH_FAILED;
+    }
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
 
     ChunkGatedDeltaRuleFwdHTilingContext tilingCtx{};
@@ -119,7 +149,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
     tilingCtx.hasCuSeqlens = cuSeqlensTensor != nullptr;
     tilingCtx.cuSeqlensDim0 =
         cuSeqlensTensor != nullptr ? cuSeqlensTensor->GetStorageShape().GetDim(0) : 0;
-    tilingCtx.dataType = GdnFwdHDtypeToEnum(context->GetInputTensor(0)->GetDataType());
+    tilingCtx.dataType = GdnFwdHDtypeToEnum(kTensor->GetDataType());
     tilingCtx.gDataType = GdnFwdHDtypeToEnum(gateTensor->GetDataType());
     tilingCtx.useInitialState = useInitialState;
     tilingCtx.stateDataType =
@@ -142,10 +172,25 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
             "logical dims must be positive and vNumHead must be divisible by kNumHead");
         return ge::GRAPH_FAILED;
     }
-    if (tilingCtx.vHeadDim > V_DIM_256) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "vHeadDim", std::to_string(tilingCtx.vHeadDim),
-            "vHeadDim must be <= " + std::to_string(V_DIM_256));
+    if (tilingCtx.aicCoreNum == 0) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "aicCoreNum", "0", "platform must report >= 1 AIC core");
+        return ge::GRAPH_FAILED;
+    }
+    if (tilingCtx.hasCuSeqlens && tilingCtx.cuSeqlensDim0 < 2) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "cu_seqlens",
+            std::to_string(tilingCtx.cuSeqlensDim0), "cu_seqlens length must be >= 2");
+        return ge::GRAPH_FAILED;
+    }
+    if (chunkSize != 64 && chunkSize != 128) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "chunkSize",
+            std::to_string(chunkSize), "chunkSize must be 64 or 128");
+        return ge::GRAPH_FAILED;
+    }
+    if (tilingCtx.kHeadDim > 128 || tilingCtx.vHeadDim > V_DIM_256 || (tilingCtx.vHeadDim % 64) != 0) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "kHeadDim,vHeadDim",
+            std::to_string(tilingCtx.kHeadDim) + "," + std::to_string(tilingCtx.vHeadDim),
+            "kHeadDim must be <= 128 and vHeadDim must be a multiple of 64 <= " + std::to_string(V_DIM_256));
         return ge::GRAPH_FAILED;
     }
 
@@ -161,6 +206,10 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
 
     context->SetBlockDim(blockDim);
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
+    if (currentWorkspace == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "workspace");
+        return ge::GRAPH_FAILED;
+    }
     currentWorkspace[0] = workspaceSize;
 
     tiling.set_batch(plainTiling.batch);
@@ -187,8 +236,13 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
     tiling.set_numSeqWorkspaceOffset(plainTiling.numSeqWorkspaceOffset);
     tiling.set_numChunksWorkspaceOffset(plainTiling.numChunksWorkspaceOffset);
 
-    tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+    auto *rawTilingData = context->GetRawTilingData();
+    if (rawTilingData == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "rawTilingData");
+        return ge::GRAPH_FAILED;
+    }
+    tiling.SaveToBuffer(rawTilingData->GetData(), rawTilingData->GetCapacity());
+    rawTilingData->SetDataSize(tiling.GetDataSize());
 
     ChunkGatedDeltaRuleFwdHTilingDataPrint(context, tiling);
     OP_LOGD(context->GetNodeName(), "Tiling4ChunkGatedDeltaRuleFwdH end.");

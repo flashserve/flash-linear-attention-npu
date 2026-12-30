@@ -85,7 +85,11 @@ __global__ __aicore__ void pre_process_fwd_kernel_merged(
 {
     static_assert(GATE_MODE >= PPFM_TPL_GATE_G && GATE_MODE <= PPFM_TPL_GATE_BG,
                   "非法 GATE_MODE TilingKey");
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     REGISTER_TILING_DEFAULT(GDN::PreProcessFwdKernelMergedTilingData);
     GET_TILING_DATA_WITH_STRUCT(GDN::PreProcessFwdKernelMergedTilingData, tilingData, tiling);
     GM_ADDR userWS = AscendC::GetUserWorkspace(workspace);

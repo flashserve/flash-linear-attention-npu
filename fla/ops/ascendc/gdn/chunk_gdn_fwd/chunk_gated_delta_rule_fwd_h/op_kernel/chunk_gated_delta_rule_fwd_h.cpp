@@ -12,7 +12,9 @@
  * \brief
  */
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/gemm/kernel/gdn_fwd_h_kernel.hpp"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/gemm/kernel/gdn_fwd_h_kernel.hpp"
 #include "arch35/gemm/kernel/gdn_fwd_h_kernel_preload.hpp"
 #else
@@ -47,11 +49,16 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHKernelPreloadImpl(GM_ADDR k, GM_AD
                                                          GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
                                                          GM_ADDR final_state, GM_ADDR tiling, GM_ADDR user)
 {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    ChunkGatedDeltaRuleFwdHKernelImpl<InputT, GT, StateT, WorkspaceT, TileShapes, kGated, scalarGated, useExp2>(
+        k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
+#else
     using GDNFwdHKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<
         InputT, GT, StateT, WorkspaceT>;
     GDNFwdHKernel gdnFwdH;
     gdnFwdH.Init(k, w, u, g, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
     gdnFwdH.Process();
+#endif
 }
 
 template <typename DataT, typename GateT, typename StateT, typename TileShapes, bool useExp2, int V_DIM>
@@ -137,11 +144,19 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_h(GM_ADDR k, GM
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
 
     if (TILING_KEY_IS(1)) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+        KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_1);
+#else
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
+#endif
         GDN::ChunkGatedDeltaRuleFwdHDispatch<Catlass::Gemm::Kernel::GDNFwdHTileShapes128, 128>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
     } else if (TILING_KEY_IS(2)) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+        KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_1);
+#else
         KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
+#endif
         GDN::ChunkGatedDeltaRuleFwdHDispatch<Catlass::Gemm::Kernel::GDNFwdHTileShapes256, 256>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
     }

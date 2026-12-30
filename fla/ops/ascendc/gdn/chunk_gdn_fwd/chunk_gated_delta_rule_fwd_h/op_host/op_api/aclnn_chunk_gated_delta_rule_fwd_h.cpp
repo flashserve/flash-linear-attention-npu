@@ -166,7 +166,8 @@ static aclnnStatus CheckShape(ChunkGatedDeltaRuleFwdHParams params)
             "k/w/u must agree on B and T, w/u on HV, and k/w on K");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(uShape.GetDim(1) >= kShape.GetDim(1) && uShape.GetDim(1) % kShape.GetDim(1) == 0)) {
+    if (!(kShape.GetDim(1) > 0 && uShape.GetDim(1) >= kShape.GetDim(1) &&
+          uShape.GetDim(1) % kShape.GetDim(1) == 0)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "H,HV", std::to_string(kShape.GetDim(1)) + "," + std::to_string(uShape.GetDim(1)),
             "u HV must be >= k H and divisible by H");

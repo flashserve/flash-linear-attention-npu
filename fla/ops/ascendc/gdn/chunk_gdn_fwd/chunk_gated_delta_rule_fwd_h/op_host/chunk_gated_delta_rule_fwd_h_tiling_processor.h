@@ -94,8 +94,9 @@ public:
         const int64_t kHeadDim = ctx_.kHeadDim;
         const int64_t vHeadDim = ctx_.vHeadDim;
 
-        size_t workspaceOffset = ctx_.libApiWorkSpaceSize;
-        workspaceOffset += GDN_FWD_H_WORKSPACE_RSV_BYTE;
+        // Offsets are relative to AscendC::GetUserWorkspace(workspace), which already
+        // skips libApiWorkSpaceSize; add libApiWorkSpaceSize only once to total workspaceSize.
+        size_t workspaceOffset = GDN_FWD_H_WORKSPACE_RSV_BYTE;
 
         tiling.vWorkspaceOffset = static_cast<int64_t>(workspaceOffset);
         workspaceOffset += AlignUp(static_cast<size_t>(aicCoreNum * chunkSize * vHeadDim * static_cast<int64_t>(sizeof(float)) * GDN_FWD_H_PING_PONG_STAGES));
@@ -118,7 +119,7 @@ public:
         workspaceOffset += AlignUp(static_cast<size_t>((tokenBatch + 1) * static_cast<int64_t>(sizeof(int64_t))));
 
         workspaceOffset += GDN_FWD_H_WORKSPACE_RSV_BYTE;
-        workspaceSize = workspaceOffset;
+        workspaceSize = ctx_.libApiWorkSpaceSize + workspaceOffset;
 
         tiling.batch = batch;
         tiling.seqlen = ctx_.seqlen;

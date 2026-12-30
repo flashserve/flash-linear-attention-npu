@@ -46,6 +46,8 @@ static std::string NpuArchName()
             return "DAV_2201";
         case NpuArch::DAV_3510:
             return "DAV_3510";
+        case NpuArch::DAV_9201:
+            return "DAV_9201";
         default:
             return std::to_string(
                 static_cast<int32_t>(op::GetCurrentPlatformInfo().GetCurNpuArch()));

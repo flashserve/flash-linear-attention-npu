@@ -581,9 +581,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         return l0op::Reshape(tensor, shape, ex);
     };
     const aclTensor *dOInput = dO;
-    if (isA6 || T == H) {
-        // arch92 requires head-major dO. A5 only needs the copy for square
-        // shapes, where its direct reader cannot infer the input layout.
+    if (T == H) {
+        // Both A5 and A6 read token-major dO directly when T != H; only square
+        // shapes require an explicit transpose so tiling can infer the layout.
         dOInput = SwapHeadToken(dO, packed, ex);
         if (!(dOInput != nullptr)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

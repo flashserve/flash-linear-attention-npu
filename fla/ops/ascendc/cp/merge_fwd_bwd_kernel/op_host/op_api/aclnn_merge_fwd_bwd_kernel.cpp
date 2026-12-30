@@ -179,6 +179,7 @@ aclnnStatus aclnnMergeFwdBwdKernelGetWorkspaceSize(
     const aclTensor *h, const aclTensor *agHm, int64_t preOrPostNumRanks, int64_t rank, bool forward,
     bool stateVFirst, uint64_t *workspaceSize, aclOpExecutor **executor)
 {
+    L2_DFX_PHASE_1(aclnnMergeFwdBwdKernel, DFX_IN(h, agHm, preOrPostNumRanks, rank, forward, stateVFirst), DFX_OUT(h));
     if (agHm == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "agHm");
         return ACLNN_ERR_PARAM_NULLPTR;
@@ -235,6 +236,7 @@ aclnnStatus aclnnMergeFwdBwdKernelGetWorkspaceSize(
 aclnnStatus aclnnMergeFwdBwdKernel(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
+    L2_DFX_PHASE_2(aclnnMergeFwdBwdKernel);
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }
 

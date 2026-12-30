@@ -93,7 +93,7 @@ torch.ops.npu.npu_solve_tri(
 
 ### 6.1 算法原理
 
-A2/A3 的 chunk 64 路径使用 AIC/AIV 协同求解，chunk 16/32/128 使用 FP32 Vector 前向替代。A5 按 chunk size 分发到对应实现。FP32 是内部计算或中间存储精度，不表示公开接口接受 FP32 输入。
+A2/A3 的 chunk 64 路径使用 AIC/AIV 协同求解，chunk 16/32/128 使用 FP32 Vector 前向替代。A5 与 A6（`ascend960dt`、`op_kernel/arch92/` `MIX_AIC_1_1`）按 chunk size 分发到对应实现。FP32 是内部计算或中间存储精度，不表示公开接口接受 FP32 输入。
 
 新增 workspace 计算和 kernel 优化仅用于 A2/A3。A5 使用当前上游的 workspace 计算和 kernel 分发，`arch35` 实现未因本 PR 改动。注册配置按平台分开，A2/A3 使用 `PrecisionReduceFlag(false)`，A5 保留基线的 `true`；该字段控制混合精度类型选择，不改变 kernel 内部的 FP32 运算。
 

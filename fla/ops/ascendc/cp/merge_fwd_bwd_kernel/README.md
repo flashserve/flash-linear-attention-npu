@@ -76,18 +76,18 @@ host 会先收成连续再读。两者的 storage/view format 必须是非私有
 
 ## 支持范围
 
-- SoC：A2 (`ascend910b`)、A3 (`ascend910_93`)、A5 (`ascend950`)。
+- SoC：A2 (`ascend910b`)、A3 (`ascend910_93`)、A5 (`ascend950`)、A6 (`ascend960dt`)。
 - `S ∈ [1, 1024]`，`HV ∈ [1, 256]`，`K = V = 128`。
 - `forward=true` 要求 `rank >= N`；`forward=false` 要求 `rank + N < S`
   （`S = N = 1`、`rank = 0` 的单段特例除外）。
 
 ## 实现
 
-一次 Mix launch（`KERNEL_TYPE_MIX_AIC_1_2`）：Vector 负责打包与加 `He`，
-Cube 做 `M @ H`。按 head 奇偶把两个 AIV 拆开，每个 AIV 独占若干完整
-head。用户 workspace 为 FP32 scratch `[3, HV, 128, 128]`（`N = 1` 不写
-scratch）。A2/A3 与 A5 的流水、L1/UB 布局和跨核 flag 见
-[设计文档](docs/design.md)。
+一次 Mix launch（A2/A3/A5 为 `KERNEL_TYPE_MIX_AIC_1_2`，A6 `ascend960dt` 为
+`KERNEL_TYPE_MIX_AIC_1_1`）：Vector 负责打包与加 `He`，Cube 做 `M @ H`。
+A2/A3/A5 按 head 奇偶把两个 AIV 拆开，A6 单 AIV 独占若干完整 head。
+用户 workspace 为 FP32 scratch `[3, HV, 128, 128]`（`N = 1` 不写 scratch）。
+各架构流水、L1/UB 布局和跨核 flag 见 [设计文档](docs/design.md)。
 
 ## 验证
 

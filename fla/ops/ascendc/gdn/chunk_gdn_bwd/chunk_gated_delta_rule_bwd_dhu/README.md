@@ -109,8 +109,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdDhu(
 - `chunkSize` 当前仅支持 `64` 或 `128`。
 - 当启用变长模式时，`cuSeqlensOptional` 和 `chunkIndicesOptional` 须同时提供，且仅支持 `B = 1`。
 - A6 使用 `op_kernel/arch92/` 的 MIX AIC 1:1 实现，每个 task 最多处理 3 个 head，
-  使用 3 个 workspace slot。A6 当前不支持 A5 后加的 token-major `DO_TOKEN_MAJOR`
-  模板路径，tiling key 固定选择非 token-major 实例。
+  使用 3 个 workspace slot；已支持与 A5 一致的 token-major `d_o`（`DO_TOKEN_MAJOR`）直读路径。
 
 ### 3.5 返回值
 

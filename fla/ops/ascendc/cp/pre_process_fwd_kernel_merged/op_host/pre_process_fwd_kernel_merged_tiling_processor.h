@@ -40,7 +40,16 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
         return ge::GRAPH_FAILED;
     }
     const gert::Shape kShape = kShapePtr->GetStorageShape();
+    const gert::Shape wShape = wShapePtr->GetStorageShape();
     const gert::Shape uShape = uShapePtr->GetStorageShape();
+    if (kShape.GetDimNum() != 4 || wShape.GetDimNum() != 4 || uShape.GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(
+            context->GetNodeName(), "k,w,u",
+            std::to_string(kShape.GetDimNum()) + "," + std::to_string(wShape.GetDimNum()) + "," +
+                std::to_string(uShape.GetDimNum()),
+            "k, w and u must be rank-4 tensors");
+        return ge::GRAPH_FAILED;
+    }
 
     const int64_t B = kShape.GetDim(0);
     const int64_t Hk = kShape.GetDim(1);
@@ -48,7 +57,9 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
     const int64_t K = kShape.GetDim(3);
     const int64_t Hv = uShape.GetDim(1);
     const int64_t V = uShape.GetDim(3);
-    const int64_t chunkSize = *(attrPtr->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE_IDX));
+    const int64_t *chunkSizePtr = attrPtr->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, chunkSizePtr);
+    const int64_t chunkSize = *chunkSizePtr;
 
     if (B != 1) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "B", std::to_string(B), "B must be 1 (varlen packed)");
@@ -68,10 +79,11 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
             std::to_string(Hv) + "," + std::to_string(Hk), "GVA requires Hv % Hk == 0");
         return ge::GRAPH_FAILED;
     }
-    if (wShapePtr->GetStorageShape().GetDim(1) != Hv) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context->GetNodeName(), "w",
-            std::to_string(wShapePtr->GetStorageShape().GetDim(1)),
-            "w head dim must equal Hv=" + std::to_string(Hv));
+    if (wShape.GetDim(0) != 1 || wShape.GetDim(1) != Hv || wShape.GetDim(2) != T || wShape.GetDim(3) != K) {
+        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(context->GetNodeName(), "w",
+            std::to_string(wShape.GetDim(0)) + "," + std::to_string(wShape.GetDim(1)) + "," +
+                std::to_string(wShape.GetDim(2)) + "," + std::to_string(wShape.GetDim(3)),
+            "w must be [1,Hv,T,K] and match k's T and K");
         return ge::GRAPH_FAILED;
     }
     if (uShape.GetDim(0) != 1 || uShape.GetDim(2) != T || uShape.GetDim(3) != V) {
@@ -139,8 +151,13 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
     }
     const int64_t nSeq = cuNumel - 1;
 
+    OP_CHECK_NULL_WITH_CONTEXT(context, context->GetPlatformInfo());
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const int64_t aicNum = static_cast<int64_t>(ascendcPlatform.GetCoreNumAic());
+    if (aicNum <= 0) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "aicNum", "0", "platform must report >= 1 AIC core");
+        return ge::GRAPH_FAILED;
+    }
     // ---- P5 列块切分：把"链"按列切成 colSplit 份（h 切 V 列、m 切 K 列，两侧独立） ----
     // 实测（950，msprof op Task Duration）：
     //   * Nwork=8 / aic=28：切 2 份仍是 1 波，16 个核干活 ⇒ 783 → 653 µs（−16.7%）✅
@@ -175,7 +192,8 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
     //   ⇒ A5/ASCEND950 全开；A2/A3 **只放行 S=4**，S=2 仍禁用（回收 KDA 档约 5%）。
     //   复现/诊断：环境变量 PPFM_HYBRID_S 在门控之后生效，可强制打开任意 S。
     const bool hybridAll =
-        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510;
+        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 ||
+        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
     int64_t hybridS = 1;
     int64_t hybridBase = 0;
     if (colSplit == 1 && aicNum > 1 && hwItems > aicNum) {

@@ -38,7 +38,9 @@
 
 // CATLASS 的 arch 选择必须在包含 catlass 头之前给出（同 chunk_scaled_dot_kkt 的写法）
 #ifndef CATLASS_ARCH
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#define CATLASS_ARCH 9201
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #define CATLASS_ARCH 3510
 #else
 #define CATLASS_ARCH 2201
@@ -206,7 +208,7 @@ __aicore__ inline void AivWaitFromAic(uint16_t id)
     //   （见仓内 arch22 的 `CrossCoreWaitFlag<0x2, PIPE_MTE2>(..._READY_FLAG)`）。
     //   实测 A2 上用 PIPE_S 等待时，随后的 MTE2 会提前发射，读到"半新半旧"的 C：
     //   表现为 h 半边误差 ~1.5e-2 且逐次小幅跳动（v=0 的探针本应得到 h≡0）。
-#if PPFM_ARCH_IS_950
+#if PPFM_ARCH_IS_V3
     CrossCoreWaitFlag<PPFM_XCORE_MODE, PIPE_S>(id);
 #else
     CrossCoreWaitFlag<PPFM_XCORE_MODE, PIPE_MTE2>(id);
@@ -214,15 +216,16 @@ __aicore__ inline void AivWaitFromAic(uint16_t id)
 }
 
 // AIC：消费 AIV 侧的通知
-//   950 (mode 0x4)：flag ID 按 subblock 分槽，两个 AIV 子核各自 set 自己的 ID ⇒ 这里要等两次
-//   910B/910_93 (mode 0x2)：AIC 与「本 block 的 2 个 AIV」是**集合同步**——两个 AIV 必须
-//     都 set 同一个 ID，事件才会对 AIC 置起 ⇒ 这里只等一次
-//   （约定出处：仓内 chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h 的 FwdHAicPeerFlag 注释）
+//   950 (mode 0x4, 1:2)：两个 AIV 子核各自 set 自己的 ID ⇒ 这里要等两次
+//   960 (mode 0x4, 1:1)：单 AIV 子核 0 ⇒ 只等一次 id
+//   910B/910_93 (mode 0x2)：集合同步 ⇒ 只等一次
 __aicore__ inline void AicWaitFromAiv(uint16_t id)
 {
 #if PPFM_ARCH_IS_950
     CrossCoreWaitFlag<PPFM_XCORE_MODE, PIPE_S>(id);
     CrossCoreWaitFlag<0x4, PIPE_S>(static_cast<uint16_t>(id + PPFM_SUBFLAG_STRIDE));
+#elif PPFM_ARCH_IS_960
+    CrossCoreWaitFlag<PPFM_XCORE_MODE, PIPE_S>(id);
 #else
     // 910B：AIC 侧消费方同样是 MTE2（把 AIV 写好的 k/w/h/m/vNew 搬进 L1/L0）
     CrossCoreWaitFlag<PPFM_XCORE_MODE, PIPE_MTE2>(id);
@@ -230,10 +233,8 @@ __aicore__ inline void AicWaitFromAiv(uint16_t id)
 }
 
 // AIC -> AIV：
-//   950：两个 slot 都要置位，否则只会唤醒一个子核；
-//   910B/910_93：0x2 下一次 set 即对本 block 的两个 AIV 同时置起，只能 set 一次
-//   （多 set 会让计数失衡 —— 单条 flag 连续 set 超过 15 次会挂死，见 catlass
-// cross_core_sync.hpp）
+//   950 (1:2)：两个 slot 都要置位；
+//   960 (1:1) / 910B (0x2)：只需置位一次 id。
 __aicore__ inline void AicSetToAiv(uint16_t id)
 {
     PipeBarrier<PIPE_FIX>();
@@ -332,7 +333,11 @@ constexpr int32_t TILED_L1_B_F32_OFF = 192 * 1024;
 // fp32 往返）；m 的往返量完全一样，用 回收出来的 32 KiB 放下。
 // 前提：状态相位的**连续半区**行分配（起有）⇒ 每个 AIV 子核只持有自己那 64 行。
 #ifndef PPFM_M_UB
+#if PPFM_ARCH_IS_960
+#define PPFM_M_UB 0
+#else
 #define PPFM_M_UB 1
+#endif
 #endif
 // 约束：
 //   ① 必须 H_UB —— epilogue 的 M_UB 读取分支挂在 H_UB(+EP_MERGE) 里；
@@ -482,10 +487,18 @@ constexpr int32_t TILED_L1_B_F32_OFF = 192 * 1024;
 #define AIV_WAIT_V_MTE2()    WaitFlag<HardEvent::V_MTE2>(EVENT_ID4)
 #define AIV_SET_MTE2_MTE3()  SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID5)
 #define AIV_WAIT_MTE2_MTE3() WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID5)
+#if PPFM_ARCH_IS_960
+// Keep all HardEvent IDs strictly within 0..5 on A6 (avoid reserved IDs 6/7).
+#define AIV_SET_V_S()        SetFlag<HardEvent::V_S>(EVENT_ID0)
+#define AIV_WAIT_V_S()       WaitFlag<HardEvent::V_S>(EVENT_ID0)
+#define AIV_SET_S_V()        SetFlag<HardEvent::S_V>(EVENT_ID1)
+#define AIV_WAIT_S_V()       WaitFlag<HardEvent::S_V>(EVENT_ID1)
+#else
 #define AIV_SET_V_S()        SetFlag<HardEvent::V_S>(EVENT_ID6)
 #define AIV_WAIT_V_S()       WaitFlag<HardEvent::V_S>(EVENT_ID6)
 #define AIV_SET_S_V()        SetFlag<HardEvent::S_V>(EVENT_ID7)
 #define AIV_WAIT_S_V()       WaitFlag<HardEvent::S_V>(EVENT_ID7)
+#endif
 #else
 // 回退：SET 侧放一次全栅栏，WAIT 侧空操作 —— 与改造前的语义一致
 #define AIV_SET_MTE2_V()     do { PipeBarrier<PIPE_ALL>(); } while (0)
@@ -522,7 +535,7 @@ constexpr int32_t TILED_L1_B_F32_OFF = 192 * 1024;
 // 950 上展开为空 ⇒ 950 预处理输出与 kernel .o 逐字节不变。
 // **A2 默认开**（2026-10-08 上机验证：默认开 = 已验证的 allsw 产物，.o md5 d5a5ee92）。
 #ifndef PPFM_A2_WAR_FIX
-#define PPFM_A2_WAR_FIX (!PPFM_ARCH_IS_950)
+#define PPFM_A2_WAR_FIX (!PPFM_ARCH_IS_V3)
 #endif
 #if PPFM_A2_WAR_FIX && !PPFM_ARCH_IS_950
 #define AIV_WAR_BEFORE_STATE_MTE2() do { AIV_SET_V_MTE2(); AIV_WAIT_V_MTE2(); } while (0)
@@ -544,7 +557,7 @@ constexpr int32_t TILED_L1_B_F32_OFF = 192 * 1024;
 //      Brcb 只搬数据 ⇒ **位级不变**。
 // 只作用于 A2（950 上与宏无关 ⇒ 预处理输出/机器码逐字节不变）。**A2 默认开**。
 #ifndef PPFM_A2_FAC_BROADCAST
-#define PPFM_A2_FAC_BROADCAST (!PPFM_ARCH_IS_950)
+#define PPFM_A2_FAC_BROADCAST (!PPFM_ARCH_IS_V3)
 #endif
 #if PPFM_A2_FAC_BROADCAST && !PPFM_ARCH_IS_950
 #define PPFM_FAC8_ON 1
@@ -572,7 +585,7 @@ constexpr int32_t TILED_L1_B_F32_OFF = 192 * 1024;
 //   见 ），按 subIdx_ 切两份是纯冗余。`PPFM_UB_SHARE=1`（默认）改为单份布局，省 ~39 KiB；
 //   置 0 可改用历史两份布局。
 //   仍然"按段（off）分区"共享的：kBlk/wBlk/vBlk/scr（两个子核用不同 off，互不相交）。
-constexpr int32_t PPFM_SUB = 2;      // AIV 子核数（UB 共享）
+constexpr int32_t PPFM_SUB = PPFM_ARCH_IS_960 ? 1 : 2;      // AIV 子核数（960=1, 950/A2=2）
 constexpr int32_t PPFM_SEG = 16;     // left / v_new 的段长（行）
 constexpr int32_t PPFM_RB = 32;      // 状态更新的行块（行）16->32，
                                       // 每 chunk 状态相位搬运/栅栏减半（UB +24K）
@@ -587,9 +600,9 @@ constexpr int32_t PPFM_RB = 32;      // 状态更新的行块（行）16->32，
 //   （行分配由交错块自动变成连续半区，与 950 的 H_UB 情形同构；逐行数值不变）。
 // **A2 默认开**（2026-10-08 上机：单独开这一条即拿到 −8.5~12%，是四个开关里的主力）。
 #ifndef PPFM_A2_RB64
-#define PPFM_A2_RB64 (!PPFM_ARCH_IS_950)
+#define PPFM_A2_RB64 (!PPFM_ARCH_IS_V3)
 #endif
-#if (PPFM_M_UB && PPFM_H_UB) || (!PPFM_ARCH_IS_950 && PPFM_A2_RB64)
+#if (PPFM_M_UB && PPFM_H_UB) || (!PPFM_ARCH_IS_V3 && PPFM_A2_RB64)
 constexpr int32_t PPFM_SBRB = CV_K / PPFM_SUB;   // 64
 #else
 constexpr int32_t PPFM_SBRB = PPFM_RB;           // 32（A2 与回退路径）
@@ -650,7 +663,7 @@ constexpr int32_t UB_STATE_F = UB_GBLK + PPFM_NSLOT * CV_BT * 4;   // [RB,K] fp3
 constexpr int32_t UB_STATE_ROWS =
     PPFM_M_UB ? PPFM_RB : ((PPFM_SBRB > PPFM_RB) ? PPFM_SBRB : PPFM_RB);
 constexpr int32_t UB_EXT_ROWS =
-    PPFM_DH_CV ? (2 * PPFM_SEG)
+    PPFM_DH_CV ? (CV_BT / PPFM_SUB)
                : ((PPFM_SBRB > 2 * PPFM_SEG) ? PPFM_SBRB : (2 * PPFM_SEG));
 constexpr int32_t UB_EXT_F = UB_STATE_F + PPFM_NSLOT * UB_STATE_ROWS * CV_V * 4;
 constexpr int32_t UB_STATE_BF = UB_EXT_F + PPFM_NSLOT * UB_EXT_ROWS * CV_V * 4;
@@ -730,10 +743,10 @@ constexpr int32_t UB_FAC8 = ((PPFM_VEC_UB_BYTES + 31) / 32) * 32;
 constexpr int32_t UB_FAC8_ELEM = UB_FAC8 / 4;
 constexpr int32_t FAC8_BYTES = PPFM_FAC8_ON ? (FAC8_ROWS * 8 * 4) : 0;
 constexpr int32_t PPFM_VEC_UB_BYTES_TOTAL = UB_FAC8 + FAC8_BYTES;
-static_assert(PPFM_VEC_UB_BYTES_TOTAL <= (PPFM_ARCH_IS_950 ? 256 * 1024 : 192 * 1024),
+static_assert(PPFM_VEC_UB_BYTES_TOTAL <= PPFM_UB_CAP_BYTES,
               "AIV UB 用量（含 C10 的 factor 暂存）超上限");
-// 状态常驻区：每个 AIV 子核 64 行 x cb_（cb_ 最大 CV_V）fp32 x h/m 两份
-static_assert(H_UB_ROWS * CV_V * 4 * 2 <= 96 * 1024,
+// 状态常驻区：每个 AIV 子核负责 H_UB_ROWS 行 x cb_ fp32（A5: 64行×2=64KiB；A6: 128行×1=64KiB）
+static_assert(H_UB_ROWS * CV_V * 4 * (PPFM_M_UB ? 2 : 1) <= 96 * 1024,
               "h/m 常驻 UB 超过预留的 96 KiB");
 // 段缓冲与行缓冲的 32B 对齐前提（V 运算对 UB 偏移要求 32B 对齐）
 // NOTE: UB_M_UB is only defined when BOTH h and m are UB-resident
