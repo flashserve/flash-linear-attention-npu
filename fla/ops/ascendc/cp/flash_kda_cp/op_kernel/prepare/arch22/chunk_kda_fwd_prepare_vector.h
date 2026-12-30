@@ -12,6 +12,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     LocalTensor<float> g_,work_,small_,qr_,kr_,beta_,bias_,blocks_;
     Work w_; uint64_t base_;
     bool aLogCached_=false;
+    bool intervals_=false;
+#include "chunk_kda_fwd_prepare_interval.inc"
 #ifdef FLA_CP_OVERLAP_SCAN
     GM_ADDR scaledRows_ = nullptr;
     uint32_t rowHeads_ = 0;
@@ -127,11 +129,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         }
         Normalize(k_,kr_,true);
         GatePrefix();
+        auto prefix=intervals_?work_:g_;
         const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
 #ifdef FLA_CP_SCAN_VARIANT
-        if (a_.w) Write(a_.gk,tile*128,g_[63*128],128,false);
+        if (a_.w) Write(a_.gk,tile*128,prefix[63*128],128,false);
 #else
-        Write(a_.gk,tile*128,g_[63*128],128,false);
+        Write(a_.gk,tile*128,prefix[63*128],128,false);
 #endif
     }
 #endif
@@ -331,20 +334,21 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
+        auto prefix=intervals_?work_:g_;
 #ifdef FLA_CP_IO
         if (a_.io && a_.io->gk)
-            Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,g_,w_.rows*128);
+            Write(reinterpret_cast<GM_ADDR>(a_.io->gk),(a_.valueRow+Row())*128,prefix,w_.rows*128);
 #endif
         if constexpr (OnePhysicalHead) {
             // The batched CP consumer reads only the decay at the last valid row.
             const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
 #ifdef FLA_CP_SCAN_VARIANT
-            if (a_.w) Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
+            if (a_.w) Write(a_.gk,tile*128,prefix[(w_.rows-1)*128],128,false);
 #else
-            Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
+            Write(a_.gk,tile*128,prefix[(w_.rows-1)*128],128,false);
 #endif
         } else {
-            Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
+            Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),prefix,w_.rows*128,false);
         }
     }
     __aicore__ inline void GatePrefix() {
@@ -381,6 +385,11 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                     Maxs(x,x,0.0F,n);VBarrier();Add(u,u,x,n);VBarrier();Muls(x,u,-a,n);VBarrier();
                 }
             }
+        }
+        intervals_=a_.tiling.gateMode!=2 && NeedsIntervals();
+        if(intervals_) {
+            IntervalPrefix();
+            return;
         }
 #ifdef FLA_CP_EXTENDED
         if (a_.gateFloat && a_.tiling.gateMode == 0) {
@@ -477,6 +486,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         return k_[8192];
     }
     template<bool Exp2> __aicore__ inline void ScorePayload(uint32_t slot) {
+        if(intervals_) {
+            IntervalPayload(slot);
+            return;
+        }
         auto factor=work_,values=work_[8192];auto qOut=q_[8192],kOut=k_[8192];
         uint32_t bands=(w_.rows+15)/16,count=bands*2048;
         for(uint32_t band=0;band<bands;++band) {
@@ -598,7 +611,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             LoadValue(qg,h);
         } else {
 #endif
-        Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
+        if(intervals_) {
+            if constexpr(Exp2) {Muls(factor,factor,0.6931471805599453F,count);VBarrier();}
+            Exp(factor,factor,count);VBarrier();
+        } else {
+            Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
+        }
 #ifdef FLA_CP_OVERLAP
         // ScorePayload keeps FP32 K in the upper half of work_. Only the lower
         // half is written by the gate factor. Use K once more before reusing UB.
@@ -648,7 +666,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         // Qg has drained. V can occupy its UB slice while Kg uses lower K.
         LoadValue(qg,h);
 #endif
-        Difference(factor,0,w_.rows-1,w_.rows,true);Factor<Exp2>(factor,count,-80,80);
+        if(intervals_) IntervalSuffix();
+        else {
+            Difference(factor,0,w_.rows-1,w_.rows,true);Factor<Exp2>(factor,count,-80,80);
+        }
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.kg,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
@@ -756,6 +777,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     __aicore__ inline void LowerAndAqk(uint32_t slot) {
         uint32_t bands=(w_.rows+15)/16;
         Mte2ToV();DrainStores(); // kg uses v_, which becomes the Aqk buffer below.
+        if(intervals_) IntervalScores();
         Duplicate(v_,bfloat16_t(0),8192);
         if(bands<4)Duplicate(g_[bands*1024],0.0F,4096-bands*1024);
         VBarrier();
