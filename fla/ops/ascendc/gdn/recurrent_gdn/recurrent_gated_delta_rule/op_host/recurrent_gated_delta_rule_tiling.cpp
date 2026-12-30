@@ -478,29 +478,31 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
     }
     if (compileInfo_.isA6) {
         // A6/arch92: RGDRV2 uses an adaptive 4-token (short-sequence decode/MTP) or
-        // 32-token (long-sequence prefill) tile, 3 FP32 state banks, and two BF16
-        // checkpoint buffers (stateIo_[2] in
-        // op_kernel/arch92/recurrent_gated_delta_rule.h). For long-sequence prefill
-        // or under-occupied small-batch decode (B*HV < aivNum), adaptively split
-        // V=128 into 64- or 32-row slices when doing so reduces wave-adjusted cost
-        // across A6 AIV cores.
+        // 32-token (long-sequence prefill) tile, 4 FP32 state banks for FP32 State
+        // (or 3 FP32 state banks + 2 BF16 checkpoint buffers for BF16 State), and
+        // 4 x 512 B VF scratch vectors in op_kernel/arch92/recurrent_gated_delta_rule.h.
+        // For long-sequence prefill or under-occupied small-batch decode
+        // (B*HV < aivNum), adaptively split V=128 into 64- or 32-row slices when
+        // doing so reduces wave-adjusted cost across A6 AIV cores.
         const uint64_t tokenTile =
             RecurrentGatedDeltaRule::SelectA6TokenTile(tilingData_.totalTokens, tilingData_.batchSize);
-        constexpr uint64_t stateBanks = 3;
         constexpr uint64_t inputBuffers = 2;
         constexpr uint64_t dim = RGDR_REQUIRED_DIM;
         constexpr uint64_t bf16Bytes = 2;
         constexpr uint64_t fp32Bytes = 4;
         constexpr uint64_t dataBlockBytes = 32;
+        constexpr uint64_t vfScratchBytes = 4ULL * dim * fp32Bytes;
         constexpr uint64_t ubGuardBytes = 4U * 1024U;
         const bool stateIsFp32 = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT;
+        const uint64_t stateBanks = stateIsFp32 ? 4ULL : 3ULL;
         const uint64_t pipelineBytes =
             stateBanks * dim * dim * fp32Bytes +
             inputBuffers * tokenTile * 3U * dim * bf16Bytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dim * bf16Bytes +
-            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes);
+            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes) +
+            vfScratchBytes;
         if (pipelineBytes + ubGuardBytes > compileInfo_.ubSize ||
             pipelineBytes > std::numeric_limits<uint32_t>::max()) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
