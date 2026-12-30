@@ -9,43 +9,38 @@
 
 /*!
  * \file chunk_fwd_o_tiling.cpp
- * \brief
+ * \brief Thin aclnn/OPP tiling wrapper delegating to pure C++ processor.
  */
 
 #include "chunk_fwd_o_tiling.h"
 #include "chunk_fwd_o_tiling_processor.h"
 #include "../op_kernel/chunk_fwd_o_tiling_key.h"
+#include "op_common/log/log.h"
 #include <register/op_impl_registry.h>
-#include "tiling_base/data_copy_transpose_tiling.h"
+#include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
 
 namespace optiling {
 
 static constexpr const char *OP_NAME = "ChunkFwdO";
 
-static void ChunkFwdOTilingDataPrint(gert::TilingContext *context, const ChunkFwdOTilingData &tiling)
+namespace {
+bool ToFwdODims(const gert::StorageShape *src, FwdOShapeDims &dst)
 {
-    auto nodeName = context->GetNodeName();
-    OP_LOGD(nodeName, ">>>>>>>>>>>>>>> Start to print ChunkFwdO tiling data <<<<<<<<<<<<<<<<");
-    OP_LOGD(nodeName, "=== batch: %ld", tiling.shapeBatch);
-    OP_LOGD(nodeName, "=== seqlen: %ld", tiling.seqlen);
-    OP_LOGD(nodeName, "=== kNumHead: %ld", tiling.kNumHead);
-    OP_LOGD(nodeName, "=== vNumHead: %ld", tiling.vNumHead);
-    OP_LOGD(nodeName, "=== kHeadDim: %ld", tiling.kHeadDim);
-    OP_LOGD(nodeName, "=== vHeadDim: %ld", tiling.vHeadDim);
-    OP_LOGD(nodeName, "=== chunkSize: %ld", tiling.chunkSize);
-    OP_LOGD(nodeName, "=== dataType: %ld", tiling.dataType);
-    OP_LOGD(nodeName, "=== gDataType: %ld", tiling.gDataType);
-    OP_LOGD(nodeName, "=== isVariedLen: %ld", tiling.isVariedLen);
-    OP_LOGD(nodeName, "=== tokenBatch: %ld", tiling.tokenBatch);
-    OP_LOGD(nodeName, "=== outputLayout: %ld", tiling.outputLayout);
-    OP_LOGD(nodeName, "=== chunkNum: %ld", tiling.chunkNum);
-    OP_LOGD(nodeName, "=== hvPerHk: %ld", tiling.hvPerHk);
-    OP_LOGD(nodeName, "=== taskGroupSize: %ld", tiling.taskGroupSize);
-    OP_LOGD(nodeName, "=== numChunksPerBatch: %ld", tiling.numChunksPerBatch);
-    OP_LOGD(nodeName, "=== scale: %f", tiling.scale);
-    OP_LOGD(nodeName, ">>>>>>>>>>>>>>> Print ChunkFwdO tiling data end <<<<<<<<<<<<<<<<");
+    if (src == nullptr) {
+        return false;
+    }
+    const gert::Shape &s = src->GetStorageShape();
+    dst.rank = s.GetDimNum();
+    if (dst.rank > 6) {
+        return false;
+    }
+    for (size_t i = 0; i < dst.rank; ++i) {
+        dst.dims[i] = s.GetDim(i);
+    }
+    return true;
 }
+} // namespace
 
 ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
 {
@@ -90,19 +85,28 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
     const bool isA6 = npuArch == NpuArch::DAV_9201;
     if (useExp2 && !isA5 && !isA6) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-                    OP_NAME, "use_exp2", "true", "use_exp2=true is supported only on A5/A6");
+            OP_NAME, "use_exp2", "true", "use_exp2=true is supported only on A5/A6");
         return ge::GRAPH_FAILED;
     }
 
+    FwdOShapeDims qDims, kDims, vDims, hDims, gDims, cuDims, offDims;
+    const bool hasQ = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_Q_IDX), qDims);
+    const bool hasK = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_K_IDX), kDims);
+    const bool hasV = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_V_IDX), vDims);
+    const bool hasH = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_H_IDX), hDims);
+    const bool hasG = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_G_IDX), gDims);
+    const bool hasCu = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_SEQLENS_IDX), cuDims);
+    const bool hasOff = ToFwdODims(context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_CHUNK_OFFSETS_IDX), offDims);
+
     ChunkFwdOTilingContext ctx{
         context->GetNodeName(),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_Q_IDX),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_K_IDX),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_V_IDX),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_H_IDX),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_G_IDX),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_SEQLENS_IDX),
-        context->GetOptionalInputShape(CHUNK_FWD_O_INPUT_CHUNK_OFFSETS_IDX),
+        hasQ ? &qDims : nullptr,
+        hasK ? &kDims : nullptr,
+        hasV ? &vDims : nullptr,
+        hasH ? &hDims : nullptr,
+        hasG ? &gDims : nullptr,
+        hasCu ? &cuDims : nullptr,
+        hasOff ? &offDims : nullptr,
         *(attrPtr->GetAttrPointer<double>(CHUNK_FWD_O_ATTR_SCALE_IDX)),
         *(attrPtr->GetAttrPointer<int64_t>(CHUNK_FWD_O_ATTR_CHUNK_SIZE_IDX)),
         dataType,
@@ -118,21 +122,18 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
     };
 
     ChunkFwdOTilingProcessor processor(ctx, *tiling);
-    if (processor.Process() != ge::GRAPH_SUCCESS) {
+    if (!processor.Process()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "ChunkFwdO", processor.GetErrorMessage().c_str());
         return ge::GRAPH_FAILED;
     }
     using namespace GDN;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(static_cast<uint64_t>(useExp2 ? 1 : 0),
                                                   processor.GetOutputTokenFirst());
     context->SetTilingKey(tilingKey);
-
     context->SetBlockDim(aicCoreNum);
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = processor.GetWorkspaceSize();
-    OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
-
-    ChunkFwdOTilingDataPrint(context, *tiling);
-    OP_LOGD(context->GetNodeName(), "Tiling4ChunkFwdO end.");
     return ge::GRAPH_SUCCESS;
 }
 

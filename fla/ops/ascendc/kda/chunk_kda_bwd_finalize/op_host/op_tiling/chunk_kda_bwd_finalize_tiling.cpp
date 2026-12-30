@@ -95,7 +95,7 @@ ge::graphStatus ValidateFinalize(
     }
 
     const bool variable = shape.isVariable != 0;
-    const size_t rank = ctx.q->GetStorageShape().GetDimNum();
+    const size_t rank = ctx.q->GetDimNum();
     const size_t base = rank == 3 ? 0 : 1;
 
     if (shape.NV > UINT32_MAX / (128 * sizeof(float)) ||
@@ -172,16 +172,16 @@ ge::graphStatus ValidateFinalize(
         }
     }
 
-    ge::graphStatus status = checkScalar("beta", ctx.beta, false);
+    ge::graphStatus status = checkScalar("beta", context->GetRequiredInputShape(INPUT_BETA), false);
     if (status != ge::GRAPH_SUCCESS) {
         return status;
     }
     if (ctx.qRstd != nullptr) {
-        status = checkScalar("q_rstd", ctx.qRstd, false);
+        status = checkScalar("q_rstd", context->GetOptionalInputShape(INPUT_Q_RSTD), false);
         if (status != ge::GRAPH_SUCCESS) {
             return status;
         }
-        status = checkScalar("k_rstd", ctx.kRstd, false);
+        status = checkScalar("k_rstd", context->GetOptionalInputShape(INPUT_K_RSTD), false);
         if (status != ge::GRAPH_SUCCESS) {
             return status;
         }
@@ -481,44 +481,57 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "model_layout", modelLayout, "BSND/BNSD/TND/NTD, or empty for standalone Finalize");
         return ge::GRAPH_FAILED;
     }
+    auto toDims = [](const gert::StorageShape *src, KdaFinalizeDims &dst) -> bool {
+        if (src == nullptr) return false;
+        const auto &s = src->GetStorageShape();
+        dst.rank = s.GetDimNum();
+        if (dst.rank > 6) return false;
+        for (size_t i = 0; i < dst.rank; ++i) dst.dims[i] = s.GetDim(i);
+        return true;
+    };
+    KdaFinalizeDims qD, kD, vD, gkD, betaD, akkD, hD, dhD, dvScanD, qRstdD, kRstdD, cuD, idxD;
+    const bool hasQ = toDims(context->GetRequiredInputShape(mixed ? INPUT_GK : INPUT_Q), qD);
+    const bool hasK = toDims(context->GetRequiredInputShape(mixed ? INPUT_GK : INPUT_K), kD);
+    const bool hasV = toDims(context->GetRequiredInputShape(mixed ? INPUT_GK : INPUT_V), vD);
+    const bool hasGk = toDims(context->GetRequiredInputShape(INPUT_GK), gkD);
+    const bool hasBeta = toDims(context->GetRequiredInputShape(INPUT_BETA), betaD);
+    const bool hasAkk = toDims(context->GetRequiredInputShape(INPUT_AKK), akkD);
+    const bool hasH = toDims(context->GetRequiredInputShape(INPUT_H), hD);
+    const bool hasDh = toDims(context->GetRequiredInputShape(INPUT_DH), dhD);
+    const bool hasDvScan = toDims(context->GetRequiredInputShape(INPUT_DV_SCAN), dvScanD);
+    const bool hasQRstd = toDims(context->GetOptionalInputShape(INPUT_Q_RSTD), qRstdD);
+    const bool hasKRstd = toDims(context->GetOptionalInputShape(INPUT_K_RSTD), kRstdD);
+    const bool hasCu = toDims(context->GetOptionalInputShape(INPUT_CU_SEQLENS), cuD);
+    const bool hasIdx = toDims(context->GetOptionalInputShape(INPUT_CHUNK_INDICES), idxD);
+
     ChunkKdaBwdFinalizeTilingContext ctx{
         context->GetNodeName(),
-        context->GetRequiredInputShape(mixed ? INPUT_GK : INPUT_Q),
-        context->GetRequiredInputShape(mixed ? INPUT_GK : INPUT_K),
-        context->GetRequiredInputShape(mixed ? INPUT_GK : INPUT_V),
-        context->GetRequiredInputShape(INPUT_GK),
-        context->GetRequiredInputShape(INPUT_BETA),
-        context->GetRequiredInputShape(INPUT_AKK),
-        context->GetRequiredInputShape(INPUT_H),
-        context->GetRequiredInputShape(INPUT_DH),
-        context->GetRequiredInputShape(INPUT_DV_SCAN),
-        context->GetOptionalInputShape(INPUT_Q_RSTD),
-        context->GetOptionalInputShape(INPUT_K_RSTD),
-        context->GetOptionalInputShape(INPUT_CU_SEQLENS),
-        context->GetOptionalInputShape(INPUT_CHUNK_INDICES),
+        hasQ ? &qD : nullptr, hasK ? &kD : nullptr, hasV ? &vD : nullptr, hasGk ? &gkD : nullptr,
+        hasBeta ? &betaD : nullptr, hasAkk ? &akkD : nullptr, hasH ? &hD : nullptr, hasDh ? &dhD : nullptr,
+        hasDvScan ? &dvScanD : nullptr, hasQRstd ? &qRstdD : nullptr, hasKRstd ? &kRstdD : nullptr,
+        hasCu ? &cuD : nullptr, hasIdx ? &idxD : nullptr,
         *scale, *lowerBound, *chunkSize, *safeGate, *useGate, *useExp2, *stateVFirst,
         aicCoreNum,
         static_cast<size_t>(platform.GetLibApiWorkSpaceSize()),
         platform.GetCurNpuArch() == NpuArch::DAV_9201};
     auto fail = [&]() { return ge::GRAPH_FAILED; };
-    // Check dimensions before the shared shape processor multiplies them.
     if (!ctx.k || !ctx.h) return fail();
-    const auto &kShape = ctx.k->GetStorageShape();
-    const auto &hShape = ctx.h->GetStorageShape();
     uint64_t elements = 1;
-    for (size_t i = 0; i < kShape.GetDimNum(); ++i) {
-        const auto dim = kShape.GetDim(i);
+    for (size_t i = 0; i < ctx.k->GetDimNum(); ++i) {
+        const auto dim = ctx.k->GetDim(i);
         if (dim <= 0 || static_cast<uint64_t>(dim) > (INT64_MAX - 512) / 4U / elements) return fail();
         elements *= static_cast<uint64_t>(dim);
     }
     elements = 1;
-    for (size_t i = 0; i < hShape.GetDimNum(); ++i) {
-        const auto dim = hShape.GetDim(i);
+    for (size_t i = 0; i < ctx.h->GetDimNum(); ++i) {
+        const auto dim = ctx.h->GetDim(i);
         if (dim <= 0 || static_cast<uint64_t>(dim) > (INT64_MAX - 512) / 4U / elements) return fail();
         elements *= static_cast<uint64_t>(dim);
     }
     ChunkKdaBwdFinalizeTilingProcessor processor(ctx, shape);
-    if (processor.Process() != ge::GRAPH_SUCCESS) {
+    if (!processor.Process()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "ChunkKdaBwdFinalize", processor.GetErrorMessage().c_str());
         return ge::GRAPH_FAILED;
     }
     shape.qkTokenMajor = modelTm && !ctx.qRstd;

@@ -4,14 +4,41 @@
  */
 #include "chunk_kda_bwd_recompute_tiling.h"
 #include "../chunk_kda_bwd_recompute_tiling_processor.h"
+#include "../../op_kernel/chunk_kda_bwd_recompute_tiling_key.h"
 #include <algorithm>
 #include <cstring>
+#include "op_common/log/log.h"
 #include <register/op_impl_registry.h>
 #include "platform/soc_spec.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
 
 namespace optiling {
+
+namespace {
+bool ToRecomputeDims(const gert::StorageShape *src, KdaRecomputeDims &dst)
+{
+    if (src == nullptr) {
+        return false;
+    }
+    const gert::Shape &s = src->GetStorageShape();
+    dst.rank = s.GetDimNum();
+    if (dst.rank > 6) {
+        return false;
+    }
+    for (size_t i = 0; i < dst.rank; ++i) {
+        dst.dims[i] = s.GetDim(i);
+    }
+    return true;
+}
+
+KdaRecomputeDataType ToRecomputeDtype(ge::DataType dtype)
+{
+    if (dtype == ge::DT_BF16) return KdaRecomputeDataType::BF16;
+    if (dtype == ge::DT_FLOAT) return KdaRecomputeDataType::FP32;
+    return KdaRecomputeDataType::OTHER;
+}
+} // namespace
 
 ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
 {
@@ -22,7 +49,7 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
     OP_CHECK_NULL_WITH_CONTEXT(context, attrPtr);
     const char *inputLayout = attrPtr->GetStr(KDA_RECOMPUTE_INPUT_LAYOUT_ATTR);
     if (inputLayout == nullptr ||
-                    (std::strcmp(inputLayout, "BNSD") != 0 && std::strcmp(inputLayout, "NTD") != 0)) {
+        (std::strcmp(inputLayout, "BNSD") != 0 && std::strcmp(inputLayout, "NTD") != 0)) {
         OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(context->GetNodeName(), "input_layout",
             inputLayout == nullptr ? "<null>" : inputLayout,
             "Recompute input_layout must be BNSD or NTD");
@@ -35,12 +62,8 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
 
     const auto *gDesc = context->GetInputDesc(KDA_RECOMPUTE_G_IDX);
     const auto *betaDesc = context->GetInputDesc(KDA_RECOMPUTE_BETA_IDX);
-    if (gDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "g");
-        return ge::GRAPH_FAILED;
-    }
-    if (betaDesc == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "beta");
+    if (gDesc == nullptr || betaDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), gDesc == nullptr ? "g" : "beta");
         return ge::GRAPH_FAILED;
     }
 
@@ -58,8 +81,7 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
     const bool modelTm = mixed && (std::strcmp(modelLayout, "BSND") == 0 || std::strcmp(modelLayout, "TND") == 0);
     const auto *qkHeadAttr = attrPtr->GetAttrPointer<bool>(6);
     const bool qkTm = modelTm && !(qkHeadAttr && *qkHeadAttr);
-    if (mixed && (!modelTm && std::strcmp(modelLayout, "BNSD") != 0 &&
-                    std::strcmp(modelLayout, "NTD") != 0)) {
+    if (mixed && (!modelTm && std::strcmp(modelLayout, "BNSD") != 0 && std::strcmp(modelLayout, "NTD") != 0)) {
         OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(context->GetNodeName(), "model_layout",
             modelLayout == nullptr ? "<null>" : modelLayout,
             "Unsupported Recompute model_layout on this platform");
@@ -85,35 +107,43 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
             auto expected = canonical;
             const bool tm = i < 2 ? qkTm : (i == 2 ? modelTm : true);
             if (tm) { expected.SetDim(1, canonical.GetDim(2)); expected.SetDim(2, canonical.GetDim(1)); }
-            const auto actualShape = input->GetStorageShape();
-            if (actualShape != expected) {
-                std::string actual = std::to_string(actualShape.GetDimNum());
-                for (size_t d = 0; d < actualShape.GetDimNum(); ++d) {
-                    actual += "," + std::to_string(actualShape.GetDim(d));
-                }
+            if (input->GetStorageShape() != expected) {
                 OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
-                    context->GetNodeName(), kMixedInputNames[i], actual,
+                    context->GetNodeName(), kMixedInputNames[i], "mismatch",
                     "mixed-layout Recompute input must match the canonical output shape");
                 return ge::GRAPH_FAILED;
             }
         }
     }
+
+    KdaRecomputeDims qDims, kDims, vDims, gDims, betaDims, aDims, aLogDims, dtBiasDims, cuDims, idxDims;
+    const bool hasQ = ToRecomputeDims(mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_Q_IDX), qDims);
+    const bool hasK = ToRecomputeDims(mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_K_IDX), kDims);
+    const bool hasV = ToRecomputeDims(mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_V_IDX), vDims);
+    const bool hasG = ToRecomputeDims(mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_G_IDX), gDims);
+    const bool hasBeta = ToRecomputeDims(context->GetRequiredInputShape(KDA_RECOMPUTE_BETA_IDX), betaDims);
+    const bool hasA = ToRecomputeDims(context->GetRequiredInputShape(KDA_RECOMPUTE_A_IDX), aDims);
+    const bool hasALog = ToRecomputeDims(context->GetOptionalInputShape(KDA_RECOMPUTE_A_LOG_IDX), aLogDims);
+    const bool hasDtBias = ToRecomputeDims(context->GetOptionalInputShape(KDA_RECOMPUTE_DT_BIAS_IDX), dtBiasDims);
+    const bool hasCu = ToRecomputeDims(context->GetOptionalInputShape(KDA_RECOMPUTE_CU_SEQLENS_IDX), cuDims);
+    const bool hasIdx = ToRecomputeDims(context->GetOptionalInputShape(KDA_RECOMPUTE_CHUNK_INDICES_IDX), idxDims);
+
     ChunkKdaBwdRecomputeTilingContext ctx{
         context->GetNodeName(),
-        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_Q_IDX),
-        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_K_IDX),
-        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_V_IDX),
-        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_G_IDX),
-        context->GetRequiredInputShape(KDA_RECOMPUTE_BETA_IDX),
-        context->GetRequiredInputShape(KDA_RECOMPUTE_A_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_A_LOG_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_DT_BIAS_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_CU_SEQLENS_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_CHUNK_INDICES_IDX),
+        hasQ ? &qDims : nullptr,
+        hasK ? &kDims : nullptr,
+        hasV ? &vDims : nullptr,
+        hasG ? &gDims : nullptr,
+        hasBeta ? &betaDims : nullptr,
+        hasA ? &aDims : nullptr,
+        hasALog ? &aLogDims : nullptr,
+        hasDtBias ? &dtBiasDims : nullptr,
+        hasCu ? &cuDims : nullptr,
+        hasIdx ? &idxDims : nullptr,
         cuSeqlensData,
         chunkIndicesData,
-        gDesc->GetDataType(),
-        betaDesc->GetDataType(),
+        ToRecomputeDtype(gDesc->GetDataType()),
+        ToRecomputeDtype(betaDesc->GetDataType()),
         *(attrPtr->GetAttrPointer<int64_t>(KDA_RECOMPUTE_CHUNK_SIZE_ATTR)),
         *(attrPtr->GetAttrPointer<bool>(KDA_RECOMPUTE_USE_GATE_ATTR)),
         *(attrPtr->GetAttrPointer<bool>(KDA_RECOMPUTE_USE_EXP2_ATTR)),
@@ -125,19 +155,24 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
     };
 
     ChunkKdaBwdRecomputeTilingProcessor processor(ctx, *tiling);
-    if (processor.Process() != ge::GRAPH_SUCCESS) {
+    if (!processor.Process()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "ChunkKdaBwdRecompute", processor.GetErrorMessage().c_str());
         return ge::GRAPH_FAILED;
     }
 
     tiling->reserved = (mixed ? KDA::RECOMPUTE_G_TOKEN_MAJOR : 0) |
                        (qkTm ? KDA::RECOMPUTE_QK_TOKEN_MAJOR : 0) |
                        (modelTm ? KDA::RECOMPUTE_V_TOKEN_MAJOR : 0);
-    context->SetTilingKey(processor.GetTilingKey());
+    using namespace KDA;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(
+        processor.GetGateDtypeToken(), processor.GetBetaDtypeToken(),
+        static_cast<uint64_t>(tiling->K));
+    context->SetTilingKey(tilingKey);
+
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
     uint32_t aivNum = (isAscend950 || isAscend960) ? ascendcPlatform.GetCoreNumAiv() : 0;
     const uint32_t aivPerBlock = isAscend960 ? 1U : 2U;
-    // Mix 1:2 platform info sometimes reports a single AIC/AIV pair instead of
-    // the chip total. Fall back to AIV/2, then GetCoreNum, then A5's 28 AIC.
     if (isAscend950 && aicNum <= 2U) {
         const uint32_t coreNum = ascendcPlatform.GetCoreNum();
         if (aivNum >= 8U) {
@@ -164,7 +199,6 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
         aivNum = aicNum * aivPerBlock;
     }
     if (!isAscend950 && !isAscend960 && aicNum == 0) {
-        // Some ACLNN tiling contexts expose incomplete Mix resource metadata.
         auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
         if (platform != nullptr) {
             aicNum = platform->GetCoreNumAic();
@@ -216,20 +250,12 @@ ge::graphStatus TilingRecomputeForChunkKdaBwdRecompute(gert::TilingParseContext 
         if (platform.GetCurNpuArch() == NpuArch::DAV_9201) {
             compileInfo->aicNum = kA6DefaultAicNum;
             compileInfo->aivNum = kA6DefaultAivNum;
-            if (aicNum > 0) {
-                compileInfo->aicNum = aicNum;
-            }
-            if (aivNum > 0) {
-                compileInfo->aivNum = aivNum;
-            }
+            if (aicNum > 0) compileInfo->aicNum = aicNum;
+            if (aivNum > 0) compileInfo->aivNum = aivNum;
             return ge::GRAPH_SUCCESS;
         }
-        if (aicNum > 2U) {
-            compileInfo->aicNum = aicNum;
-        }
-        if (aivNum >= 8U) {
-            compileInfo->aivNum = aivNum;
-        }
+        if (aicNum > 2U) compileInfo->aicNum = aicNum;
+        if (aivNum >= 8U) compileInfo->aivNum = aivNum;
     }
     return ge::GRAPH_SUCCESS;
 }

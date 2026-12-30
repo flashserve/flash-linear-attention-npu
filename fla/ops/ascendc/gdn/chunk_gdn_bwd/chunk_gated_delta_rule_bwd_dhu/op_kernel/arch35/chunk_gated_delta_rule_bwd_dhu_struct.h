@@ -17,8 +17,9 @@
 
 #include <cstdint>
 
-#ifndef TORCH_MODE
+#if !defined(TORCH_MODE) && (defined(__NPU_ARCH__) || (!defined(FLA_DIRECT_LAUNCH) && __has_include("ascendc/host_api/tiling/template_argument.h")))
 #include "ascendc/host_api/tiling/template_argument.h"
+#define FLA_DHU_HAS_TPL_ARG 1
 #endif
 
 namespace GDN {
@@ -27,7 +28,7 @@ namespace GDN {
 #define TPL_FP16 20
 #define TPL_FP32 30
 
-#ifndef TORCH_MODE
+#ifdef FLA_DHU_HAS_TPL_ARG
 ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleBwdDhu,
     ASCENDC_TPL_DTYPE_DECL(D_T_Q, TPL_BF16,
         TPL_FP16),
@@ -65,6 +66,7 @@ ASCENDC_TPL_SEL(
 #undef TPL_SEL_FOR_GATE
 #undef TPL_SEL_FOR_PAIR
 #undef TPL_SEL_ONE
+#undef FLA_DHU_HAS_TPL_ARG
 #endif
 
 // Runtime layout codes shared by this operator's host and kernels.

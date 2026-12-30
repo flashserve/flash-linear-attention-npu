@@ -114,22 +114,13 @@ __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
 #endif
 }
 
-} // namespace GDN
-
-#ifndef TORCH_MODE
-template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
-          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16, bool USE_CP>
-__global__ __aicore__ void chunk_fwd_h(
+template <typename TilingStructT, bool USE_CP = false>
+__aicore__ inline void UnpackChunkFwdHArgs(
+    FwdHKernelArgs &args,
     GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR initial_state,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
     GM_ADDR final_state, GM_ADDR workspace, GM_ADDR tiling)
 {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
-#else
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-#endif
-    GDN::FwdHKernelArgs args{};
     args.k = k;
     args.w = w;
     args.u = u;
@@ -142,8 +133,8 @@ __global__ __aicore__ void chunk_fwd_h(
     args.vNew = v_new;
     args.finalState = final_state;
     args.workspace = AscendC::GetUserWorkspace(workspace);
-    __gm__ const ChunkFwdHTilingData *tilingData =
-        reinterpret_cast<__gm__ const ChunkFwdHTilingData *>(tiling);
+    __gm__ const TilingStructT *tilingData =
+        reinterpret_cast<__gm__ const TilingStructT *>(tiling);
     args.tiling.batch = static_cast<uint32_t>(tilingData->batch);
     args.tiling.seqlen = static_cast<uint32_t>(tilingData->seqlen);
     args.tiling.kNumHead = static_cast<uint32_t>(tilingData->kNumHead);
@@ -162,7 +153,7 @@ __global__ __aicore__ void chunk_fwd_h(
     args.tiling.kDecayWorkspaceOffset = static_cast<uint64_t>(tilingData->kDecayWorkspaceOffset);
     args.tiling.hWorkspaceOffset = static_cast<uint64_t>(tilingData->hWorkspaceOffset);
     args.tiling.coreBoundCount = static_cast<uint32_t>(tilingData->coreBoundCount);
-    if (args.tiling.coreBoundCount > GDN::FWD_H_MAX_CORE_BOUNDS) {
+    if (args.tiling.coreBoundCount > FWD_H_MAX_CORE_BOUNDS) {
         args.tiling.coreBoundCount = 0; // malformed table — uniform partition fallback
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
@@ -171,6 +162,27 @@ __global__ __aicore__ void chunk_fwd_h(
         args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
         args.tiling.cpWorkspaceOffset = static_cast<uint64_t>(tilingData->cpWorkspaceOffset);
     }
+}
+
+} // namespace GDN
+
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
+template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
+          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16 = false, bool USE_CP = false>
+__global__ __aicore__ void chunk_fwd_h(
+    GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR initial_state,
+    GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
+    GM_ADDR final_state, GM_ADDR workspace, GM_ADDR tiling)
+{
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
+    GDN::FwdHKernelArgs args{};
+    GDN::UnpackChunkFwdHArgs<ChunkFwdHTilingData, USE_CP>(
+        args, k, w, u, g, gk, initial_state, cu_seqlens, chunk_indices,
+        h, v_new, final_state, workspace, tiling);
     using Traits = GDN::FwdHKernelTraits<
         D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
     GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,

@@ -3,8 +3,9 @@
 
 #include <cstdint>
 
-#ifndef TORCH_MODE
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH) && __has_include("ascendc/host_api/tiling/template_argument.h")
 #include "ascendc/host_api/tiling/template_argument.h"
+#define FLA_GDN_BFIN_HAS_TPL_ARG 1
 #endif
 
 namespace GDN {
@@ -15,7 +16,7 @@ constexpr int64_t GVA_ACC_CORE_BYTES = 2 * 64 * 128 * sizeof(float);
 #define TPL_BF16 10
 #define TPL_FP32 30
 
-#ifndef TORCH_MODE
+#ifdef FLA_GDN_BFIN_HAS_TPL_ARG
 // Stage 0 主张量只支持 BF16，g/beta 使用相同的 BF16 或 FP32 dtype。
 // 两个独立 backward 开关进入 TilingKey，使无效输入搬运和 VF 指令在编译期裁掉。
 ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleBwdFinalize,
@@ -53,6 +54,7 @@ ASCENDC_TPL_SEL(
 
 #undef TPL_SEL_FOR_DTYPE
 #undef TPL_SEL_ONE
+#undef FLA_GDN_BFIN_HAS_TPL_ARG
 #endif
 
 // Runtime layout codes shared by this operator's host and kernels.
