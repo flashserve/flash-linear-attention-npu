@@ -22,6 +22,22 @@ def proof(c):
         assert res[1]['final_state'][:,0,0,0].tolist()==[4,6]
         assert res[0]['v_new'][0,0,:,0].tolist()==[1,1,1]
     print('PASS hand recurrence, reset, carry, H0, h, v_new and final_state')
+    # A huge first step must not erase later local intervals. At x=-1000
+    # and log_a=1000 the combined step tends to -1, not NaN.
+    c.update(gate='softplus',alpha=True,edges=[0,6])
+    for high in (True,False):
+        g=torch.full_like(q,-1000.,dtype=torch.float32)
+        g[0]=1.
+        ref=calculate(c,(q,q,v,g,torch.ones(6,1)),{'A_log':torch.tensor([1000.])},high)
+        for r in ref:
+            assert torch.equal(r['aqk'][0,0].diagonal(),torch.ones(3))
+            assert abs(float(r['kg'][0,0,1,0])-0.36787944)<0.002
+            assert torch.isfinite(r['out']).all()
+        c.update(gate='safe',bound=-5.)
+        ref=calculate(c,(q,q,v,torch.zeros_like(g),torch.ones(6,1)),{'A_log':torch.tensor([1000.])},high)
+        assert float(ref[0]['gk'][0,0,0,0])==-2.5
+        c.update(gate='softplus')
+    print('PASS extreme log scale, local products and safe midpoint')
     for z in (0,1):
         for vk in (0,1):
             c.update(t=66,h=1,hv=2,partition='zigzag' if z else 'contiguous',

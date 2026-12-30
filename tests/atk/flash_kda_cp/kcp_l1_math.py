@@ -112,11 +112,17 @@ def calculate(c, raw, opts, high):
     if c['gate']!='external':
         if c['bias']:
             g=g+opts['dt_bias'].to(dt)
-        alpha=opts['A_log'].to(dt).exp()[:,None] if c['alpha'] else 1.
+        log_a=opts['A_log'].to(dt)[:,None] if c['alpha'] else torch.zeros((),dtype=dt)
         if c['gate']=='safe':
-            g=c['bound']*(alpha*g).sigmoid()
+            # Exact zero is the midpoint, even when exp(log_a) overflows.
+            z=torch.where(g==0,0.,g*log_a.exp())
+            g=c['bound']*z.sigmoid()
         else:
-            g=-alpha*F.softplus(g)
+            # Combine in the log domain. For the negative tail the relative
+            # correction to exp(x) is smaller than unit roundoff.
+            tail=-40 if high else -20
+            log_sp=torch.where(g<tail,g,torch.log(torch.logaddexp(g,torch.zeros_like(g))))
+            g=-(log_a+log_sp).exp()
     keep=fields(c)
     p,hv=c['cp'],c['hv']
     ranks=pieces(c)
@@ -150,8 +156,15 @@ def calculate(c, raw, opts, high):
             if train or not high:
                 Q,K,V,G,B=[x[j:end].transpose(0,1) for x in (q,k,v,g,beta)]
                 prefix=G.cumsum(1)
-                # Form per-key causal products without exp(+large) on the upper triangle.
-                decay=(prefix[:,:,None]-prefix[:,None,:]).clamp_max(0).exp()
+                # Never subtract two large accumulated prefixes. Each key
+                # starts at one and sees only the steps strictly after it.
+                n=end-j
+                decay=G.new_zeros((hv,n,n,G.size(-1)))
+                steps=G.exp()
+                for row in range(n):
+                    decay[:,row,row]=1.
+                    if row:
+                        decay[:,row,:row]=decay[:,row-1,:row]*steps[:,row,None]
                 keys=K[:,None]*decay
                 aqk=((Q[:,:,None]*keys).sum(-1)*scale).tril()
                 lower=(K[:,:,None]*keys).sum(-1).tril(-1)*B[...,None]
@@ -161,7 +174,7 @@ def calculate(c, raw, opts, high):
                 put('akk',F.pad(akk,(0,64-end+j)))
                 if full or not high:
                     w=quant(akk)@quant(K*prefix.exp()*B[...,None])
-                    kg=K*(prefix[:,-1:]-prefix).exp()
+                    kg=K*decay[:,-1]
                     qg=Q*prefix.exp()*scale
                     value=quant(akk)@quant(V*B[...,None])-quant(w)@quant(carry)
                     for name,x in zip(NAMES[5:10],(prefix,w,qg,kg,value)):
