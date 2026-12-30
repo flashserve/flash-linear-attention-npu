@@ -1184,9 +1184,10 @@ public:
             LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
             MaskReg full = CreateMask<float, MaskPattern::ALL>();
             MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
-            RegTensor<float> a;
-            LoadIn<float, true>(a, aLog);
-            Exp(a, a, full);
+            RegTensor<float> logA, halfScale;
+            LoadIn<float, true>(logA, aLog);
+            Muls(halfScale, logA, 0.5f, full);
+            Exp(halfScale, halfScale, full);
             RegTensor<float> totalA, dbias0, dbias1, suffix0, suffix1;
             Duplicate(totalA, 0.0f, full);
             Duplicate(dbias0, 0.0f, full);
@@ -1198,10 +1199,8 @@ public:
                 Duplicate(suffix0, 0.0f, full);
                 Duplicate(suffix1, 0.0f, full);
             }
-            RegTensor<float> bias0, bias1, one, negA;
+            RegTensor<float> bias0, bias1;
             KdaLoadF32(bias0, bias1, dt, full);
-            Duplicate(one, 1.0f, full);
-            Muls(negA, a, -1.0f, full);
             for (uint16_t iter = 0; iter < 16; ++iter) {
                 const uint32_t row = 15 - iter;
                 RegTensor<float> d0, d1;
@@ -1218,26 +1217,36 @@ public:
                 }
                 Add(x0, bias0, r0, full);
                 Add(x1, bias1, r1, full);
-                Mul(s0, x0, negA, full);
-                Mul(s1, x1, negA, full);
+                // u = -abs(x * exp(logA)).
+                Abs(s0, x0, full);
+                Abs(s1, x1, full);
+                Mul(s0, s0, halfScale, full);
+                Mul(s1, s1, halfScale, full);
+                Mul(s0, s0, halfScale, full);
+                Mul(s1, s1, halfScale, full);
+                Muls(s0, s0, -1.0f, full);
+                Muls(s1, s1, -1.0f, full);
+                // r = exp((logA + u) / 2) / (1 + exp(u)). Apply r twice so
+                // neither exp(logA) nor suffix * exp(logA) is materialized.
+                Add(r0, logA, s0, full);
+                Add(r1, logA, s1, full);
+                Muls(r0, r0, 0.5f, full);
+                Muls(r1, r1, 0.5f, full);
+                Exp(r0, r0, full);
+                Exp(r1, r1, full);
                 Exp(s0, s0, full);
                 Exp(s1, s1, full);
                 Adds(s0, s0, 1.0f, full);
                 Adds(s1, s1, 1.0f, full);
-                Div(s0, one, s0, full);
-                Div(s1, one, s1, full);
-                RegTensor<float> t0, t1;
-                Sub(t0, one, s0, full);
-                Sub(t1, one, s1, full);
+                Div(r0, r0, s0, full);
+                Div(r1, r1, s1, full);
                 RegTensor<float> dg0, dg1;
-                Muls(dg0, suffix0, lowerBound, full);
-                Muls(dg1, suffix1, lowerBound, full);
-                Mul(dg0, dg0, a, full);
-                Mul(dg1, dg1, a, full);
-                Mul(dg0, dg0, s0, full);
-                Mul(dg1, dg1, s1, full);
-                Mul(dg0, dg0, t0, full);
-                Mul(dg1, dg1, t1, full);
+                Mul(dg0, suffix0, r0, full);
+                Mul(dg1, suffix1, r1, full);
+                Mul(dg0, dg0, r0, full);
+                Mul(dg1, dg1, r1, full);
+                Muls(dg0, dg0, lowerBound, full);
+                Muls(dg1, dg1, lowerBound, full);
                 RegTensor<bfloat16_t> packed, unused;
                 Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, dg1, full);
                 Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, dg0, full);
