@@ -1,3 +1,4 @@
+#include "op_common/log/log.h"
 /**
  * Copyright (c) 2026 Tianjin University, Ltd.
  * Licensed under the BSD 3-Clause License.

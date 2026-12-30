@@ -13,6 +13,23 @@
 #include "arch35/chunk_gated_delta_rule_fwd_prepare.h"
 #endif
 
+namespace ChunkGatedDeltaRuleFwdPrepare {
+__aicore__ inline ChunkGatedDeltaRuleFwdStageTilingData LoadPrepareTilingFromGm(GM_ADDR tiling)
+{
+    ChunkGatedDeltaRuleFwdStageTilingData out{};
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(ChunkGatedDeltaRuleFwdStageTilingData) / 4U;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4U, &w, 4U);
+    }
+    return out;
+}
+} // namespace ChunkGatedDeltaRuleFwdPrepare
+
+#ifndef FLA_DIRECT_LAUNCH
 using namespace AscendC;
 
 #ifndef DTYPE_A_LOG
@@ -40,4 +57,5 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_prepare(
             workspace, tilingData);
     op.Process();
 }
+#endif
 #endif

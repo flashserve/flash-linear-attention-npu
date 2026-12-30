@@ -17,10 +17,15 @@ from prepare_publish_dependencies import HELPER
 from wheel_contract import ARCH_TO_WHEEL, cann_version, checked_wheel, verify_wheel_version
 
 PACKAGE_DIR = Path(__file__).resolve().parent
-BUILD_JOB_LIMIT = int(os.environ.get("FLA_PKG_BUILD_JOBS", "64"))
-if BUILD_JOB_LIMIT < 1:
-    raise ValueError("FLA_PKG_BUILD_JOBS must be positive")
-DOCKER_CPU_LIMIT = str(BUILD_JOB_LIMIT)
+# Resolve parallelism in the build container, independently of the runner's affinity
+# and of OpenMP settings used by numerical tests.
+BUILD_PARALLELISM = """\
+jobs=${FLA_PKG_BUILD_JOBS:-$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)}
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "FLA_PKG_BUILD_JOBS must be positive" >&2; exit 2; }
+export FLA_NPU_BUILD_ARGS="-j$jobs" OPS_CPU_NUMBER="$jobs"
+export CMAKE_BUILD_PARALLEL_LEVEL="$jobs" MAX_JOBS="$jobs" MAKEFLAGS="-j$jobs"
+echo "[pkg] Parallel build jobs: $jobs"
+"""
 
 WHEEL_GLOB = "flash_linear_attention_npu*-*.whl"
 
@@ -78,7 +83,7 @@ def prepare_release_version(repo_root: Path, expected_version: str) -> str:
 
 
 BUILD_ENV_NAMES = (
-    "FLA_NPU_BUILD_ARGS",
+    "FLA_PKG_BUILD_JOBS",
     "FLA_NPU_BRANCH_NAME",
     "FLA_NPU_COMMIT_ID",
     "FLA_NPU_PACKAGE_VERSION",
@@ -107,18 +112,21 @@ def wheel_check_version_args() -> str:
 DEPENDENCY_SCRIPTS = (PACKAGE_DIR / "prepare_publish_dependencies.py", HELPER)
 
 
+def reuse_dependencies() -> bool:
+    return (env_or("FLA_PKG_NO_CACHE", "0") != "1"
+            and os.getenv("CI_SEED_THIRD_PARTY", "true") == "true")
+
+
 def dependency_preparation_command(repo: str = "/workspace/daily-src") -> str:
-    fresh = (env_or("FLA_PKG_NO_CACHE", "0") == "1"
-             or os.getenv("CI_SEED_THIRD_PARTY", "true") != "true")
     return ("python3 /workspace/prepare_publish_dependencies.py --repo " + shlex.quote(repo)
-            + (" --fresh" if fresh else "") + "\n")
+            + ("" if reuse_dependencies() else " --fresh") + "\n")
 
 
 def clean_build_state(repo_root: Path) -> None:
     """清掉仓库下的 build/ 与 third_party/。
 
     不同 SOC / 分支的中间产物互相污染会导致编译偶发失败，每个组合
-    编译前都调用；third_party 由编译脚本自动重新拉取。
+    编译前都调用；依赖校验后复制或下载到本次构建的 third_party。
     """
     for sub in ("build", "build_out", "output", "third_party"):
         target = repo_root / sub
@@ -179,7 +187,7 @@ def build_local(repo_root: Path, soc: str, wheel_dir: Path, log_file: Path,
         "source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh 2>/dev/null "
         "|| source /usr/local/Ascend/ascend-toolkit/set_env.sh\n"
         f"cd {source}\n"
-        + prepare_dependencies +
+        + BUILD_PARALLELISM + prepare_dependencies +
         f"FLA_NPU_SOC={soc} python3 scripts/build_wheel.py "
         f"--wheel-dir /workspace/pkg-out\n"
         "tier=$(python3 -c \"import sys; sys.path.insert(0, 'scripts'); "
@@ -190,7 +198,6 @@ def build_local(repo_root: Path, soc: str, wheel_dir: Path, log_file: Path,
     )
     argv = [
         "docker", "run", "--rm",
-        "--cpus", DOCKER_CPU_LIMIT,
         "--name", f"fla-publish-{soc}-{arch}-{int(time.time())}",
         "--network", "host",
         # Match repository CI; restore bind-mount ownership in finally below.
@@ -203,6 +210,12 @@ def build_local(repo_root: Path, soc: str, wheel_dir: Path, log_file: Path,
     ]
     for script in DEPENDENCY_SCRIPTS:
         argv += ["-v", f"{script}:/workspace/{script.name}:ro"]
+    # Keep the runner's seed outside the checkout and the ownership cleanup.
+    root = os.getenv("FLA_PKG_RUN_ROOT")
+    if root and os.getenv("FLA_PKG_BUILD_TYPE") == "daily" and reuse_dependencies():
+        seed = Path(root) / "cache/third_party"
+        if seed.is_dir():
+            argv += ["-v", f"{seed}:/opt/fla-ci/third_party:ro"]
     if no_cache:
         argv += ["-e", "PIP_NO_CACHE_DIR=1", "-e", "CCACHE_DISABLE=1"]
     for name in BUILD_ENV_NAMES:
@@ -244,8 +257,7 @@ def build_native(repo, root, plan, row, run_id, image, results):
         raise RuntimeError(f"Source HEAD differs from the planned commit {sha}")
     channel = plan["channel"]
     os.environ.update(FLA_PKG_BUILD_TYPE=channel, FLA_NPU_BRANCH_NAME=branch, FLA_NPU_COMMIT_ID=sha,
-                      FLA_PKG_DOCKER_IMAGE=image, FLA_PKG_X86_DOCKER_IMAGE=image,
-                      FLA_NPU_BUILD_ARGS=f"-j{BUILD_JOB_LIMIT}")
+                      FLA_PKG_DOCKER_IMAGE=image, FLA_PKG_X86_DOCKER_IMAGE=image)
     for name in ("FLA_NPU_PACKAGE_VERSION", "FLA_NPU_DISABLE_LOCAL_VERSION", "FLA_NPU_BUILD_OFFLINE_BUNDLE"):
         os.environ.pop(name, None)
     if channel == "daily":

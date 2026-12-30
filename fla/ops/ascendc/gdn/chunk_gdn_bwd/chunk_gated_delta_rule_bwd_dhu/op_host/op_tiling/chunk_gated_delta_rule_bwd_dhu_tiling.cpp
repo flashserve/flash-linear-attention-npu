@@ -9,63 +9,58 @@
 
 /*!
  * \file chunk_gated_delta_rule_bwd_dhu_tiling.cpp
- * \brief Tiling implementation for chunk_gated_delta_rule_bwd_dhu.
+ * \brief Thin aclnn/OPP tiling wrapper delegating to pure C++ processor.
  */
 
 #include "../../op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h"
 #include <cstring>
 
 #include "chunk_gated_delta_rule_bwd_dhu_tiling.h"
+#include "op_common/log/log.h"
 #include <register/op_impl_registry.h>
 #include "platform/platform_ascendc.h"
+#include "tiling_base/tiling_templates_registry.h"
 
 namespace optiling {
 
 namespace {
 
+bool ToDhuDims(const gert::StorageShape *src, DhuShapeDims &dst)
+{
+    if (src == nullptr) {
+        return false;
+    }
+    const gert::Shape &s = src->GetStorageShape();
+    dst.rank = s.GetDimNum();
+    if (dst.rank > 6) {
+        return false;
+    }
+    for (size_t i = 0; i < dst.rank; ++i) {
+        dst.dims[i] = s.GetDim(i);
+    }
+    return true;
+}
+
+DhuDataType ToDhuDataType(ge::DataType dtype)
+{
+    if (dtype == ge::DT_BF16) {
+        return DhuDataType::BF16;
+    }
+    if (dtype == ge::DT_FLOAT) {
+        return DhuDataType::FP32;
+    }
+    if (dtype == ge::DT_FLOAT16) {
+        return DhuDataType::FP16;
+    }
+    return DhuDataType::OTHER;
+}
+
 void ChunkGatedDeltaRuleBwdDhuTilingDataPrint(
     gert::TilingContext *context, const ChunkGatedDeltaRuleBwdDhuTilingData &tiling)
 {
     const auto nodeName = context->GetNodeName();
-    OP_LOGD(nodeName, ">>>>>>>>>>>>>>> Start to print ChunkGatedDeltaRuleBwdDhu tiling data <<<<<<<<<<<<<<<<");
-    OP_LOGD(nodeName, "=== B: %ld", tiling.B);
-    OP_LOGD(nodeName, "=== HK: %ld", tiling.HK);
-    OP_LOGD(nodeName, "=== HV: %ld", tiling.HV);
-    OP_LOGD(nodeName, "=== T: %ld", tiling.T);
-    OP_LOGD(nodeName, "=== K: %ld", tiling.K);
-    OP_LOGD(nodeName, "=== V: %ld", tiling.V);
-    OP_LOGD(nodeName, "=== HRatio: %ld", tiling.HRatio);
-    OP_LOGD(nodeName, "=== chunkSize: %ld", tiling.chunkSize);
-    OP_LOGD(nodeName, "=== chunkNumForT: %ld", tiling.chunkNumForT);
-    OP_LOGD(nodeName, "=== totalChunkNum: %ld", tiling.totalChunkNum);
-    OP_LOGD(nodeName, "=== chunkTaskNum: %ld", tiling.chunkTaskNum);
-    OP_LOGD(nodeName, "=== seqNum: %ld", tiling.seqNum);
-    OP_LOGD(nodeName, "=== headsPerTask: %ld", tiling.headsPerTask);
-    OP_LOGD(nodeName, "=== headWindowNum: %ld", tiling.headWindowNum);
-    OP_LOGD(nodeName, "=== taskNum: %ld", tiling.taskNum);
-    OP_LOGD(nodeName, "=== isVariable: %ld", tiling.isVariable);
-    OP_LOGD(nodeName, "=== hasDh0: %ld", tiling.hasDh0);
-    OP_LOGD(nodeName, "=== dh0ClearCoreNum: %ld", tiling.dh0ClearCoreNum);
-    OP_LOGD(nodeName, "=== dh0ClearElemsPerCore: %ld", tiling.dh0ClearElemsPerCore);
-    OP_LOGD(nodeName, "=== dh0ClearTailElems: %ld", tiling.dh0ClearTailElems);
-    OP_LOGD(nodeName, "=== hasGk: %ld", tiling.hasGk);
-    OP_LOGD(nodeName, "=== stateVFirst: %ld", tiling.stateVFirst);
-    OP_LOGD(nodeName, "=== workspaceElemsPerSubBlock: %ld", tiling.workspaceElemsPerSubBlock);
-    OP_LOGD(nodeName, "=== qgWorkspaceOffset: %ld", tiling.qgWorkspaceOffset);
-    OP_LOGD(nodeName, "=== stateWorkspaceOffset: %ld", tiling.stateWorkspaceOffset);
-    OP_LOGD(nodeName, "=== dvStateWorkspaceOffset: %ld", tiling.dvStateWorkspaceOffset);
-    OP_LOGD(nodeName, "=== termQWorkspaceOffset: %ld", tiling.termQWorkspaceOffset);
-    OP_LOGD(nodeName, "=== dv2WorkspaceOffset: %ld", tiling.dv2WorkspaceOffset);
-    OP_LOGD(nodeName, "=== termWWorkspaceOffset: %ld", tiling.termWWorkspaceOffset);
-    OP_LOGD(nodeName, "=== qgWorkspaceElems: %ld", tiling.qgWorkspaceElems);
-    OP_LOGD(nodeName, "=== stateWorkspaceElems: %ld", tiling.stateWorkspaceElems);
-    OP_LOGD(nodeName, "=== dvStateWorkspaceElems: %ld", tiling.dvStateWorkspaceElems);
-    OP_LOGD(nodeName, "=== termQWorkspaceElems: %ld", tiling.termQWorkspaceElems);
-    OP_LOGD(nodeName, "=== dv2WorkspaceElems: %ld", tiling.dv2WorkspaceElems);
-    OP_LOGD(nodeName, "=== termWWorkspaceElems: %ld", tiling.termWWorkspaceElems);
-    OP_LOGD(nodeName, "=== vecRow: %ld", tiling.vecRow);
-    OP_LOGD(nodeName, "=== scale: %f", tiling.scale);
-    OP_LOGD(nodeName, ">>>>>>>>>>>>>>> Print ChunkGatedDeltaRuleBwdDhu tiling data end <<<<<<<<<<<<<<<<");
+    OP_LOGD(nodeName, "ChunkGatedDeltaRuleBwdDhu B=%ld HK=%ld HV=%ld T=%ld K=%ld V=%ld chunks=%ld",
+            tiling.B, tiling.HK, tiling.HV, tiling.T, tiling.K, tiling.V, tiling.totalChunkNum);
 }
 
 } // namespace
@@ -117,19 +112,30 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
     uint64_t ubSize = 0;
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
 
+    DhuShapeDims qDims, kDims, wDims, dODims, dvDims, gDims, gkDims, cuDims, idxDims;
+    const bool hasQ = ToDhuDims(context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_Q_IDX), qDims);
+    const bool hasK = ToDhuDims(context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_K_IDX), kDims);
+    const bool hasW = ToDhuDims(context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_W_IDX), wDims);
+    const bool hasDO = ToDhuDims(context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_DO_IDX), dODims);
+    const bool hasDV = ToDhuDims(context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_DV_IDX), dvDims);
+    const bool hasGDims = ToDhuDims(gInputShape, gDims);
+    const bool hasGkDims = ToDhuDims(gkInputShape, gkDims);
+    const bool hasCuDims = ToDhuDims(context->GetOptionalInputShape(CGDR_BWD_DHU_INPUT_CU_SEQLENS_IDX), cuDims);
+    const bool hasIdxDims = ToDhuDims(context->GetOptionalInputShape(CGDR_BWD_DHU_INPUT_CHUNK_INDICES_IDX), idxDims);
+
     ChunkGatedDeltaRuleBwdDhuTilingContext ctx{
         context->GetNodeName(),
-        context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_Q_IDX),
-        context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_K_IDX),
-        context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_W_IDX),
-        context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_DO_IDX),
-        context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_DV_IDX),
-        gInputShape,
-        gkInputShape,
-        context->GetOptionalInputShape(CGDR_BWD_DHU_INPUT_CU_SEQLENS_IDX),
-        context->GetOptionalInputShape(CGDR_BWD_DHU_INPUT_CHUNK_INDICES_IDX),
-        qInputDesc->GetDataType(),
-        gateDataType,
+        hasQ ? &qDims : nullptr,
+        hasK ? &kDims : nullptr,
+        hasW ? &wDims : nullptr,
+        hasDO ? &dODims : nullptr,
+        hasDV ? &dvDims : nullptr,
+        hasGDims ? &gDims : nullptr,
+        hasGkDims ? &gkDims : nullptr,
+        hasCuDims ? &cuDims : nullptr,
+        hasIdxDims ? &idxDims : nullptr,
+        ToDhuDataType(qInputDesc->GetDataType()),
+        ToDhuDataType(gateDataType),
         hasG,
         hasGk,
         useExp2Ptr != nullptr ? *useExp2Ptr : false,
@@ -147,20 +153,26 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
     };
 
     ChunkGatedDeltaRuleBwdDhuTilingProcessor processor(ctx, *tiling);
-    if (processor.Process() != ge::GRAPH_SUCCESS) {
+    if (!processor.Process()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "ChunkGatedDeltaRuleBwdDhu", processor.GetErrorMessage().c_str());
         return ge::GRAPH_FAILED;
     }
 
-    context->SetTilingKey(processor.GetTilingKey());
+    using namespace GDN;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(
+        static_cast<uint64_t>(processor.GetQDataTypeKey()),
+        static_cast<uint64_t>(processor.GetGDataTypeKey()),
+        static_cast<uint64_t>(tiling->V),
+        static_cast<uint64_t>(ctx.hasGk ? 1 : 0),
+        static_cast<uint64_t>(processor.GetDoTokenMajor() ? 1 : 0));
+
+    context->SetTilingKey(tilingKey);
     context->SetBlockDim(processor.GetBlockDim());
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = processor.GetWorkspaceSize();
-    OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
     context->SetScheduleMode(1);
-
-    OP_LOGD(context->GetNodeName(), "tilingKey: %u", context->GetTilingKey());
     ChunkGatedDeltaRuleBwdDhuTilingDataPrint(context, *tiling);
-    OP_LOGD(context->GetNodeName(), "Tiling4ChunkGatedDeltaRuleBwdDhu end.");
     return ge::GRAPH_SUCCESS;
 }
 

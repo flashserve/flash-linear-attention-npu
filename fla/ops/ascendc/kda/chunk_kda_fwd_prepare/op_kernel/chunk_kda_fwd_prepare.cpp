@@ -15,6 +15,64 @@
 #include "chunk_kda_fwd_prepare_kernel.h"
 #endif
 
+namespace KdaPrepare {
+template <typename TilingT>
+__aicore__ inline bool UnpackPrepareArgs(
+    PrepareKernelArgs &args,
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+    GM_ADDR a_log, GM_ADDR dt_bias, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
+    GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk, GM_ADDR w, GM_ADDR u, GM_ADDR qg,
+    GM_ADDR kg, GM_ADDR qg_scaled, GM_ADDR q_hat, GM_ADDR k_hat,
+    GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR beta_eff, GM_ADDR workspace,
+    const TilingT &tilingData)
+{
+    args.q = q; args.k = k; args.v = v; args.rawGate = g; args.beta = beta;
+    args.aLog = a_log; args.dtBias = dt_bias; args.cuSeqlens = cu_seqlens;
+    args.chunkIndices = chunk_indices; args.gk = gk; args.aqk = aqk; args.akk = akk;
+    args.w = w; args.u = u; args.qg = qg; args.kg = kg; args.qgScaled = qg_scaled;
+    args.qHat = q_hat; args.kHat = k_hat; args.qRstd = q_rstd; args.kRstd = k_rstd;
+    args.betaEff = beta_eff;
+    args.workspace = AscendC::GetUserWorkspace(workspace);
+    if (args.workspace == nullptr) {
+        return false;
+    }
+    args.tiling.batch = static_cast<uint32_t>(tilingData.batch);
+    args.tiling.seqNum = static_cast<uint32_t>(tilingData.seqNum);
+    args.tiling.seqLen = static_cast<uint32_t>(tilingData.seqLen);
+    args.tiling.qkHeadNum = static_cast<uint32_t>(tilingData.qkHeadNum);
+    args.tiling.valueHeadNum = static_cast<uint32_t>(tilingData.valueHeadNum);
+    args.tiling.totalChunks = static_cast<uint32_t>(tilingData.totalChunks);
+    args.tiling.usedCoreNum = static_cast<uint32_t>(tilingData.usedCoreNum);
+    args.tiling.headsPerPartition = static_cast<uint32_t>(tilingData.headsPerPartition);
+    args.tiling.epsilon = tilingData.epsilon;
+    args.tiling.lowerBound = tilingData.lowerBound;
+    args.tiling.scale = tilingData.scale;
+    args.tiling.isVarLen = tilingData.isVarLen;
+    args.tiling.inputSequenceMajor = tilingData.inputSequenceMajor;
+    args.tiling.hasDtBias = tilingData.hasDtBias;
+    args.tiling.normMode = tilingData.normMode;
+    args.tiling.betaMode = tilingData.betaMode;
+    args.tiling.gateMode = tilingData.gateMode;
+    args.tiling.outputMode = tilingData.outputMode;
+    args.tiling.pipelineVariant = tilingData.pipelineVariant;
+    args.tiling.useExp2 = tilingData.useExp2;
+    return true;
+}
+
+__aicore__ inline void LoadPrepareWireFromGm(GM_ADDR tiling, PrepareTilingWire &out)
+{
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(PrepareTilingWire) / 4;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4, &w, 4);
+    }
+}
+} // namespace KdaPrepare
+
+#ifndef FLA_DIRECT_LAUNCH
 #if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
 template <uint32_t NORM_MODE, uint32_t GATE_MODE>
 #else
@@ -103,3 +161,5 @@ __global__ __aicore__ void chunk_kda_fwd_prepare(
     KdaPrepare::RunPrepare<GateT, BetaT, Policy>(args);
 #endif
 }
+
+#endif // FLA_DIRECT_LAUNCH

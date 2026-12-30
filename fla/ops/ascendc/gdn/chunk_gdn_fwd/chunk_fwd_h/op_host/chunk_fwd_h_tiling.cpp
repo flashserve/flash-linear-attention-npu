@@ -241,23 +241,19 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    ::ChunkFwdHPlainTilingData plainTiling{};
-    uint32_t blockDim = 0;
-    size_t workspaceSize = 0;
-    ChunkFwdHTilingProcessor processor(tilingCtx);
-    uint64_t cpMinChunks = 0;
-    processor.Process(plainTiling, blockDim, workspaceSize, &cpMinChunks);
-
-    const bool cpArch22 = tilingCtx.cpEligible && plainTiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS;
-    // 普通扫描仅在定长且每个 AIV 最多处理一个 head 时使用 T16。
-    const bool denseT16Eligible = !plainTiling.isVariedLen &&
-        plainTiling.batch * plainTiling.vNumHead <= 2 * static_cast<int64_t>(blockDim) &&
-        plainTiling.seqlen > 0 &&
-        ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
-
-    // CP 始终保存内部段状态，仅 FP32 路径使用 T16。公开末态仍由 tiling.storeFinalState 控制。
-    const bool storeScanState = cpArch22 || storeFinalState;
-    const bool useT16 = cpArch22 ? tilingCtx.cpStateFp32 : denseT16Eligible;
+    ChunkFwdHPlan plan{};
+    const bool isArch22 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
+    if (!BuildChunkFwdHPlan(tilingCtx, isArch22, useG, resolvedStateDataType == ge::DT_FLOAT,
+                            saveNewValue, plan)) {
+        return ge::GRAPH_FAILED;
+    }
+    const ::ChunkFwdHPlainTilingData &plainTiling = plan.tiling;
+    const uint32_t blockDim = plan.blockDim;
+    const size_t workspaceSize = plan.workspaceSize;
+    const uint64_t cpMinChunks = plan.cpMinChunks;
+    const bool cpArch22 = plan.useCp;
+    const bool storeScanState = plan.storeScanState;
+    const bool useT16 = plan.useT16;
     using namespace GDN;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken,
@@ -316,7 +312,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tiling.set_kDecayWorkspaceOffset(plainTiling.kDecayWorkspaceOffset);
     tiling.set_hWorkspaceOffset(plainTiling.hWorkspaceOffset);
     tiling.set_coreBoundCount(plainTiling.coreBoundCount);
-    tiling.set_coreTaskBounds(plainTiling.coreTaskBounds);
+    tiling.set_coreTaskBounds(const_cast<int64_t *>(plainTiling.coreTaskBounds));
     tiling.set_gatedEngine(plainTiling.gatedEngine);
     tiling.set_cpSegments(plainTiling.cpSegments);
     tiling.set_cpWorkspaceOffset(plainTiling.cpWorkspaceOffset);

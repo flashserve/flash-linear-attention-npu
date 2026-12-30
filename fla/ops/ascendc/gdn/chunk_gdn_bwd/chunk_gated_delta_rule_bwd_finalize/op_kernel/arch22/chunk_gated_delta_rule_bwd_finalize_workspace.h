@@ -22,7 +22,7 @@ namespace FinalizeArch22 {
 #define TPL_BF16 10
 #define TPL_FP32 30
 #endif
-#ifndef TORCH_MODE
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH) && __has_include("ascendc/host_api/tiling/template_argument.h")
 // Host and arch22 kernels share the complete template declaration.
 ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleBwdFinalize,
     ASCENDC_TPL_DTYPE_DECL(D_T_Q, TPL_BF16),

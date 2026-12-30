@@ -1,5 +1,6 @@
 #include <cstring>
 #include "chunk_gated_delta_rule_bwd_finalize_tiling.h"
+#include "../chunk_gated_delta_rule_bwd_finalize_tiling_processor.h"
 #include "../chunk_gated_delta_rule_bwd_finalize_validation.h"
 
 #include <algorithm>

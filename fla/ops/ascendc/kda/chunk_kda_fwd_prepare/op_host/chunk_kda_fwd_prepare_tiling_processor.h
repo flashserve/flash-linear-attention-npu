@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include "../op_kernel/arch22/chunk_kda_fwd_prepare_resource.h"
+#include "../op_kernel/chunk_kda_fwd_prepare_tiling_fields.h"
 
 namespace optiling {
 
@@ -154,6 +155,82 @@ private:
 
     const ChunkKdaFwdPrepareScheduleContext &context_;
 };
+
+
+struct ChunkKdaFwdPreparePlanInput {
+    uint32_t batch = 1;
+    uint32_t seqNum = 1;
+    uint32_t seqLen = 0;
+    uint32_t qkHeadNum = 0;
+    uint32_t valueHeadNum = 0;
+    uint32_t totalChunks = 0;
+    bool isVarLen = false;
+    bool inputSequenceMajor = false;
+    bool hasDtBias = false;
+    float epsilon = 1e-6F;
+    float lowerBound = -5.0F;
+    float scale = 1.0F;
+    uint32_t normMode = 0;
+    uint32_t betaMode = 0;
+    uint32_t gateMode = 0;
+    uint32_t outputMode = 0;
+    bool useExp2 = true;
+    uint64_t aicCoreNum = 0;
+    uint64_t libApiWorkspaceBytes = 0;
+    bool isArch22 = false;
+    bool isArch92 = false;
+};
+
+struct ChunkKdaFwdPreparePlan {
+    KdaPrepare::PrepareTilingWire tiling{};
+    uint32_t blockDim = 0;
+    size_t workspaceBytes = 0;
+};
+
+inline bool BuildChunkKdaFwdPreparePlan(
+    const ChunkKdaFwdPreparePlanInput &in,
+    ChunkKdaFwdPreparePlan &plan)
+{
+    ChunkKdaFwdPrepareScheduleContext sctx{};
+    sctx.batch = in.batch;
+    sctx.qkHeadNum = in.qkHeadNum;
+    sctx.valueHeadNum = in.valueHeadNum;
+    sctx.chunksPerSequence = in.totalChunks;
+    sctx.totalVarLenChunks = in.totalChunks;
+    sctx.aicCoreNum = in.aicCoreNum;
+    sctx.libApiWorkspaceBytes = in.libApiWorkspaceBytes;
+    sctx.isVarLen = in.isVarLen;
+    sctx.isArch22 = in.isArch22;
+    sctx.isArch92 = in.isArch92;
+    ChunkKdaFwdPrepareSchedule sched{};
+    if (!ChunkKdaFwdPrepareTilingProcessor(sctx).Process(sched)) {
+        return false;
+    }
+    plan = ChunkKdaFwdPreparePlan{};
+    plan.tiling.batch = in.batch;
+    plan.tiling.seqNum = in.seqNum;
+    plan.tiling.seqLen = in.seqLen;
+    plan.tiling.qkHeadNum = in.qkHeadNum;
+    plan.tiling.valueHeadNum = in.valueHeadNum;
+    plan.tiling.totalChunks = in.totalChunks;
+    plan.tiling.usedCoreNum = sched.usedCoreNum;
+    plan.tiling.headsPerPartition = sched.headsPerPartition;
+    plan.tiling.epsilon = in.epsilon;
+    plan.tiling.lowerBound = in.lowerBound;
+    plan.tiling.scale = in.scale;
+    plan.tiling.isVarLen = in.isVarLen;
+    plan.tiling.inputSequenceMajor = in.inputSequenceMajor;
+    plan.tiling.hasDtBias = in.hasDtBias;
+    plan.tiling.normMode = in.normMode;
+    plan.tiling.betaMode = in.betaMode;
+    plan.tiling.gateMode = in.gateMode;
+    plan.tiling.outputMode = in.outputMode;
+    plan.tiling.pipelineVariant = 0U;
+    plan.tiling.useExp2 = in.useExp2;
+    plan.blockDim = sched.usedCoreNum;
+    plan.workspaceBytes = static_cast<size_t>(sched.workspaceBytes);
+    return true;
+}
 
 } // namespace optiling
 

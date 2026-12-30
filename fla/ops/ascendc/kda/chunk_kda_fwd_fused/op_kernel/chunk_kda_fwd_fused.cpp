@@ -8,6 +8,7 @@
 #define KDA_COMPILE_CHUNK32_FUSED 0
 #endif
 
+#ifndef FLA_DIRECT_LAUNCH
 extern "C" __global__ __aicore__ void chunk_kda_fwd_fused(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
     GM_ADDR a_log, GM_ADDR dt_bias, GM_ADDR initial_state,
@@ -21,5 +22,7 @@ extern "C" __global__ __aicore__ void chunk_kda_fwd_fused(
         attn_out, final_state, tiling);
 #endif
 }
+
+#endif
 
 #undef KDA_COMPILE_CHUNK32_FUSED

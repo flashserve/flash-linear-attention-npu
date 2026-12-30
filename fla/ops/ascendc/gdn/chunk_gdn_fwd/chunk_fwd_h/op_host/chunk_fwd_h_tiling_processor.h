@@ -409,6 +409,62 @@ private:
     const ChunkFwdHTilingContext &ctx_;
 };
 
+
+// Complete host tiling plan shared by aclnn (Tiling4ChunkFwdH) and <<<>>> direct launch.
+struct ChunkFwdHPlan {
+    ::ChunkFwdHPlainTilingData tiling{};
+    uint32_t blockDim = 0;
+    size_t workspaceSize = 0;
+    bool useCp = false;
+    bool useT16 = false;
+    bool storeScanState = false;
+    uint64_t cpMinChunks = 0;
+};
+
+// Pure C++ entry shared by aclnn and <<<>>>: validates shapes/attrs, applies platform
+// eligibility policy (DAV_2201 gated/CP/balanced/spread/T16), and computes tiling+workspace.
+inline bool BuildChunkFwdHPlan(
+    ChunkFwdHTilingContext ctx,
+    bool isArch22,
+    bool useG,
+    bool stateFp32,
+    bool saveNewValue,
+    ChunkFwdHPlan &plan)
+{
+    if (ctx.aicCoreNum == 0 || !saveNewValue) {
+        return false;
+    }
+    if (ctx.shapeBatchDim <= 0 || ctx.seqlen <= 0 || ctx.kNumHead <= 0 || ctx.vNumHead <= 0) {
+        return false;
+    }
+    if (ctx.kHeadDim != CHUNK_FWD_H_K_DIM || ctx.vHeadDim != CHUNK_FWD_H_V_DIM ||
+        ctx.chunkSize != CHUNK_FWD_H_CHUNK_SIZE) {
+        return false;
+    }
+    if ((useG && ctx.vNumHead % ctx.kNumHead != 0) ||
+        (!useG && ctx.kNumHead != ctx.vNumHead)) {
+        return false;
+    }
+    ctx.gatedEligible = useG && isArch22;
+    ctx.cpEligible = isArch22;
+    ctx.cpStateFp32 = stateFp32;
+    ctx.spreadChainsAllowed = isArch22;
+    if (!isArch22) {
+        ctx.seqChunkCounts = nullptr;
+        ctx.seqCount = 0;
+    }
+    plan = ChunkFwdHPlan{};
+    ChunkFwdHTilingProcessor processor(ctx);
+    processor.Process(plan.tiling, plan.blockDim, plan.workspaceSize, &plan.cpMinChunks);
+    plan.useCp = ctx.cpEligible && plan.tiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS;
+    const bool denseT16Eligible = !plan.tiling.isVariedLen &&
+        plan.tiling.batch * plan.tiling.vNumHead <= 2 * static_cast<int64_t>(plan.blockDim) &&
+        plan.tiling.seqlen > 0 && isArch22;
+    plan.storeScanState = plan.useCp || ctx.storeFinalState;
+    plan.useT16 = plan.useCp ? ctx.cpStateFp32 : denseT16Eligible;
+    return plan.blockDim > 0;
+}
+
 } // namespace optiling
 
 #endif // CHUNK_FWD_H_TILING_PROCESSOR_H

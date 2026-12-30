@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include "../op_kernel/chunk_kda_fwd_finalize_struct.h"
 
 namespace optiling {
 
@@ -88,6 +89,68 @@ private:
 
     const ChunkKdaFwdFinalizeScheduleContext &context_;
 };
+
+
+constexpr uint64_t FINALIZE_A2A3_HEAD_GROUP_SIZE_PROC = 4;
+constexpr uint64_t FINALIZE_AIV_MOVER_DENSE_MIN_PROC = 2;
+constexpr uint64_t FINALIZE_AIV_MOVER_VARLEN_MIN_PROC = 3;
+
+struct ChunkKdaFwdFinalizePlanInput {
+    uint32_t batch = 1;
+    uint32_t seqNum = 1;
+    uint32_t seqLen = 0;
+    uint32_t valueHeadNum = 0;
+    uint32_t totalChunks = 0;
+    bool isVarLen = false;
+    bool outputSequenceMajor = false;
+    bool stateVFirst = false;
+    uint64_t aicCoreNum = 0;
+    uint64_t libApiWorkspaceBytes = 0;
+    bool isNonArch22 = false;
+};
+
+struct ChunkKdaFwdFinalizePlan {
+    KdaFinalize::ChunkKdaFwdFinalizeTilingData tiling{};
+    uint32_t blockDim = 0;
+    size_t workspaceBytes = 0;
+    bool useAivInputMover = false;
+};
+
+inline bool BuildChunkKdaFwdFinalizePlan(
+    const ChunkKdaFwdFinalizePlanInput &in,
+    ChunkKdaFwdFinalizePlan &plan)
+{
+    ChunkKdaFwdFinalizeScheduleContext sctx{};
+    sctx.batch = in.batch;
+    sctx.valueHeadNum = in.valueHeadNum;
+    sctx.chunksPerSequence = in.totalChunks;
+    sctx.totalVarLenChunks = in.totalChunks;
+    sctx.aicCoreNum = in.aicCoreNum;
+    sctx.libApiWorkspaceBytes = in.libApiWorkspaceBytes;
+    sctx.headGroupSize = in.isNonArch22 ? 0 : FINALIZE_A2A3_HEAD_GROUP_SIZE_PROC;
+    sctx.isVarLen = in.isVarLen;
+    ChunkKdaFwdFinalizeSchedule sched{};
+    if (!ChunkKdaFwdFinalizeTilingProcessor(sctx).Process(sched)) {
+        return false;
+    }
+    plan = ChunkKdaFwdFinalizePlan{};
+    plan.tiling.batch = in.batch;
+    plan.tiling.seqNum = in.seqNum;
+    plan.tiling.seqLen = in.seqLen;
+    plan.tiling.valueHeadNum = in.valueHeadNum;
+    plan.tiling.totalChunks = in.totalChunks;
+    plan.tiling.usedCoreNum = sched.usedCoreNum;
+    plan.tiling.headsPerPartition = sched.headsPerPartition;
+    plan.tiling.isVarLen = in.isVarLen;
+    plan.tiling.outputSequenceMajor = in.outputSequenceMajor;
+    plan.tiling.stateVFirst = in.stateVFirst;
+    const uint64_t minChunksPerCore = sched.chunkWorkItems / sched.usedCoreNum;
+    const uint64_t moverMin = in.isVarLen ? FINALIZE_AIV_MOVER_VARLEN_MIN_PROC : FINALIZE_AIV_MOVER_DENSE_MIN_PROC;
+    plan.useAivInputMover = in.isNonArch22 && sched.headsPerPartition == in.valueHeadNum && minChunksPerCore >= moverMin;
+    plan.blockDim = sched.usedCoreNum;
+    plan.workspaceBytes = static_cast<size_t>(sched.workspaceBytes);
+    return true;
+}
 
 } // namespace optiling
 

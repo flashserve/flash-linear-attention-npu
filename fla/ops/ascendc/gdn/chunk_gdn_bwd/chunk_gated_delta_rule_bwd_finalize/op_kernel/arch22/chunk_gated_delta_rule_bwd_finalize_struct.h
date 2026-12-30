@@ -3,8 +3,9 @@
 
 #include <cstdint>
 
-#ifndef TORCH_MODE
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH) && __has_include("ascendc/host_api/tiling/template_argument.h")
 #include "ascendc/host_api/tiling/template_argument.h"
+#define FLA_GDN_BFIN_HAS_TPL_ARG 1
 #endif
 
 namespace GDN {

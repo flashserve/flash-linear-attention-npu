@@ -5,6 +5,7 @@
 #include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "chunk_gated_delta_rule_fwd_32_tiling_data.h"
+#include "chunk_gated_delta_rule_fwd_chunk32_tiling_processor.h"
 #include "../../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 
 #include "platform/platform_ascendc.h"
@@ -269,55 +270,36 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
 
     auto *tiling = context->GetTilingData<ChunkGatedDeltaRuleFwd32TilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
-    tiling->B = static_cast<uint32_t>(batch);
-    tiling->HV = static_cast<uint32_t>(valueHeads);
-    tiling->HK = static_cast<uint32_t>(keyHeads);
-    tiling->T = static_cast<uint32_t>(tokens);
-    tiling->hasInitial = hasInitial;
-    tiling->scale = static_cast<float>(*scale);
-    // Optional q_hat is a real tensor only when the caller asked for L2 output.
-    // A missing optional output is not a reliable null pointer inside the kernel.
     const bool *outAttr = context->GetAttrs()->GetAttrPointer<bool>(ATTR_IS_OUT_L2NORM);
     const bool exportL2 = outAttr != nullptr && *outAttr;
-    if (exportL2) {
-        seqNum |= 0x80000000u;
-    }
     const bool *outGA = context->GetAttrs()->GetAttrPointer<bool>(ATTR_OUTPUT_G_CUMSUM);
-    if (outGA != nullptr && *outGA) {
-        seqNum |= 0x40000000u;
-    }
+    const bool exportGA = outGA != nullptr && *outGA;
     const bool *outH = context->GetAttrs()->GetAttrPointer<bool>(ATTR_OUTPUT_H);
-    if (outH != nullptr && *outH) {
-        seqNum |= 0x20000000u;
-    }
+    const bool exportH = outH != nullptr && *outH;
     const bool *outBeta = context->GetAttrs()->GetAttrPointer<bool>(ATTR_OUTPUT_BETA_EFF);
-    if (outBeta != nullptr && *outBeta) {
-        seqNum |= 0x10000000u;
-    }
-    tiling->seqNum = seqNum;
-    tiling->isOutL2norm = exportL2 ? 1U : 0U;
-    tiling->initialFp32 = initialFp32;
-    tiling->finalFp32 = stateDtype == ge::DT_FLOAT ? 1U : 0U;
+    const bool exportBeta = outBeta != nullptr && *outBeta;
     const bool *stateVFirst = context->GetAttrs()->GetAttrPointer<bool>(ATTR_STATE_V_FIRST);
-    tiling->stateVFirst = stateVFirst != nullptr && *stateVFirst ? 1U : 0U;
     const bool *allowNeg = context->GetAttrs()->GetAttrPointer<bool>(ATTR_ALLOW_NEG_EIGVAL);
-    tiling->allowNegEigval = allowNeg != nullptr && *allowNeg ? 1U : 0U;
-    // stateBatch is the physical batch for fixed length and the logical sequence
-    // count for packed input. All layouts use one task per sequence and value head.
-    const uint64_t taskCount = static_cast<uint64_t>(stateBatch) * static_cast<uint64_t>(valueHeads);
 
-    uint32_t aicNum = 1;
-    uint64_t workspaceBytes = DEFAULT_WORKSPACE_BYTES;
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-    workspaceBytes = platform.GetLibApiWorkSpaceSize();
-    aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
-    const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
-    tiling->coreNum = blockDim;
+    ChunkGatedDeltaRuleFwdChunk32Plan plan{};
+    if (!BuildChunkGatedDeltaRuleFwdChunk32Plan(
+            batch, keyHeads, valueHeads, tokens, static_cast<float>(*scale),
+            hasInitial != 0, initialFp32 != 0, stateDtype == ge::DT_FLOAT,
+            stateVFirst != nullptr && *stateVFirst, allowNeg != nullptr && *allowNeg,
+            exportL2, exportGA, exportH, exportBeta,
+            hasCu, stateBatch,
+            static_cast<uint32_t>(platform.GetCoreNumAic()),
+            static_cast<size_t>(platform.GetLibApiWorkSpaceSize()), plan)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "tiling", "BuildChunkGatedDeltaRuleFwdChunk32Plan failed");
+        return ge::GRAPH_FAILED;
+    }
+    *tiling = plan.tiling;
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
-    workspace[0] = workspaceBytes;
+    workspace[0] = plan.workspaceSize;
     context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(CHUNK_SIZE)));
-    context->SetBlockDim(blockDim);
+    context->SetBlockDim(plan.blockDim);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;
 }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import email
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -10,9 +11,11 @@ import platform
 import re
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 ARM_IMAGE = 'fla-npu-ci:9.1.0-910b'
@@ -156,6 +159,10 @@ def ensure_cpu_install(wheel: Path, arch: str, channel: str, cann_version: str) 
     cpu_cache = cache.parent / 'cache/cpu'
     if cpu_cache.is_dir():
         command += ['-v', f'{cpu_cache}:/gate/cpu:ro']
+    if channel == 'daily':
+        dependencies = cache.parent / 'cache/cpu-deps'
+        dependencies.mkdir(parents=True, exist_ok=True)
+        command += ['-v', f'{dependencies}:/gate/cpu-deps']
     # Whitelist networking only: no publishing credentials enter the test container.
     for key in ('http_proxy', 'https_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
         if key in os.environ:
@@ -215,6 +222,8 @@ CPU_SHA256 = {
     'x86_64': '5e3dc83725581fa38b7b2e45c58692e30b2a3cde19191af54b675ffcac3840a6',
 }
 CPU_MIRROR = 'https://mirrors.aliyun.com/pytorch-wheels/cpu/'
+PYPI_INDEX = 'https://repo.huaweicloud.com/repository/pypi/simple'
+DAILY_DEPS = Path('/gate/cpu-deps')
 
 
 def cpu_wheel_name(arch):
@@ -262,6 +271,83 @@ def validate_report(report, installed):
     return {name: item['metadata']['version'] for name, item in selected.items()}
 
 
+def dependency_cache(wheel):
+    # Share dependencies across Daily tiers and commits with the same requirements.
+    with zipfile.ZipFile(wheel) as archive:
+        metadata_path, = (p for p in archive.namelist() if p.endswith('.dist-info/METADATA') and p.count('/') == 1)
+        requirements = email.message_from_bytes(archive.read(metadata_path)).get_all('Requires-Dist', [])
+    arch = platform.machine()
+    profile = [arch, sysconfig.get_config_var('SOABI'), PYPI_INDEX, CPU_MIRROR, CPU_SHA256[arch],
+               PINS, sorted(requirements)]
+    return DAILY_DEPS / hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+
+
+def verified_dependency(path, expected):
+    try:
+        return not path.is_symlink() and path.is_file() and digest(path) == expected
+    except OSError as error:
+        print(f'[cpu-install] cannot read cached {path.name}: {error}', flush=True)
+        return False
+
+
+def restore_dependencies(cache, stage):
+    # Expose only verified files to pip. A partial hit also seeds pip download.
+    try:
+        hashes = json.loads((cache / 'sha256.json').read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(hashes, dict) or not hashes:
+        return False
+    for path in cache.glob('*.whl'):
+        if path.name not in hashes or not verified_dependency(path, hashes[path.name]):
+            continue
+        try:
+            os.link(path, stage / path.name)
+        except OSError as error:
+            print(f'[cpu-install] cannot link cached {path.name}: {error}', flush=True)
+            continue
+        del hashes[path.name]
+    return not hashes
+
+
+def save_dependencies(cache, stage):
+    cache.mkdir(exist_ok=True)
+    hashes = {}
+    for path in stage.glob('*.whl'):
+        hashes[path.name] = digest(path)
+        path.replace(cache / path.name)
+    manifest = stage / 'sha256.json'
+    manifest.write_text(json.dumps(hashes, sort_keys=True))
+    manifest.replace(cache / manifest.name)
+
+
+def cpu_requirements(wheel, cpu):
+    return [cpu_requirement(platform.machine(), cpu), 'torch-npu==' + PINS['torch-npu'], str(wheel)]
+
+
+def download_dependencies(download, stage, wheel, cpu, env):
+    subprocess.run(download + ['--dest', str(stage)] + cpu_requirements(wheel, cpu),
+                   check=True, env=env)
+    (stage / wheel.name).unlink()  # Always install the original, read-only FLA wheel.
+    if cpu != stage:
+        (stage / cpu_wheel_name(platform.machine())).unlink()
+
+
+def prepare_dependencies(cache, stage, wheel, download, cpu, env):
+    arch = platform.machine()
+    torch = cpu_wheel_name(arch)
+    hit = restore_dependencies(cache, stage)
+    if (stage / torch).is_file():
+        cpu = stage
+    elif not verified_dependency(cpu / torch, CPU_SHA256[arch]):
+        hit = False
+        cpu = stage
+    print('[cpu-install] dependency cache ' + ('hit' if hit else 'miss'), flush=True)
+    if not hit:
+        download_dependencies(download, stage, wheel, cpu, env)
+    return cpu, hit
+
+
 def install(wheel, report):
     if sys.platform != 'linux' or platform.machine() not in ('aarch64', 'x86_64') or sys.version_info[:2] != (3, 12):
         raise RuntimeError('This verified installation profile requires native Linux ARM/x86 and Python 3.12')
@@ -272,7 +358,6 @@ def install(wheel, report):
     if not match:
         raise RuntimeError('Use one tiered FLA wheel')
     tier = match[1]
-    requirement = str(wheel)
     installed = {normalized(d.metadata['Name']): d.version for d in metadata.distributions() if d.metadata.get('Name')}
     unwanted = gpu_packages(installed)
     other_tiers = [name for name in installed if name.startswith('flash-linear-attention-npu-')
@@ -283,23 +368,41 @@ def install(wheel, report):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PIP_', 'OBS_', 'GITHUB_', 'FLA_'))
            and k not in ('PYTHONPATH', 'PYTHONHOME')}
     env.update(PIP_CONFIG_FILE='/dev/null', PIP_DISABLE_PIP_VERSION_CHECK='1', TORCH_DEVICE_BACKEND_AUTOLOAD='0')
-    with tempfile.TemporaryDirectory() as folder:
-        pins = Path(folder) / 'constraints.txt'
+    cache = dependency_cache(wheel) if DAILY_DEPS.is_dir() else None
+    with tempfile.TemporaryDirectory(dir=DAILY_DEPS if cache else None) as folder:
+        stage = Path(folder)
+        pins = stage / 'constraints.txt'
         pins.write_text(''.join(f'{name}=={version}\n' for name, version in PINS.items()), encoding='utf-8')
-        command = [sys.executable, '-m', 'pip', '--isolated', 'install', '--only-binary=:all:',
-                   '--timeout', '90', '--retries', '2', '--index-url', 'https://repo.huaweicloud.com/repository/pypi/simple',
-                   '--constraint', str(pins),
-                   cpu_requirement(platform.machine(), Path('/gate/cpu')), 'torch-npu==' + PINS['torch-npu'], requirement]
+        pip = [sys.executable, '-m', 'pip', '--isolated']
+        options = ['--only-binary=:all:', '--timeout', '90', '--retries', '2', '--constraint', str(pins)]
+        source = ['--index-url', PYPI_INDEX]
+        cpu = Path('/gate/cpu')
+        if cache:
+            download = pip + ['download'] + options + source
+            cpu, hit = prepare_dependencies(cache, stage, wheel, download, cpu, env)
+            source = ['--no-index', '--find-links', folder]
+        command = pip + ['install'] + options + source + cpu_requirements(wheel, cpu)
         plan_command = command + ['--dry-run', '--report', str(report)]
-        subprocess.run(plan_command, check=True, env=env)
+        try:
+            subprocess.run(plan_command, check=True, env=env)
+        except subprocess.CalledProcessError:
+            # A valid checksum manifest can still omit a required wheel.
+            if not cache or not hit:
+                raise
+            print('[cpu-install] offline resolution failed, refreshing dependencies once', flush=True)
+            download_dependencies(download, stage, wheel, cpu, env)
+            hit = False
+            subprocess.run(plan_command, check=True, env=env)
         selected = validate_report(json.loads(report.read_text()), installed)
         print('CPU_DEPENDENCIES_VERIFIED: ' + json.dumps(selected, sort_keys=True), flush=True)
         subprocess.run(command + ['--report', str(report.with_name(report.stem + '-installed.json'))],
                        check=True, env=env)
-    subprocess.run([sys.executable, '-m', 'pip', 'check'], check=True, env=env)
-    runtime = json.loads(subprocess.check_output([sys.executable, '-c', RUNTIME_PROBE], env=env, text=True))
-    if runtime != EXPECTED_RUNTIME:
-        raise RuntimeError(f'CPU runtime mismatch: {runtime}')
+        subprocess.run([sys.executable, '-m', 'pip', 'check'], check=True, env=env)
+        runtime = json.loads(subprocess.check_output([sys.executable, '-c', RUNTIME_PROBE], env=env, text=True))
+        if runtime != EXPECTED_RUNTIME:
+            raise RuntimeError(f'CPU runtime mismatch: {runtime}')
+        if cache and not hit:
+            save_dependencies(cache, stage)
     report.with_name(report.stem + '-runtime.json').write_text(json.dumps(runtime))
 
 

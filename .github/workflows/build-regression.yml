@@ -6,6 +6,9 @@ on:
       channel:
         type: string
         required: true
+      daily_scope:
+        type: string
+        default: version
 
 permissions:
   contents: read
@@ -27,6 +30,7 @@ jobs:
     outputs:
       plan: ${{ steps.pin.outputs.plan }}
       matrix: ${{ steps.pin.outputs.matrix }}
+      has_builds: ${{ steps.pin.outputs.has_builds }}
       attempt: ${{ steps.pin.outputs.attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +42,8 @@ jobs:
         id: pin
         env:
           CHANNEL: ${{ inputs.channel }}
+          DAILY_SCOPE: ${{ inputs.daily_scope }}
+          DAILY_RUNNER_READ_TOKEN: ${{ inputs.channel == 'daily' && (secrets.DAILY_RUNNER_READ_TOKEN || github.token) || '' }}
           RELEASE_ENABLED: ${{ vars.RELEASE_ENABLED }}
           RELEASE_VERSION: ${{ vars.RELEASE_VERSION }}
           DAILY_MODEL_WEEKDAY: ${{ vars.DAILY_MODEL_WEEKDAY }}
@@ -47,6 +53,7 @@ jobs:
   native:
     name: Build, OBS and regression / ${{ matrix.platform }} / ${{ matrix.arch }}
     needs: plan
+    if: needs.plan.outputs.has_builds == 'true'
     timeout-minutes: 2880
     environment: daily-mirror
     strategy:
@@ -56,6 +63,7 @@ jobs:
     env:
       PLAN_JSON: ${{ needs.plan.outputs.plan }}
       DAILY_ARCH: ${{ matrix.arch }}
+      BUILD_SLOT: ${{ matrix.platform }}
       EXPECTED_RUNNER: ${{ matrix.runner }}
       REPORTS: ${{ inputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
     steps:
@@ -75,12 +83,36 @@ jobs:
           fetch-depth: 0
       - name: Prepare the native environment
         run: bash ci/publish/prepare_runner.sh
-      - name: Build regression wheels first and publish each validated wheel
-        env:
+      - name: Daily smoke / ${{ matrix.platform }} / ${{ matrix.arch }}
+        id: smoke
+        if: inputs.channel == 'daily' && inputs.daily_scope == 'version' && matrix.platform != 'A5-arm'
+        env: &publish_env
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+          PACKAGES_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_AK || '' }}
+          PACKAGES_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_PACKAGES_SK || '' }}
+          STAGING_AK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_AK || '' }}
+          STAGING_SK: ${{ inputs.channel == 'daily' && secrets.CI_ARTIFACTS_STAGING_SK || '' }}
           CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
           CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py smoke'
+      - name: Publish this runner's Daily smoke results
+        if: ${{ !cancelled() && steps.smoke.outputs.planned == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ env.REPORTS }}
+          path: ${{ steps.smoke.outputs.state }}/reports
+          retention-days: 14
+          if-no-files-found: error
+      - name: Complete Daily builds and check both upload queues
+        if: ${{ !cancelled() && steps.smoke.outputs.state != '' }}
+        env:
+          DAILY_STATE: ${{ steps.smoke.outputs.state }}
+          DAILY_OFFSET: ${{ steps.smoke.outputs.offset }}
+        run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/daily_steps.py finish'
+      - name: Build and upload remaining native jobs
+        if: inputs.channel == 'release' || inputs.daily_scope == 'main' || matrix.platform == 'A5-arm'
+        env: *publish_env
         run: '"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'
       - name: Publish per-branch results
         if: always()
@@ -104,47 +136,44 @@ jobs:
           if-no-files-found: warn
 
   verdict:
-    name: Check both CPU uploads and A2 ARM and A5 x86 smoke results
+    name: Check CPU builds and A2 ARM and A5 x86 regressions
     needs: [plan, native]
     if: >-
       always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
+      inputs.daily_scope == 'version' && needs.plan.outputs.has_builds == 'true' &&
       needs.plan.outputs.attempt == github.run_attempt
     runs-on: ubuntu-latest
-    environment: daily-mirror
     timeout-minutes: 15
     outputs:
       approved: ${{ steps.decide.outputs.approved }}
+      matrix: ${{ steps.decide.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: ci/publish
-      - name: Install OBS client
-        id: sdk
-        run: python3 -m pip install -r ci/publish/requirements-publish.txt
       - uses: actions/download-artifact@v4
         with:
           pattern: daily-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: native-reports
       - name: Decide which groups passed
         id: decide
-        if: always() && steps.sdk.outcome == 'success'
         env:
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
-          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
-          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
         run: python3 ci/publish/finalize_daily.py decide
 
   finalize:
-    name: Retain or restore Daily wheels / ${{ matrix.arch }}
+    name: Archive approved Daily wheels / ${{ matrix.platform }} / ${{ matrix.arch }}
     needs: [plan, verdict]
     if: >-
       always() && inputs.channel == 'daily' && needs.plan.result == 'success' &&
-      needs.plan.outputs.attempt == github.run_attempt
+      inputs.daily_scope == 'version' &&
+      needs.plan.outputs.attempt == github.run_attempt && needs.verdict.result == 'success' &&
+      needs.verdict.outputs.approved != '{}' && needs.verdict.outputs.approved != ''
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.verdict.outputs.matrix) }}
     runs-on: [self-hosted, linux, "${{ matrix.cpu }}", "${{ matrix.runner }}"]
     environment: daily-mirror
     timeout-minutes: 30
@@ -158,9 +187,10 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: ci/publish
-      - name: Retain approved wheels or restore local backups
+      - name: Upload approved native wheels to the historical directory
         env:
           DAILY_ARCH: ${{ matrix.arch }}
+          BUILD_SLOT: ${{ matrix.platform }}
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
           APPROVED_JSON: ${{ needs.verdict.outputs.approved || '{}' }}
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
