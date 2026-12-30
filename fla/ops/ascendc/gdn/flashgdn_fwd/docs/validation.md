@@ -35,6 +35,10 @@ python -m unittest tests/operators/flashgdn_fwd/test_flashgdn_stable_bridge.py -
 
 覆盖 BNSD 默认值、固定十元组、显式和自动块索引、拒绝非 32 块长、四种 layout 的 view 适配、offset/stride、非法 metadata 透传、layout/rank 错误透传和输出 shape helper。没有 g++ 时，C++ shape helper 用例会跳过，不能作为设备验收结论。
 
+## 布局与长序列工作区回归
+
+对照单一 ACLNN 版本 `a613acd2e`，固定输入生成器、开关、CPU 标杆和误差标准。分别检查四种布局的未过滤任务表、偏移与步长 2 的视图、输出别名和十槽精度。连续布局不得因为轴序不同而新增 Transpose 或 Contiguous。对比同一输入的全部公开结果，另测超出单个临时区容量的定长和变长序列、空段、跨界状态和门控。工作区分别记录 Host 规划和 ACLNN 实际查询值，区别于调用方持有的公开输出。性能用上表相同六组配置与预热、采样口径复核。
+
 ## 设备验收矩阵
 
 | 平台 | 输入 | 精度 | 性能 | workspace | 确定性 | 状态 |

@@ -7,10 +7,28 @@
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
 using torch::stable::Tensor;
+using fla_npu_stable::stable::TensorMeta;
+
+// ACLNN describes logical [B,]T,H,D. Reorder descriptor axes only: no
+// tensor operation, new storage or change to the caller's pointer/offset.
+TensorMeta token_descriptor(TensorMeta meta, bool head_first) {
+  if (head_first && meta.ndim >= 3) {
+    const auto t = meta.ndim - 3;
+    std::swap(meta.sizes[t], meta.sizes[t + 1]);
+    std::swap(meta.strides[t], meta.strides[t + 1]);
+    // Only the normalized output views need logical storage. Derive it
+    // from actual strides, never from the layout label of an input.
+    meta.contiguous = meta.strides[t + 2] == 1 && meta.strides[t + 1] == meta.sizes[t + 2] &&
+                      meta.strides[t] == meta.sizes[t + 1] * meta.sizes[t + 2] &&
+                      (t == 0 || meta.strides[0] == meta.sizes[t] * meta.strides[t]);
+  }
+  return meta;
+}
 
 constexpr const char* kSchema_flashgdn_fwd =
     "npu_flashgdn_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
@@ -35,8 +53,10 @@ run_npu_flashgdn_fwd(
     bool disable_recompute, bool return_intermediate_states, bool state_v_first,
     bool output_final_state, int64_t stream) {
   using namespace fla_npu_stable::stable;
-  const auto q_meta = meta_of(q);
-  const auto v_meta = meta_of(v);
+  const bool head_first = layout == 1 || layout == 3;
+  const auto q_meta = token_descriptor(meta_of(q), head_first);
+  const auto k_meta = token_descriptor(meta_of(k), head_first);
+  const auto v_meta = token_descriptor(meta_of(v), head_first);
   const auto state_meta = meta_or_undefined(initial_state);
   const auto boundaries = int_values(cu_seqlens);
   const auto shapes = flashgdn_output_shapes(q_meta.sizes, v_meta.sizes,
@@ -56,8 +76,22 @@ run_npu_flashgdn_fwd(
   auto beta_eff = optional_output(use_beta_sigmoid_in_kernel, shapes.gate, at_shim::kFloat);
   auto h = optional_output(return_intermediate_states, shapes.h, at_shim::kBFloat16);
   const bool save_norm = disable_recompute && use_qk_l2norm_in_kernel;
-  auto q_hat = optional_output(save_norm, shapes.hat, at_shim::kBFloat16);
-  auto k_hat = optional_output(save_norm, shapes.hat, at_shim::kBFloat16);
+  // The kernel writes hats in BTHD storage. Expose BHTD to head-first
+  // callers with those same strides, also for packed inputs (B=1).
+  const auto allocate_hat = [&]() -> std::optional<Tensor> {
+    if (!head_first || !save_norm || shapes.hat.size() != 4) {
+      return optional_output(save_norm, shapes.hat, at_shim::kBFloat16);
+    }
+    const auto& shape = shapes.hat;
+    const int64_t sizes[] = {shape[0], shape[2], shape[1], shape[3]};
+    const int64_t strides[] = {shape[1] * shape[2] * shape[3], shape[3], shape[2] * shape[3], 1};
+    AtenTensorHandle handle = nullptr;
+    TORCH_ERROR_CODE_CHECK(aoti_torch_empty_strided(4, sizes, strides, at_shim::kBFloat16,
+                                                    q_meta.device_type, q_meta.device_index, &handle));
+    return Tensor(handle);
+  };
+  auto q_hat = allocate_hat();
+  auto k_hat = allocate_hat();
   auto q_rstd = optional_output(save_norm, shapes.rstd, at_shim::kFloat);
   auto k_rstd = optional_output(save_norm, shapes.rstd, at_shim::kFloat);
 
@@ -65,7 +99,7 @@ run_npu_flashgdn_fwd(
   // its actual storage span, not the view numel, for ACLNN's bounds checks.
   FLA_STABLE_EXEC(
       "aclnnFlashGdnFwd", q_meta, stream, TensorArg(q_meta, kAclFormatNd),
-      TensorArg(meta_of(k), kAclFormatNd), TensorArg(v_meta, kAclFormatNd),
+      TensorArg(k_meta, kAclFormatNd), TensorArg(v_meta, kAclFormatNd),
       TensorArg(meta_of(g), kAclFormatNd), TensorArg(meta_of(beta), kAclFormatNd),
       int_array(boundaries), TensorArg(state_meta, kAclFormatNd),
       TensorArg(meta_or_undefined(a_log), kAclFormatNd),
@@ -79,8 +113,8 @@ run_npu_flashgdn_fwd(
       nd_logical_out_tensor(meta_or_undefined(a)),
       nd_logical_out_tensor(meta_or_undefined(beta_eff)),
       nd_logical_out_tensor(meta_or_undefined(h)),
-      nd_logical_out_tensor(meta_or_undefined(q_hat)),
-      nd_logical_out_tensor(meta_or_undefined(k_hat)),
+      nd_logical_out_tensor(token_descriptor(meta_or_undefined(q_hat), head_first)),
+      nd_logical_out_tensor(token_descriptor(meta_or_undefined(k_hat), head_first)),
       nd_logical_out_tensor(meta_or_undefined(q_rstd)),
       nd_logical_out_tensor(meta_or_undefined(k_rstd)));
   return {o, ht, g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd};

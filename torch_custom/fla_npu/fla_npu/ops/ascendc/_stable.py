@@ -1160,11 +1160,8 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None,
         q, k, v, g, beta = (x.squeeze(0) for x in (q, k, v, g, beta))
         if layout_code in (0, 1):
             layout_code += 2
-    head_major = layout_code in (1, 3)
-    if head_major:
-        rank = 3 if layout_code == 3 else 4
-        if all(t.dim() == rank for t in (q, k, v)):
-            q, k, v = (t.transpose(-3, -2) for t in (q, k, v))
+    # Q/K/V keep the caller's layout and strides. The kernel selects the
+    # physical row independently for each input, including offset views.
     result = _op("npu_flashgdn_fwd")(
         q, k, v, g, beta, cu, initial_state, a_log, dt_bias,
         128 ** -0.5 if scale is None else float(scale), layout_code, chunk_size,
@@ -1181,8 +1178,6 @@ def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, chunk_indices=None,
         if cu is not None and not batched_packed:
             original_q, original_k = original_q.unsqueeze(0), original_k.unsqueeze(0)
         return (*result[:6], original_q, original_k, *result[8:])
-    if disable_recompute and head_major:
-        return (*result[:6], result[6].transpose(1, 2), result[7].transpose(1, 2), *result[8:])
     return result
 
 

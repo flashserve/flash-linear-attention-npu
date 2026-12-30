@@ -55,7 +55,7 @@ namespace {
 namespace Flags = FlashGdn::Features;
 constexpr const char *OP_NAME = "aclnnFlashGdnFwd";
 constexpr int64_t HEAD_DIM = 128;
-constexpr int64_t STREAM_CHUNK = FlashGdn::kChunkSize;
+constexpr int64_t CHUNK_SIZE = FlashGdn::kChunkSize;
 
 // These indices follow the fixed L0 ABI. L2 constructs CU and INDICES from the host array.
 enum Input : size_t { Q, K, V, G, BETA, CU, INITIAL_STATE, INDICES, A_LOG, DT_BIAS, INPUT_COUNT };
@@ -83,7 +83,6 @@ struct Dimensions {
     int64_t hv;
     int64_t sequences;
     int64_t chunks;
-    int64_t streamChunks;
 };
 
 op::Shape ShapeOf(std::initializer_list<int64_t> dims)
@@ -95,9 +94,9 @@ op::Shape ShapeOf(std::initializer_list<int64_t> dims)
     return shape;
 }
 
-int64_t ChunkCount(int64_t length, int64_t size)
+int64_t ChunkCount(int64_t length)
 {
-    return length / size + (length % size != 0);
+    return length / CHUNK_SIZE + (length % CHUNK_SIZE != 0);
 }
 
 bool CheckAttributes(const Params &p)
@@ -117,7 +116,7 @@ bool CheckAttributes(const Params &p)
         OP_LOGE_FOR_INVALID_VALUE(OP_NAME, "scale", std::to_string(p.scale), "finite FP32");
         return false;
     }
-    if (p.chunkSize != STREAM_CHUNK) {
+    if (p.chunkSize != CHUNK_SIZE) {
         OP_LOGE_FOR_INVALID_VALUE(OP_NAME, "chunk_size", std::to_string(p.chunkSize), "32");
         return false;
     }
@@ -206,8 +205,7 @@ bool CheckMetadata(const Params &p, Dimensions &d)
 {
     if (!p.cu) {
         d.sequences = d.batch;
-        d.chunks = ChunkCount(d.tokens, p.chunkSize);
-        d.streamChunks = ChunkCount(d.tokens, STREAM_CHUNK);
+        d.chunks = ChunkCount(d.tokens);
         return true;
     }
     const size_t size = p.cu->Size();
@@ -225,7 +223,6 @@ bool CheckMetadata(const Params &p, Dimensions &d)
     }
     d.sequences = static_cast<int64_t>(size - 1);
     d.chunks = 0;
-    d.streamChunks = 0;
     for (size_t i = 1; i < size; ++i) {
         if (cu[i] < cu[i - 1] || cu[i] > d.tokens) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "cu_seqlens", std::to_string(cu[i]),
@@ -234,8 +231,7 @@ bool CheckMetadata(const Params &p, Dimensions &d)
             return false;
         }
         const int64_t length = cu[i] - cu[i - 1];
-        d.chunks += ChunkCount(length, p.chunkSize);
-        d.streamChunks += ChunkCount(length, STREAM_CHUNK);
+        d.chunks += ChunkCount(length);
     }
     return true;
 }
@@ -267,7 +263,7 @@ bool CheckShapes(const Params &p, Dimensions &d)
     d.hk = q.GetDim(rank - 2);
     d.hv = v.GetDim(rank - 2);
     if (d.batch <= 0 || d.tokens <= 0 || d.hk <= 0 || d.hv <= 0 || d.hv % d.hk != 0 ||
-        d.tokens > UINT32_MAX - (STREAM_CHUNK - 1)) {
+        d.tokens > UINT32_MAX - (CHUNK_SIZE - 1)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B,T,Hk,Hv", std::to_string(d.batch) + "," + std::to_string(d.tokens) + "," +
                                          std::to_string(d.hk) + "," + std::to_string(d.hv),
@@ -452,9 +448,9 @@ const aclIntArray *PrepareMetadata(Params &p, const Dimensions &d, aclOpExecutor
     std::vector<int64_t> indices;
     const bool history = (p.features & Flags::kHistory) != 0;
     counts.reserve(d.sequences);
-    indices.reserve(2 * d.streamChunks + (history ? d.sequences : 0));
+    indices.reserve(2 * d.chunks + (history ? d.sequences : 0));
     for (size_t i = 1; i < p.cu->Size(); ++i) {
-        const int64_t count = ChunkCount((*p.cu)[i] - (*p.cu)[i - 1], STREAM_CHUNK);
+        const int64_t count = ChunkCount((*p.cu)[i] - (*p.cu)[i - 1]);
         counts.push_back(count);
         for (int64_t chunk = 0; chunk < count; ++chunk) {
             indices.push_back(static_cast<int64_t>(i - 1));

@@ -73,7 +73,8 @@ class FlashGdnWrapperTest(unittest.TestCase):
         actual = self.invoke(source, source, source, *self.inputs[3:])
         self.assertEqual(actual, self.backend.return_value[:6] + (source, source, None, None))
         args = self.forwarded_args()
-        self.assertEqual(args[:3], (source.transpose.return_value,) * 3)
+        self.assertEqual(args[:3], (source,) * 3)
+        source.transpose.assert_not_called()
         self.assertEqual(args[9:], (128 ** -0.5, 1, 32, False, False, False, False, False,
                                     True, False, False, False, 123))
         self.backend.return_value = self.outputs[:2] + (None,) * 8
@@ -148,6 +149,8 @@ class FlashGdnWrapperTest(unittest.TestCase):
             o = torch.empty_like(logical[2])
             ht = torch.empty(n, 4, 128, 128)
             hats = [torch.empty(batch, tokens, 2, 128, dtype=torch.bfloat16) for _ in range(2)]
+            if head_major:
+                hats = [hat.transpose(1, 2) for hat in hats]
             rstd = [torch.empty(batch, 2, tokens) for _ in range(2)]
             for save, norm in ((False, False), (False, True), (True, False), (True, True)):
                 with self.subTest(layout=layout, packed=packed, save=save, norm=norm):
@@ -166,12 +169,9 @@ class FlashGdnWrapperTest(unittest.TestCase):
                         self.assertEqual(args[5].tolist(), cu)
                     else:
                         self.assertIsNone(args[5])
-                    for source, forwarded, expected, before in zip(inputs, args[:3], logical, original_metadata):
-                        self.assertTrue(torch.equal(forwarded, expected))
-                        self.assertEqual(source.data_ptr(), forwarded.data_ptr())
+                    for source, forwarded, before in zip(inputs, args[:3], original_metadata):
+                        self.assertIs(forwarded, source)
                         self.assertEqual((source.shape, source.stride(), source.storage_offset()), before)
-                        if not head_major:
-                            self.assertIs(forwarded, source)
                     self.assertIs(actual[0], o)
                     self.assertEqual(actual[0].dim(), 3 if packed else 4)
                     self.assertIs(actual[1], ht)
@@ -182,7 +182,8 @@ class FlashGdnWrapperTest(unittest.TestCase):
                     for index, hat in enumerate(actual[6:8]):
                         if norm:
                             source = hats[index]
-                            expected = source.transpose(1, 2) if head_major else source
+                            expected = source
+                            self.assertIs(hat, source)
                             self.assertIs(actual[8 + index], rstd[index])
                         else:
                             source = inputs[index]
@@ -208,8 +209,9 @@ class FlashGdnWrapperTest(unittest.TestCase):
                 self.assertIs(args[6], initial)
                 self.assertEqual(actual[1].dtype, dtype)
                 for forwarded in args[:3]:
-                    self.assertEqual(forwarded.shape, (2, 5, 3, 128))
-                    self.assertEqual(forwarded.stride(), (3 * 5 * 256, 256, 5 * 256, 2))
+                    self.assertIs(forwarded, qkv)
+                    self.assertEqual(forwarded.shape, (2, 3, 5, 128))
+                    self.assertEqual(forwarded.stride(), (3 * 5 * 256, 5 * 256, 256, 2))
                     self.assertEqual(forwarded.storage_offset(), 1)
                     self.assertEqual(forwarded.untyped_storage().data_ptr(), backing.untyped_storage().data_ptr())
 
@@ -233,7 +235,8 @@ class FlashGdnWrapperTest(unittest.TestCase):
                 self.assertEqual(args[3].shape, (66, 6))
                 for x, view in zip(qkv, args[:3]):
                     self.assertEqual(x.data_ptr(), view.data_ptr())
-                    self.assertEqual(view.shape, (66, x.numel() // (66 * 128), 128))
+                    self.assertEqual(view.shape, x.shape[1:])
+                    self.assertEqual(view.stride(), x.stride()[1:])
                     self.assertEqual(view.stride(-1), 2)
                 self.assertEqual(result[0].shape, (1, 66, 6, 128))
                 self.assertEqual(result[0].data_ptr(), o.data_ptr())
