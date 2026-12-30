@@ -419,6 +419,13 @@ __aicore__ inline void GateRatioVF(LocalTensor<float> &ratio,
     }
 }
 
+__aicore__ inline void SolveFma(__ubuf__ float *coeffAddr, RegTensor<float> &dst,
+                                RegTensor<float> &src, RegTensor<float> &coeff, MaskReg &all)
+{
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff, coeffAddr);
+    MulAddDst(dst, src, coeff, all);
+}
+
 __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
                                    LocalTensor<float> &lower,
                                    LocalTensor<float> &a,
@@ -465,12 +472,6 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
         }
     }
     PipeBarrier<PIPE_V>();
-#define ARCH92_SOLVE_PREV(dst, rr)                                                                                     \
-    LoadAlign<float, LoadDist::DIST_BRC_B32>(coefficient, l + (base + (rr)) * 64 + col);                               \
-    MulAddDst(dst, previous, coefficient, all);
-#define ARCH92_SOLVE_LOCAL(dst, src, rr, cc)                                                                           \
-    LoadAlign<float, LoadDist::DIST_BRC_B32>(coefficient, l + (base + (rr)) * 64 + base + (cc));                       \
-    MulAddDst(dst, src, coefficient, all);
     __VEC_SCOPE__
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
@@ -488,43 +489,43 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
             LoadAlign(y7, eyeAddr + (base + 7) * 64);
             for (uint16_t col = 0; col < base; ++col) {
                 LoadAlign(previous, x + static_cast<uint32_t>(col) * 64);
-                ARCH92_SOLVE_PREV(y0, 0)
-                ARCH92_SOLVE_PREV(y1, 1)
-                ARCH92_SOLVE_PREV(y2, 2)
-                ARCH92_SOLVE_PREV(y3, 3)
-                ARCH92_SOLVE_PREV(y4, 4)
-                ARCH92_SOLVE_PREV(y5, 5)
-                ARCH92_SOLVE_PREV(y6, 6)
-                ARCH92_SOLVE_PREV(y7, 7)
+                SolveFma(l + (base + 0) * 64 + col, y0, previous, coefficient, all);
+                SolveFma(l + (base + 1) * 64 + col, y1, previous, coefficient, all);
+                SolveFma(l + (base + 2) * 64 + col, y2, previous, coefficient, all);
+                SolveFma(l + (base + 3) * 64 + col, y3, previous, coefficient, all);
+                SolveFma(l + (base + 4) * 64 + col, y4, previous, coefficient, all);
+                SolveFma(l + (base + 5) * 64 + col, y5, previous, coefficient, all);
+                SolveFma(l + (base + 6) * 64 + col, y6, previous, coefficient, all);
+                SolveFma(l + (base + 7) * 64 + col, y7, previous, coefficient, all);
             }
-            ARCH92_SOLVE_LOCAL(y1, y0, 1, 0)
-            ARCH92_SOLVE_LOCAL(y2, y0, 2, 0)
-            ARCH92_SOLVE_LOCAL(y3, y0, 3, 0)
-            ARCH92_SOLVE_LOCAL(y4, y0, 4, 0)
-            ARCH92_SOLVE_LOCAL(y5, y0, 5, 0)
-            ARCH92_SOLVE_LOCAL(y6, y0, 6, 0)
-            ARCH92_SOLVE_LOCAL(y7, y0, 7, 0)
-            ARCH92_SOLVE_LOCAL(y2, y1, 2, 1)
-            ARCH92_SOLVE_LOCAL(y3, y1, 3, 1)
-            ARCH92_SOLVE_LOCAL(y4, y1, 4, 1)
-            ARCH92_SOLVE_LOCAL(y5, y1, 5, 1)
-            ARCH92_SOLVE_LOCAL(y6, y1, 6, 1)
-            ARCH92_SOLVE_LOCAL(y7, y1, 7, 1)
-            ARCH92_SOLVE_LOCAL(y3, y2, 3, 2)
-            ARCH92_SOLVE_LOCAL(y4, y2, 4, 2)
-            ARCH92_SOLVE_LOCAL(y5, y2, 5, 2)
-            ARCH92_SOLVE_LOCAL(y6, y2, 6, 2)
-            ARCH92_SOLVE_LOCAL(y7, y2, 7, 2)
-            ARCH92_SOLVE_LOCAL(y4, y3, 4, 3)
-            ARCH92_SOLVE_LOCAL(y5, y3, 5, 3)
-            ARCH92_SOLVE_LOCAL(y6, y3, 6, 3)
-            ARCH92_SOLVE_LOCAL(y7, y3, 7, 3)
-            ARCH92_SOLVE_LOCAL(y5, y4, 5, 4)
-            ARCH92_SOLVE_LOCAL(y6, y4, 6, 4)
-            ARCH92_SOLVE_LOCAL(y7, y4, 7, 4)
-            ARCH92_SOLVE_LOCAL(y6, y5, 6, 5)
-            ARCH92_SOLVE_LOCAL(y7, y5, 7, 5)
-            ARCH92_SOLVE_LOCAL(y7, y6, 7, 6)
+            SolveFma(l + (base + 1) * 64 + base + 0, y1, y0, coefficient, all);
+            SolveFma(l + (base + 2) * 64 + base + 0, y2, y0, coefficient, all);
+            SolveFma(l + (base + 3) * 64 + base + 0, y3, y0, coefficient, all);
+            SolveFma(l + (base + 4) * 64 + base + 0, y4, y0, coefficient, all);
+            SolveFma(l + (base + 5) * 64 + base + 0, y5, y0, coefficient, all);
+            SolveFma(l + (base + 6) * 64 + base + 0, y6, y0, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 0, y7, y0, coefficient, all);
+            SolveFma(l + (base + 2) * 64 + base + 1, y2, y1, coefficient, all);
+            SolveFma(l + (base + 3) * 64 + base + 1, y3, y1, coefficient, all);
+            SolveFma(l + (base + 4) * 64 + base + 1, y4, y1, coefficient, all);
+            SolveFma(l + (base + 5) * 64 + base + 1, y5, y1, coefficient, all);
+            SolveFma(l + (base + 6) * 64 + base + 1, y6, y1, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 1, y7, y1, coefficient, all);
+            SolveFma(l + (base + 3) * 64 + base + 2, y3, y2, coefficient, all);
+            SolveFma(l + (base + 4) * 64 + base + 2, y4, y2, coefficient, all);
+            SolveFma(l + (base + 5) * 64 + base + 2, y5, y2, coefficient, all);
+            SolveFma(l + (base + 6) * 64 + base + 2, y6, y2, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 2, y7, y2, coefficient, all);
+            SolveFma(l + (base + 4) * 64 + base + 3, y4, y3, coefficient, all);
+            SolveFma(l + (base + 5) * 64 + base + 3, y5, y3, coefficient, all);
+            SolveFma(l + (base + 6) * 64 + base + 3, y6, y3, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 3, y7, y3, coefficient, all);
+            SolveFma(l + (base + 5) * 64 + base + 4, y5, y4, coefficient, all);
+            SolveFma(l + (base + 6) * 64 + base + 4, y6, y4, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 4, y7, y4, coefficient, all);
+            SolveFma(l + (base + 6) * 64 + base + 5, y6, y5, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 5, y7, y5, coefficient, all);
+            SolveFma(l + (base + 7) * 64 + base + 6, y7, y6, coefficient, all);
             StoreAlign(x + (base + 0) * 64, y0, all);
             StoreAlign(x + (base + 1) * 64, y1, all);
             StoreAlign(x + (base + 2) * 64, y2, all);
@@ -537,8 +538,6 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
         }
     }
     PipeBarrier<PIPE_V>();
-#undef ARCH92_SOLVE_PREV
-#undef ARCH92_SOLVE_LOCAL
 }
 
 __aicore__ inline void APrimeNzVF(LocalTensor<float> &qk,
