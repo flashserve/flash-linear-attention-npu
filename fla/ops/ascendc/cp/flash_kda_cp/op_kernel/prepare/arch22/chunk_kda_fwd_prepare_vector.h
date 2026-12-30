@@ -408,7 +408,14 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Exp(u,u,n);VBarrier();Muls(x,u,-1.0F,n);VBarrier();
         }
     }
-    __aicore__ __attribute__((noinline)) void ExtremeSafe(uint32_t count) {
+    // Keep the cold branch inline for assisted DB. Outlining it also
+    // changes the code compiled for the ordinary (finite-scale) loop.
+#if defined(FLA_CP_SCAN_VARIANT) && !defined(FLA_CP_ZIGZAG) && FLASH_KDA_CP_ASSISTED && !FLASH_KDA_CP_MULTI_ROOT
+    __aicore__ inline
+#else
+    __aicore__ __attribute__((noinline))
+#endif
+    void ExtremeSafe(uint32_t count) {
         // Split before exponentiation: zero logits stay exactly
         // zero. At logScale>=160 even the least positive normal
         // FP32 input saturates the sigmoid.
