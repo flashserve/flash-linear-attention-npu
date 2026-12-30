@@ -54,6 +54,12 @@
 
 工作流通过环境变量 `DAILY_SCOPE` 指定分支范围，默认值为 `version`，主线入口使用 `main`，其他值会导致计划失败。`BUILD_SLOT` 由构建矩阵设置，分别使用 `A2`、`A5-arm`、`A5` 区分三台机器的构建清单和报告。每台机器只上传自己编译的 wheel，历史归档只调度持有获准产物的原构建机。机器之间无需 SSH 或共享目录。
 
+### Daily 编包依赖缓存
+
+各 Runner 可在 `$HOME/.local/state/fla-daily/cache/third_party` 放置可信的依赖准备结果，包括 `catlass/`、`opbase/`（保留 Git 元数据）、`pkg/` 和 `dependency-preparation.json`。两个 Daily 入口都会将该目录只读挂载到编包容器的 `/opt/fla-ci/third_party`。Release 和设备回归不使用这处宿主机缓存。
+
+每次编包先清理工作区，再按当前源码逐项校验 Git 提交、工作树和压缩包完整性。校验通过的依赖复制到工作区，缺失或不匹配的依赖单独下载，不回写共享目录。可在每个 wheel 的 `dependency-preparation.json` 中查看各项的 `source`。设置 `FLA_PKG_NO_CACHE=1` 或 `CI_SEED_THIRD_PARTY=false` 可强制重新下载。
+
 ### CANN 环境
 
 Daily 和 Release 每次生成计划时都从 `obs://ascend-cann-open/version_combo_snapshot/9.3.0/latest/` 获取最新快照，记录安装包的 ETag 和大小。ARM 使用 toolkit 和 910b-ops，x86 使用 toolkit 和 950-ops。快照不完整或校验失败时停止发布。
