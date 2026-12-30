@@ -45,7 +45,7 @@ __aicore__ inline void Release(const Job &j) { Post(j.flag + 2 * LINE, j.epoch);
 #include "flashgdn_pipe_state.h"
 
 namespace FlashGdn::Stream32 {
-// 打分表只写一次，多个 V 头可以跨不同的消费轮次读取。每个递推核独享一个八槽队列。
+// 窗内打分表只写一次。跨窗复用前，各个 V 头必须已消费完这一窗的分数。
 struct Plan {
     uint32_t total, scores, states, hv, hk, ratio, tokens, seqs;
     uint64_t chains, slots, scoreCount, flagsBytes;
@@ -54,13 +54,15 @@ struct Plan {
     AscendC::GlobalTensor<int64_t> cu;
     AscendC::GlobalTensor<int64_t> historyBases;
     DeviceAddress history = nullptr;
-    uint64_t publicChunks;
-    uint32_t blocksPerChunk;
+    uint64_t chunks;
+    uint32_t rowBase, windowRows, skip;
+    bool spill, prefixed;
+    DeviceAddress carry;
     uint32_t mask;
     float scale;
 
     __aicore__ inline bool Setup(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user, GM_ADDR seq,
-                                GM_ADDR indices, GM_ADDR h)
+                                GM_ADDR indices, GM_ADDR h, const Features::Window &w)
     {
         total = t.cubeCores;
         scores = t.scoreCores;
@@ -69,26 +71,33 @@ struct Plan {
         hk = t.keyHeads;
         ratio = hv / hk;
         tokens = t.tokens;
-        seqs = t.sequenceCount;
+        seqs = w.sequences;
+        rowBase = w.start;
+        windowRows = w.rows;
+        skip = w.skip;
+        spill = w.spill;
+        carry = user + t.carryOffset;
         chains = uint64_t(seqs) * hv;
         packed = t.isVarlen;
         hasSeed = t.hasInitialState;
         scale = t.scale;
         mask = t.tokenMajorMask;
         if (t.features & Features::kNorm) mask |= 3;
-        if (t.features & Features::kGate) mask |= 8;
+        prefixed = t.features & Features::kKeep;
+        if (prefixed || (t.features & Features::kGate)) mask |= 8;
         if (t.features & Features::kSigmoid) mask |= 16;
-        if (packed) cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(seq));
+        if (packed) cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(seq) + w.first);
         if (t.features & Features::kHistory) {
             history = h;
-            publicChunks = t.publicChunks;
-            blocksPerChunk = t.chunkSize / kChunkSize;
+            chunks = t.chunks;
             if (packed) {
-                historyBases.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(indices) + 2 * t.streamChunks);
+                historyBases.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(indices) + 2 * t.chunks + w.first);
+            } else {
+                history += w.first * chunks * hv * kSeedBytes;
             }
         }
         slots = states * DEPTH;
-        scoreCount = ((t.batch * t.tokens) / 32 + seqs) * hk;
+        scoreCount = t.scoreSlots;
         flags = user;
         ready = flags + slots * 3 * LINE;
         flagsBytes = (slots * 3 + scoreCount) * LINE;
@@ -105,16 +114,18 @@ struct Plan {
     }
     __aicore__ inline uint32_t Begin(uint32_t s) const
     {
-        return packed ? static_cast<uint32_t>(cu.GetValue(s)) : 0;
+        return packed && s != 0 ? static_cast<uint32_t>(cu.GetValue(s)) - rowBase : 0;
     }
     __aicore__ inline uint32_t Length(uint32_t s) const
     {
-        return packed ? static_cast<uint32_t>(cu.GetValue(s + 1)) - Begin(s) : tokens;
+        if (!packed) return windowRows;
+        const uint32_t end = s + 1 == seqs ? windowRows : static_cast<uint32_t>(cu.GetValue(s + 1)) - rowBase;
+        return end - Begin(s);
     }
     __aicore__ inline DeviceAddress FirstHistory(uint32_t s, uint32_t head) const
     {
-        const uint64_t base = packed ? static_cast<uint64_t>(historyBases.GetValue(s)) : s * publicChunks;
-        return history + (base * hv + head) * 32768;
+        const uint64_t base = packed ? static_cast<uint64_t>(historyBases.GetValue(s)) : s * chunks;
+        return history + ((base + (s == 0 ? skip : 0)) * hv + head) * kSeedBytes;
     }
     __aicore__ inline uint64_t Row(uint64_t batch, uint32_t row, uint32_t head, uint32_t heads, uint32_t bit) const
     {
@@ -208,7 +219,7 @@ struct Plan {
                 Fence<HardEvent::V_MTE3>();
                 AscendC::DataCopy(seedGm[ch * tile], y, tile);
             }
-            if (history && Length(ch / hv) != 0) {
+            if (history && !(skip && ch < hv) && Length(ch / hv) != 0) {
                 AscendC::GlobalTensor<bfloat16_t> first;
                 first.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(FirstHistory(ch / hv, ch % hv)));
                 AscendC::DataCopy(first, y, tile);
@@ -325,8 +336,17 @@ struct Plan {
                 Job j{};
                 Bind(j, s, head, begin, len, c);
                 if constexpr (!Vector) {
-                    if (snapshot && !j.last && (c + 1) % blocksPerChunk == 0) {
-                        snapshot += uint64_t(hv) * 32768;
+                    // Only one sequence straddles a cut. Its next block reads the
+                    // same BF16 state the old in-window L1 hand-off would use.
+                    if (j.first && skip && s == 0) {
+                        j.seed = snapshot ? snapshot : carry + uint64_t(head) * kSeedBytes;
+                    }
+                    if (j.last && spill && s + 1 == seqs) {
+                        j.ht = nullptr;
+                        j.nextHistory = snapshot ? snapshot + uint64_t(hv) * kSeedBytes :
+                                                   carry + uint64_t(head) * kSeedBytes;
+                    } else if (snapshot && !j.last) {
+                        snapshot += uint64_t(hv) * kSeedBytes;
                         j.nextHistory = snapshot;
                     }
                 }
@@ -489,7 +509,7 @@ struct Plan {
         AscendC::SyncAll<false>();
 #if defined(__DAV_C220_CUBE__)
         if (id < scores) {
-            if (ratio == 1 && (packed ? tokens : tokens * static_cast<uint64_t>(seqs)) > 32ULL * seqs && 2ULL * chains > 5ULL * scores * ((chains + states - 1) / states)) ProduceScorePair(id);
+            if (ratio == 1 && (packed ? windowRows : windowRows * static_cast<uint64_t>(seqs)) > 32ULL * seqs && 2ULL * chains > 5ULL * scores * ((chains + states - 1) / states)) ProduceScorePair(id);
             else ProduceScores(id);
         }
         // 单组时先发布全部分数，再由同一个 AIC 依次消费状态链；不需要其他算子的内核。
@@ -500,6 +520,7 @@ struct Plan {
         }
 #elif defined(__DAV_C220_VEC__)
         PrepareVec kernel;
+        kernel.prefixed = prefixed;
         if (states * 5 == total * 4 || scores < (total + 4) / 5) {
             ProcessPair(kernel, id);
         } else {

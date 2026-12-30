@@ -45,6 +45,7 @@ struct PrepareVec {
     static constexpr uint32_t PackedCount = 576;
     // 对每个 AIV，缓存在上次完整求解后有效。输入步长来自本次调用固定的布局。
     DeviceAddress prevScore = nullptr, prevQ = nullptr, prevK = nullptr;
+    bool prefixed;
     uint32_t prevValid = 0;
     DeviceAddress mateG = nullptr, mateBeta = nullptr;
     static constexpr uint32_t OddIndex = GateRows + 128;
@@ -459,11 +460,11 @@ struct PrepareVec {
             }
         }
         QueueQkv(j, hit);
-        auto prefix = Ub<float>(Prefix, 256);
+        auto prefix = Ub<float>(prefixed ? GPad : Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
         // Prefix 与 BPad 在两次调用之间没有别名。两列按相同树形顺序各算各的前缀。
-        if (!retained) {
-            // 两路输入均已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
+        if (!prefixed && !retained) {
+            // 已保存的 BT32 前缀可以直接读；其余路径才需要累加原始增量。
             // 每行 8 个 FP32；尾行沿用 LoadScalar 的零填充，各级覆盖全部 32 行。
             Adds(prefix, gpad, 0.0f, 8); // shift 1
             Add(prefix[8], gpad[8], gpad, 248);

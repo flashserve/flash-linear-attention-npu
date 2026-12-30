@@ -97,17 +97,18 @@ __aicore__ inline void Normalize(LocalTensor<bfloat16_t> raw, LocalTensor<float>
     PipeBarrier<PIPE_V>();
 }
 
-__aicore__ inline void PrepareQk(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x, uint64_t workers)
+__aicore__ inline void PrepareQk(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x, uint64_t workers,
+                               uint64_t batches, uint64_t tokens)
 {
-    const uint64_t tiles = (t.tokens + kRows - 1) / kRows;
+    const uint64_t tiles = (tokens + kRows - 1) / kRows;
     const uint64_t heads = t.keyHeads;
     Duplicate(Ub<float>(kOnes, kRows), 1.0f, kRows);
     PipeBarrier<PIPE_V>();
-    for (uint64_t task = GetBlockIdx(); task < t.batch * tiles * heads; task += workers) {
+    for (uint64_t task = GetBlockIdx(); task < batches * tiles * heads; task += workers) {
         const uint64_t batch = task / heads / tiles;
         const uint64_t head = task % heads;
         const uint64_t row = task / heads % tiles * kRows;
-        const uint32_t rows = static_cast<uint32_t>(t.tokens - row < kRows ? t.tokens - row : kRows);
+        const uint32_t rows = static_cast<uint32_t>(tokens - row < kRows ? tokens - row : kRows);
         const uint64_t bth = (batch * t.tokens + row) * heads + head;
         const uint64_t bht = (batch * heads + head) * t.tokens + row;
         // 上次 MTE3 仍可能读 raw / rstd。V 对 raw 的最后一次写已在 V_MTE3 前结束。
@@ -239,7 +240,7 @@ __aicore__ inline void ActivateBeta(LocalTensor<float> beta, uint32_t count, boo
     }
 }
 
-// 同 Stream32 的树形前缀，按公开 chunk 大小重置。只轮换两个临时槽，保留逐 token 的 gEff。
+// 与 Stream32 同序的 BT32 树形前缀。保存前缀时，打分后的流水也直接读取它。
 __aicore__ inline LocalTensor<float> Prefix(LocalTensor<float> g, uint32_t count)
 {
     auto src = g;
@@ -289,7 +290,7 @@ __aicore__ inline void PrepareTile(const __gm__ FlashGdnFwdTilingData &t, const 
     if (sigmoid) ActivateBeta(beta, count, t.features & kAllowNeg);
     if (gate) ActivateGate(g, tile.rows);
     Fence<HardEvent::V_MTE3>();
-    if (gate) tile.Store(x.gEff, g, t.valueHeads);
+    if (gate && !keep) tile.Store(x.gEff, g, t.valueHeads);
     if (sigmoid) tile.Store(x.betaEff, beta, t.valueHeads);
     if (keep) {
         auto prefix = Prefix(g, count);
@@ -298,52 +299,46 @@ __aicore__ inline void PrepareTile(const __gm__ FlashGdnFwdTilingData &t, const 
     }
 }
 
-__aicore__ inline void PrepareGates(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x, uint64_t workers)
+__aicore__ inline void PrepareGates(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x, uint64_t workers,
+                                  uint64_t batches, uint64_t tokens)
 {
     if (((t.features & (kGate | kKeep)) && !(t.tokenMajorMask & 8)) ||
         ((t.features & kSigmoid) && !(t.tokenMajorMask & 16))) InitIndices();
     const uint64_t groups = (t.valueHeads + kHeads - 1) / kHeads;
     const bool packed = t.isVarlen && (t.features & kKeep);
-    const uint64_t chunk = (t.features & kKeep) ? t.chunkSize : kGateRows;
-    // 纯逐点激活不依赖 CU。packed 前缀以内部 32 行描述符定位，空序列没有描述符。
-    // 每份任务检查相邻的 1/2/4 项，避免 grid-stride 与公开块长共因子导致部分核一直空闲。
-    const uint64_t span = packed ? chunk / 32 : 1;
-    const uint64_t blocks = packed ? t.streamChunks : (t.tokens + chunk - 1) / chunk;
-    const uint64_t tiles = (blocks + span - 1) / span;
+    const uint64_t chunk = (t.features & kKeep) ? kChunkSize : kGateRows;
+    const uint64_t tiles = packed ? t.chunks : (tokens + chunk - 1) / chunk;
     GlobalTensor<int64_t> cu, indices;
     if (packed) {
         cu = Gm<int64_t>(x.cu);
         indices = Gm<int64_t>(x.indices);
     }
-    for (uint64_t task = GetBlockIdx(); task < t.batch * tiles * groups; task += workers) {
+    for (uint64_t task = GetBlockIdx(); task < batches * tiles * groups; task += workers) {
         const uint64_t batch = task / groups / tiles;
-        const uint64_t first = task / groups % tiles * span;
+        const uint64_t i = task / groups % tiles;
         const uint64_t head = task % groups * kHeads;
         const uint32_t heads = static_cast<uint32_t>(t.valueHeads - head < kHeads ? t.valueHeads - head : kHeads);
-        for (uint64_t i = first; i < first + span && i < blocks; ++i) {
-            uint64_t row = i * chunk;
-            uint64_t end = t.tokens;
-            if (packed) {
-                const uint64_t local = indices.GetValue(2 * i + 1);
-                if (local % span != 0) continue;
-                const uint64_t seq = indices.GetValue(2 * i);
-                row = cu.GetValue(seq) + local * 32;
-                end = cu.GetValue(seq + 1);
-            }
-            const uint32_t rows = static_cast<uint32_t>(end - row < chunk ? end - row : chunk);
-            GateTile tile{(batch * t.tokens + row) * t.valueHeads + head,
-                          (batch * t.valueHeads + head) * t.tokens + row, head, rows, heads};
-            PrepareTile(t, x, tile);
+        uint64_t row = i * chunk;
+        uint64_t end = tokens;
+        if (packed) {
+            const uint64_t seq = indices.GetValue(2 * i);
+            row = cu.GetValue(seq) + indices.GetValue(2 * i + 1) * kChunkSize;
+            end = cu.GetValue(seq + 1);
         }
+        const uint32_t rows = static_cast<uint32_t>(end - row < chunk ? end - row : chunk);
+        GateTile tile{(batch * t.tokens + row) * t.valueHeads + head,
+                      (batch * t.valueHeads + head) * t.tokens + row, head, rows, heads};
+        PrepareTile(t, x, tile);
     }
 }
 } // namespace InputStage
 
-__aicore__ inline void PrepareInputs(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x)
+__aicore__ inline void PrepareInputs(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x,
+                                   uint64_t batches, uint64_t tokens)
 {
     const uint64_t workers = static_cast<uint64_t>(AscendC::GetBlockNum()) * AscendC::GetSubBlockNum();
-    if (t.features & kNorm) InputStage::PrepareQk(t, x, workers);
-    if (t.features & (kGate | kKeep | kSigmoid)) InputStage::PrepareGates(t, x, workers);
+    if (t.features & kNorm) InputStage::PrepareQk(t, x, workers, batches, tokens);
+    if (t.features & (kGate | kKeep | kSigmoid)) InputStage::PrepareGates(t, x, workers, batches, tokens);
 }
 } // namespace FlashGdn::Features
 #endif

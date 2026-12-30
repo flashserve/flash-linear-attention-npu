@@ -203,15 +203,15 @@ struct StateCube {
             auto p = AscendC::FixpipeParamsV220(128, 128, 128, 128, false);
             p.quantPre = QuantMode_t::NoQuant;
             AscendC::Fixpipe<float, float, ND>(ht, c[64 * KB / 4], p);
-        } else if (!j.last) {
-            // 在复用 L0C 前导出下一个逻辑块的起始状态。与 L1 递推使用相同舍入。
-            if (j.nextHistory != nullptr) {
-                AscendC::GlobalTensor<bfloat16_t> history;
-                history.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.nextHistory));
-                auto p = AscendC::FixpipeParamsV220(128, 128, 128, 128, false);
-                p.quantPre = QuantMode_t::F322BF16;
-                AscendC::Fixpipe<bfloat16_t, float, ND>(history, c[64 * KB / 4], p);
-            }
+        } else if (j.nextHistory != nullptr) {
+            // 块首快照也可供下一窗接续。窗口末端排空，但不写真实 HT。
+            AscendC::GlobalTensor<bfloat16_t> history;
+            history.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.nextHistory));
+            auto p = AscendC::FixpipeParamsV220(128, 128, 128, 128, false);
+            p.quantPre = QuantMode_t::F322BF16;
+            AscendC::Fixpipe<bfloat16_t, float, ND>(history, c[64 * KB / 4], p);
+        }
+        if (!j.last) {
             StoreNz(newH, 64 * KB, 128);
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
         }

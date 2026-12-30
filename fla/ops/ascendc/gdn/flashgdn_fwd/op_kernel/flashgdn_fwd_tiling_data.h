@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace FlashGdn {
-constexpr uint64_t kAbiVersion = 13;
+constexpr uint64_t kAbiVersion = 14;
 constexpr uint32_t kChunkSize = 32;
 constexpr uint32_t kHeadDim = 128;
 
@@ -33,17 +33,17 @@ constexpr uint32_t kSeedBytes = kHeadDim * kHeadDim * sizeof(uint16_t);
 constexpr uint32_t kEyeBytes = kChunkSize * kChunkSize * sizeof(uint16_t);
 } // namespace Stream32
 
-// packed 使用物理 batch=1，streamChunks 是各段的内部 32 行块总数；
-// dense 的两种块数都按每个 batch 计算。所有 offset 相对 GetUserWorkspace。
+// chunks: dense 每批块数，packed 各段独立向上取整后的总和。windowChunks 是
+// 单次复用的容量，不是第二套分块。所有 offset 相对 GetUserWorkspace。
 struct FlashGdnFwdTilingData {
     uint64_t abiVersion;
     uint64_t batch, tokens, sequenceCount, keyHeads, valueHeads;
     uint64_t isVarlen, hasInitialState, hasEmptySequences, tokenMajorMask;
-    uint64_t features, chunkSize, publicChunks, streamChunks;
+    uint64_t features, chunks, windowChunks, scoreSlots;
     uint64_t streamBytes, userWorkspaceBytes;
-    uint64_t normQOffset, normKOffset, gateOffset, seedKvOffset, finalKvOffset;
+    uint64_t normQOffset, normKOffset, gateOffset, seedKvOffset, finalKvOffset, carryOffset;
     uint32_t cubeCores, scoreCores, stateCores;
     float scale;
 };
-static_assert(sizeof(FlashGdnFwdTilingData) == 184, "FlashGdnFwd host/device tiling ABI mismatch");
+static_assert(sizeof(FlashGdnFwdTilingData) == 192, "FlashGdnFwd host/device tiling ABI mismatch");
 } // namespace FlashGdn

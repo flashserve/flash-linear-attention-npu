@@ -171,7 +171,7 @@ __aicore__ inline void LoadRows(uint32_t ubOffset, GlobalTensor<T> src, uint64_t
 // 同步：所有 MTE 操作都在本任务闭环，下一任务不依赖其他 AIV 的进度。
 __aicore__ inline void ProcessTile(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x, const Tile &tile)
 {
-    const uint32_t bt = static_cast<uint32_t>(t.chunkSize);
+    constexpr uint32_t bt = kChunkSize;
     const uint64_t hk = t.keyHeads;
     const uint64_t hv = t.valueHeads;
     const uint64_t keyHead = tile.head / (hv / hk);
@@ -204,29 +204,24 @@ __aicore__ inline void ProcessTile(const __gm__ FlashGdnFwdTilingData &t, const 
 namespace FlashGdn::Features {
 __aicore__ inline void ExportA(const __gm__ FlashGdnFwdTilingData &t, const Buffers &x)
 {
-    const uint64_t group = t.chunkSize / kChunkSize;
-    const uint64_t nt = t.streamChunks;
-    const uint64_t chunks = t.isVarlen ? nt : (nt + group - 1) / group;
-    const uint64_t tasks = (t.features & kKeep) ? t.batch * chunks * t.valueHeads : 0;
+    const uint64_t chunks = t.chunks;
+    const uint64_t tasks = t.batch * chunks * t.valueHeads;
     if (AscendC::GetBlockIdx() < tasks) Solve::InitRowIndex();
     for (uint64_t job = AscendC::GetBlockIdx(); job < tasks; job += 2 * t.cubeCores) {
         const uint64_t chunk = job / t.valueHeads;
-        Solve::Tile tile{chunk / chunks, (chunk % chunks) * t.chunkSize, job % t.valueHeads, 0};
+        Solve::Tile tile{chunk / chunks, (chunk % chunks) * kChunkSize, job % t.valueHeads, 0};
         uint64_t end = t.tokens;
         if (t.isVarlen) {
             // 内部索引按 32 行分块，公开块的首行必须相对各自序列对齐；空序列没有索引项。
             auto indices = Solve::Gm<int64_t>(x.indices);
             const uint64_t local = indices.GetValue(2 * chunk + 1);
-            if (local % group != 0) {
-                continue;
-            }
             const uint64_t seq = indices.GetValue(2 * chunk);
             auto cu = Solve::Gm<int64_t>(x.cu);
             tile.token = cu.GetValue(seq) + local * kChunkSize;
             end = cu.GetValue(seq + 1);
         }
         const uint64_t left = end - tile.token;
-        tile.valid = static_cast<uint32_t>(left < t.chunkSize ? left : t.chunkSize);
+        tile.valid = static_cast<uint32_t>(left < kChunkSize ? left : kChunkSize);
         Solve::ProcessTile(t, x, tile);
     }
 }

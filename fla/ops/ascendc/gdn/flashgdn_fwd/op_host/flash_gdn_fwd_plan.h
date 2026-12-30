@@ -36,37 +36,49 @@ inline bool PlanChunks(FlashGdnFwdTilingData &t, const int64_t *counts, int64_t 
 {
     const uint64_t blocks = CeilDiv(t.tokens, FlashGdn::kChunkSize);
     if (!t.isVarlen) {
-        t.streamChunks = blocks;
-        t.publicChunks = blocks;
+        t.chunks = blocks;
         return count == 0 && pairs == 0;
     }
     if (!counts || count != static_cast<int64_t>(t.sequenceCount) || pairs < blocks || pairs > t.tokens) return false;
     for (int64_t i = 0; i < count; ++i) {
-        if (counts[i] < 0 || static_cast<uint64_t>(counts[i]) > pairs - t.streamChunks) return false;
+        if (counts[i] < 0 || static_cast<uint64_t>(counts[i]) > pairs - t.chunks) return false;
         if (!counts[i]) t.hasEmptySequences = 1;
-        t.streamChunks += counts[i];
+        t.chunks += counts[i];
     }
-    t.publicChunks = t.streamChunks;
-    return t.streamChunks == pairs;
+    return t.chunks == pairs;
 }
 
 inline bool PlanWorkspace(FlashGdnFwdTilingData &t, uint64_t chains, uint64_t sys)
 {
     using namespace FlashGdn::Stream32;
     using namespace FlashGdn::Features;
-    // 任务数已限于 uint32。打分槽按物理首行与序列号寻址，GVA 的同源头共享。
-    const uint64_t rows = t.batch * t.tokens;
-    const uint64_t scores = (rows / FlashGdn::kChunkSize + t.sequenceCount) * t.keyHeads;
+    // 限制可复用的 score、私有 Q/K 及 gate 总预算。至少容纳一个完整块的所有头。
+    // 额外保留每段一个打分槽，吸收非对齐起点；队列、状态和公开输出不在此预算内。
+    constexpr uint64_t budget = 256ULL << 20;
+    const bool privateNorm = (t.features & kNorm) && !(t.features & kKeep);
+    const bool privateGate = (t.features & kGate) && !(t.features & kKeep);
+    const uint64_t perRow = (privateNorm ? 2 * t.keyHeads * FlashGdn::kHeadDim * sizeof(uint16_t) : 0) +
+                            (privateGate ? t.valueHeads * sizeof(float) : 0);
+    const uint64_t perBlock = (kScoreBytes + LINE) * t.keyHeads + FlashGdn::kChunkSize * perRow;
+    const uint64_t capacity = std::max<uint64_t>(1, budget / perBlock);
+    t.windowChunks = std::min(t.batch * t.chunks, capacity);
+    // 短序列按完整 batch 成组。长序列按 32 行块切，不让一个窗口横跨两个不完整 batch。
+    if (!t.isVarlen && t.chunks <= capacity) t.windowChunks -= t.windowChunks % t.chunks;
+    const uint64_t rows = std::min(t.batch * t.tokens, t.windowChunks * FlashGdn::kChunkSize);
+    t.scoreSlots = (rows / FlashGdn::kChunkSize + t.sequenceCount) * t.keyHeads;
     const uint64_t slots = static_cast<uint64_t>(t.stateCores) * DEPTH;
     const uint64_t seedBytes = t.hasInitialState ? chains * kSeedBytes : 0;
-    t.streamBytes = scores * (kScoreBytes + LINE) + slots * (RECORD + 3 * LINE) +
+    t.streamBytes = t.scoreSlots * (kScoreBytes + LINE) + slots * (RECORD + 3 * LINE) +
                     kSeedBytes + kEyeBytes + seedBytes;
     uint64_t end = t.streamBytes;
-    if ((t.features & kNorm) && !(t.features & kKeep)) {
+    if (privateNorm) {
         const uint64_t bytes = rows * t.keyHeads * FlashGdn::kHeadDim * sizeof(uint16_t);
         if (!AppendRegion(end, t.normQOffset, bytes) || !AppendRegion(end, t.normKOffset, bytes)) return false;
     }
-    if ((t.features & kGate) && !AppendRegion(end, t.gateOffset, rows * t.valueHeads * sizeof(float))) return false;
+    if (privateGate && !AppendRegion(end, t.gateOffset, rows * t.valueHeads * sizeof(float))) return false;
+    // 切口只可能落在一条序列中。导出 h 时直接用下一块首态，否则另存一份 BF16 状态。
+    if (t.windowChunks < t.chunks && !(t.features & kHistory) &&
+        !AppendRegion(end, t.carryOffset, t.valueHeads * kSeedBytes)) return false;
     if (t.features & (kVFirst | kBf16State)) {
         const uint64_t bytes = chains * FlashGdn::kHeadDim * FlashGdn::kHeadDim * sizeof(float);
         if (t.hasInitialState && !AppendRegion(end, t.seedKvOffset, bytes)) return false;
@@ -99,15 +111,14 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     t.isVarlen = packed;
     t.hasInitialState = hasInitial;
     t.features = features;
-    t.chunkSize = chunkSize;
     t.tokenMajorMask = tokenMajorMask;
     t.scale = scale;
     if (!PlanChunks(t, seqChunkCounts, seqCount, totalChunks)) return false;
 
     // 32 位游标需留出轮转的余量。这也将 B*T*Hv 限于 32*UINT32_MAX，
-    // N*Hv、B*publicChunks*Hv 均不超过 UINT32_MAX，后续字节地址用 uint64。
+    // N*Hv、B*chunks*Hv 均不超过 UINT32_MAX，后续字节地址用 uint64。
     uint64_t chains = 0, tasks = 0;
-    if (!CheckedMul(n, hv, chains) || !CheckedMul(b, t.streamChunks, tasks) || !CheckedMul(tasks, hv, tasks) ||
+    if (!CheckedMul(n, hv, chains) || !CheckedMul(b, t.chunks, tasks) || !CheckedMul(tasks, hv, tasks) ||
         chains > UINT32_MAX - launchCores || tasks > UINT32_MAX - 2ULL * launchCores ||
         static_cast<uint64_t>(hv - 1) > UINT32_MAX / (FlashGdn::kHeadDim * sizeof(uint16_t))) return false;
 

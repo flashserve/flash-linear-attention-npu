@@ -58,12 +58,12 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
 {
     if (t.abiVersion != kAbiVersion || !t.batch || !t.tokens || !t.sequenceCount || !t.keyHeads ||
         !t.valueHeads || t.valueHeads % t.keyHeads || t.tokens > UINT32_MAX - 31 ||
-        t.sequenceCount > UINT32_MAX / t.valueHeads || !t.streamChunks || !t.publicChunks ||
-        t.publicChunks != t.streamChunks || t.streamChunks > t.tokens ||
-        t.streamBytes > t.userWorkspaceBytes || t.tokenMajorMask > 31 || (t.features & ~Features::kAll) ||
-        t.chunkSize != kChunkSize) return false;
+        t.sequenceCount > UINT32_MAX / t.valueHeads || !t.chunks || t.chunks > t.tokens ||
+        !t.windowChunks || t.windowChunks > t.batch * t.chunks ||
+        (!t.isVarlen && t.windowChunks > t.chunks && t.windowChunks % t.chunks != 0) ||
+        t.streamBytes > t.userWorkspaceBytes || t.tokenMajorMask > 31 || (t.features & ~Features::kAll)) return false;
     if (t.isVarlen ? t.batch != 1 : t.batch != t.sequenceCount || t.hasEmptySequences ||
-        t.streamChunks != (t.tokens + kChunkSize - 1) / kChunkSize) return false;
+        t.chunks != (t.tokens + kChunkSize - 1) / kChunkSize) return false;
     if (!t.scoreCores || !t.stateCores || t.cubeCores != AscendC::GetBlockNum()) return false;
     return t.cubeCores == 1 ? t.scoreCores == 1 && t.stateCores == 1 :
         t.scoreCores < t.cubeCores && t.stateCores == t.cubeCores - t.scoreCores;
@@ -82,8 +82,9 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
     const uint64_t chains = t.sequenceCount * t.valueHeads;
     GM_ADDR seed = initialState;
     GM_ADDR ht = storeFinal ? finalState : nullptr;
-    if (flags & kGate) x.gEff = user + t.gateOffset;
-    if ((flags & kNorm) && !(flags & kKeep)) {
+    const bool keep = flags & kKeep;
+    if ((flags & kGate) && !keep) x.gEff = user + t.gateOffset;
+    if ((flags & kNorm) && !keep) {
         x.qHat = user + t.normQOffset;
         x.kHat = user + t.normKOffset;
     }
@@ -91,34 +92,57 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
         if (t.hasInitialState) seed = user + t.seedKvOffset;
         if (storeFinal) ht = user + t.finalKvOffset;
     }
-    // 变换只在有消费者时发生。两个核型必须以完全相同的条件进入全局屏障。
-    if ((flags & (kNorm | kGate | kSigmoid | kKeep)) || seed != initialState) {
+    // 公开结果覆盖全序列，只生成一次。不导出时，按窗生成私有 Q/K 和门控增量。
+    if (keep || seed != initialState) {
 #if defined(__DAV_C220_VEC__)
         if (seed != initialState) {
             if (bf16) ConvertStates<true, false>(initialState, seed, chains, vk);
             else ConvertStates<false, false>(initialState, seed, chains, true);
         }
-        if (flags & (kNorm | kGate | kSigmoid | kKeep)) PrepareInputs(t, x);
+        if (keep) PrepareInputs(t, x, t.batch, t.tokens);
 #endif
         AscendC::SyncAll<false>();
     }
 #if defined(__DAV_C220_VEC__)
     // A 只导出给调用方，递推不读它。ProcessTile 已用 MTE3→V 交出本核 UB，
     // 全核会合延至 Stream32 初始化完成，不能推迟输入变换后的同步。
-    if (flags & kKeep) ExportA(t, x);
+    if (keep) ExportA(t, x);
 #endif
     if (storeFinal && t.hasEmptySequences) StoreEmptyStates(t, x.cu, seed, ht);
-    {
+    const uint64_t total = t.batch * t.chunks;
+    for (uint64_t pos = 0; pos < total; ) {
+        // 上一窗所有 KK/QK 读者、队列和跨窗 H 写回均已结束，才可重置同一组槽。
+        if (pos) AscendC::SyncAll<false>();
+        Window w;
+        pos += w.Select(t, x, pos);
+        const uint64_t row = (t.isVarlen ? 0 : w.first * t.tokens) + w.start;
+        const uint64_t stateOffset = w.first * t.valueHeads * 65536;
+        Buffers local = x;
+        local.q = w.Slice(x.q, t, t.keyHeads, 1, 256);
+        local.k = w.Slice(x.k, t, t.keyHeads, 2, 256);
+        local.g = w.Slice(x.g, t, t.valueHeads, 8, 4);
+        local.beta = w.Slice(x.beta, t, t.valueHeads, 16, 4);
+        if (flags & kSigmoid) local.betaEff += row * t.valueHeads * 4;
+        if (keep && (flags & kNorm)) {
+            local.qHat += row * t.keyHeads * 256;
+            local.kHat += row * t.keyHeads * 256;
+        }
+        if (!keep && (flags & (kNorm | kGate | kSigmoid))) {
+#if defined(__DAV_C220_VEC__)
+            PrepareInputs(t, local, w.batches, w.rows);
+#endif
+            AscendC::SyncAll<false>();
+        }
         Stream32::Plan stream;
-        stream.q = flags & kNorm ? x.qHat : x.q;
-        stream.k = flags & kNorm ? x.kHat : x.k;
-        stream.v = v;
-        stream.g = flags & kGate ? x.gEff : x.g;
-        stream.beta = flags & kSigmoid ? x.betaEff : x.beta;
-        stream.o = output;
-        stream.init = seed;
-        stream.ht = ht;
-        if (!stream.Setup(t, user, x.cu, x.indices, x.h)) return;
+        stream.q = flags & kNorm ? local.qHat : local.q;
+        stream.k = flags & kNorm ? local.kHat : local.k;
+        stream.v = w.Slice(v, t, t.valueHeads, 4, 256);
+        stream.g = keep ? x.gCumsum + row * t.valueHeads * 4 : (flags & kGate ? x.gEff : local.g);
+        stream.beta = flags & kSigmoid ? local.betaEff : local.beta;
+        stream.o = output + row * t.valueHeads * 256;
+        stream.init = seed ? seed + stateOffset : nullptr;
+        stream.ht = ht ? ht + stateOffset : nullptr;
+        if (!stream.Setup(t, user, x.cu, x.indices, x.h, w)) return;
         stream.Run();
     }
     if ((storeFinal && (vk || bf16)) || (vk && (flags & kHistory))) {
@@ -129,7 +153,7 @@ __aicore__ inline void RunStream(const __gm__ FlashGdnFwdTilingData &t, Features
             else ConvertStates<false, false>(ht, finalState, chains, true);
         }
         if (vk && (flags & kHistory)) {
-            ConvertStates<true, true>(x.h, x.h, t.batch * t.publicChunks * t.valueHeads, true);
+            ConvertStates<true, true>(x.h, x.h, t.batch * t.chunks * t.valueHeads, true);
         }
 #endif
     }

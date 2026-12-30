@@ -42,7 +42,7 @@ bool CheckFeatureOutputs(gert::TilingContext *ctx, const FlashGdn::FlashGdnFwdTi
 {
     using namespace FlashGdn::Features;
     const int64_t b = t.batch, hv = t.valueHeads, hk = t.keyHeads, tokens = t.tokens;
-    const int64_t nt = t.publicChunks, chunk = t.chunkSize;
+    const int64_t nt = t.chunks, chunk = FlashGdn::kChunkSize;
     auto check = [ctx](size_t slot, bool enabled, ge::DataType type, std::initializer_list<int64_t> dims) {
         const auto *desc = ctx->GetOutputDesc(slot);
         const auto *shape = ctx->GetOutputShape(slot);
@@ -87,7 +87,7 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
                 "q and v must be normalized to rank-4 head-major [B,H,T,128]");
         return ge::GRAPH_FAILED;
     }
-    // ACLNN 已将公开 BSND/TND 连续化为统一的 head-major 逻辑张量。
+    // L0 的逻辑形状固定为 BHTD；原始存储方向由 token_major_mask 逐输入指示。
     const auto &q = LogicalShape(*qs), &v = LogicalShape(*vs);
     const int64_t b = q.GetDim(0), tokens = q.GetDim(2), hk = q.GetDim(1), hv = v.GetDim(1);
     using namespace FlashGdn::Features;
