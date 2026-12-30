@@ -68,6 +68,8 @@ Daily 和 Release 每次生成计划时都从 `obs://ascend-cann-open/version_co
 
 每台机器用同一镜像编包、执行 CPU 安装验证和真机回归。预检和冒烟只接受计划中的 CANN 版本或其数字补丁版，例如 `9.3.0.P036`。CPU 安装记录按渠道、镜像和 CANN 版本隔离。
 
+Daily 在各自 Runner 的 `$FLA_PKG_RUN_ROOT/cache/cpu-deps/` 缓存 Python 依赖。CPU 架构、Python ABI、下载源、固定版本和 wheel 的依赖声明一致时，先校验 SHA256，再离线安装。缺失或损坏的依赖联网补齐，验证通过后更新缓存。每个新 FLA wheel 仍用独立虚拟环境执行安装、`pip check` 和 CPU 运行时检查。Release 沿用原安装流程。
+
 ### 设备与上传
 
 A2、A5 冒烟都遍历本机全部 NPU，与 PR CI 共用设备锁。加锁后再次核对型号、空闲状态和健康状态。所有通过复查的 `OK` 或 `Warning` 卡都参与 ATK 分组执行。有一张可用就可以开始，无可用卡时才等待重试。仅执行模型回归时只锁一张卡。

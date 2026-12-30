@@ -6,6 +6,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -372,6 +373,81 @@ class InstallGateTests(unittest.TestCase):
         self.assertFalse(commands[0].exists())
         self.assertEqual(json.loads((self.root / 'plan-runtime.json').read_text()), build_env.EXPECTED_RUNTIME)
 
+    def test_daily_dependency_profile_tracks_requirements_abi_pins_and_sources(self):
+        def profile(requirement='numpy>=2'):
+            with zipfile.ZipFile(self.wheel, 'w') as archive:
+                archive.writestr('fla.dist-info/METADATA', 'Requires-Dist: ' + requirement + '\n')
+            return build_env.dependency_cache(self.wheel)
+
+        with patch.object(build_env.platform, 'machine', return_value='aarch64'):
+            key = profile()
+            self.wheel = self.root / self.wheel.name.replace('_a2-', '_a3-')
+            self.assertEqual(profile(), key)
+            self.assertNotEqual(profile('numpy<2'), key)
+            with patch.object(build_env.platform, 'machine', return_value='x86_64'):
+                self.assertNotEqual(profile(), key)
+            with patch.object(build_env.sysconfig, 'get_config_var', return_value='other-abi'):
+                self.assertNotEqual(profile(), key)
+            with patch.dict(build_env.PINS, {'torch-npu': '2.13.0'}):
+                self.assertNotEqual(profile(), key)
+            with patch.object(build_env, 'PYPI_INDEX', 'https://other.invalid/simple'):
+                self.assertNotEqual(profile(), key)
+
+    def test_daily_cache_repairs_only_unverified_files(self):
+        cache = self.root / 'cache'
+        stage = self.root / 'stage'
+        stage.mkdir()
+        for name in ('good.whl', 'missing.whl', 'corrupt.whl'):
+            (stage / name).write_bytes(b'expected')
+        build_env.save_dependencies(cache, stage)
+        (cache / 'missing.whl').unlink()
+        (cache / 'corrupt.whl').write_bytes(b'bad')
+        (cache / 'unlisted.whl').touch()
+        self.assertFalse(build_env.restore_dependencies(cache, stage))
+        self.assertEqual(list(stage.iterdir()), [stage / 'good.whl'])
+
+    def test_daily_download_once_and_install_offline_after_runtime_validation(self):
+        report = self.root / 'plan.json'
+        selected = [{'metadata': {'name': name, 'version': version}}
+                    for name, version in build_env.PINS.items()]
+        selected[0]['download_info'] = {'url': 'file:///torch.whl', 'archive_info': {
+            'hashes': {'sha256': build_env.CPU_SHA256['aarch64']}}}
+        report.write_text(json.dumps({'install': selected}))
+        cache = self.root / 'cache'
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command)
+            if 'download' in command:
+                stage = Path(command[command.index('--dest') + 1])
+                for name in (self.wheel.name, build_env.cpu_wheel_name('aarch64'), 'torch_npu.whl'):
+                    (stage / name).write_bytes(b'fixture')
+
+        with patch('sys.platform', 'linux'), patch('sys.version_info', (3, 12)), patch('sys.prefix', 'venv'), \
+                patch.object(build_env.platform, 'machine', return_value='aarch64'), \
+                patch.object(build_env.metadata, 'distributions', return_value=[]), \
+                patch.object(build_env, 'DAILY_DEPS', self.root), \
+                patch.object(build_env, 'dependency_cache', return_value=cache), \
+                patch.object(build_env.subprocess, 'run', side_effect=run), \
+                patch.object(build_env.subprocess, 'check_output', return_value='{}') as probe:
+            with self.assertRaisesRegex(RuntimeError, 'runtime mismatch'):
+                build_env.install(self.wheel, report)
+            self.assertFalse(cache.exists())
+            commands.clear()
+            probe.return_value = json.dumps(build_env.EXPECTED_RUNTIME)
+            build_env.install(self.wheel, report)
+            self.assertFalse((cache / self.wheel.name).exists())
+            build_env.install(self.wheel, report)
+        self.assertEqual(sum('download' in cmd for cmd in commands), 1)
+        self.assertEqual(sum(cmd[-1] == 'check' for cmd in commands), 2)
+        installs = [cmd for cmd in commands if 'install' in cmd]
+        self.assertEqual(len(installs), 4)
+        for cmd in installs:
+            self.assertIn('--no-index', cmd)
+            self.assertNotIn('--index-url', cmd)
+            self.assertIn(str(self.wheel.resolve()), cmd)
+            self.assertTrue(any(arg.startswith('torch @ file:') for arg in cmd))
+
     def test_both_channels_use_the_cann_entrypoint_for_cpu_install(self):
         with patch.dict(os.environ, FLA_PKG_DOCKER_IMAGE='base', FLA_PKG_RUN_ROOT=str(self.root)), \
                 patch.object(build_env.platform, 'machine', return_value='aarch64'), \
@@ -384,6 +460,7 @@ class InstallGateTests(unittest.TestCase):
                     build_env.ensure_cpu_install(self.wheel, 'arm', channel, '9.3.0')
                 command = run.call_args.args[0]
                 self.assertNotIn('--entrypoint', command)
+                self.assertEqual(any(arg.endswith(':/gate/cpu-deps') for arg in command), channel == 'daily')
                 self.assertEqual(command[-5:-3], ['sha256:test', 'python3'])
 
     def test_receipt_is_bound_to_bytes_policy_and_environment(self):
