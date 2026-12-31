@@ -155,7 +155,7 @@ A2 与 A3（Ascend 910C，`ascend910_93`）同走 arch22（`DAV_2201`）路径�
 A2/A3 上 `G>4` 的取值不再实例化新的编译期模板，而是统一落入 `G_KEY=0` 的运行时 G
 实例：host tiling 把实际比例写入 `tilingData.groupSize`，kernel 在每个 work 的
 head 级循环中按该值完成 `hv -> hk` 映射、Score leader 判定与 k 预取门控；`G<=4`
-仍走原编译期模板实例。A5 上 `G>4` 统一选择 `G_KEY=5`，主输入必须为 BF16。
+仍走原编译期模板实例。A5 上 `G>4` 同样统一选择运行时 `G_KEY=0`（定长与变长共用 `STRATEGY_KEY=0`，运行期按 `isVarlen` 区分），主输入必须为 BF16。
 A6 继续使用 `G_KEY=1~4` 的编译期模板，并在 Host 校验阶段拒绝 `G>4`。
 
 定长场景支持任意正 `B`；变长场景使用 `B=1` 的输入容器，由 `cu_seqlens` 描述多个
