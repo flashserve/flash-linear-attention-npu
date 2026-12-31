@@ -45,6 +45,19 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 
 `output_final_state` 不影响路径选择。各输出条件见 [Python 返回值](../chunk_kda_fwd/docs/api.md#返回)。
 
+## Direct Launch
+
+[示例](examples/test_direct_chunk_kda_fwd_fused.cpp) 依次调用三个入口。调用方按上表预分配输出缓冲区。
+
+| 入口 | 对应 TilingKey | 中间输出 |
+| --- | --- | --- |
+| `chunk_kda_fwd_fused_direct` | 0 | 无 |
+| `chunk_kda_fwd_fused_scores_direct` | 2 | `aqk, akk` |
+| `chunk_kda_fwd_fused_export_direct` | 1 | `aqk, akk, gk, qg, kg, vNew, h`，可另存五个反向张量 |
+
+全量导出时，若需要 `qHat, kHat, qRstd, kRstd, betaEff`，在拷贝 tiling 前设置
+`plan.tiling.exportSavedValues = 1` 并提供全部五个地址。默认值为 0，这五个地址可传 `nullptr`。
+
 ## 源码位置
 
 - `op_host/chunk_kda_fwd_fused_def.cpp`：算子原型。
