@@ -43,7 +43,13 @@ python -m unittest tests/operators/flashgdn_fwd/test_flashgdn_stable_bridge.py -
 
 | 平台 | 输入 | 精度 | 性能 | workspace | 确定性 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| ascend910b | BSND、BNSD、TND、NTD | O/HT 与 CPU 标杆逐元素或阈值对比 | 固定输入多轮 Task Duration | 记录 GetWorkspaceSize | 重复调用输出哈希 | 待实机回填 |
-| ascend910_93 | BSND、BNSD、TND、NTD | O/HT 与 CPU 标杆逐元素或阈值对比 | 固定输入多轮 Task Duration | 记录 GetWorkspaceSize | 重复调用输出哈希 | 待实机回填 |
+| ascend910b | BSND、BNSD、TND、NTD | 开发对照 66/66；ATK 严格精度 21/66 | 6 组设备耗时均达到 H20 比率要求 | 直接查询、长序列分窗及跨窗回放 | ATK 15/15 | 严格精度及 MSS 未通过 |
+| ascend910_93 | BSND、BNSD、TND、NTD | 未上板 | 未上板 | 编译期规划测试 | 未上板 | 仅编译打包 |
 
 每条设备回执需保留源码 commit、构建产物、输入 shape/layout、返回码、误差阈值、workspace 和原始计时。非法 shape、dtype、layout、cu_seqlens 组合需同时断言参数错误码和结构化错误文本。
+
+### 检视修复版回归（`d323ef197`）
+
+2026-12-31，910B3，CANN 9.2.0-beta.2。对比 `5a363f075`，相同 950 组常规与长序列输入的 4,883 个非空输出逐字节一致。另测正增量、极小 softplus 与 `cu_seqlens` 视图三类反例，旧版错误、新版符合手算或同值列表对照。两张卡各 864 组开关与布局组合通过开发对照；不计作独立的 1,728 个输入配置。
+
+在同一张空闲卡上按基线、候选、候选、基线顺序分进程加载，四轮每组各预热 2 次、计时 10 次，比较每版 20 个设备样本的算术均值。六个模型和六个附加场景中，最大耗时增加 0.046% 以内。详见 [ATK 用例、路由和失败范围](../../../../../../tests/atk/flashgdn_fwd/README.md#验证状态)。这条性能结论不替代精度和内存检查。
