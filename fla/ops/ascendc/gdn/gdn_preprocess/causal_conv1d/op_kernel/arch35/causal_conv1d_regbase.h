@@ -210,6 +210,9 @@ __aicore__ inline void ComputeUpdateWindowRegbase(LocalTensor<T> window, LocalTe
     __ubuf__ T *biasAddr = (__ubuf__ T *)bias.GetPhyAddr();
     __ubuf__ T *outAddr = (__ubuf__ T *)out.GetPhyAddr();
 
+    // Accumulate W=4 from oldest to newest to preserve FP32 rounding of cancelling taps.
+    constexpr int32_t firstRow = kWidth == 4 ? kMaxWidth - kWidth : kMaxWidth - 1;
+    constexpr int32_t rowStep = kWidth == 4 ? 1 : -1;
     uint16_t colLoopTimes = static_cast<uint16_t>(Ceil(dataCount, REGBASE_VECTOR_LENGTH));
     __VEC_SCOPE__
     {
@@ -244,42 +247,40 @@ __aicore__ inline void ComputeUpdateWindowRegbase(LocalTensor<T> window, LocalTe
             }
             for (uint16_t t = 0; t < winLen; ++t) {
                 LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
-                    tokenT, winAddr + ((kMaxWidth - 1) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                    tokenT, winAddr + (firstRow + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
                 Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
                 if constexpr (kWidth == 2) {
                     Mul(accF, tokenF, weight1F, pregLoop);
                 } else if constexpr (kWidth == 3) {
                     Mul(accF, tokenF, weight2F, pregLoop);
                 } else {
-                    Mul(accF, tokenF, weight3F, pregLoop);
+                    Mul(accF, tokenF, weight0F, pregLoop);
                 }
                 LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
-                    tokenT, winAddr + ((kMaxWidth - 2) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                    tokenT, winAddr + (firstRow + rowStep + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
                 Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
                 if constexpr (kWidth == 2) {
                     Mul(tmpF, tokenF, weight0F, pregLoop);
-                } else if constexpr (kWidth == 3) {
-                    Mul(tmpF, tokenF, weight1F, pregLoop);
                 } else {
-                    Mul(tmpF, tokenF, weight2F, pregLoop);
+                    Mul(tmpF, tokenF, weight1F, pregLoop);
                 }
                 Add(accF, accF, tmpF, pregLoop);
                 if constexpr (kWidth >= 3) {
                     LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
-                        tokenT, winAddr + ((kMaxWidth - 3) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                        tokenT, winAddr + (firstRow + 2 * rowStep + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
                     Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
                     if constexpr (kWidth == 3) {
                         Mul(tmpF, tokenF, weight0F, pregLoop);
                     } else {
-                        Mul(tmpF, tokenF, weight1F, pregLoop);
+                        Mul(tmpF, tokenF, weight2F, pregLoop);
                     }
                     Add(accF, accF, tmpF, pregLoop);
                 }
                 if constexpr (kWidth >= 4) {
                     LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
-                        tokenT, winAddr + (0 + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                        tokenT, winAddr + (firstRow + 3 * rowStep + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
                     Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
-                    Mul(tmpF, tokenF, weight0F, pregLoop);
+                    Mul(tmpF, tokenF, weight3F, pregLoop);
                     Add(accF, accF, tmpF, pregLoop);
                 }
                 if constexpr (kHasBias) {

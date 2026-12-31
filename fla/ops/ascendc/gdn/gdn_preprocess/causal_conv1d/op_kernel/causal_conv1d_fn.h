@@ -43,17 +43,11 @@ public:
         this->hasInitialStateBoolGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(hasInitialState));
         this->yGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(y));
         if (tilingData->hasInitStateWorkspace != 0) {
-            const uint64_t syncElems =
-                static_cast<uint64_t>(GetBlockNum()) * INIT_STATE_SYNCALL_NEED_SIZE;
-            const uint64_t syncBytes = syncElems * sizeof(int32_t);
             const uint64_t workspaceElems =
                 static_cast<uint64_t>(tilingData->batch) *
                 static_cast<uint64_t>(tilingData->width - 1) *
                 static_cast<uint64_t>(tilingData->dim);
-            this->initStateSyncGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspace), syncElems);
-            auto *workspaceBytes = reinterpret_cast<__gm__ uint8_t *>(workspace);
-            this->initStateWorkspaceGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(workspaceBytes + syncBytes),
-                                                        workspaceElems);
+            this->initStateWorkspaceGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(workspace), workspaceElems);
         }
         this->InitSharedBuffersAndEvents();
     }
