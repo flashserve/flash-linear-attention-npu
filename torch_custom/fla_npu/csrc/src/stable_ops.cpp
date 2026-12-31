@@ -53,6 +53,7 @@
 #include "stable_recurrent_gated_delta_rule.cpp"
 #include "stable_recurrent_kda.cpp"
 #include "stable_solve_tri.cpp"
+#include "stable_vdn_forward.cpp"
 
 // Build stamp: the md5 of the adapter sources this library was compiled from,
 // injected by csrc/build_stable.py.  fla_npu/ops/ascendc/_stable.py
@@ -135,6 +136,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_chunk_gated_delta_rule_bwd_dhu);
   m.def(kSchema_chunk_gated_delta_rule_fwd);
   m.def(kSchema_solve_tri);
+  m.def(kSchema_vdn_forward);
   m.def(kSchema_chunk_gated_delta_rule_fwd_prepare);
   m.def(kSchema_chunk_gated_delta_rule_bwd_finalize);
   m.def(kSchema_chunk_kda_bwd);
@@ -223,6 +225,8 @@ static void register_implementations(StableLibrary& m) {
           run_npu_chunk_gated_delta_rule_fwd>);
   m.impl("npu_solve_tri",
          &fla_npu_stable::stable::boxed_adapter<run_npu_solve_tri>);
+  m.impl("npu_vdn_forward",
+         &fla_npu_stable::stable::boxed_adapter<run_npu_vdn_forward>);
   m.impl(
       "npu_chunk_gated_delta_rule_fwd_prepare",
       &fla_npu_stable::stable::boxed_adapter<
