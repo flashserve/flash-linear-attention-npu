@@ -38,7 +38,9 @@
     "npu_chunk_kda_bwd_finalize",
     "npu_merge_fwd_bwd_kernel",
     "npu_kda_gate_cumsum",
-    "npu_recurrent_kda"
+    "npu_recurrent_kda",
+    "npu_mega_recurrent_kda",
+    "npu_mega_recurrent_kda_metadata"
   ],
   "dispatch_arguments": {
     "npu_recurrent_gated_delta_rule": [
@@ -977,6 +979,16 @@
           "_current_stream_ptr()"
         ]
       }
+    ],
+    "npu_mega_recurrent_kda_metadata": [
+      {
+        "op": "npu_mega_recurrent_kda_metadata",
+        "expressions": [
+          "cu_seqlens",
+          "tokens",
+          "_current_stream_ptr()"
+        ]
+      }
     ]
   },
   "public_signatures": {
@@ -1131,6 +1143,10 @@
     "npu_recurrent_kda": {
       "arguments": "q, k, v, g, beta, initial_state=None, *, cu_seqlens=None, ssm_state_indices=None, A_log=None, dt_bias=None, num_accepted_tokens=None, layout='BSND', scale=None, output_final_state=False, inplace_final_state=True, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, safe_gate=False, lower_bound=None, state_v_first=False",
       "return": null
+    },
+    "npu_mega_recurrent_kda_metadata": {
+      "arguments": "cu_seqlens, tokens",
+      "return": null
     }
   },
   "inspect_signatures": {
@@ -1209,7 +1225,8 @@
     "npu_kda_gate_cumsum": "(g, chunk_size, *, A_log=None, dt_bias=None, cu_seqlens=None, use_gate_in_kernel=False, safe_gate=False, lower_bound=None)",
     "kda_gate_cumsum": "(g, chunk_size, *, A_log=None, dt_bias=None, cu_seqlens=None, use_gate_in_kernel=False, safe_gate=False, lower_bound=None)",
     "npu_recurrent_kda": "(q, k, v, g, beta, initial_state=None, *, cu_seqlens=None, ssm_state_indices=None, A_log=None, dt_bias=None, num_accepted_tokens=None, layout='BSND', scale=None, output_final_state=False, inplace_final_state=True, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, safe_gate=False, lower_bound=None, state_v_first=False)",
-    "recurrent_kda": "(q, k, v, g, beta, initial_state=None, *, cu_seqlens=None, ssm_state_indices=None, A_log=None, dt_bias=None, num_accepted_tokens=None, layout='BSND', scale=None, output_final_state=False, inplace_final_state=True, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, safe_gate=False, lower_bound=None, state_v_first=False)"
+    "recurrent_kda": "(q, k, v, g, beta, initial_state=None, *, cu_seqlens=None, ssm_state_indices=None, A_log=None, dt_bias=None, num_accepted_tokens=None, layout='BSND', scale=None, output_final_state=False, inplace_final_state=True, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, safe_gate=False, lower_bound=None, state_v_first=False)",
+    "npu_mega_recurrent_kda_metadata": "(cu_seqlens, tokens)"
   },
   "internal_l0_signatures": {
     "ChunkGdnBwdIntra": {

@@ -1,0 +1,470 @@
+[
+  {
+    "id": 0,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_n6_t16_bsh",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"n6_t16_bsh\",\"lengths\":[4,4,4,4],\"heads\":6,\"layout\":\"BSH\",\"conv\":\"shared\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 1,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_n6_ragged",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"n6_ragged\",\"lengths\":[1,2,3,4],\"heads\":6,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_cross",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"cross\",\"lengths\":[63,4],\"heads\":6,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_n12_long_bsh",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"n12_long_bsh\",\"lengths\":[129],\"heads\":12,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_slot_gaps",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"slot_gaps\",\"lengths\":[5,3,8],\"heads\":6,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_main_bsh",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"main_bsh\",\"lengths\":[4,4,4,4,4,4,4,4],\"heads\":96,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 6,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_main_th",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"main_th\",\"lengths\":[4,4,4,4,4,4,4,4],\"heads\":96,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 7,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_dcp_n12",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"dcp_n12\",\"lengths\":[32,64,32],\"heads\":12,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 8,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_dcp_empty_bt",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"dcp_empty_bt\",\"lengths\":[0,16,0,16,0],\"heads\":6,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  }
+]
