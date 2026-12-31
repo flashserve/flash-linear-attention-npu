@@ -38,17 +38,31 @@ def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: boo
     calc_dtype = _calc_dtype(dtype_name, high_precision)
     seed = int(spec.get("seed", 20260817))
     B, T, D, W = (int(spec[x]) for x in ("B", "T", "D", "W"))
+
     def sample(shape, seed_offset, periodic_offset):
         if spec.get("input_pattern") != "periodic37":
             return _randn(shape, dtype_name, calc_dtype, device, seed + seed_offset)
         values = torch.arange(math.prod(shape), dtype=torch.float32) + seed % 37 + periodic_offset
         return ((values.remainder(37) - 18) / 64).reshape(shape).to(device=device, dtype=calc_dtype)
 
-    inputs = {
-        "x": sample((B, T, D), 1, 9),
-        "weight": sample((W, D), 2, 11),
-        "dy": sample((B, T, D), 3, 17),
-    }
+    if spec.get("input_pattern") == "cancel_pair":
+        # 长序列抵消输入：首行 +big、末行 -big，其余行为 big*2^-26（低于 fp32 累加 half-ULP，
+        # 线性累加会被吞掉），16 行树形归约可保留这些小值。
+        big = 2.0 ** 20 if dtype_name == "bf16" else 2.0 ** 15
+        dy = torch.full((B, T, D), big * 2.0 ** -26, dtype=calc_dtype, device=device)
+        dy[:, 0, :] = big
+        dy[:, -1, :] = -big
+        inputs = {
+            "x": torch.ones((B, T, D), dtype=calc_dtype, device=device),
+            "weight": torch.ones((W, D), dtype=calc_dtype, device=device),
+            "dy": dy,
+        }
+    else:
+        inputs = {
+            "x": sample((B, T, D), 1, 9),
+            "weight": sample((W, D), 2, 11),
+            "dy": sample((B, T, D), 3, 17),
+        }
     if spec.get("with_y", False) or spec.get("activation", 0):
         # Construct the same quantized preactivation for the DUT and both references.
         x, weight = inputs["x"].cpu().float(), inputs["weight"].cpu().float()
