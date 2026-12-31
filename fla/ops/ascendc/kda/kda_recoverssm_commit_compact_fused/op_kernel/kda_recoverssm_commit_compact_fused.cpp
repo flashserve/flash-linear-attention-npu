@@ -21,6 +21,15 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     (void)usrWorkspace;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    // Wave 0（5 路页表头 + 整核 ICache 预热）：与 GET_TILING_DATA 的 0.70 us 往返并行；ACLNN/Tiling 已保证输入非空。
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(stateRef), 0);
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(correctionRef), 0);
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(convRef), 0);
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(keyRef), 0);
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(decayRef), 0);
+    ICachePreLoad(7);
+#endif
     REGISTER_TILING_DEFAULT(KdaRecoverssm::CommitTiling);
     GET_TILING_DATA(data, tiling);
     // 空缓存没有可提交的 token，避免在绑定页表后继续读取请求向量。
@@ -28,6 +37,15 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
         return;
     }
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    // Wave 1（<= 6 MSHR）：与 InitSocState + CommitKernel 构造并行预取请求元数据向量。
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(stateCommitLens), 0);
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(stateIndices), 0);
+    dc_preload(reinterpret_cast<__gm__ uint64_t *>(finalIndices), 0);
+    if (data.alignMode != 0) {
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(boundaryCommit), 0);
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(boundaryIndices), 0);
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(boundaryLens), 0);
+    }
     InitSocState();
 #endif
     CommitKernel<KERNEL_MODE> op;
