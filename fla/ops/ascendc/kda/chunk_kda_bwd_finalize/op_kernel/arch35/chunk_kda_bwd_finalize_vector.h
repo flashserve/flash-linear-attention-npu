@@ -15,7 +15,7 @@ using namespace AscendC::MicroAPI;
 
 // A power-of-two shift keeps rebased products normal during Cube accumulation
 // at saturated gates. Undo it only after restoring the per-band factor.
-constexpr float KDA_FINALIZE_LOCAL_SCALE = 65536.0f;
+constexpr float KDA_FINALIZE_LOCAL_SCALE = 0x1p-7f;
 constexpr float KDA_FINALIZE_LN2 = 0.6931471805599453f;
 constexpr CastTrait KDA_FINALIZE_FP32_TO_BF16_RNE = {
     RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::MERGING,
@@ -554,7 +554,25 @@ __simd_vf__ inline void FinalizeStage4VF(
 // produced directly in NZ order for contiguous UB-to-L1 copies.
 #include "chunk_kda_bwd_finalize_intra.h"
 
-template <typename BetaT>
+// Build h(row) and its band-relative gate offsets once for all 64 lanes.
+constexpr CastTrait FINALIZE_SHIFT_CAST = {
+    RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+__simd_callee__ inline void FinalizeIntraShifts(RegTensor<int32_t> &h, RegTensor<float> &offsets,
+                                               MaskReg &mask, uint16_t begin, uint16_t rows)
+{
+    RegTensor<int32_t> band, delta;
+    Arange(h, int32_t(0));
+    ShiftRights(band, h, int16_t(5), mask);
+    ShiftRights(h, h, int16_t(3), mask);
+    Muls(h, h, int32_t(20), mask);
+    Muls(band, band, int32_t(52), mask);
+    Sub(h, h, band, mask);
+    const int32_t mid = 28 * (begin / 32U) + 10 * ((rows - 1U) / 8U);
+    Adds(delta, h, -mid, mask);
+    Cast<float, int32_t, FINALIZE_SHIFT_CAST>(offsets, delta, mask);
+}
+
+template <uint16_t ROW_BEGIN, typename BetaT>
 __simd_vf__ inline void FinalizeStage5VF(
     __ubuf__ FinalizeLocalType *dAkkNd, __ubuf__ FinalizeLocalType *kNegNd,
     __ubuf__ FinalizeLocalType *qPosNd, __ubuf__ FinalizeLocalType *bkPosNd,
@@ -562,7 +580,7 @@ __simd_vf__ inline void FinalizeStage5VF(
     __ubuf__ float *dAkkRaw, __ubuf__ bfloat16_t *q,
     __ubuf__ bfloat16_t *k, __ubuf__ float *g,
     __ubuf__ BetaT *beta, __ubuf__ float *center, uint16_t validRows,
-    uint16_t rowBegin, uint16_t rowEnd)
+    uint16_t rowEnd)
 {
     MaskReg fpMask = CreateMask<float, MaskPattern::ALL>();
     MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
@@ -574,13 +592,28 @@ __simd_vf__ inline void FinalizeStage5VF(
     MaskReg one = CreateMask<float, MaskPattern::VL1>();
     RegTensor<uint32_t> nzIndex;
     FinalizeLocalNzIndex(nzIndex, fpMask);
+    RegTensor<float> offsets;
+    RegTensor<int32_t> h, base;
+    FinalizeIntraShifts(h, offsets, fpMask, ROW_BEGIN, rowEnd - ROW_BEGIN);
+    // Encode 2^(h[j]-h[i]-7) in the FP32 exponent field.
+    ShiftLefts(h, h, int16_t(23), fpMask);
+    Adds(base, h, int32_t((127 - 7) << 23), fpMask);
     for (uint16_t row = 0; row < validRows; ++row) {
+        RegTensor<uint32_t> index;
+        RegTensor<float> offset;
+        Duplicate(index, static_cast<uint32_t>(row), fpMask);
+        Gather(offset, offsets, index);
         const uint32_t matrixOffset =
             static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
-        if (rowBegin == 0) {
+        if constexpr (ROW_BEGIN == 0) {
             RegTensor<float> raw0;
             LoadAlign(raw0, dAkkRaw + matrixOffset);
-            Muls(raw0, raw0, -KDA_FINALIZE_LOCAL_SCALE, fpMask);
+            RegTensor<int32_t> bits;
+            Gather(bits, h, index);
+            Sub(bits, base, bits, fpMask);
+            auto &factor = reinterpret_cast<RegTensor<float> &>(bits);
+            Mul(raw0, raw0, factor, fpMask);
+            Muls(raw0, raw0, -1.f, fpMask);
             uint32_t lowerCount = row;
             MaskReg lower = UpdateMask<float>(lowerCount);
             Select(raw0, raw0, zero, lower);
@@ -591,7 +624,7 @@ __simd_vf__ inline void FinalizeStage5VF(
             DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(diagonal + row, diag, one);
             LoadAlign(value, dAqk + matrixOffset);
             Select(value, value, zero, lower);
-            Muls(value, value, KDA_FINALIZE_LOCAL_SCALE, fpMask);
+            Mul(value, value, factor, fpMask);
             Scatter(dAqkOut + row * 8, value, nzIndex, fpMask);
         }
 
@@ -608,6 +641,8 @@ __simd_vf__ inline void FinalizeStage5VF(
         RegTensor<float> kNeg1;
         LoadIn<bfloat16_t, false>(kBf, k + vectorOffset);
         CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
+        Add(e0, e0, offset, fpMask);
+        Add(e1, e1, offset, fpMask);
         // Only pack the causal K range read by the two band GEMMs.
         if (row < rowEnd) {
             Sub(kNeg0, center0, e0, fpMask);
@@ -620,7 +655,7 @@ __simd_vf__ inline void FinalizeStage5VF(
             Mul(kNeg1, kNeg1, k1, fpMask);
             FinalizeStoreLocalPair(kNegNd + row * 8, kNeg0, kNeg1, fpMask, nzIndex);
         }
-        if (row >= rowBegin) {
+        if (row >= ROW_BEGIN) {
             Sub(e0, e0, center0, fpMask);
             Sub(e1, e1, center1, fpMask);
             Muls(e0, e0, KDA_FINALIZE_LN2, fpMask);
@@ -651,14 +686,26 @@ __simd_vf__ inline void FinalizeStage5VF(
     }
 }
 
+template <typename... Args>
+__aicore__ inline void DispatchStage5VF(uint16_t rowBegin, Args... args)
+{
+    static_assert(KDA_FINALIZE_CHUNK == 2 * KDA_FINALIZE_INTRA_ROWS);
+    if (rowBegin == 0) {
+        FinalizeStage5VF<0>(args...);
+    } else {
+        FinalizeStage5VF<KDA_FINALIZE_INTRA_ROWS>(args...);
+    }
+}
+
 // Stage7 consumes the FP32 Cube result, writes the final BF16 dq, and updates
 // dg_base in FP32 for the later K and gate stages.  The band factor is
 // computed once and retained in the band-local scratch for Stage9.
+template <bool HAS_QK_L2_NORM>
 __simd_vf__ inline void FinalizeStage7VF(
     __ubuf__ bfloat16_t *dqOut, __ubuf__ float *dgBase,
     __ubuf__ float *dqLocalRaw, __ubuf__ float *dqBase,
     __ubuf__ float *g, __ubuf__ float *center, __ubuf__ bfloat16_t *q,
-    __ubuf__ float *qRstd, uint32_t hasQkL2Norm, uint16_t validRows,
+    __ubuf__ float *qRstd, uint16_t validRows,
     __ubuf__ float *diagonal, __ubuf__ bfloat16_t *k, __ubuf__ float *bandExp)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
@@ -667,6 +714,10 @@ __simd_vf__ inline void FinalizeStage7VF(
     RegTensor<float> center0;
     RegTensor<float> center1;
     LoadAlign<float, LoadDist::DIST_DINTLV_B32>(center0, center1, center);
+    // Stage7 uses band-local rows, so the band's constant shift cancels.
+    RegTensor<int32_t> h;
+    RegTensor<float> offsets;
+    FinalizeIntraShifts(h, offsets, fpMask, 0, validRows);
     for (uint16_t row = 0; row < validRows; ++row) {
         const uint32_t offset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
         RegTensor<float> raw0;
@@ -679,6 +730,12 @@ __simd_vf__ inline void FinalizeStage7VF(
             raw0, raw1, dqLocalRaw + offset);
         // Restore the band factor before combining gradients.
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(exp0, exp1, g + offset);
+        RegTensor<uint32_t> index;
+        RegTensor<float> shift;
+        Duplicate(index, static_cast<uint32_t>(row), fpMask);
+        Gather(shift, offsets, index);
+        Add(exp0, exp0, shift, fpMask);
+        Add(exp1, exp1, shift, fpMask);
         Sub(exp0, exp0, center0, fpMask);
         Sub(exp1, exp1, center1, fpMask);
         Muls(exp0, exp0, KDA_FINALIZE_LN2, fpMask);
@@ -727,7 +784,7 @@ __simd_vf__ inline void FinalizeStage7VF(
         Add(dq0, dq0, k0, fpMask);
         Add(dq1, dq1, k1, fpMask);
 
-        if (hasQkL2Norm != 0U) {
+        if constexpr (HAS_QK_L2_NORM) {
             RegTensor<float> dot;
             RegTensor<float> rstd;
             Mul(product0, dq0, q0, fpMask);
@@ -750,6 +807,16 @@ __simd_vf__ inline void FinalizeStage7VF(
         RegTensor<bfloat16_t> packed;
         FinalizeCastBf16(packed, dq0, dq1, fpMask);
         StoreAlign(dqOut + offset, packed, bfMask);
+    }
+}
+
+template <typename... Args>
+__aicore__ inline void DispatchStage7VF(bool hasQkL2Norm, Args... args)
+{
+    if (hasQkL2Norm) {
+        FinalizeStage7VF<true>(args...);
+    } else {
+        FinalizeStage7VF<false>(args...);
     }
 }
 
@@ -1529,7 +1596,7 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()) + rowBegin * 128,
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
             rowEnd - rowBegin);
-        FinalizeStage5VF(
+        DispatchStage5VF(rowBegin,
             reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAkkNd.GetPhyAddr()),
             reinterpret_cast<__ubuf__ FinalizeLocalType *>(kNegNd.GetPhyAddr()),
             reinterpret_cast<__ubuf__ FinalizeLocalType *>(qPosNd.GetPhyAddr()),
@@ -1543,7 +1610,7 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
             reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
-            static_cast<uint16_t>(chunk.validRows), rowBegin, rowEnd);
+            static_cast<uint16_t>(chunk.validRows), rowEnd);
         if (chunk.validRows < KDA_FINALIZE_CHUNK) {
             FinalizeStage5TailVF(
                 reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAqkNd.GetPhyAddr()),
@@ -1727,7 +1794,7 @@ private:
         AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(
             KDA_FINALIZE_DQ_LOCAL_READY_BASE + slot);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
-        FinalizeStage7VF(
+        DispatchStage7VF(tiling_->hasQkL2Norm != 0U,
             reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(result.GetPhyAddr()),
@@ -1735,7 +1802,7 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), tiling_->hasQkL2Norm, rows,
+            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), rows,
             reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(bandExp.GetPhyAddr()));
