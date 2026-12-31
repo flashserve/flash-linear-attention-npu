@@ -177,19 +177,27 @@ chunk32 使用自己的 `ChunkKdaFwdFusedTilingData` 与默认 TilingKey，kerne
 
 ### 128-token group 与任务划分
 
-kernel 常量 `chunk_size=32`、`tokens_per_group=4*chunk_size=128`：一个流水 group 包含
-4 个 32-token chunk，dense group 数为 `ceil(T/128)`，varlen 则逐序列计算。AIC:AIV 为
+一个流水 group 包含 4 个 32-token chunk。H1U2 处理一个 head 的 128 行，H2U1 处理两个
+head 各 64 行，每条序列分别执行 `ceil(T/128)` 或 `ceil(T/64)` 轮。AIC:AIV 为
 1:2，两个 AIV subcore 按以下方式分担一个 group：
 
 - q/k/g/beta prepare 每次由一个 subcore 处理一个完整 32-token chunk；一个 group 内每个
-  subcore 处理两个 chunk，subcore 0/1 分别对应行区间 0–31、64–95 与 32–63、96–127。
+  subcore 处理两个 chunk。每 64 行由 subcore 0/1 分别处理前后 32 行。
 - v 修正和 o 写回按每个 chunk 的 16 行半块分给两个 subcore。
 - state 按 K 维分成两个 64 行半幅，每个 subcore 独立持有和更新 `64x128`。
 
 host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 为 `B*HV` 个，varlen 为
-`nSeq*HV` 个。`blockDim=min(taskCount, aicCoreNum)`，AIC 与 AIV 都以
-`task=get_block_idx(); task+=blockNum` 静态步进领取任务。GVA 中 q/k head 由 value-head 任务号
+`nSeq*HV` 个。`blockDim=min(taskCount, aicCoreNum)`。每个核在同一序列内将相邻 head
+两两配对执行 H2U1，剩余单头执行 H1U2。GVA 中 q/k head 由 value-head 任务号
 除以 `qkGroup=HV/H` 映射；`A_log/dt_bias` 始终按真实 `HV` 寻址，batch 间共享参数。
+
+序列 `seq` 从核 `(seq * hvNumReal) % blockDim` 开始分配。每核先分到 `hvNumReal / blockDim`
+个 head（整除），前 `hvNumReal % blockDim` 个核各多分 1 个。例如每条序列有 6 个 head、启动 4 个核时：
+
+| 序列 | H0、H1（H2U1） | H2、H3（H2U1） | H4（H1U2） | H5（H1U2） |
+| --- | --- | --- | --- | --- |
+| 0 | 核 0 | 核 1 | 核 2 | 核 3 |
+| 1 | 核 2 | 核 3 | 核 0 | 核 1 |
 
 dense、TND varlen、NTD varlen 分别使用 tiling `varlenMode=0/1/2`。varlen 的
 `cu_seqlens` 由 host 校验并非递减、首项为 0、末项为 `T_total`；kernel 直接从 GM 逐任务解析 `[tok0,tok1)`，所以 varlen 的 group 数不由 host 的
@@ -203,74 +211,69 @@ NTD 也固定为 sequence-major TND `[T_total,HV,V]`。
 
 ### AIC/AIV Stage 职责
 
-`chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录
-`op_kernel/arch35/chunk_kda_fwd_fused/`，分别按 CUBE/VEC pass 编译实现。
+`chunk_kda_fwd_fused/op_kernel/chunk_kda_fwd_fused.cpp` 直接调用同目录下的
+`arch35/chunk_kda_fwd_32.h`，H1U2 和 H2U1 的流水排布见 `arch35/schedule.h`。
 AIC 使用裸 `mmad/fixpipe`，AIV 使用 MicroAPI；AIC 不读写 q/k/v/g/beta/state/o 的业务 GM，
 这些 GM I/O 和 state 常驻均由 AIV 负责。两侧的 Stage 名称直接对应软件流水函数，而不是
 多次 L0 launch。
 
 | Stage 族 | 执行侧 | 职责与数据边界 |
 | --- | --- | --- |
-| `stage_prepare_g*` | AIV | 装载 raw g/q/k/beta，处理尾行；完成 safe gate、chunk-local gate 累计、beta sigmoid 和 q/k L2 normalization。归一化 q/k 写回 BF16 UB。 |
-| `stage_prepare_qplus_kplus_kminus_kres*`、`stage_qplus_kplus*`、`stage_kminus_kres*` | AIV | 生成 qPlus/qPlusB、kPlus/kPlusB、kMinus、kRes，并以 BF16 NZ tile 经 UB→L1 交给 AIC。 |
+| `stage_prepare_g*` | AIV | 预取 raw g/q/k/beta，处理尾行；完成 safe gate、chunk-local gate 累计、beta sigmoid 和 q/k L2 归一化系数计算。 |
+| `stage_prepare_qplus_kplus_kminus_kres*`、`stage_qplus_kplus*`、`stage_kminus_kres*` | AIV | 在 FP32 寄存器中归一化 q/k，生成 qPlus/qPlusB、kPlus/kPlusB、kMinus、kRes，并以 BF16 NZ tile 经 UB→L1 交给 AIC。 |
 | `stage_l0ab_kplus_kminus*`、`stage_kplus_kminus*`、`stage_ub_kplus_kminus*` | AIC | L1→L0A/L0B，计算 kd/ki 与 qd/ki 矩阵乘；L0C 以 FP32 累积，乘积以 FP32 fixpipe 到 UB。 |
 | `stage_tril*`、`stage_tril_inv*`、`stage_masked_qk*` | AIV | 消费 FP32 乘积，完成 beta 缩放、严格下三角/单位阵构造、FP32 分块求逆及 masked qk 准备；供后续 mmad 的操作数转为 BF16。 |
-| `stage_kplus_qplus_score*`、`stage_ub_kds*` | AIC | 以 L1 中的 state 计算 k/q 与 state 的 score；k@state score 以 BF16 交给 AIV 做 value 修正。 |
-| `stage_v_corr*` | AIV | 计算修正后的 v，处理尾行，并将结果送到 L1。 |
+| `stage_kplus_qplus_score*`、`stage_ub_kds*` | AIC | 以 L1 中的 state 计算 k/q 与 state 的 score；k@state score 以 FP32 交给 AIV 做 value 修正。 |
+| `stage_v_corr*` | AIV | 用 FP32 的 k@state score 修正 v，处理尾行，并将结果送到 L1。 |
 | `stage_state_acc*`、`stage_l1_y*` | AIC | 计算下三角矩阵与修正 v 的乘积 y/stateAcc，结果转 BF16 L1 供 output/state 更新复用。 |
 | `stage_iter_out*`、`stage_ub_1_iter*` | AIC | 累加 masked qk@y 到 attention out，并计算 kRes@y 的 state 增量；out 转 BF16 UB，state 增量保持 FP32 UB。 |
-| `stage_iter_partial*`、`stage_iter_final*`、`stage_s1*` | AIV | 以 FP32 完成 state 衰减与增量加法，再写回 BF16 UB state；将本 group state 送到 L1 供后续 score 使用。 |
+| `stage_iter_partial*`、`stage_iter_final*`、`stage_s1*` | AIV | 以 FP32 完成 state 衰减与增量加法，更新 UB 常驻的 FP32 state；将 BF16 快照送到 L1 供后续 score 使用。 |
 | `stage_out1*` | AIV | 等待 AIC out UB ready，按有效行钳制并写出 BF16 o；varlen 按 TND 公开布局寻址。 |
 | `stage_ub_gamma*` | AIC | 将 AIV 送到 L1 的 FP32 gamma/beta 分发到两个 AIV 的 UB。 |
 
 AIC 和 AIV 都按 prologue、steady、drain 组织跨 group 流水；Stage 的 `iter` 条件表达相邻
 group 的生产/消费重叠，而不是数学上的额外递推。
+`stage_prepare_g_prefetch` 在启动时预取首轮输入，稳态下在当前槽位用完后预取下一轮的 g/q/k/beta。
 
 ### FP32 中间量与 BF16 cast 边界
 
-`vec_prepare_qplus_kplus_kminus_kres` 的输入是已归一化并存为 BF16 的 q/k，以及 FP32 的
-gate/cumsum/gamma。函数先显式将 q/k 从 BF16 cast 到 FP32；qPlus（含 scale）、kPlus、
+`stage_prepare_qplus_kplus_kminus_kres` 将 BF16 q/k 转为 FP32，使用 `stage_prepare_g`
+计算的归一化系数完成归一化，省去中间的 BF16 舍入。qPlus（含 scale）、kPlus、
 kMinus、kRes 及其后半 chunk 的 anchor 运算全部在 FP32 寄存器中完成。只有最终写入 UB
 时才 cast 回 BF16 并组包，随后以 16-bit NZ tile 搬到 L1。换言之，这些名字表示的是
 “FP32 计算、BF16 输入/输出边界”的中间量，不是全程 BF16 算术。
 
 AIC 接收 BF16 L0A/L0B 操作数，mmad 在 FP32 L0C 累积。跨回 AIV 时，kd/ki、qd/ki 乘积和
-state `score_delta` 采用 FP32 NoQuant fixpipe；attention out 与 k@state score 则在 fixpipe
-边界转为 BF16。state 常驻 UB 为 BF16 NZ，但每轮更新先转 FP32，完成 gamma 乘法与 FP32
-增量加法后再转回 BF16。
+state `score_delta`、k@state score 采用 FP32 NoQuant fixpipe，attention out 在 fixpipe 边界转为 BF16。
 
 ### state、workspace 与跨核 flag 协议
 
-每个任务开始，AIV 将公开的 FP32 ND initial state 转为 BF16 NZ，或在未提供时清零；每个
-AIV subcore 的 `64x128` 半幅常驻 UB slot 23。state 在 group 间复用，并通过 UB→L1 提供给
-AIC；末组完成后才聚集、转回 FP32 ND 并写 final state。final state 的暂存借用输入 UB 区，
-写回后以 MTE3→V 自排干，避免下一任务装载覆盖暂存区。公开 state 仍是
+每个任务开始，AIV 装载 FP32 ND initial state，或在未提供时清零。每个 AIV subcore 为每个
+head 常驻一份 `64x128` FP32 state，跨 group 复用。BF16 快照通过 UB→L1 提供给 AIC，
+末组完成后写回 FP32 final state。公开 state 仍是
 `[N,HV,K,V]` FP32；Python 的 `state_v_first=true` 在进入 L2 前后转置，fused L2/L0 只接收
 K-first。
 
-生产路径不需要 GM workspace：`chunk_kda_fwd_fused_tiling.cpp` 将 workspace size 置 0。kernel ABI
-中的 `workspace` 仅接到 `tmp_gm` 供已注释的 debug dump 使用，正常 Stage 不通过它交换
-中间量；中间数据驻留 UB/L1/L0，跨核生命周期由 flag 保证。
+生产路径不需要 GM workspace，中间数据驻留 UB/L1/L0，跨核生命周期由 flag 保证。
 
-两侧 `SyncCV` 使用相同的 flag type。生产侧直接 `CrossCoreSetFlag`，消费侧的“伪 Set”先
-按 buffer id 记录到软件 FIFO，真正 `WaitIntraBlock` 时排干 FIFO 并执行
-`CrossCoreWaitFlag`。主要协议如下：
+两侧 `SyncCV` 使用相同的 flag type。同步队列已在调度中展开，生产侧直接执行
+`CrossCoreSetFlag`，消费侧按调度顺序执行 `CrossCoreWaitFlag`。主要协议如下：
 
 | flag type | 方向 | 保护的资源/生命周期 |
 | --- | --- | --- |
 | `FIXtoMTE3_UBReady` (2) | AIC FIX → AIV MTE3 | out UB 已生成，可写 GM。 |
-| `FIXtoV_UBReady` (3) | AIC FIX → AIV V | FP32 乘积/score_delta 或 BF16 score UB 已可读。 |
+| `FIXtoV_UBReady` (3) | AIC FIX → AIV V | FP32 乘积、score_delta 或 k@state score 已写入 UB。 |
 | `MTE1toV_UBReady` (5) | AIC MTE1 → AIV V | gamma/beta 已由 L1 送到 UB。 |
 | `VtoFIX_UBRelease` (6) | AIV V → AIC FIX | AIV 已消费 fixpipe UB，可复用。 |
 | `VtoMTE1_UBRelease` (8) | AIV V → AIC MTE1 | gamma/beta UB 已消费。 |
 | `MTE3toMTE1_L1Ready` (9) | AIV MTE3 → AIC MTE1 | q/k 派生量、state、v_corr 等 UB→L1 已完成。 |
+| `MTE3toMTE1_UBRelease` (11) | AIV MTE3 → AIC MTE1 | H1U2 在搬运结束后释放可复用的 beta 或 gamma 槽。 |
 | `MTE1toMTE3_L1Release` (12) | AIC MTE1 → AIV MTE3 | L0 装载已消费 L1 tile，AIV 可覆盖。 |
 | `MTE3toFIX_UBRelease` (14) | AIV MTE3 → AIC FIX | out UB 已写 GM，可复用。 |
 
 AIC 向两个 AIV 分别 set 基础 id 与 id+16，并在反向等待两个 id；每个 AIV subcore 各 set
-一次、各 wait 自己一侧。部分 type 以计数奇偶切换相邻 flag id，配合 FIFO 防止流水覆盖。
-`FIXtoMTE3_L1Release` (0) 与 `MTE3toMTE1_UBRelease` (11) 虽有定义，但当前 fused kernel
-未使用，不属于实际 Stage 协议。
+一次、各 wait 自己一侧。部分 type 每 15 次切换相邻 flag id。
+切换任务前，`FinishTask()` 使用 flag 11 和 2 完成核组内握手，再复用 UB 和 L1。
 
 ### chunk32 验证矩阵与验收记录
 

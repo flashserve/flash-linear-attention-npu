@@ -44,7 +44,7 @@ inline bool MakeChunkKdaFwdFusedPlan(
     return optiling::BuildChunkKdaFwdFusedPlan(
         headNum, hvNum, hvReal, seqLen, scale, lowerBound,
         hasInitialState, outputFinalState, isVarlen, nSeq,
-        headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, plan);
+        headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, platform->GetCoreNumAic(), plan);
 #endif
 }
 
@@ -52,7 +52,7 @@ inline bool MakeChunkKdaFwdFusedPlan(
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "kernel_operator.h"
-#include "op_kernel/arch35/chunk_kda_fwd_fused/chunk_kda_fwd_32.h"
+#include "op_kernel/arch35/chunk_kda_fwd_32.h"
 #endif
 
 __global__ __mix__(1, 2) __aicore__ void chunk_kda_fwd_fused_direct(
@@ -67,9 +67,7 @@ __global__ __mix__(1, 2) __aicore__ void chunk_kda_fwd_fused_direct(
     AscendC::SetSysWorkspaceForce(workspace);
     KdaForward::Chunk32::Run(
         q, k, v, g, beta, a_log, dt_bias, initial_state, cu_seqlens,
-        nullptr, attn_out, final_state, nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        workspace, tiling);
+        attn_out, final_state, tiling);
 #else
     (void)q; (void)k; (void)v; (void)g; (void)beta; (void)a_log; (void)dt_bias;
     (void)initial_state; (void)cu_seqlens; (void)attn_out; (void)final_state;

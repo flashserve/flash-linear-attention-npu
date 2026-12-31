@@ -5,7 +5,7 @@
 
 namespace optiling {
 
-// 与 op_kernel/arch35/chunk_kda_fwd_fused 的 KdaFd32TilingData 一致。
+// 与 op_kernel/arch35 的 KdaFd32TilingData 一致。
 BEGIN_TILING_DATA_DEF(ChunkKdaFwdFusedTilingData)
 TILING_DATA_FIELD_DEF(uint64_t, nChunks);
 TILING_DATA_FIELD_DEF(uint64_t, scaleBf16);

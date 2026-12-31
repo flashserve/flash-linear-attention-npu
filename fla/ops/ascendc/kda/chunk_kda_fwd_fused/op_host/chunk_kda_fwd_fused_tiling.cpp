@@ -110,7 +110,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
     const uint64_t stateHeads = isVarlen ? nSeq * hvNum : hvNum;
-    const uint64_t taskCount = stateHeads;
 
     const bool hasInitialState = context->GetOptionalInputDesc(INPUT_INITIAL_STATE_IDX) != nullptr;
     if (hasInitialState) {
@@ -151,6 +150,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
 
+    const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
     const bool gIsFp32 = context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT;
     const bool betaIsFp32 = context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT;
@@ -158,7 +158,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     if (!BuildChunkKdaFwdFusedPlan(
             headNum, hvNum, hvReal, seqLen, scale, lowerBound,
             hasInitialState, outputFinalState, isVarlen, nSeq,
-            headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, plan)) {
+            headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, platform.GetCoreNumAic(), plan)) {
         OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "tiling", "invalid", "valid chunk_kda_fwd_fused plan");
         return ge::GRAPH_FAILED;
     }

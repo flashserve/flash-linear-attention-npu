@@ -11,6 +11,7 @@
 #ifndef CHUNK_KDA_FWD_FUSED_TILING_PROCESSOR_H
 #define CHUNK_KDA_FWD_FUSED_TILING_PROCESSOR_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -46,7 +47,7 @@ inline bool BuildChunkKdaFwdFusedPlan(
     float scale, float lowerBound,
     bool hasInitialState, bool outputFinalState,
     bool isVarlen, uint64_t nSeq, bool headMajorVarlen, bool outTokenMajor,
-    bool gIsFp32, bool betaIsFp32,
+    bool gIsFp32, bool betaIsFp32, uint32_t aicCount,
     ChunkKdaFwdFusedPlan &plan)
 {
     if (seqLen == 0 || headNum == 0 || hvNum < headNum || hvNum % headNum != 0 ||
@@ -58,7 +59,10 @@ inline bool BuildChunkKdaFwdFusedPlan(
     }
     const uint64_t stateHeads = isVarlen ? nSeq * hvNum : hvNum;
     const uint64_t taskCount = stateHeads;
-    const uint64_t blockNum = taskCount;
+    const uint64_t blockNum = std::min<uint64_t>(taskCount, aicCount);
+    if (blockNum == 0) {
+        return false;
+    }
 
     plan = {};
     plan.tiling.nChunks = isVarlen ? 0 : (seqLen + KDA_FD32_CHUNK_TOKENS - 1) / KDA_FD32_CHUNK_TOKENS;
