@@ -774,7 +774,62 @@ private:
     ge::graphStatus SelectBlockCount(RecurrentKdaTilingData &tiling) const
     {
         UpdateDynamicBlockDimByTaskUnits(tiling);
+        if (ctx_.isA5 != 0) {
+            SelectA5ValueSliceSplit(tiling);
+        } else {
+            tiling.vChunkWidth = tiling.dv;
+        }
         return ge::GRAPH_SUCCESS;
+    }
+
+    // KDA recurrence along V rows is independent: each V column owns its own [K] state row
+    // and scalar output. When B*HV does not fill AIV cores (or leaves an imbalanced tail wave),
+    // splitting the V dimension into narrower slices lets more AIV cores work in parallel
+    // without any cross-core communication. K-first and non-A5 paths keep full-head tasks.
+    void SelectA5ValueSliceSplit(RecurrentKdaTilingData &tiling) const
+    {
+        tiling.vChunkWidth = tiling.dv;
+        if (tiling.stateVFirst == 0 || tiling.nv == 0 || tiling.dv == 0) {
+            return;
+        }
+        const uint64_t aivNum = ctx_.aivNum > 0 ? ctx_.aivNum : 1;
+        const uint64_t baseTasks = static_cast<uint64_t>(tiling.b) * tiling.nv;
+        if (baseTasks == 0) {
+            return;
+        }
+
+        // Enumerate uniform slice counts whose width stays a multiple of 16 elements (32B for BF16).
+        // score = (rounds of tasks per core) * (V columns per slice) approximates per-core V work;
+        // ties prefer fewer slices to avoid extra DMA/task fixed overhead.
+        uint64_t bestWidth = tiling.dv;
+        uint64_t bestRounds = (baseTasks + aivNum - 1) / aivNum;
+        uint64_t bestCores = std::min<uint64_t>(baseTasks, aivNum);
+        uint64_t bestScore = bestRounds * static_cast<uint64_t>(tiling.dv);
+
+        for (uint32_t slices = 1; slices <= tiling.dv / 16; ++slices) {
+            if (tiling.dv % slices != 0) {
+                continue;
+            }
+            const uint64_t width = tiling.dv / slices;
+            if (width < 16 || (width % 16) != 0) {
+                continue;
+            }
+            const uint64_t totalTasks = baseTasks * slices;
+            const uint64_t cores = std::min<uint64_t>(totalTasks, aivNum);
+            const uint64_t rounds = (totalTasks + cores - 1) / cores;
+            const uint64_t score = rounds * width;
+            if (score < bestScore || (score == bestScore && width > bestWidth)) {
+                bestScore = score;
+                bestWidth = width;
+                bestRounds = rounds;
+                bestCores = cores;
+            }
+        }
+        tiling.vChunkWidth = static_cast<uint32_t>(bestWidth);
+        tiling.vectorCoreNum = static_cast<uint32_t>(bestCores);
+        OP_LOGD(ctx_.nodeName, "A5 V-slice split: baseTasks=%llu, vChunkWidth=%llu, cores=%llu, rounds=%llu",
+                static_cast<unsigned long long>(baseTasks), static_cast<unsigned long long>(bestWidth),
+                static_cast<unsigned long long>(bestCores), static_cast<unsigned long long>(bestRounds));
     }
 
     ge::graphStatus PlanA6Ub(RecurrentKdaTilingData &tiling) const

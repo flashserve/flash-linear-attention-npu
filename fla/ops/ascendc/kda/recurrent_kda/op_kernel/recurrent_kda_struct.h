@@ -110,6 +110,8 @@ struct alignas(8) RecurrentKdaTilingData {
     uint32_t windowSize; // A5 token capacity selected by host tiling; A2/A3 ignore it.
     uint32_t a5VfFlags; // A2/A3 keep their existing flags and resource paths.
     uint32_t a5HeadRatio;
+    // A5 V-first fine-grained V-slice width (multiple of 16, in [16, dv]); 0 means full dv (no extra split).
+    uint32_t vChunkWidth;
 };
 #pragma pack(pop)
 
