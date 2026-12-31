@@ -50,7 +50,7 @@ gk, w, u, qg, kg = chunk_kda_bwd_recompute(
 | `lower_bound` | `-5.0` | float | safe-gate 下界，须位于 `[-5, 0)` |
 | `input_layout` | `"BNSD"` | str | 仅接受 `BNSD` / `NTD`；不触发布局转换 |
 
-输入须为非私有 ND 格式；L2 会对非连续输入做连续化。独立入口与 ATK 主路径
+输入须为非私有 ND 格式；L2 会对非连续输入做连续化。 A5 内部的 GM L2 缓存提示（`CACHE_MODE_NORMAL`/`CACHE_MODE_DISABLE`）属于实现细节，不影响接口契约、精度标准与返回值。独立入口与 ATK 主路径
 以定长 dense BNSD 为主。Shape 符号见
 [KDA 模型符号表](../../README.md#model-shape-symbols)。
 
