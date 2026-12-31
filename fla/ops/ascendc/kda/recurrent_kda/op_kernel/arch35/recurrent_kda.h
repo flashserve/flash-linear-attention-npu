@@ -121,17 +121,15 @@ __simd_callee__ inline void StoreVFirstRows(__ubuf__ State* target, uint16_t row
 // The first pass frees State registers after prediction; the second reloads
 // the same source bank and consumes one residual per row.
 template <typename State>
-__simd_callee__ inline void RecurrentKdaVFirstUpdateRows(
-    __ubuf__ State* target, __ubuf__ State* source, __ubuf__ bfloat16_t*& outputAddress,
-    __ubuf__ float* residual,
-    RegTensor<float>& queryEven, RegTensor<float>& queryOdd,
-    RegTensor<float>& decayEven, RegTensor<float>& decayOdd,
-    RegTensor<float>& updateKeyEven, RegTensor<float>& updateKeyOdd,
-    MaskReg& mask, MaskReg& mask16, MaskReg& first,
-    UnalignRegForStore& outputStore)
+__simd_callee__ inline void
+RecurrentKdaVFirstUpdateRows(__ubuf__ State *target, __ubuf__ State *source, __ubuf__ bfloat16_t *&outputAddress,
+                             __ubuf__ float *residual, RegTensor<float> &queryEven, RegTensor<float> &queryOdd,
+                             RegTensor<float> &decayEven, RegTensor<float> &decayOdd, RegTensor<float> &updateKeyEven,
+                             RegTensor<float> &updateKeyOdd, MaskReg &mask, MaskReg &mask16, MaskReg &first,
+                             UnalignRegForStore &outputStore, uint16_t valueCols)
 {
     #pragma unroll 1
-    for (uint16_t row = 0; row < DIM; row += 2) {
+    for (uint16_t row = 0; row < valueCols; row += 2) {
         RegTensor<float> s0, s1, s2, s3, residual0, residual1, dot0, dot1, out0, out1;
         RegTensor<bfloat16_t> packedOut;
         LoadAlign<float, LoadDist::DIST_BRC_B32>(residual0, residual + row);
@@ -162,13 +160,10 @@ __simd_callee__ inline void RecurrentKdaVFirstUpdateRows(
 
 template <typename State>
 __simd_callee__ inline void RecurrentKdaVFirstTwoPass(
-    __ubuf__ State* target, __ubuf__ State* source, __ubuf__ float* scratch,
-    __ubuf__ bfloat16_t* valueRaw, __ubuf__ bfloat16_t* output,
-    RegTensor<float>& queryEven, RegTensor<float>& queryOdd,
-    RegTensor<float>& keyEven, RegTensor<float>& keyOdd,
-    RegTensor<float>& decayEven, RegTensor<float>& decayOdd,
-    RegTensor<float>& updateKeyEven, RegTensor<float>& updateKeyOdd,
-    MaskReg& mask, MaskReg& mask16, MaskReg& first)
+    __ubuf__ State *target, __ubuf__ State *source, __ubuf__ float *scratch, __ubuf__ bfloat16_t *valueRaw,
+    __ubuf__ bfloat16_t *output, RegTensor<float> &queryEven, RegTensor<float> &queryOdd, RegTensor<float> &keyEven,
+    RegTensor<float> &keyOdd, RegTensor<float> &decayEven, RegTensor<float> &decayOdd, RegTensor<float> &updateKeyEven,
+    RegTensor<float> &updateKeyOdd, MaskReg &mask, MaskReg &mask16, MaskReg &first, uint16_t valueCols)
 {
     RegTensor<float> decayKeyEven, decayKeyOdd;
     Mul(decayKeyEven, decayEven, keyEven, mask);
@@ -176,7 +171,7 @@ __simd_callee__ inline void RecurrentKdaVFirstTwoPass(
     UnalignRegForStore predictionStore;
     __ubuf__ float* predictionAddress = scratch;
     #pragma unroll 1
-    for (uint16_t row = 0; row < DIM; row += 2) {
+    for (uint16_t row = 0; row < valueCols; row += 2) {
         RegTensor<float> s0, s1, s2, s3, dot0, dot1, prediction0, prediction1;
         LoadPair(s0, s1, source + row * DIM, mask16);
         LoadPair(s2, s3, source + (row + 1) * DIM, mask16);
@@ -202,9 +197,9 @@ __simd_callee__ inline void RecurrentKdaVFirstTwoPass(
 
     UnalignRegForStore outputStore;
     __ubuf__ bfloat16_t* outputAddress = output;
-    RecurrentKdaVFirstUpdateRows<State>(target, source, outputAddress, scratch,
-        queryEven, queryOdd, decayEven, decayOdd, updateKeyEven, updateKeyOdd,
-        mask, mask16, first, outputStore);
+    RecurrentKdaVFirstUpdateRows<State>(target, source, outputAddress, scratch, queryEven, queryOdd, decayEven,
+                                        decayOdd, updateKeyEven, updateKeyOdd, mask, mask16, first, outputStore,
+                                        valueCols);
     StoreUnAlignPost(outputAddress, outputStore, 0);
 }
 
@@ -318,11 +313,11 @@ __simd_callee__ inline void RecurrentKdaKFirstTwoPass(__ubuf__ State* target, __
 }
 
 template <typename State, typename Gate, typename Beta, bool V_FIRST, bool FUSED>
-__simd_vf__ inline void RecurrentKdaTokenVf(__ubuf__ State* target, __ubuf__ State* source,
-    __ubuf__ bfloat16_t* keyRaw, __ubuf__ bfloat16_t* queryRaw, __ubuf__ bfloat16_t* valueRaw,
-    __ubuf__ Gate* gateRaw, __ubuf__ Beta* betaRaw, __ubuf__ float* biasRaw,
-    __ubuf__ bfloat16_t* output, float scale, float aLog, uint32_t flags, float lowerBound,
-    __ubuf__ float* predictionScratch)
+__simd_vf__ inline void RecurrentKdaTokenVf(__ubuf__ State *target, __ubuf__ State *source, __ubuf__ bfloat16_t *keyRaw,
+                                            __ubuf__ bfloat16_t *queryRaw, __ubuf__ bfloat16_t *valueRaw,
+                                            __ubuf__ Gate *gateRaw, __ubuf__ Beta *betaRaw, __ubuf__ float *biasRaw,
+                                            __ubuf__ bfloat16_t *output, float scale, float aLog, uint32_t flags,
+                                            float lowerBound, __ubuf__ float *predictionScratch, uint16_t valueCols)
 {
     const bool normalize = FUSED || (flags & RecurrentKda::RKDA_VF_NORM);
     const bool rawGate = FUSED || (flags & RecurrentKda::RKDA_VF_RAW_GATE);
@@ -388,8 +383,8 @@ __simd_vf__ inline void RecurrentKdaTokenVf(__ubuf__ State* target, __ubuf__ Sta
                               std::is_same<State, bfloat16_t>::value)) {
         Mul(updateKey0, k0, beta, mask);
         Mul(updateKey1, k1, beta, mask);
-        RecurrentKdaVFirstTwoPass<State>(target, source, predictionScratch, valueRaw, output,
-            q0, q1, k0, k1, decay0, decay1, updateKey0, updateKey1, mask, mask16, first);
+        RecurrentKdaVFirstTwoPass<State>(target, source, predictionScratch, valueRaw, output, q0, q1, k0, k1, decay0,
+                                         decay1, updateKey0, updateKey1, mask, mask16, first, valueCols);
     } else {
         RecurrentKdaKFirstTwoPass(target, source, predictionScratch, valueRaw, output,
             q0, q1, k0, k1, decay0, decay1, beta, mask);
@@ -425,7 +420,14 @@ public:
     __aicore__ inline void Process()
     {
         if (!ValidateSequences()) return;
-        const uint64_t taskCount = uint64_t(tiling_->b) * tiling_->nv;
+        // V slices are independent along the recurrence: task = (request, head, vChunk).
+        // When vChunkWidth is 0 or >= dv, each (request, head) handles all V in one task (baseline behavior).
+        const uint32_t chunkWidth = (V_FIRST && tiling_->vChunkWidth > 0 && tiling_->vChunkWidth < tiling_->dv) ?
+                                        tiling_->vChunkWidth :
+                                        tiling_->dv;
+        const uint32_t vChunks = (tiling_->dv + chunkWidth - 1) / chunkWidth;
+        const uint64_t headTasks = uint64_t(tiling_->b) * tiling_->nv;
+        const uint64_t taskCount = headTasks * vChunks;
         uint32_t currentBank = 0;
         uint32_t tileIndex = 0;
         uint32_t parameterBuffer = 0;
@@ -433,8 +435,12 @@ public:
         bool stateReadyEvent = true;
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         for (uint64_t task = GetBlockIdx(); task < taskCount; task += GetBlockNum()) {
-            const uint64_t request = task / tiling_->nv;
-            const uint64_t head = task % tiling_->nv;
+            const uint64_t request = task / (tiling_->nv * vChunks);
+            const uint64_t remTask = task % (tiling_->nv * vChunks);
+            const uint64_t head = remTask / vChunks;
+            const uint32_t vChunkIdx = static_cast<uint32_t>(remTask % vChunks);
+            const uint32_t chunkBegin = vChunkIdx * chunkWidth;
+            const uint32_t chunkEnd = chunkBegin + chunkWidth < tiling_->dv ? chunkBegin + chunkWidth : tiling_->dv;
             UpdateSequence(request);
             if (sequenceBegin_ == sequenceEnd_) continue;
             if (!ValidateSlots(request)) break;
@@ -444,27 +450,30 @@ public:
             const bool hasFollowingTask = task + GetBlockNum() < taskCount;
             float aLog = 0.0f;
             // Independent V slices share one task's metadata, parameters and bank protocol.
-            for (uint32_t valueOffset = 0; valueOffset < tiling_->dv; valueOffset += DIM) {
-                const bool hasFollowingWork = valueOffset + DIM < tiling_->dv || hasFollowingTask;
+            for (uint32_t valueOffset = chunkBegin; valueOffset < chunkEnd; valueOffset += DIM) {
+                const uint32_t valueCols = chunkEnd - valueOffset < DIM ? chunkEnd - valueOffset : DIM;
+                const bool hasFollowingWork = valueOffset + valueCols < chunkEnd || hasFollowingTask;
                 currentBank = (currentBank + 1) % STATE_BANKS;
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
                 stateReadyEvent = false;
                 Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[currentBank]);
-                CopyStateIn(currentBank, initialSlot, head, valueOffset);
+                CopyStateIn(currentBank, initialSlot, head, valueOffset, valueCols);
                 Mutex::Unlock<PIPE_MTE2>(STATE_MUTEX[currentBank]);
                 // Alternate only for executed tasks, including across empty requests.
                 // A second slot lets the next task's input DMA pass the current VF.
-                if (usesBias && valueOffset == 0) {
+                if (usesBias && valueOffset == chunkBegin) {
                     Mutex::Lock<PIPE_MTE2>(PARAMETER_MUTEX[parameterBuffer]);
                     DataCopy(biasUb_[parameterBuffer], biasGm_[head * DIM], DIM);
                     Mutex::Unlock<PIPE_MTE2>(PARAMETER_MUTEX[parameterBuffer]);
                 }
-                if (valueOffset == 0) aLog = tiling_->useGateInKernel ? aLogGm_.GetValue(head) : 0.0f;
+                if (valueOffset == chunkBegin)
+                    aLog = tiling_->useGateInKernel ? aLogGm_.GetValue(head) : 0.0f;
                 if (hasFollowingWork && taskTokens == 1) {
                     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
                     stateReadyEvent = true;
                 }
-                if (usesBias && valueOffset == 0) Mutex::Lock<PIPE_V>(PARAMETER_MUTEX[parameterBuffer]);
+                if (usesBias && valueOffset == chunkBegin)
+                    Mutex::Lock<PIPE_V>(PARAMETER_MUTEX[parameterBuffer]);
                 uint64_t pendingStateSlots[STATE_BANKS];
                 if (tiling_->hasSsmStateIndices) {
                     for (uint32_t bank = 0; bank < STATE_BANKS; ++bank) {
@@ -474,13 +483,13 @@ public:
                 for (int64_t start = sequenceBegin_; start < sequenceEnd_; start += TOKEN_TILE) {
                     const uint16_t rows = static_cast<uint16_t>((sequenceEnd_ - start < TOKEN_TILE ? sequenceEnd_ - start : TOKEN_TILE));
                     const uint32_t buffer = tileIndex++ % INPUT_BUFFERS;
-                    CopyInputTile(buffer, start, rows, keyHead, head, valueOffset);
+                    CopyInputTile(buffer, start, rows, keyHead, head, valueOffset, valueCols);
                     Mutex::Lock<PIPE_V>(INPUT_MUTEX[buffer]);
                     Mutex::Lock<PIPE_V>(OUTPUT_MUTEX[buffer]);
                     for (uint16_t token = 0; token < rows; ++token) {
                         const uint32_t nextBank = (currentBank + 1) % STATE_BANKS;
                         Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
-                        ComputeToken(buffer, token, currentBank, nextBank, aLog, parameterBuffer);
+                        ComputeToken(buffer, token, currentBank, nextBank, aLog, parameterBuffer, valueCols);
                         Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
                         const int64_t position = start + token;
                         // The next work item (V slice or task) may reuse this bank after its last read.
@@ -495,7 +504,7 @@ public:
                                 OrderStateSnapshotWrites(nextBank, slot, pendingStateSlots);
                             }
                             Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
-                            CopyStateOut(nextBank, slot, head, valueOffset);
+                            CopyStateOut(nextBank, slot, head, valueOffset, valueCols);
                             Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                         }
                         currentBank = nextBank;
@@ -503,8 +512,9 @@ public:
                     Mutex::Unlock<PIPE_V>(INPUT_MUTEX[buffer]);
                     Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[buffer]);
                     const uint64_t outOffset = (uint64_t(start) * tiling_->nv + head) * tiling_->dv + valueOffset;
-                    const DataCopyExtParams outputParams{rows, DIM * sizeof(bfloat16_t), 0,
-                        uint32_t((uint64_t(tiling_->nv) * tiling_->dv - DIM) * sizeof(bfloat16_t)), 0};
+                    const DataCopyExtParams outputParams{
+                        rows, uint32_t(valueCols * sizeof(bfloat16_t)), 0,
+                        uint32_t((uint64_t(tiling_->nv) * tiling_->dv - valueCols) * sizeof(bfloat16_t)), 0};
                     Mutex::Lock<PIPE_MTE3>(OUTPUT_MUTEX[buffer]);
                     DataCopyPad(outputGm_[outOffset], outputTile_[buffer], outputParams);
                     Mutex::Unlock<PIPE_MTE3>(OUTPUT_MUTEX[buffer]);
@@ -649,34 +659,36 @@ private:
         pendingStateSlots[sourceBank] = slot;
     }
 
-    __aicore__ inline void CopyStateIn(uint32_t bank, uint64_t slot, uint64_t head, uint32_t valueOffset)
+    __aicore__ inline void CopyStateIn(uint32_t bank, uint64_t slot, uint64_t head, uint32_t valueOffset,
+                                       uint32_t valueCols)
     {
         const uint64_t offset = slot * tiling_->stateInStride0 + head * tiling_->stateInStride1 +
             valueOffset * (V_FIRST ? tiling_->stateInStride2 : tiling_->stateInStride3);
-        if (tiling_->stateInStride2 == DIM) {
+        if (tiling_->stateInStride2 == DIM && valueCols == DIM) {
             DataCopy(stateBanks_[bank], stateGm_[offset], DIM * DIM);
         } else {
-            const DataCopyExtParams params{DIM, DIM * sizeof(State),
-                uint32_t((tiling_->stateInStride2 - DIM) * sizeof(State)), 0, 0};
+            const DataCopyExtParams params{static_cast<uint16_t>(valueCols), DIM * sizeof(State),
+                                           uint32_t((tiling_->stateInStride2 - DIM) * sizeof(State)), 0, 0};
             DataCopyPad(stateBanks_[bank], stateGm_[offset], params, DataCopyPadExtParams<State>{false, 0, 0, State(0)});
         }
     }
 
-    __aicore__ inline void CopyStateOut(uint32_t bank, uint64_t slot, uint64_t head, uint32_t valueOffset)
+    __aicore__ inline void CopyStateOut(uint32_t bank, uint64_t slot, uint64_t head, uint32_t valueOffset,
+                                        uint32_t valueCols)
     {
         const uint64_t offset = slot * tiling_->stateOutStride0 + head * tiling_->stateOutStride1 +
             valueOffset * (V_FIRST ? tiling_->stateOutStride2 : tiling_->stateOutStride3);
-        if (tiling_->stateOutStride2 == DIM) {
+        if (tiling_->stateOutStride2 == DIM && valueCols == DIM) {
             DataCopy(stateOutGm_[offset], stateBanks_[bank], DIM * DIM);
         } else {
-            const DataCopyExtParams params{DIM, DIM * sizeof(State), 0,
-                uint32_t((tiling_->stateOutStride2 - DIM) * sizeof(State)), 0};
+            const DataCopyExtParams params{static_cast<uint16_t>(valueCols), DIM * sizeof(State), 0,
+                                           uint32_t((tiling_->stateOutStride2 - DIM) * sizeof(State)), 0};
             DataCopyPad(stateOutGm_[offset], stateBanks_[bank], params);
         }
     }
 
     __aicore__ inline void CopyInputTile(uint32_t buffer, int64_t start, uint16_t rows, uint64_t keyHead, uint64_t head,
-        uint32_t valueOffset)
+                                         uint32_t valueOffset, uint32_t valueCols)
     {
         const uint64_t queryOffset = uint64_t(start) * tiling_->queryTokenStride + keyHead * tiling_->queryHeadStride;
         const uint64_t keyOffset = uint64_t(start) * tiling_->keyTokenStride + keyHead * tiling_->keyHeadStride;
@@ -686,7 +698,9 @@ private:
         const DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, bfloat16_t(0)};
         const DataCopyExtParams queryParams{rows, DIM * sizeof(bfloat16_t), uint32_t((tiling_->queryTokenStride - DIM) * sizeof(bfloat16_t)), 0, 0};
         const DataCopyExtParams keyParams{rows, DIM * sizeof(bfloat16_t), uint32_t((tiling_->keyTokenStride - DIM) * sizeof(bfloat16_t)), 0, 0};
-        const DataCopyExtParams valueParams{rows, DIM * sizeof(bfloat16_t), uint32_t((tiling_->valueTokenStride - DIM) * sizeof(bfloat16_t)), 0, 0};
+        const DataCopyExtParams valueParams{rows, uint32_t(valueCols * sizeof(bfloat16_t)),
+                                            uint32_t((tiling_->valueTokenStride - valueCols) * sizeof(bfloat16_t)), 0,
+                                            0};
         const DataCopyExtParams gateParams{rows, DIM * sizeof(Gate), uint32_t((tiling_->nv - 1) * DIM * sizeof(Gate)), 0, 0};
         const DataCopyExtParams betaParams{rows, sizeof(Beta), uint32_t((tiling_->nv - 1) * sizeof(Beta)), 0, 0};
         Mutex::Lock<PIPE_MTE2>(INPUT_MUTEX[buffer]);
@@ -698,20 +712,20 @@ private:
         Mutex::Unlock<PIPE_MTE2>(INPUT_MUTEX[buffer]);
     }
 
-    __aicore__ inline void ComputeToken(uint32_t buffer, uint16_t token, uint32_t source, uint32_t target,
-        float aLog, uint32_t parameterBuffer)
+    __aicore__ inline void ComputeToken(uint32_t buffer, uint16_t token, uint32_t source, uint32_t target, float aLog,
+                                        uint32_t parameterBuffer, uint32_t valueCols)
     {
         __ubuf__ float* predictionScratch = (__ubuf__ float*)predictionScratchUb_.GetPhyAddr();
         RecurrentKdaTokenVf<State, Gate, Beta, V_FIRST, FUSED>(
-            (__ubuf__ State*)stateBanks_[target].GetPhyAddr(), (__ubuf__ State*)stateBanks_[source].GetPhyAddr(),
-            (__ubuf__ bfloat16_t*)keyTile_[buffer][token * DIM].GetPhyAddr(),
-            (__ubuf__ bfloat16_t*)queryTile_[buffer][token * DIM].GetPhyAddr(),
-            (__ubuf__ bfloat16_t*)valueTile_[buffer][token * DIM].GetPhyAddr(),
-            (__ubuf__ Gate*)gateTile_[buffer][token * DIM].GetPhyAddr(),
-            (__ubuf__ Beta*)betaTile_[buffer][token * (32 / sizeof(Beta))].GetPhyAddr(),
-            (__ubuf__ float*)biasUb_[parameterBuffer].GetPhyAddr(),
-            (__ubuf__ bfloat16_t*)outputTile_[buffer][token * DIM].GetPhyAddr(),
-            tiling_->scale, aLog, tiling_->a5VfFlags, tiling_->lowerBound, predictionScratch);
+            (__ubuf__ State *)stateBanks_[target].GetPhyAddr(), (__ubuf__ State *)stateBanks_[source].GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)keyTile_[buffer][token * DIM].GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)queryTile_[buffer][token * DIM].GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)valueTile_[buffer][token * valueCols].GetPhyAddr(),
+            (__ubuf__ Gate *)gateTile_[buffer][token * DIM].GetPhyAddr(),
+            (__ubuf__ Beta *)betaTile_[buffer][token * (32 / sizeof(Beta))].GetPhyAddr(),
+            (__ubuf__ float *)biasUb_[parameterBuffer].GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)outputTile_[buffer][token * valueCols].GetPhyAddr(), tiling_->scale, aLog,
+            tiling_->a5VfFlags, tiling_->lowerBound, predictionScratch, static_cast<uint16_t>(valueCols));
     }
 
     const RecurrentKdaTilingData* tiling_;
