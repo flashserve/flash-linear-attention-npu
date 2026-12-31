@@ -602,6 +602,7 @@ private:
         __gm__ Conv *finalBase;
         __gm__ Conv *boundaryBase;
         uint64_t channelStride;
+        uint64_t tokenStride;
         uint32_t channel;
         uint32_t channelEnd;
         uint32_t begin;
@@ -617,6 +618,7 @@ private:
         bool hasBoundary;
         bool dstEqSrc;
         bool bndEqSrc;
+        bool isPwc;
         bool useBulk1D;
         bool inflight;
         uint32_t curChannel;
@@ -1208,13 +1210,44 @@ private:
         }
     }
 
+    __aicore__ inline void ComputePwcConvTile(uint32_t prefix, uint32_t laneChannels, uint32_t windowCap,
+                                              uint32_t maxRowCap, uint32_t &tokenTile, uint32_t &maxChannels) const
+    {
+        const uint32_t rowCapBytes = maxRowCap & ~(CopyBlockBytes - 1U);
+        const uint32_t capChannels = rowCapBytes / sizeof(Conv);
+        uint32_t ch = laneChannels < capChannels ? laneChannels : capChannels;
+        constexpr uint32_t alignElems = CopyBlockBytes / sizeof(Conv);
+        if (ch > alignElems && ch < laneChannels) {
+            ch = (ch / alignElems) * alignElems;
+        }
+        if (ch == 0U) {
+            ch = 1U;
+        }
+        const uint32_t alignedRowBytes =
+            ((ch * sizeof(Conv) + CopyBlockBytes - 1U) / CopyBlockBytes) * CopyBlockBytes;
+        uint32_t t = windowCap / alignedRowBytes;
+        if (t == 0U) {
+            t = 1U;
+        }
+        if (t > prefix) {
+            t = prefix;
+        }
+        if (t > UINT16_MAX) {
+            t = UINT16_MAX;
+        }
+        maxChannels = ch;
+        tokenTile = t;
+    }
+
     __aicore__ inline void InitConvCursor(ConvCursor &c, uint64_t layer, const Request &item, uint64_t lane)
     {
         const uint64_t channelStride = data_->convChannelStride;
+        const uint64_t tokenStride = data_->convTokenStride;
         const uint64_t blockStride = data_->convBlockStride;
+        const bool isPwc = (channelStride == 1ULL) && (tokenStride != 1ULL);
         const uint32_t alignWidth =
             (channelStride >= data_->history && channelStride <= 32U) ? static_cast<uint32_t>(channelStride) : data_->history;
-        const uint32_t alignStep = AlignChStep(alignWidth);
+        const uint32_t alignStep = isPwc ? (CopyBlockBytes / sizeof(Conv)) : AlignChStep(alignWidth);
         const uint32_t gTotal = data_->channels;
         uint32_t lane0Ch = (gTotal + 1U) / 2U;
         if (gTotal >= 2U * alignStep) {
@@ -1227,6 +1260,7 @@ private:
         c.finalBase = layerBase + item.destination * blockStride;
         c.boundaryBase = item.boundary >= 0 ? layerBase + item.boundary * blockStride : nullptr;
         c.channelStride = channelStride;
+        c.tokenStride = tokenStride;
         c.channel = chBegin;
         c.channelEnd = chBegin < chEnd ? chEnd : chBegin;
         c.begin = 0;
@@ -1236,10 +1270,11 @@ private:
         c.hasBoundary = item.boundary >= 0;
         c.dstEqSrc = item.destination == item.source;
         c.bndEqSrc = c.hasBoundary && (item.boundary == item.source);
+        c.isPwc = isPwc;
         c.windowOffsetElems = ConvBufBytes / (2 * sizeof(Conv));
         const uint32_t myChannels = c.channelEnd - c.channel;
         const bool convBulkSafe =
-            (channelStride >= data_->history) && (channelStride <= 32U) &&
+            !isPwc && (channelStride >= data_->history) && (channelStride <= 32U) &&
             (data_->blocks <= 1ULL || blockStride >= static_cast<uint64_t>(data_->channels) * channelStride);
         c.useBulk1D = convBulkSafe && (c.prefix * sizeof(Conv) < CopyBlockBytes) && (myChannels >= 16U);
         if (c.useBulk1D) {
@@ -1256,7 +1291,11 @@ private:
             c.offFinalByteOffset = 0;
             c.offBndByteOffset = 0;
             const uint32_t windowCap = c.hasBoundary ? (ConvBufBytes / 2) : ConvBufBytes;
-            ComputeConvTile(c.prefix, windowCap, c.tokenTile, c.maxChannels);
+            if (isPwc) {
+                ComputePwcConvTile(c.prefix, myChannels, windowCap, windowCap / 2U, c.tokenTile, c.maxChannels);
+            } else {
+                ComputeConvTile(c.prefix, windowCap, c.tokenTile, c.maxChannels);
+            }
         }
         c.inflight = false;
         c.curChannel = 0;
@@ -1429,6 +1468,110 @@ private:
         }
     }
 
+    __aicore__ inline void LoadPwcConvChunk(__gm__ Conv *source, uint64_t tokenStride, uint32_t shift, uint32_t begin,
+                                            uint32_t count, uint32_t channelBegin, uint32_t channels,
+                                            uint32_t ubOffsetElems)
+    {
+        auto ub = conv_.Get<Conv>()[ubOffsetElems];
+        const uint32_t bytes = channels * sizeof(Conv);
+        const uint64_t offset = static_cast<uint64_t>(channelBegin) +
+                                static_cast<uint64_t>(begin + shift) * tokenStride;
+        __gm__ Conv *ptr = source + offset;
+        GlobalTensor<Conv> src;
+        src.SetGlobalBuffer(ptr);
+        const bool ptrAligned = (reinterpret_cast<uint64_t>(ptr) & (CopyBlockBytes - 1ULL)) == 0ULL;
+        const bool bytesAligned = (bytes & (CopyBlockBytes - 1U)) == 0U;
+        if (count == 1U) {
+            if (ptrAligned && bytesAligned) {
+                DataCopy(ub, src, channels);
+            } else {
+                DataCopyExtParams params{1, bytes, 0, 0, 0};
+                DataCopyPad(ub, src, params, {false, 0, 0, 0});
+            }
+            return;
+        }
+        if (tokenStride >= channels && (tokenStride - channels) <= UINT32_MAX / sizeof(Conv)) {
+            const uint32_t gapBytes = static_cast<uint32_t>((tokenStride - channels) * sizeof(Conv));
+            if (ptrAligned && bytesAligned && (gapBytes & (CopyBlockBytes - 1U)) == 0U &&
+                (gapBytes / CopyBlockBytes) <= UINT16_MAX) {
+                DataCopy(ub, src,
+                         {static_cast<uint16_t>(count), static_cast<uint16_t>(bytes / CopyBlockBytes),
+                          static_cast<uint16_t>(gapBytes / CopyBlockBytes), 0});
+                return;
+            }
+            DataCopyExtParams params{static_cast<uint16_t>(count), bytes, gapBytes, 0, 0};
+            DataCopyPad(ub, src, params, {false, 0, 0, 0});
+            return;
+        }
+        const uint32_t ubRowElems =
+            ((bytes + CopyBlockBytes - 1U) / CopyBlockBytes) * (CopyBlockBytes / sizeof(Conv));
+        for (uint32_t t = 0; t < count; ++t) {
+            TransferVector<true>(src[static_cast<uint64_t>(t) * tokenStride], ub[t * ubRowElems], channels);
+        }
+    }
+
+    __aicore__ inline void StorePwcConvChunk(__gm__ Conv *destination, uint64_t tokenStride, uint32_t begin,
+                                             uint32_t count, uint32_t channelBegin, uint32_t channels,
+                                             uint32_t ubOffsetElems)
+    {
+        auto ub = conv_.Get<Conv>()[ubOffsetElems];
+        const uint32_t bytes = channels * sizeof(Conv);
+        const uint64_t offset = static_cast<uint64_t>(channelBegin) + static_cast<uint64_t>(begin) * tokenStride;
+        __gm__ Conv *ptr = destination + offset;
+        GlobalTensor<Conv> dst;
+        dst.SetGlobalBuffer(ptr);
+        const bool ptrAligned = (reinterpret_cast<uint64_t>(ptr) & (CopyBlockBytes - 1ULL)) == 0ULL;
+        const bool bytesAligned = (bytes & (CopyBlockBytes - 1U)) == 0U;
+        if (count == 1U) {
+            if (ptrAligned && bytesAligned) {
+                DataCopy(dst, ub, channels);
+            } else {
+                DataCopyExtParams params{1, bytes, 0, 0, 0};
+                DataCopyPad(dst, ub, params);
+            }
+            return;
+        }
+        if (tokenStride >= channels && (tokenStride - channels) <= UINT32_MAX / sizeof(Conv)) {
+            const uint32_t gapBytes = static_cast<uint32_t>((tokenStride - channels) * sizeof(Conv));
+            if (ptrAligned && bytesAligned && (gapBytes & (CopyBlockBytes - 1U)) == 0U &&
+                (gapBytes / CopyBlockBytes) <= UINT16_MAX) {
+                DataCopy(dst, ub,
+                         {static_cast<uint16_t>(count), static_cast<uint16_t>(bytes / CopyBlockBytes), 0,
+                          static_cast<uint16_t>(gapBytes / CopyBlockBytes)});
+                return;
+            }
+            DataCopyExtParams params{static_cast<uint16_t>(count), bytes, 0, gapBytes, 0};
+            DataCopyPad(dst, ub, params);
+            return;
+        }
+        const uint32_t ubRowElems =
+            ((bytes + CopyBlockBytes - 1U) / CopyBlockBytes) * (CopyBlockBytes / sizeof(Conv));
+        for (uint32_t t = 0; t < count; ++t) {
+            TransferVector<false>(dst[static_cast<uint64_t>(t) * tokenStride], ub[t * ubRowElems], channels);
+        }
+    }
+
+    __aicore__ inline void LoadConvChunk(const ConvCursor &c, uint32_t shift, uint32_t begin, uint32_t count,
+                                         uint32_t channelBegin, uint32_t channels, uint32_t ubOffsetElems)
+    {
+        if (c.isPwc) {
+            LoadPwcConvChunk(c.sourceBase, c.tokenStride, shift, begin, count, channelBegin, channels, ubOffsetElems);
+            return;
+        }
+        LoadConvChunk(c.sourceBase, c.channelStride, shift, begin, count, channelBegin, channels, ubOffsetElems);
+    }
+
+    __aicore__ inline void StoreConvChunk(const ConvCursor &c, __gm__ Conv *destination, uint32_t begin,
+                                          uint32_t count, uint32_t channelBegin, uint32_t channels,
+                                          uint32_t ubOffsetElems)
+    {
+        if (c.isPwc) {
+            StorePwcConvChunk(destination, c.tokenStride, begin, count, channelBegin, channels, ubOffsetElems);
+            return;
+        }
+        StoreConvChunk(destination, c.channelStride, begin, count, channelBegin, channels, ubOffsetElems);
+    }
+
     __attribute__((noinline)) __aicore__ void StepBulkConvLoad(const ConvCursor &c)
     {
         LoadBulkConv(c, c.curChannel, c.curCh);
@@ -1468,11 +1611,9 @@ private:
         if (c.useBulk1D) {
             StepBulkConvLoad(c);
         } else {
-            LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, c.curBegin, c.curCount, c.curChannel, c.curCh,
-                          0);
+            LoadConvChunk(c, c.finalShift, c.curBegin, c.curCount, c.curChannel, c.curCh, 0);
             if (c.hasBoundary) {
-                LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, c.curBegin, c.curCount, c.curChannel,
-                              c.curCh, c.windowOffsetElems);
+                LoadConvChunk(c, c.boundaryShift, c.curBegin, c.curCount, c.curChannel, c.curCh, c.windowOffsetElems);
             }
             SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
         }
@@ -1488,10 +1629,9 @@ private:
         } else {
             WaitFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
             if (c.hasBoundary) {
-                StoreConvChunk(c.boundaryBase, c.channelStride, c.curBegin, c.curCount, c.curChannel, c.curCh,
-                               c.windowOffsetElems);
+                StoreConvChunk(c, c.boundaryBase, c.curBegin, c.curCount, c.curChannel, c.curCh, c.windowOffsetElems);
             }
-            StoreConvChunk(c.finalBase, c.channelStride, c.curBegin, c.curCount, c.curChannel, c.curCh, 0);
+            StoreConvChunk(c, c.finalBase, c.curBegin, c.curCount, c.curChannel, c.curCh, 0);
             SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
         }
         c.inflight = false;
@@ -1541,17 +1681,32 @@ private:
         const uint32_t ppWindowCap = c.hasBoundary ? (ConvBufBytes / 4) : (ConvBufBytes / 2);
         uint32_t ppTokenTile = 0;
         uint32_t ppMaxChannels = 0;
-        ComputeConvTile(c.prefix, ppWindowCap, ppTokenTile, ppMaxChannels);
+        if (c.isPwc) {
+            ppMaxChannels = c.maxChannels;
+            const uint32_t alignedRowBytes =
+                ((ppMaxChannels * sizeof(Conv) + CopyBlockBytes - 1U) / CopyBlockBytes) * CopyBlockBytes;
+            ppTokenTile = ppWindowCap / alignedRowBytes;
+            if (ppTokenTile == 0U) {
+                ppTokenTile = 1U;
+            }
+            if (ppTokenTile > c.prefix) {
+                ppTokenTile = c.prefix;
+            }
+            if (ppTokenTile > UINT16_MAX) {
+                ppTokenTile = UINT16_MAX;
+            }
+        } else {
+            ComputeConvTile(c.prefix, ppWindowCap, ppTokenTile, ppMaxChannels);
+        }
 
         uint32_t curChBegin = 0, curCh = 0, curBegin = 0, curCount = 0;
         if (!PopConvChunk(c, ppMaxChannels, ppTokenTile, curChBegin, curCh, curBegin, curCount)) {
             return;
         }
         WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-        LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, curBegin, curCount, curChBegin, curCh, 0);
+        LoadConvChunk(c, c.finalShift, curBegin, curCount, curChBegin, curCh, 0);
         if (c.hasBoundary) {
-            LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, curBegin, curCount, curChBegin, curCh,
-                          quarterElems);
+            LoadConvChunk(c, c.boundaryShift, curBegin, curCount, curChBegin, curCh, quarterElems);
         }
         SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
 
@@ -1563,21 +1718,18 @@ private:
             usedSlot1 = true;
             const uint32_t nextBase = nextPp * halfElems;
             WaitFlag<HardEvent::MTE3_MTE2>(convFree_[nextPp]);
-            LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, nextBegin, nextCount, nextChBegin, nextCh,
-                          nextBase);
+            LoadConvChunk(c, c.finalShift, nextBegin, nextCount, nextChBegin, nextCh, nextBase);
             if (c.hasBoundary) {
-                LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, nextBegin, nextCount, nextChBegin,
-                              nextCh, nextBase + quarterElems);
+                LoadConvChunk(c, c.boundaryShift, nextBegin, nextCount, nextChBegin, nextCh, nextBase + quarterElems);
             }
             SetFlag<HardEvent::MTE2_MTE3>(convReady_[nextPp]);
 
             const uint32_t curBase = pp * halfElems;
             WaitFlag<HardEvent::MTE2_MTE3>(convReady_[pp]);
             if (c.hasBoundary) {
-                StoreConvChunk(c.boundaryBase, c.channelStride, curBegin, curCount, curChBegin, curCh,
-                               curBase + quarterElems);
+                StoreConvChunk(c, c.boundaryBase, curBegin, curCount, curChBegin, curCh, curBase + quarterElems);
             }
-            StoreConvChunk(c.finalBase, c.channelStride, curBegin, curCount, curChBegin, curCh, curBase);
+            StoreConvChunk(c, c.finalBase, curBegin, curCount, curChBegin, curCh, curBase);
             SetFlag<HardEvent::MTE3_MTE2>(convFree_[pp]);
 
             curChBegin = nextChBegin;
@@ -1590,10 +1742,9 @@ private:
         const uint32_t lastBase = pp * halfElems;
         WaitFlag<HardEvent::MTE2_MTE3>(convReady_[pp]);
         if (c.hasBoundary) {
-            StoreConvChunk(c.boundaryBase, c.channelStride, curBegin, curCount, curChBegin, curCh,
-                           lastBase + quarterElems);
+            StoreConvChunk(c, c.boundaryBase, curBegin, curCount, curChBegin, curCh, lastBase + quarterElems);
         }
-        StoreConvChunk(c.finalBase, c.channelStride, curBegin, curCount, curChBegin, curCh, lastBase);
+        StoreConvChunk(c, c.finalBase, curBegin, curCount, curChBegin, curCh, lastBase);
         SetFlag<HardEvent::MTE3_MTE2>(convFree_[pp]);
 
         if (usedSlot1) {

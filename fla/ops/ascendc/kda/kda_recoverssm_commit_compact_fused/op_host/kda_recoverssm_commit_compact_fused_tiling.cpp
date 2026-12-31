@@ -55,10 +55,11 @@ uint64_t ElementBytes(ge::DataType dtype)
     return dtype == ge::DT_FLOAT || dtype == ge::DT_INT32 ? 4ULL : 2ULL;
 }
 
-// 读取并校验单层张量的步长：允许非尾轴任意非负步长，要求尾轴 stride == 1 且字节寻址不溢出 UINT64_MAX。
-// GE 省略步长时按标准行优先连续步长补齐。
+// 读取并校验单层张量的步长：允许非尾轴任意非负步长，要求尾轴 stride == 1（conv 额外允许通道轴 stride == 1 以支持 PWC 视图）
+// 且字节寻址不溢出 UINT64_MAX。GE 省略步长时按标准行优先连续步长补齐。
 ge::graphStatus ReadLayerStrides(gert::TilingContext *context, size_t input, size_t layer,
-                                 const std::string &paramName, uint64_t elemBytes, std::array<uint64_t, 4> &outStrides)
+                                 const std::string &paramName, uint64_t elemBytes, std::array<uint64_t, 4> &outStrides,
+                                 bool allowChannelContiguous = false)
 {
     outStrides = {0, 0, 0, 0};
     const auto &shape = context->GetDynamicInputShape(input, layer)->GetOriginShape();
@@ -104,7 +105,15 @@ ge::graphStatus ReadLayerStrides(gert::TilingContext *context, size_t input, siz
             }
             outStrides[i] = static_cast<uint64_t>(actual);
         }
-        if (rank > 0 && outStrides[rank - 1] != 1ULL) {
+        if (allowChannelContiguous && rank == 3) {
+            if (outStrides[2] != 1ULL && outStrides[1] != 1ULL) {
+                OP_LOGE_FOR_INVALID_STRIDE(
+                    context->GetNodeName(), paramName,
+                    "axis 1=" + std::to_string(outStrides[1]) + ", axis 2=" + std::to_string(outStrides[2]),
+                    "axis 2=1 (PCW) or axis 1=1 (PWC)");
+                return ge::GRAPH_FAILED;
+            }
+        } else if (rank > 0 && outStrides[rank - 1] != 1ULL) {
             OP_LOGE_FOR_INVALID_STRIDE(
                 context->GetNodeName(), paramName,
                 "tail axis " + std::to_string(rank - 1) + "=" + std::to_string(outStrides[rank - 1]),
@@ -188,7 +197,9 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
         return ge::GRAPH_FAILED;
     }
     const uint64_t elemBytes = ElementBytes(firstType);
-    if (ReadLayerStrides(context, group, 0, Names[group], elemBytes, outStrides) != ge::GRAPH_SUCCESS) {
+    const bool allowChannelContiguous = group == ConvRefInput;
+    if (ReadLayerStrides(context, group, 0, Names[group], elemBytes, outStrides, allowChannelContiguous) !=
+        ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     for (size_t layer = 1; layer < layers; ++layer) {
@@ -221,7 +232,8 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
             return ge::GRAPH_FAILED;
         }
         std::array<uint64_t, 4> curStrides{};
-        if (ReadLayerStrides(context, group, layer, layerParam, elemBytes, curStrides) != ge::GRAPH_SUCCESS) {
+        if (ReadLayerStrides(context, group, layer, layerParam, elemBytes, curStrides, allowChannelContiguous) !=
+            ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
         for (size_t axis = 0; axis < expectedRank; ++axis) {
@@ -382,6 +394,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.stateRowStride = pageStrides[StateRefInput][2];
     tiling.convBlockStride = pageStrides[ConvRefInput][0];
     tiling.convChannelStride = pageStrides[ConvRefInput][1];
+    tiling.convTokenStride = pageStrides[ConvRefInput][2];
     tiling.corrRecordStride = pageStrides[CorrectionRefInput][0];
     tiling.corrHeadStride = pageStrides[CorrectionRefInput][1];
     tiling.corrTokenStride = pageStrides[CorrectionRefInput][2];
