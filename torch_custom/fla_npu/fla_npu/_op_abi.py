@@ -40,10 +40,11 @@ KNOWN_CONTRACTS = {
         (TENSOR, INT_ARRAY, INT_ARRAY, "char_ptr", TENSOR, *_WORKSPACE_TAIL),
     "aclnnSolveTri": _EXECUTE_SIGNATURE,
 }
-# This tensor-input variant intentionally shares the same phase-two entry.
+# Tensor-input variants share the phase-two entry with their array counterpart.
 EXECUTE_ALIASES = {
     "aclnnCausalConv1dTensor": "aclnnCausalConv1d",
     "aclnnCausalConv1dBwdTensor": "aclnnCausalConv1dBwd",
+    "aclnnInnerFlashKdaFwdTensor": "aclnnInnerFlashKdaFwd",
 }
 
 
@@ -273,9 +274,6 @@ def _contracts(vendor: Path) -> dict[str, tuple[str, ...]]:
 def _validate_exports(exports: set[str], contracts: dict[str, tuple[str, ...]]) -> None:
     if not exports:
         raise RuntimeError("No public aclnn exports to validate")
-    missing_inner = {name for name in contracts if name.startswith("aclnnInner")} - exports
-    if missing_inner:
-        raise RuntimeError(f"Missing generated Inner exports: {sorted(missing_inner)}")
     missing = exports - contracts.keys()
     if missing:
         raise RuntimeError(f"Missing public aclnn contracts: {sorted(missing)}")
@@ -289,6 +287,9 @@ def _validate_exports(exports: set[str], contracts: dict[str, tuple[str, ...]]) 
         if contracts[symbol][-2:] != _WORKSPACE_TAIL or contracts[execute] != _EXECUTE_SIGNATURE:
             raise RuntimeError(f"Invalid two-phase aclnn contract: {symbol}, {execute}")
         executions.add(execute)
+    missing_inner = {name for name in contracts if name.startswith("aclnnInner")} - exports
+    if missing_inner:
+        raise RuntimeError(f"Missing generated Inner exports: {sorted(missing_inner)}")
     if exports != workspaces | executions:
         raise RuntimeError(f"Unpaired aclnn exports: {sorted(exports - workspaces - executions)}")
 
