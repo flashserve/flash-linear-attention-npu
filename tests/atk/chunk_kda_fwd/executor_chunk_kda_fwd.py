@@ -315,6 +315,11 @@ def _prepare_inputs(
     )
 
 
+def _use_exp2(spec: dict) -> bool:
+    value = spec.get("use_exp2")
+    return value is None or _as_bool(value)
+
+
 def _gate_cumsum(inputs: _PreparedInputs, spec: dict) -> torch.Tensor:
     layout = str(spec["layout"])
     g = _layout_to_bsnd(inputs.g, layout).to(
@@ -334,14 +339,22 @@ def _gate_cumsum(inputs: _PreparedInputs, spec: dict) -> torch.Tensor:
         gate = g
 
     gk = torch.empty_like(gate)
+    use_exp2 = _use_exp2(spec)
     cu = inputs.cu_seqlens
     chunk_size = int(spec["chunk_size"])
     spans = [(0, int(spec["T"]))] if cu is None else list(zip(cu, cu[1:]))
     for seq_start, seq_end in spans:
         for start in range(seq_start, seq_end, chunk_size):
             end = min(start + chunk_size, seq_end)
-            gk[:, start:end] = torch.cumsum(gate[:, start:end], dim=1) / math.log(2.0)
+            cumulative = torch.cumsum(gate[:, start:end], dim=1)
+            gk[:, start:end] = cumulative / math.log(2.0) if use_exp2 else cumulative
     return gk
+
+
+def _log2_block(g_block: torch.Tensor, spec: dict) -> torch.Tensor:
+    # The reference math uses exp2. Convert only the current block, not the
+    # public gk output or a second full-length copy of it.
+    return g_block if _use_exp2(spec) else g_block / math.log(2.0)
 
 
 def _spans(batch: int, total_t: int, chunk_size: int, cu: Optional[list[int]]):
@@ -463,6 +476,7 @@ def _reference_impl(inputs: _PreparedInputs, spec: dict):
         if _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)):
             beta_block = torch.sigmoid(beta_block)
         g_block = gk[batch_id, start:end].permute(1, 0, 2).to(compute_dtype)
+        g_block = _log2_block(g_block, spec)
 
         exp_g = torch.exp2(g_block)
         qg_block = q_block * exp_g
@@ -628,6 +642,7 @@ def _reference_model_parallel(inputs: _PreparedInputs, spec: dict):
             if _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)):
                 beta_block = torch.sigmoid(beta_block)
             g_block = gk[batch_id, start:end, hv_index].to(compute_dtype)
+            g_block = _log2_block(g_block, spec)
             strict = strict_masks[length]
 
             qk, kk = _stable_causal_scores(
@@ -834,6 +849,7 @@ def _public_kwargs(inputs: _PreparedInputs, spec: dict) -> dict:
         "epsilon": float(spec.get("epsilon", 1e-6)),
         "use_qk_l2norm_in_kernel": _as_bool(spec.get("use_qk_l2norm_in_kernel", False)),
         "use_beta_sigmoid_in_kernel": _as_bool(spec.get("use_beta_sigmoid_in_kernel", False)),
+        "use_exp2": _use_exp2(spec),
     }
 
 
@@ -852,6 +868,8 @@ def _run_positive_npu(inputs: _PreparedInputs, spec: dict):
 
         return npu_chunk_kda_fwd(*args, **_public_kwargs(inputs, spec))
     if route == "direct_launch":
+        if not _use_exp2(spec):
+            raise ValueError("direct_launch requires use_exp2=True")
         import ascend_ops  # noqa: F401
 
         gk = _gate_cumsum(inputs, spec).permute(0, 2, 1, 3).contiguous()
