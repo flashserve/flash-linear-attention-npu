@@ -73,20 +73,25 @@ def load():
     _LIB = probe
 
 
-def invoke(name, reference, arguments):
+def invoke(name, reference, arguments, *, host_tensor_indexes=(), validate_tensors=True):
     load()
     if name not in _OPS:
         raise RuntimeError(f"Operator {name} was not selected in this experimental build")
     import torch
     import torch_npu
-    if reference.device.type != "npu":
+    if validate_tensors and reference.device.type != "npu":
         raise RuntimeError("Experimental reference tensor must be on NPU")
-    for value in arguments:
+    for index, value in enumerate(arguments if validate_tensors else ()):
         if not isinstance(value, torch.Tensor):
+            continue
+        if index in host_tensor_indexes:
+            if value.device.type != "cpu" or value.dtype != torch.int64 or value.ndim != 1 or not value.is_contiguous():
+                raise RuntimeError("Experimental host metadata must be contiguous rank1 CPU INT64")
             continue
         if value.device != reference.device:
             raise RuntimeError("All experimental data tensor arguments must be on the same NPU device")
-    with torch.npu.device(reference.device):
+    device = reference.device if reference.device.type == "npu" else torch.device("npu", torch.npu.current_device())
+    with torch.npu.device(device):
         # Match main's queue capability: only a queued launch can use NoWait.
         probe = _LIB.fla_npu_experimental_queue_enqueue_available
         probe.restype = ctypes.c_int32
@@ -94,7 +99,7 @@ def invoke(name, reference, arguments):
         accessor = accessor or getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
         if accessor is None:
             raise RuntimeError("torch_npu does not expose a safe current raw stream accessor")
-        stream = int(accessor(reference.device.index))
+        stream = int(accessor(device.index))
         return getattr(getattr(torch.ops, _namespace()), name)(*arguments, stream)
 
 
@@ -180,3 +185,38 @@ def fused_recurrent_rwkv8(
     return invoke("npu_fused_recurrent_rwkv8", q,
                   (q, w, k, v, z, b, initial_state, float(scale), reverse,
                    output_chunk_state, output_sa, chunk_len))
+
+
+def flash_kda_fwd_c32(
+    q, k, v, g, beta, scale, *, layout="BSND", initial_state=None,
+    output_final_state=False, cu_seqlens=None, chunk_indices=None,
+    safe_gate=True, lower_bound=None, use_gate_in_kernel=True, A_log=None,
+    dt_bias=None, disable_recompute=False, return_intermediate_states=False,
+    state_v_first=False, epsilon=1e-6, use_qk_l2norm_in_kernel=True,
+    use_beta_sigmoid_in_kernel=True, allow_neg_eigval=False, use_exp2=True,
+    q_hat_out=None, k_hat_out=None, q_rstd_out=None, k_rstd_out=None, beta_eff_out=None,
+):
+    """Complete inference-only C32 KDA, BSND B1/H4 or H8/K=V128, including native tails.
+
+    T is 1..131072. All inputs are raw; q/k/v are BF16 and gate/beta/A_log/
+    dt_bias are FP32. See the packaged FlashKdaFwdC32 contract for supported cu.
+    Optional FP32 initial/final state uses KV or VK layout. The internal
+    recurrent state remains BF16. Returns attention, optional final state,
+    and ten None values.
+    """
+    import torch
+
+    # Only adapt Python sequences to descriptors. Preserve supplied tensors,
+    # including dtype/placement/strides/offset; ACLNN owns all validity decisions.
+    def metadata_tensor(value):
+        return value if value is None or isinstance(value, torch.Tensor) else torch.tensor(value, device="cpu")
+
+    result = invoke("npu_flash_kda_fwd_c32", q,
+        (q, k, v, g, beta, A_log, dt_bias, initial_state,
+         metadata_tensor(cu_seqlens), metadata_tensor(chunk_indices), {"BSND": 0}.get(layout, -1), scale,
+         safe_gate, -5.0 if lower_bound is None else lower_bound,
+         use_gate_in_kernel, state_v_first, 1e-6 if epsilon is None else epsilon,
+         use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, allow_neg_eigval, use_exp2,
+         output_final_state, disable_recompute, return_intermediate_states,
+         q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out), validate_tensors=False)
+    return (*result, None)
