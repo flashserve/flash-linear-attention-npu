@@ -21,7 +21,7 @@
   额外分配 1,152 字节 workspace 保存两个部分和。所有 AIV 同步后，每个 head 由一个 AIV
   按序列编号和子核编号依次累加。
 
-测试用例见 [chunk32 反向测试](../../../../../../tests/atk/chunk_kda_bwd_fused/README.md)。
+测试用例见 [chunk32 反向测试](../../../../../../tests/atk/chunk_kda_bwd_fused/atk_chunk_kda_bwd_fused.json)。
 
 ## A6 V2 组合接入
 
