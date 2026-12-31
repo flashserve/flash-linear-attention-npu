@@ -89,7 +89,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     // DataCopyPad expresses the GM gap between consecutive tokens in bytes.
     const uint32_t rowBytes = 128 * (wide ? sizeof(float) : sizeof(uint16_t));
     if (headNum - 1 > std::numeric_limits<uint32_t>::max() / rowBytes) return ge::GRAPH_FAILED;
-    context->SetTilingKey(wide ? 1 : 0);
+    context->SetTilingKey(0);
 
     auto checkToken = [&](size_t index, int64_t width) {
         const auto shape = context->GetInputShape(index)->GetStorageShape();

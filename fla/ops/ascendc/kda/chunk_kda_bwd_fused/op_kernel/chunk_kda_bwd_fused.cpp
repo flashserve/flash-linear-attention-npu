@@ -1,6 +1,7 @@
 #include "common_headers.h"
 
 #if KDA_BWD_FUSED_COMPILE
+#include <type_traits>
 #include "arch35/chunk_kda_bwd_32.h"
 #endif
 
@@ -30,13 +31,9 @@ chunk_kda_bwd_fused(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk, G
     }
     for (uint64_t task = block; task < tilingData->taskCount; task += tilingData->blockNum) {
         if (task != block) FinishTask();
-        if (TILING_KEY_IS(0)) {
-            RunTask<false>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
-                            h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        } else if (TILING_KEY_IS(1)) {
-            RunTask<true>(task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew,
-                           h, dO, rawG, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
-        }
+        RunTask<std::is_same_v<DTYPE_RAW_G, float>>(
+            task, tilingData, ranges, scratch, q, k, v, beta, gk, aqk, akk, qg, kg, vNew, h, dO, rawG,
+            aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
     }
 #ifdef __DAV_C310_VEC__
     if (tilingData->taskCount > tilingData->headNum) {
