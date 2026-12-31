@@ -1271,6 +1271,54 @@ def npu_causal_conv1d_fn(
     return result
 
 
+def npu_gdn_recoverssm_commit_compact_fused(
+    convstates: list[torch.Tensor], state: list[torch.Tensor],
+    correction: list[torch.Tensor], normalized_key: list[torch.Tensor],
+    decay: list[torch.Tensor], state_indices: torch.Tensor,
+    final_state_indices: torch.Tensor, state_commit_lens: torch.Tensor,
+    boundary_state_indices: torch.Tensor | None, boundary_recovery_lens: torch.Tensor | None,
+    boundary_commit_lens: torch.Tensor | None, null_block_id: int, align_mode: bool,
+) -> None:
+    """Commit the replay prefix and compact convolution history in place."""
+    _, torch_npu = _modules()
+    groups = (convstates, state, correction, normalized_key, decay)
+    # Only guard what cannot be represented safely by the boxed transport.
+    # zip would otherwise silently discard layers from a longer TensorList.
+    if not state or any(len(group) != len(state) for group in groups):
+        raise ValueError("GDN requires non-empty TensorLists of equal length for layer collection")
+    if not isinstance(null_block_id, int) or not isinstance(align_mode, bool):
+        raise TypeError("GDN expects an integer null_block_id and a boolean align_mode")
+    device = state_indices.device
+    # Autograd metadata does not cross the Stable ABI. Device and stride
+    # checks run in the native adapter before ACL tensor descriptors are built.
+    for pages in (convstates, state):
+        for page in pages:
+            _refuse_grad_state("npu_gdn_recoverssm_commit_compact_fused", page)
+    # All operator shape, dtype, layer-limit and plan constraints belong to Host Tiling.
+    collect = _op("_gdn_collect_layer")
+    discard = _op("_gdn_discard_layers")
+    launch = _op("npu_gdn_recoverssm_commit_compact_fused")
+    call = id(groups)
+    with torch_npu.npu.device(device):
+        try:
+            for layer in zip(*groups):
+                collect(call, *layer)
+            launch(call, state_indices, final_state_indices, state_commit_lens,
+                   boundary_state_indices, boundary_recovery_lens, boundary_commit_lens,
+                   null_block_id, align_mode, _current_stream_ptr())
+        except BaseException as error:
+            discard(state_indices, call)
+            # Keep the public dtype exception after native descriptor validation.
+            if isinstance(error, RuntimeError) and str(error).startswith(
+                "fla_npu(stable): aclnnGdnRecoverssmCommitCompactFusedGetWorkspaceSize failed: 161002"
+            ):
+                raise ValueError(str(error)) from error
+            raise
+    # Empty plans also require Host validation, but do not mutate either state.
+    if state_indices.shape != (0,):
+        _increment_version()((*convstates, *state))
+
+
 def npu_causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -2422,6 +2470,7 @@ def npu_merge_fwd_bwd_kernel(
 # generic mutation wrapper on top would bump the counter twice for one call, so
 # exactly one side declares the contract for a given backend.
 for _contract_op in (
+        "npu_gdn_recoverssm_commit_compact_fused",
         "npu_kda_recoverssm_commit_compact_fused",
         "npu_causal_conv1d_fn",
         "npu_causal_conv1d_update",
