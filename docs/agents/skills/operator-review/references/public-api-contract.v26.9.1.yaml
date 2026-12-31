@@ -12,7 +12,7 @@ baseline:
 scope:
   source: docs/op_list.md
   exclude_deprecated: true
-  active_operator_count: 26
+  active_operator_count: 27
 operators:
   causal_conv1d_fn:
     python: fla_npu.ops.ascendc.causal_conv1d_fn
@@ -444,6 +444,68 @@ operators:
           default: BNSD
     returns:
     - Tensor
+  flashgdn_fwd:
+    python: fla_npu.ops.ascendc.flashgdn_fwd
+    stable_op: npu_flashgdn_fwd
+    signature:
+      positional_or_keyword:
+        q:
+          required: true
+        k:
+          required: true
+        v:
+          required: true
+        g:
+          required: true
+        beta:
+          required: true
+      keyword_only:
+        cu_seqlens:
+          default: null
+        chunk_indices:
+          default: null
+        initial_state:
+          default: null
+        scale:
+          default: null
+        layout:
+          default: BNSD
+        chunk_size:
+          default: 32
+        use_exp2:
+          default: false
+        use_qk_l2norm_in_kernel:
+          default: false
+        use_gate_in_kernel:
+          default: false
+        use_beta_sigmoid_in_kernel:
+          default: false
+        allow_neg_eigval:
+          default: false
+        disable_recompute:
+          default: true
+        return_intermediate_states:
+          default: false
+        state_v_first:
+          default: false
+        a_log:
+          default: null
+        dt_bias:
+          default: null
+        output_final_state:
+          default: false
+    # 所有调用固定十个槽，未启用的输出为 None。
+    returns:
+    - Tensor
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
+    - Tensor?
   chunk_gated_delta_rule_fwd_h:
     python: fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd_h
     stable_op: npu_chunk_gated_delta_rule_fwd_h

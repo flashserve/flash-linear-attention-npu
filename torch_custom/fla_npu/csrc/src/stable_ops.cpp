@@ -24,6 +24,7 @@
 #include "stable_pre_process_bwd_kernel_merged.cpp"
 #include "stable_chunk_fwd_h.cpp"
 #include "stable_chunk_fwd_o.cpp"
+#include "stable_flashgdn_fwd.cpp"
 #include "stable_chunk_gated_delta_rule_bwd.cpp"
 #include "stable_chunk_gated_delta_rule_bwd_dhu.cpp"
 #include "stable_chunk_gated_delta_rule_bwd_finalize.cpp"
@@ -126,6 +127,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_recompute_w_u_fwd);
   m.def(kSchema_causal_conv1d_bwd);
   m.def(kSchema_chunk_fwd_o);
+  m.def(kSchema_flashgdn_fwd);
   m.def(kSchema_chunk_gdn_bwd_intra);
   m.def(kSchema_causal_conv1d_fn);
   m.def(kSchema_causal_conv1d_update);
@@ -199,6 +201,8 @@ static void register_implementations(StableLibrary& m) {
          &fla_npu_stable::stable::boxed_adapter<run_npu_causal_conv1d_bwd>);
   m.impl("npu_chunk_fwd_o",
          &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_fwd_o>);
+  m.impl("npu_flashgdn_fwd",
+         &fla_npu_stable::stable::boxed_adapter<run_npu_flashgdn_fwd>);
   m.impl("npu_chunk_gdn_bwd_intra",
          &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_gdn_bwd_intra>);
   m.impl("npu_causal_conv1d_fn",
