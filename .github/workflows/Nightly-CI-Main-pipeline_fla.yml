@@ -1,0 +1,18 @@
+name: FLA NPU Main Daily
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    if: >-
+      github.repository == 'flashserve/flash-linear-attention-npu' &&
+      github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-regression.yml
+    secrets: inherit
+    with:
+      channel: daily
+      daily_scope: main

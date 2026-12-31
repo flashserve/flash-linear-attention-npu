@@ -85,8 +85,24 @@ struct ChunkGatedDeltaRuleBwdDhuDTypeTraits<TPL_FP32> {
 
 } // namespace GDN
 
-#ifndef TORCH_MODE
-template <int D_T_Q, int D_T_G, int V, int USE_GK, bool DO_TOKEN_MAJOR>
+namespace GDN {
+__aicore__ inline ChunkGatedDeltaRuleBwdDhuTilingData LoadChunkGatedDeltaRuleBwdDhuTiling(GM_ADDR tiling)
+{
+    ChunkGatedDeltaRuleBwdDhuTilingData out{};
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(ChunkGatedDeltaRuleBwdDhuTilingData) / 4U;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4U, &w, 4U);
+    }
+    return out;
+}
+} // namespace GDN
+
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
+template <int D_T_Q, int D_T_G, int V, int USE_GK, bool DO_TOKEN_MAJOR = false>
 __global__ __aicore__ void chunk_gated_delta_rule_bwd_dhu(
     GM_ADDR q, GM_ADDR k, GM_ADDR w, GM_ADDR d_o, GM_ADDR dv, GM_ADDR g,
     GM_ADDR gk, GM_ADDR h0, GM_ADDR dht, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,

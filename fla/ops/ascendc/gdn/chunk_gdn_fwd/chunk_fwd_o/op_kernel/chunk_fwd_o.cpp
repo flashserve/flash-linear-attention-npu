@@ -13,7 +13,9 @@
  */
 
 #include "chunk_fwd_o_struct.h"
+#ifndef FLA_DIRECT_LAUNCH
 #include "chunk_fwd_o_tiling_key.h"
+#endif
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/gemm/kernel/gdn_fwd_o_kernel.hpp"
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
@@ -127,7 +129,23 @@ __aicore__ inline void ChunkFwdODispatch(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADD
 
 } // namespace GDN
 
-#ifndef TORCH_MODE
+namespace GDN {
+__aicore__ inline ChunkFwdOTilingData LoadChunkFwdOTiling(GM_ADDR tiling)
+{
+    ChunkFwdOTilingData out{};
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(tiling));
+    auto *dst = reinterpret_cast<uint8_t *>(&out);
+    constexpr uint32_t words = sizeof(ChunkFwdOTilingData) / 4U;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(dst + i * 4U, &w, 4U);
+    }
+    return out;
+}
+} // namespace GDN
+
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
 template <bool USE_EXP2, bool OUTPUT_TOKEN_FIRST>
 __global__ __aicore__ void chunk_fwd_o(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR h,
                                                    GM_ADDR g, GM_ADDR cu_seqlens, GM_ADDR chunk_offsets,

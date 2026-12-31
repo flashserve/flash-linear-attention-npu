@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chunk_kda_fwd_32_common.h"
 #include "kernel_tensor.h"
 
 namespace KdaForward::Chunk32
@@ -200,6 +201,7 @@ public:
         AscendC::DataCopy(dst, src, copy);
     }
 
+    template <bool Full, bool Scores>
     __aicore__ inline void Init(const __gm__ KdaFd32TilingData *td, GM_ADDR a_gm_, GM_ADDR g_gm_, GM_ADDR q_gm_,
                                 GM_ADDR k_gm_, GM_ADDR v_gm_, GM_ADDR b_gm_, GM_ADDR dt_gm_, GM_ADDR o_gm_,
                                 GM_ADDR initialState, GM_ADDR finalState, uint32_t firstTask, uint32_t head_slot,
@@ -213,13 +215,17 @@ public:
         const uint32_t batch = td->varlenMode ? 0 : task / hv;
         subid = AscendC::GetSubBlockIdx();
         length = tokens;
-        outputs = exports;
-        valueRow = flat * td->seqLen + start;
-        queryRow = qHead * td->seqLen + start;
-        headCount = hv;
-        stateIndex = chunkBegin * hv + head;
-        saveBeta = td->exportSavedValues;
-        saveQuery = saveBeta && head % td->qkGroup == 0;
+        if constexpr (Scores) {
+            outputs = exports;
+            valueRow = flat * td->seqLen + start;
+        }
+        if constexpr (Full) {
+            queryRow = qHead * td->seqLen + start;
+            headCount = hv;
+            stateIndex = chunkBegin * hv + head;
+            saveBeta = td->exportSavedValues;
+            saveQuery = saveBeta && head % td->qkGroup == 0;
+        }
         gateFlags = td->gateFlags;
         const uint64_t stateOffset = (uint64_t(task) * 128 + subid * 64) * 128;
         initial = td->hasInitialState ? (__gm__ float *)initialState + stateOffset : nullptr;
@@ -331,7 +337,7 @@ public:
     }
 
     // H1U2 indexes consecutive steps by slot. Multi-head schedules advance one step per head.
-    template <uint32_t id> __aicore__ inline void Prefetch(uint32_t step)
+    template <uint32_t id> __aicore__ inline void stage_prepare_g_prefetch(uint32_t step)
     {
         const uint64_t row = 64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid;
         const uint32_t rows = ValidRows(row, 32);
@@ -392,7 +398,7 @@ public:
     }
 
     template <bool Full, uint32_t id>
-    __aicore__ inline void vec_prepare_g3(uint32_t step, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub,
+    __aicore__ inline void stage_prepare_g_compute(uint32_t step, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub,
                                           __ubuf__ void *qq2_ub, __ubuf__ void *kk2_ub)
     {
         prepareRow = 64ULL * (Unroll * step + (Unroll == 2 ? id : 0)) + 32 * subid;
@@ -430,10 +436,6 @@ public:
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq2, vreg_q1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_qq3, vreg_q2, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq4, vreg_q2, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64, vreg_qq1, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64 + 64, vreg_qq3, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64, vreg_qq2, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64 + 64, vreg_qq4, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk1, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_kk2, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk3, vreg_k2, preg_all);
@@ -516,10 +518,6 @@ public:
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq2, vreg_q1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_qq3, vreg_q2, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_qq4, vreg_q2, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64, vreg_qq1, preg_all);
-                    DataCopy((__ubuf__ float *)q_ub[id] + i * 128 + offset_id * 16 * 64 + 64, vreg_qq3, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64, vreg_qq2, preg_all);
-                    DataCopy((__ubuf__ float *)qq2_ub + i * 128 + offset_id * 16 * 64 + 64, vreg_qq4, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk1, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfOne>(vreg_kk2, vreg_k1, preg_all);
                     Cast<float, bfloat16_t, f2bfZero>(vreg_kk3, vreg_k2, preg_all);
@@ -616,9 +614,9 @@ public:
         }
     }
     template <bool Full, uint32_t id>
-    __aicore__ inline void vec_prepare_qdkd_kikr(__ubuf__ void *qd_ub, __ubuf__ void *qd2_ub, __ubuf__ void *kd_ub,
+    __aicore__ inline void stage_prepare_qplus_kplus_kminus_kres(__ubuf__ void *qd_ub, __ubuf__ void *qd2_ub, __ubuf__ void *kd_ub,
                                                  __ubuf__ void *kd2_ub, __ubuf__ void *ki_ub, __ubuf__ void *kr_ub,
-                                                 __ubuf__ void *gamma_ub, __ubuf__ void *qOdd, __ubuf__ void *kOdd)
+                                                 __ubuf__ void *gamma_ub, __ubuf__ void *kiFirst, __ubuf__ void *qOdd, __ubuf__ void *kOdd)
     {
         const float scale = __builtin_bit_cast(float, static_cast<uint32_t>(scale16) << 16);
         __VEC_SCOPE__
@@ -669,8 +667,10 @@ public:
                 Mul(keyAEven, keyAEven, keyANorm, preg_all);
                 Mul(keyAOdd, keyAOdd, keyANorm, preg_all);
                 RegTensor<float> queryAEven, queryAOdd, queryANorm;
-                DataCopy(queryAEven, (__ubuf__ float *)q_ub[id] + i * 64);
-                DataCopy(queryAOdd, (__ubuf__ float *)qOdd + i * 64);
+                RegTensor<bfloat16_t> rawQA;
+                DataCopy(rawQA, (__ubuf__ bfloat16_t *)q_ub[id] + i * 128);
+                Cast<float, bfloat16_t, f2bfZero>(queryAEven, rawQA, preg_all);
+                Cast<float, bfloat16_t, f2bfOne>(queryAOdd, rawQA, preg_all);
                 DataCopy<float, LoadDist::DIST_BRC_B32>(queryANorm, (__ubuf__ float *)tmp_ub[id] + 0 + i);
                 Mul(queryAEven, queryAEven, queryANorm, preg_all);
                 Mul(queryAOdd, queryAOdd, queryANorm, preg_all);
@@ -681,8 +681,10 @@ public:
                 Mul(keyBEven, keyBEven, keyBNorm, preg_all);
                 Mul(keyBOdd, keyBOdd, keyBNorm, preg_all);
                 RegTensor<float> queryBEven, queryBOdd, queryBNorm;
-                DataCopy(queryBEven, (__ubuf__ float *)q_ub[id] + (i + 16) * 64);
-                DataCopy(queryBOdd, (__ubuf__ float *)qOdd + (i + 16) * 64);
+                RegTensor<bfloat16_t> rawQB;
+                DataCopy(rawQB, (__ubuf__ bfloat16_t *)q_ub[id] + (i + 16) * 128);
+                Cast<float, bfloat16_t, f2bfZero>(queryBEven, rawQB, preg_all);
+                Cast<float, bfloat16_t, f2bfOne>(queryBOdd, rawQB, preg_all);
                 DataCopy<float, LoadDist::DIST_BRC_B32>(queryBNorm, (__ubuf__ float *)tmp_ub[id] + 0 + (i + 16));
                 Mul(queryBEven, queryBEven, queryBNorm, preg_all);
                 Mul(queryBOdd, queryBOdd, queryBNorm, preg_all);
@@ -721,6 +723,14 @@ public:
                 Mul(minusAOdd, keyAOdd, vreg_ngs2_exp, preg_all);
                 Mul(resAEven, minusAEven, anchorEven, preg_all);
                 Mul(resAOdd, minusAOdd, anchorOdd, preg_all);
+                // B pairs the local second-half Q/K with K[j] * exp(G[15] - G[j]).
+                RegTensor<bfloat16_t> crossEven, crossOdd;
+                Cast<bfloat16_t, float, f2bfZero>(crossEven, resAEven, preg_all);
+                Cast<bfloat16_t, float, f2bfOne>(crossOdd, resAOdd, preg_all);
+                Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)crossEven,
+                   (RegTensor<uint16_t> &)crossOdd, preg_all);
+                DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                    (__ubuf__ bfloat16_t *)ki_ub + i * 16, packed, 33, preg_all);
                 Mul(resAEven, resAEven, vreg_gamma_exp2, preg_all);
                 Mul(resAOdd, resAOdd, vreg_gamma_exp3, preg_all);
                 Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)minusAEven, minusAEven, preg_all);
@@ -728,7 +738,7 @@ public:
                 Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)minusAEven,
                    (RegTensor<uint16_t> &)minusAOdd, preg_all);
                 DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
-                    (__ubuf__ bfloat16_t *)ki_ub + i * 16, packed, 33, preg_all);
+                    (__ubuf__ bfloat16_t *)kiFirst + i * 16, packed, 17, preg_all);
                 Cast<bfloat16_t, float, f2bfZero>((RegTensor<bfloat16_t> &)resAEven, resAEven, preg_all);
                 Cast<bfloat16_t, float, f2bfOne>((RegTensor<bfloat16_t> &)resAOdd, resAOdd, preg_all);
                 Or((RegTensor<uint16_t> &)packed, (RegTensor<uint16_t> &)resAEven, (RegTensor<uint16_t> &)resAOdd,
@@ -880,7 +890,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(id);
         }
     }
-    __aicore__ inline void vec_tril(__ubuf__ void *mqk_ub, __ubuf__ void *l_ub, __ubuf__ void *kdki_ub,
+    __aicore__ inline void stage_tril(__ubuf__ void *mqk_ub, __ubuf__ void *l_ub, __ubuf__ void *kdki_ub,
                                     __ubuf__ void *qdki_ub, __ubuf__ void *beta_ub)
     {
         __VEC_SCOPE__
@@ -943,12 +953,12 @@ public:
                            (RegTensor<float> &)vreg_beta1, (RegTensor<float> &)vreg_beta1);
                 DataCopy(vreg_kk1, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 3 + j * 16 * 8);
                 DataCopy(vreg_kk2, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 3 + j * 16 * 8 + 16 * 4);
-                DataCopy(vreg_kkk1, (__ubuf__ float *)kdki_ub + i * 16 * 16 + j * 16 * 8);
-                DataCopy(vreg_kkk2, (__ubuf__ float *)kdki_ub + i * 16 * 16 + j * 16 * 8 + 16 * 4);
+                DataCopy(vreg_kkk1, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 2 + j * 16 * 8);
+                DataCopy(vreg_kkk2, (__ubuf__ float *)kdki_ub + i * 16 * 16 * 2 + j * 16 * 8 + 16 * 4);
                 DataCopy(vreg_qk1, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8);
                 DataCopy(vreg_qk2, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 3 + j * 16 * 8 + 16 * 4);
-                DataCopy(vreg_qk3, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 1 + j * 16 * 8);
-                DataCopy(vreg_qk4, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 1 + j * 16 * 8 + 16 * 4);
+                DataCopy(vreg_qk3, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 2 + j * 16 * 8);
+                DataCopy(vreg_qk4, (__ubuf__ float *)qdki_ub + i * 16 * 16 * 2 + j * 16 * 8 + 16 * 4);
                 Mul(vreg_kk1, vreg_kk1, vreg_beta1, preg_all);
                 Muls(vreg_kk1, vreg_kk1, -1.0f, preg_all);
                 Mul(vreg_kk2, vreg_kk2, vreg_beta2, preg_all);
@@ -1009,7 +1019,7 @@ public:
     }
 
     // The top rows of the inverse are [A^-1, 0]. Keep A^-1 in FP32 for the bottom rows.
-    __no_simd_vf_fusion__ __simd_vf__ static inline void InvertTop(__ubuf__ float *top, __ubuf__ float *lower,
+    __no_simd_vf_fusion__ __simd_vf__ static inline void stage_tril_inv_top(__ubuf__ float *top, __ubuf__ float *lower,
                                                                    __ubuf__ float *eye)
     {
         RegTensor<float> rows[16];
@@ -1026,7 +1036,7 @@ public:
     }
 
     // Solve C X = [-B A^-1, I] in FP32 and store the inverse as four BF16 NZ blocks.
-    __no_simd_vf_fusion__ __simd_vf__ static inline void InvertBottom(__ubuf__ uint32_t *dst, __ubuf__ float *top,
+    __no_simd_vf_fusion__ __simd_vf__ static inline void stage_tril_inv_bottom(__ubuf__ uint32_t *dst, __ubuf__ float *top,
                                                                       __ubuf__ float *lower, __ubuf__ float *eye)
     {
         RegTensor<float> rows[16], zero, x, scale;
@@ -1073,7 +1083,7 @@ public:
         }
     }
 
-    template <uint16_t slot> __aicore__ inline void load_v(uint32_t chunk)
+    template <uint16_t slot> __aicore__ inline void stage_v_corr_load(uint32_t chunk)
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot + 2);
         const uint64_t row = 32ULL * chunk + 16 * subid;
@@ -1082,7 +1092,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(slot + 2);
     }
     template <uint16_t unroll_id, uint16_t iter_id>
-    __aicore__ inline void vec_v_kds(__ubuf__ void *v_kds_ub, __ubuf__ void *kds_ub, __ubuf__ void *beta_ub)
+    __aicore__ inline void stage_v_corr(__ubuf__ void *v_kds_ub, __ubuf__ void *kds_ub, __ubuf__ void *beta_ub)
     {
         uint16_t vid = iter_id;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vid + 2);
@@ -1091,17 +1101,15 @@ public:
         {
             MaskReg preg_all = CreateMask<uint8_t, MaskPattern::ALL>();
             for (uint16_t i = 0; i < 8; i++) {
-                RegTensor<bfloat16_t> vreg_v1, vreg_v2, vreg_kds1, vreg_kds2, vreg_v_kds1, vreg_v_kds2;
-                DataCopy(vreg_kds1, (__ubuf__ bfloat16_t *)kds_ub + i * 256 + 0);
-                DataCopy(vreg_kds2, (__ubuf__ bfloat16_t *)kds_ub + i * 256 + 128);
+                RegTensor<bfloat16_t> vreg_v1, vreg_v2, vreg_v_kds1, vreg_v_kds2;
                 DataCopy(vreg_v1, (__ubuf__ bfloat16_t *)v_ub[vid] + i * 256 + 0);
                 DataCopy(vreg_v2, (__ubuf__ bfloat16_t *)v_ub[vid] + i * 256 + 128);
                 RegTensor<float> value1Even, value1Odd;
                 Cast<float, bfloat16_t, bf2fZero>(value1Even, vreg_v1, preg_all);
                 Cast<float, bfloat16_t, bf2fOne>(value1Odd, vreg_v1, preg_all);
                 RegTensor<float> score1Even, score1Odd;
-                Cast<float, bfloat16_t, bf2fZero>(score1Even, vreg_kds1, preg_all);
-                Cast<float, bfloat16_t, bf2fOne>(score1Odd, vreg_kds1, preg_all);
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(score1Even, score1Odd,
+                                                           (__ubuf__ float *)kds_ub + i * 256);
                 RegTensor<float> beta1;
                 DataCopy<float, LoadDist::DIST_BRC_B32>(beta1, (__ubuf__ float *)beta_ub + iter_id * 32 +
                                                                    subid * 16 + i * 2 + 0);
@@ -1117,8 +1125,8 @@ public:
                 Cast<float, bfloat16_t, bf2fZero>(value2Even, vreg_v2, preg_all);
                 Cast<float, bfloat16_t, bf2fOne>(value2Odd, vreg_v2, preg_all);
                 RegTensor<float> score2Even, score2Odd;
-                Cast<float, bfloat16_t, bf2fZero>(score2Even, vreg_kds2, preg_all);
-                Cast<float, bfloat16_t, bf2fOne>(score2Odd, vreg_kds2, preg_all);
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(score2Even, score2Odd,
+                                                           (__ubuf__ float *)kds_ub + i * 256 + 128);
                 RegTensor<float> beta2;
                 DataCopy<float, LoadDist::DIST_BRC_B32>(beta2, (__ubuf__ float *)beta_ub + iter_id * 32 +
                                                                    subid * 16 + i * 2 + 1);
@@ -1140,7 +1148,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vid + 2);
     }
     template <bool Full, uint16_t part_id, uint64_t iter_id, int quarter = 2>
-    __aicore__ inline void vec_iter_half(__ubuf__ void *s_ub, __ubuf__ void *s1_delta_ub,
+    __aicore__ inline void stage_iter_half(__ubuf__ void *s_ub, __ubuf__ void *s1_delta_ub,
                                          __ubuf__ void *s2_delta_ub, __ubuf__ void *gamma_ub)
     {
         __ubuf__ float *resident = state32;
@@ -1427,4 +1435,280 @@ public:
     }
 };
 
+} // namespace KdaForward::Chunk32
+
+namespace KdaForward::Chunk32
+{
+template <uint64_t M, uint64_t N, uint64_t ElementSize>
+__aicore__ inline void ub_l1_single(const AscendC::LocalTensor<uint8_t> &ub,
+                                     const AscendC::LocalTensor<uint8_t> &l1)
+{
+    using Element = typename AscendC::Std::conditional<ElementSize == 4, float, bfloat16_t>::type;
+    AscendC::DataCopy(l1.ReinterpretCast<Element>(), ub.ReinterpretCast<Element>(), M * N);
+}
+
+template <uint64_t M, uint64_t N, uint16_t SrcGap, uint16_t DstGap>
+__aicore__ inline void CopyNz(const AscendC::LocalTensor<uint8_t> &ub,
+                              const AscendC::LocalTensor<uint8_t> &l1)
+{
+    AscendC::DataCopyParams p;
+    p.blockCount = N * sizeof(bfloat16_t) / 32;
+    p.blockLen = M;
+    p.srcStride = SrcGap;
+    p.dstStride = DstGap;
+    AscendC::DataCopy(l1.ReinterpretCast<bfloat16_t>(), ub.ReinterpretCast<bfloat16_t>(), p);
+}
+
+template <class Layout> class VectorDataMove : public ScheduleKernel
+{
+protected:
+    using Head = VectorCompute<Layout>;
+
+    __aicore__ inline void CopyScore(AscendC::LocalTensor<uint8_t> tile, AscendC::LocalTensor<uint8_t> target,
+                                     GM_ADDR base, uint64_t row, uint16_t rows, uint32_t slot)
+    {
+        auto src = tile.ReinterpretCast<bfloat16_t>();
+        auto nz = target.ReinterpretCast<bfloat16_t>();
+        AscendC::DataCopyParams columns{32, 1, 1, 0};
+        AscendC::DataCopy(nz, src, columns);
+        AscendC::DataCopy(nz[512], src[16], columns);
+        if constexpr (Layout::Unroll == 1) {
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(slot);
+        }
+        if (base && rows) {
+            AscendC::GlobalTensor<bfloat16_t> dst;
+            dst.SetGlobalBuffer((__gm__ bfloat16_t *)base + row * 32);
+            AscendC::DataCopy(dst, src, rows * 32);
+        }
+    }
+
+    __aicore__ inline void stage_v_corr_l1(Head &head, uint32_t v_kds1, uint32_t v_kds1_ub)
+    {
+        auto v_kds1_ub_addr = Ub(Layout::addrUB[v_kds1_ub] * 512);
+        auto v_kds1_addr = L1b(Layout::addrL1[v_kds1] * 1024 + 16 * 16 * 2 * head.subid);
+        CopyNz<16, 128, 1, 16>(v_kds1_ub_addr, v_kds1_addr);
+    }
+
+    // EarlyReady signals QD or KI as soon as its transfer completes, before the other operands.
+    template <bool EarlyReady = false>
+    __aicore__ inline void stage_qplus_kplus(Head &head, uint32_t qd, uint32_t kd, uint32_t kd2, uint32_t qd2,
+                                         uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub, uint32_t qd2_ub)
+    {
+        auto qd_ub_addr = Ub(Layout::addrUB[qd_ub] * 512);
+        auto qd2_ub_addr = Ub(Layout::addrUB[qd2_ub] * 512);
+        auto kd_ub_addr = Ub(Layout::addrUB[kd_ub] * 512);
+        auto kd2_ub_addr = Ub(Layout::addrUB[kd2_ub] * 512);
+        auto qd_addr = L1b(Layout::addrL1[qd] * 1024 + 32 * 128 * 2 * head.subid);
+        auto qd2_addr = L1b(Layout::addrL1[qd2] * 1024 + 16 * 128 * 2 * head.subid);
+        auto kd_addr = L1b(Layout::addrL1[kd] * 1024 + 32 * 128 * 2 * head.subid);
+        auto kd2_addr = L1b(Layout::addrL1[kd2] * 1024 + 16 * 128 * 2 * head.subid);
+        CopyNz<32, 128, 1, 0>(qd_ub_addr, qd_addr);
+        CopyNz<16, 128, 1, 0>(qd2_ub_addr, qd2_addr);
+        if constexpr (EarlyReady)
+        {
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(qd);
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(qd2);
+        }
+        CopyNz<32, 128, 1, 0>(kd_ub_addr, kd_addr);
+        CopyNz<16, 128, 1, 0>(kd2_ub_addr, kd2_addr);
+    }
+
+    template <bool EarlyReady = false>
+    __aicore__ inline void stage_kminus_kres(Head &head, uint32_t ki, uint32_t kr, uint32_t gamma, uint32_t beta,
+                                         uint32_t ki_ub, uint32_t kr_ub, uint32_t gamma_pre_ub, uint32_t beta_ub)
+    {
+        auto ki_ub_addr = Ub(Layout::addrUB[ki_ub] * 512);
+        auto kr_ub_addr = Ub(Layout::addrUB[kr_ub] * 512);
+        auto gamma_ub_addr = Ub(Layout::addrUB[gamma_pre_ub] * 512);
+        auto beta_ub_addr = Ub(Layout::addrUB[beta_ub] * 512);
+        auto ki_addr = L1b(Layout::addrL1[ki] * 1024 + 32 * 128 * 2 * head.subid);
+        auto kr_addr = L1b(Layout::addrL1[kr] * 1024 + 32 * 128 * 2 * head.subid);
+        auto gamma_addr = L1b(Layout::addrL1[gamma] * 1024 + 512 * head.subid);
+        auto beta_addr = L1b(Layout::addrL1[beta] * 1024 + 128 * head.subid);
+        CopyNz<16, 128, 1, 0>(Ub(Layout::KiAUb * 512),
+                              L1b((Layout::KiAOffset(ki) + head.subid * 4) * 1024));
+        CopyNz<32, 128, 1, 0>(ki_ub_addr, ki_addr);
+        if constexpr (EarlyReady)
+        {
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(ki);
+        }
+        CopyNz<32, 128, 1, 0>(kr_ub_addr, kr_addr);
+        ub_l1_single<1, 128, 4>(gamma_ub_addr, gamma_addr);
+        ub_l1_single<1, 32, 4>(beta_ub_addr, beta_addr);
+    }
+
+    template <bool Scores>
+    __aicore__ inline void stage_masked_qk(Head &head, uint32_t mqk, uint32_t mqk_ub, int block)
+    {
+        auto mqk_ub_addr = Ub(Layout::addrUB[mqk_ub] * 512);
+        auto mqk_addr = L1b(Layout::addrL1[mqk] * 1024 + 32 * 32 * 2 * head.subid);
+        const uint64_t row = block * 64ULL + head.subid * 32;
+        if constexpr (Scores) {
+            CopyScore(mqk_ub_addr, mqk_addr, head.outputs.aqk, head.valueRow + row, head.ValidRows(row, 32), mqk);
+        } else {
+            ub_l1_single<32, 32, 2>(mqk_ub_addr, mqk_addr);
+        }
+    }
+
+    __aicore__ inline void stage_out1(Head &head, int block, uint32_t src, uint32_t half)
+    {
+        head.StoreOutput(Layout::addrUB[src] * 512, block, half);
+    }
+
+    template <bool Scores>
+    __aicore__ inline void stage_tril_inv_l1(Head &head, uint32_t mm, uint32_t m_ub, int block)
+    {
+        auto m_ub_addr = Ub(Layout::addrUB[m_ub] * 512);
+        auto mm_addr = L1b(Layout::addrL1[mm] * 1024 + 32 * 32 * 2 * head.subid);
+        const uint64_t row = block * 64ULL + head.subid * 32;
+        if constexpr (Scores) {
+            CopyScore(m_ub_addr, mm_addr, head.outputs.akk, head.valueRow + row, head.ValidRows(row, 32), mm);
+        } else {
+            ub_l1_single<32, 32, 2>(m_ub_addr, mm_addr);
+        }
+    }
+
+    // Only the first state read of a head can use the zero-initialized resident buffer.
+    template <bool Full, int Slot, bool Initial>
+    __aicore__ inline void stage_s1(Head &head, int step, uint32_t dst, uint32_t src, int half)
+    {
+        auto state = Ub(Layout::addrUB[src] * 512);
+        if constexpr (Initial)
+        {
+            if (step == 0 && !head.initial)
+            {
+                state = Ub(Layout::StateSlot(Slot) * 512);
+            }
+        }
+        auto target = L1b(Layout::addrL1[dst] * 1024 + 64 * 16 * 2 * head.subid);
+        if constexpr (Full) {
+            // Snapshot is produced in ND during FP32 -> BF16 packing. Gather columns only on chip.
+            auto nd = state.template ReinterpretCast<bfloat16_t>();
+            auto nz = target.template ReinterpretCast<bfloat16_t>();
+            AscendC::DataCopyParams stripe{64, 1, 7, 0};
+            for (int col = 0; col < 8; ++col) {
+                AscendC::DataCopy(nz[col * 128 * 16], nd[col * 16], stripe);
+            }
+            if constexpr (Layout::Unroll == 1) {
+                syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(dst);
+            }
+            const uint64_t chunk = 2ULL * (Layout::Unroll * step + (Layout::Unroll == 2 ? Slot : 0)) + half;
+            if (chunk * 32 < head.length) {
+                const uint64_t index = head.stateIndex + chunk * head.headCount;
+                AscendC::GlobalTensor<bfloat16_t> dstH;
+                dstH.SetGlobalBuffer((__gm__ bfloat16_t *)head.outputs.h + index * 128 * 128 + head.subid * 64 * 128);
+                AscendC::DataCopy(dstH, nd, 64 * 128);
+            }
+        } else {
+            CopyNz<64, 128, 0, 64>(state, target);
+        }
+    }
+};
+} // namespace KdaForward::Chunk32
+
+namespace KdaForward::Chunk32
+{
+template <class Layout> class VectorOps : public VectorDataMove<Layout>
+{
+protected:
+    using Head = VectorCompute<Layout>;
+    __aicore__ inline __ubuf__ void *Ptr(uint32_t slot)
+    {
+        return (__ubuf__ void *)Ub(Layout::addrUB[slot] * 512).GetPhyAddr();
+    }
+    template <bool Full, int Slot>
+    __aicore__ inline void stage_prepare_g(Head &head, int loop_id, uint32_t gamma1_pre_ub, uint32_t beta1_ub,
+                                         uint32_t qn1_ub, uint32_t kn1_ub)
+    {
+        auto gamma_ub_addr = Ptr(gamma1_pre_ub);
+        auto beta_ub_addr = Ptr(beta1_ub);
+        auto qq2_ub_addr = Ptr(qn1_ub);
+        auto kk2_ub_addr = Ptr(kn1_ub);
+        head.template stage_prepare_g_compute<Full, Slot>(loop_id, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+    }
+
+    // Partial and final update the first and second 64-column state parts.
+    // Half selects the 32-token chunk. Quarter optionally selects 32 columns.
+    template <bool Full, int Half, int Quarter = 2>
+    __aicore__ inline void stage_iter_partial(Head &head, uint32_t state, uint32_t delta0, uint32_t delta1, uint32_t gamma)
+    {
+        head.template stage_iter_half<Full, 0, Half, Quarter>(Ptr(state), Ptr(delta0), Ptr(delta1), Ptr(gamma));
+    }
+
+    template <bool Full, int Half, int Quarter = 2>
+    __aicore__ inline void stage_iter_final(Head &head, uint32_t state, uint32_t delta0, uint32_t delta1, uint32_t gamma)
+    {
+        head.template stage_iter_half<Full, 1, Half, Quarter>(Ptr(state), Ptr(delta0), Ptr(delta1), Ptr(gamma));
+    }
+
+    // Read both column stripes before overwriting the tile.
+    __aicore__ inline void PackScore(__ubuf__ void *address)
+    {
+        auto data = (__ubuf__ bfloat16_t *)address;
+        __VEC_SCOPE__
+        {
+            MaskReg all = CreateMask<bfloat16_t, MaskPattern::ALL>();
+            RegTensor<bfloat16_t> a, b, c, d, e, f, g, h;
+            DataCopy(a, data + 0);
+            DataCopy(b, data + 128);
+            DataCopy(c, data + 256);
+            DataCopy(d, data + 384);
+            DataCopy(e, data + 512);
+            DataCopy(f, data + 640);
+            DataCopy(g, data + 768);
+            DataCopy(h, data + 896);
+            LocalMemBar<MemType::VEC_LOAD, MemType::VEC_STORE>();
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 0, a, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 16, e, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 256, b, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 272, f, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 512, c, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 528, g, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 768, d, 2, all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(data + 784, h, 2, all);
+        }
+    }
+
+    template <bool Scores>
+    __aicore__ inline void stage_tril(Head &head, uint32_t mqk_ub, uint32_t l_ub, uint32_t kdki_ub, uint32_t qdki_ub,
+                                    uint32_t beta2_ub)
+    {
+        auto mqk_ub_addr = Ptr(mqk_ub);
+        auto l_ub_addr = Ptr(l_ub);
+        auto kdki_ub_addr = Ptr(kdki_ub);
+        auto qdki_ub_addr = Ptr(qdki_ub);
+        auto beta_ub_addr = Ptr(beta2_ub);
+        head.stage_tril(mqk_ub_addr, l_ub_addr, kdki_ub_addr, qdki_ub_addr, beta_ub_addr);
+        if constexpr (Scores) {
+            PackScore(mqk_ub_addr);
+        }
+    }
+
+    template <bool Full, int Slot>
+    __aicore__ inline void stage_prepare_qplus_kplus_kminus_kres(Head &head, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub,
+                                                 uint32_t qd2_ub, uint32_t ki_ub, uint32_t kr_ub,
+                                                 uint32_t gamma_pre_ub, uint32_t qn_ub, uint32_t kn_ub)
+    {
+        auto qd_ub_addr = Ptr(qd_ub);
+        auto qd2_ub_addr = Ptr(qd2_ub);
+        auto kd_ub_addr = Ptr(kd_ub);
+        auto kd2_ub_addr = Ptr(kd2_ub);
+        auto ki_ub_addr = Ptr(ki_ub);
+        auto kr_ub_addr = Ptr(kr_ub);
+        auto gamma_ub_addr = Ptr(gamma_pre_ub);
+        auto kiFirst = (__ubuf__ void *)Ub(Layout::KiAUb * 512).GetPhyAddr();
+        auto kOdd = Ptr(kn_ub);
+        head.template stage_prepare_qplus_kplus_kminus_kres<Full, Slot>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr,
+                                                  kr_ub_addr, gamma_ub_addr, kiFirst, Ptr(qn_ub), kOdd);
+    }
+
+    template <int Slot, int Half>
+    __aicore__ inline void stage_v_corr(Head &head, uint32_t v_kds1_ub, uint32_t kds1_ub, uint32_t beta2_ub)
+    {
+        auto beta_ub_addr = Ptr(beta2_ub);
+        auto kds_ub_addr = Ptr(kds1_ub);
+        auto v_kds_ub_addr = Ptr(v_kds1_ub);
+        head.template stage_v_corr<Slot, Half>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+    }
+};
 } // namespace KdaForward::Chunk32

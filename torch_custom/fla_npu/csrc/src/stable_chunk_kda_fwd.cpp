@@ -68,14 +68,12 @@ constexpr const char* kSchema_chunk_kda_fwd =
     "Tensor? q_hat_out, Tensor? k_hat_out, Tensor? q_rstd_out, "
     "Tensor? k_rstd_out, Tensor? beta_eff_out, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, "
-    "Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)";
+    "Tensor?, Tensor?, Tensor?)";
 
 std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>,
            std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
            std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
-           std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
-           std::optional<Tensor>, std::optional<Tensor>, std::optional<Tensor>,
-           std::optional<Tensor>>
+           std::optional<Tensor>, std::optional<Tensor>>
 run_npu_chunk_kda_fwd(
     Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta,
     std::optional<Tensor> A_log, std::optional<Tensor> dt_bias,
@@ -137,10 +135,12 @@ run_npu_chunk_kda_fwd(
   if (!use_gate_in_kernel || disable_recompute) {
     out_gk = allocate_sizes(head_sizes(k_dim, leading), kFloat, q_meta);
   }
-  std::optional<Tensor> out_aqk =
-      allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
-  std::optional<Tensor> out_akk =
-      allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
+  std::optional<Tensor> out_aqk;
+  std::optional<Tensor> out_akk;
+  if (chunk_size != 32 || disable_recompute || return_intermediate_states || wants_saved) {
+    out_aqk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
+    out_akk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
+  }
   std::optional<Tensor> out_w;
   std::optional<Tensor> out_u;
   std::optional<Tensor> out_qg;
@@ -226,8 +226,7 @@ run_npu_chunk_kda_fwd(
         out_tensor(beta_eff_out.has_value() ? meta_of(*beta_eff_out)
                                            : TensorMeta()));
     return std::make_tuple(out_attn, out_final_state, out_gk, out_aqk, out_akk,
-                           out_w, out_u, out_qg, out_kg, out_v_new, out_h,
-                           q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out);
+                           out_w, out_u, out_qg, out_kg, out_v_new, out_h);
   }
 
   // 保存值只有组合入口（V2）产出；落在融合入口的场景里给了输出槽就拒绝，
@@ -260,8 +259,7 @@ run_npu_chunk_kda_fwd(
       out_tensor(out_v_new.has_value() ? meta_of(*out_v_new) : TensorMeta()),
       out_tensor(out_h.has_value() ? meta_of(*out_h) : TensorMeta()));
   return std::make_tuple(out_attn, out_final_state, out_gk, out_aqk, out_akk,
-                         out_w, out_u, out_qg, out_kg, out_v_new, out_h,
-                         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+                         out_w, out_u, out_qg, out_kg, out_v_new, out_h);
 }
 
 }  // namespace

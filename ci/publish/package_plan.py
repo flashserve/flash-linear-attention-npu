@@ -20,11 +20,13 @@ from wheel_contract import SCHEMA, SHA_RE, TARGETS, validate_date, validate_plan
 # timezone keeps the planner portable even on minimal Python installations
 # without the optional tzdata package.
 TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
-DAILY_CUTOFF = dt.time(5, 45)  # Asia/Shanghai, 15 minutes before the scheduled run
+DAILY_CUTOFF = dt.time(1, 45)  # Asia/Shanghai, 15 minutes before the scheduled run
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
-DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
+DEFAULT_BRANCHES = ("v26.10.0", "v26.11.0", "v26.12.0")
+ARM_A5_RUNNER = "fla-npu-a2-179-167-3-2"
+ARM_A5_SLOT = "A5-arm"
 DEFAULT_RUNNERS = {
-    "arm": "fla-npu-a2-179-176-3-3",
+    "arm": "fla-npu-a2-179-183-5-2",
     "x86": "fla-npu-a5-179-228-2-2",
 }
 
@@ -164,6 +166,24 @@ def build_plan(day: dt.date, branches: list[str],
     }
 
 
+def arm_helper_available(token):
+    """Freeze the A5 ARM assignment once, before dispatching any native jobs."""
+    if not token:
+        return False
+    url = f"https://api.github.com/repos/{DEFAULT_REPO}/actions/runners?per_page=100"
+    try:
+        data = request_json(url, token, attempts=1)
+        for runner in data["runners"]:
+            if runner["name"] != ARM_A5_RUNNER:
+                continue
+            labels = {label["name"].lower() for label in runner["labels"]}
+            return (runner["status"] == "online" and runner["busy"] is False
+                    and {"self-hosted", "linux", "arm64", ARM_A5_RUNNER} <= labels)
+    except (RuntimeError, KeyError, ValueError, TypeError) as error:
+        print(f"::warning::Cannot check ARM helper ({type(error).__name__}), using primary ARM")
+    return False
+
+
 def workflow_plan(channel, event, env, day):
     """Freeze the choice of suites and both native builds in the same plan."""
     token = env.get("GITHUB_TOKEN", "")
@@ -183,16 +203,24 @@ def workflow_plan(channel, event, env, day):
                     repo=DEFAULT_REPO, timezone="Asia/Shanghai", release_version=version,
                     branches=[dict(branch=branch, sha=obj["sha"])], run_models=True)
     elif channel == "daily" and event in ("schedule", "workflow_dispatch"):
-        weekday = env.get("DAILY_MODEL_WEEKDAY") or "0"
+        scope = env.get("DAILY_SCOPE", "version")
+        if scope not in ("version", "main"):
+            raise ValueError(f"Unknown Daily scope: {scope}")
+        weekday = (env.get("DAILY_MODEL_WEEKDAY") or "0") if scope == "version" else "0"
         if not re.fullmatch("[0-7]", weekday):
             raise ValueError("DAILY_MODEL_WEEKDAY must be 0 (off) or 1..7 (Monday..Sunday)")
-        plan = build_plan(day, list(DEFAULT_BRANCHES), DEFAULT_REPO, api, token)
+        branches = ["main"] if scope == "main" else list(DEFAULT_BRANCHES)
+        plan = build_plan(day, branches, DEFAULT_REPO, api, token)
         plan["run_models"] = day.isoweekday() == int(weekday)
+        if plan["branches"]:
+            plan["split_arm"] = arm_helper_available(env.get("DAILY_RUNNER_READ_TOKEN"))
+            runner = ARM_A5_RUNNER if plan["split_arm"] else DEFAULT_RUNNERS["arm"]
+            print(f"Daily {scope}: A5 ARM build assigned to {runner}")
     else:
         raise ValueError(f"Unsupported channel: {channel}")
     plan["channel"] = channel
-    validate_plan(plan)
-    plan["cann"] = resolve_snapshot()
+    if validate_plan(plan):
+        plan["cann"] = resolve_snapshot()
     return plan
 
 
@@ -289,15 +317,24 @@ def prepare_version_hook(repo: Path) -> None:
     path.write_text(updated, encoding="utf-8")
 
 
+def build_slot(plan, row):
+    """Use the same owner for compilation, the report and local historical upload."""
+    if (plan.get("split_arm") and row["arch"] == "arm" and row["soc"] == TARGETS["x86"][0]):
+        return ARM_A5_SLOT
+    return TARGETS[row["arch"]][1]
+
+
 def build_matrix(plan):
-    # Each physical runner builds across the selected branches while its NPU queue drains.
     if not validate_plan(plan):
-        raise ValueError("No branches to build")
-    return {"include": [
+        return {"include": []}
+    jobs = [
         dict(arch=arch, runner=runner, platform=TARGETS[arch][1],
              cpu="ARM64" if arch == "arm" else "X64")
         for arch, runner in DEFAULT_RUNNERS.items()
-    ]}
+    ]
+    if plan.get("split_arm"):
+        jobs.append(dict(arch="arm", runner=ARM_A5_RUNNER, platform=ARM_A5_SLOT, cpu="ARM64"))
+    return {"include": jobs}
 
 
 if __name__ == "__main__":
@@ -308,3 +345,4 @@ if __name__ == "__main__":
         for key, value in (("plan", plan), ("matrix", build_matrix(plan))):
             print(key + "=" + json.dumps(value, separators=(",", ":")), file=output)
         print("attempt=" + env["GITHUB_RUN_ATTEMPT"], file=output)
+        print("has_builds=" + json.dumps(bool(plan["branches"])), file=output)

@@ -787,6 +787,8 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
     ):
         selected[10] = None
     if int(spec["chunk_size"]) == 32:
+        if selected[10] is None:
+            selected[3:5] = [None, None]
         # chunk32 不导出 w/u；qg 槽公开的是 qg_scaled。
         selected[5] = None
         selected[6] = None
@@ -912,14 +914,16 @@ def _run_positive_npu(inputs: _PreparedInputs, spec: dict):
         inputs.q, inputs.k, inputs.v, inputs.g, inputs.beta,
         float(spec["scale"]), int(spec["chunk_size"]),
     )
-    if route == "ascendc":
-        from fla_npu.ops.ascendc import chunk_kda_fwd
+    if route in ("ascendc", "aclnn"):
+        if route == "ascendc":
+            from fla_npu.ops.ascendc import chunk_kda_fwd
+        else:
+            from fla_npu.ops.ascendc._stable import npu_chunk_kda_fwd as chunk_kda_fwd
 
-        return chunk_kda_fwd(*args, **_public_kwargs(inputs, spec))
-    if route == "aclnn":
-        from fla_npu.ops.ascendc._stable import npu_chunk_kda_fwd
-
-        return npu_chunk_kda_fwd(*args, **_public_kwargs(inputs, spec))
+        kwargs = _public_kwargs(inputs, spec)
+        outputs = chunk_kda_fwd(*args, **kwargs)
+        saved = tuple(kwargs.get(f"{name}_out") for name in _OUTPUT_NAMES[11:16])
+        return (*outputs[:11], *saved, outputs[11])
     if route == "direct_launch":
         import ascend_ops  # noqa: F401
 
@@ -938,7 +942,7 @@ def _run_positive_npu(inputs: _PreparedInputs, spec: dict):
             safe_gate=_as_bool(spec["safe_gate"]),
         ))
         outputs[10] = outputs[10].permute(0, 2, 1, 3, 4).contiguous()
-        return _apply_output_policy(tuple(outputs) + (inputs.initial_state,), spec)
+        return _apply_output_policy(tuple(outputs) + (None,) * 5 + (inputs.initial_state,), spec)
     raise ValueError(f"unsupported route: {route}")
 
 

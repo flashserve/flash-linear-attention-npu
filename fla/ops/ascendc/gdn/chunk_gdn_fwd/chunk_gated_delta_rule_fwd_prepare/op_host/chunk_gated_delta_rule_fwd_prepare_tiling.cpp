@@ -5,6 +5,7 @@
 
 #include "graph/utils/type_utils.h"
 #include "chunk_gated_delta_rule_fwd_prepare_tiling.h"
+#include "chunk_gated_delta_rule_fwd_prepare_tiling_processor.h"
 
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
@@ -217,52 +218,63 @@ static ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepare(gert::TilingContext 
         return ge::GRAPH_FAILED;
     }
 
+    const int64_t varlenChunkCount = hasChunkIndices ? (totalChunks / HV) : 0;
+    ChunkGatedDeltaRuleFwdPreparePlan plan{};
+    if (!BuildChunkGatedDeltaRuleFwdPreparePlan(
+            B, HK, HV, T, K, V, chunkSize,
+            hasCuSeqlens, seqNum, varlenChunkCount,
+            useQkL2normAttr, useGateInKernel, hasDtBias, useBetaSigmoid,
+            allowNegEigval, useExp2, outputAAttr,
+            static_cast<int64_t>(qDtype), static_cast<int64_t>(gDtype), static_cast<int64_t>(betaDtype),
+            static_cast<uint32_t>(ascendcPlatform.GetCoreNumAic()),
+            static_cast<uint32_t>(ascendcPlatform.GetCoreNumAiv()),
+            static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize()),
+            false, isAscend9201, plan)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "tiling", "BuildChunkGatedDeltaRuleFwdPreparePlan failed");
+        return ge::GRAPH_FAILED;
+    }
+    (void)taskSlots; (void)coreNum; (void)hasQHat; (void)hasKHat;
     ChunkGatedDeltaRuleFwdPrepareTilingData tiling;
-    tiling.set_inputBatchSize(B);
-    tiling.set_queryKeyHeadCount(HK);
-    tiling.set_valueHeadCount(HV);
-    tiling.set_sequenceTokenLength(T);
-    tiling.set_queryKeyHeadDim(K);
-    tiling.set_valueHeadDim(V);
-    tiling.set_valueHeadsPerQueryKeyHead(HK == 0 ? 0 : (HV / HK));
-    tiling.set_tokensPerChunk(chunkSize);
-    tiling.set_packedSequenceCount(seqNum);
-    tiling.set_isVariableLengthPacked(hasCuSeqlens ? 1 : 0);
-    tiling.set_hasChunkIndexTable(hasChunkIndices ? 1 : 0);
-    tiling.set_enableQueryKeyL2NormInKernel(useQkL2normAttr ? 1 : 0);
-    tiling.set_enableFusedGateSoftplus(useGateInKernel ? 1 : 0);
-    tiling.set_enableBetaSigmoid(useBetaSigmoid ? 1 : 0);
-    tiling.set_hasGateDtBias(hasDtBias ? 1 : 0);
-    tiling.set_hasQueryHatGmOutput(hasQHat ? 1 : 0);
-    tiling.set_hasKeyHatGmOutput(hasKHat ? 1 : 0);
-    tiling.set_scaleBetaByTwoWhenNegEigval(allowNegEigval ? 1 : 0);
-    tiling.set_useExp2ForGateCumsum(useExp2 ? 1 : 0);
-    tiling.set_queryKeyStorageDtype(static_cast<int64_t>(qDtype));
-    tiling.set_gateStorageDtype(static_cast<int64_t>(gDtype));
-    tiling.set_betaStorageDtype(static_cast<int64_t>(betaDtype));
-    tiling.set_totalChunkTileCount(totalChunks);
-    tiling.set_hasAOutput(outputAAttr ? 1 : 0);
+    tiling.set_inputBatchSize(plan.tiling.inputBatchSize);
+    tiling.set_queryKeyHeadCount(plan.tiling.queryKeyHeadCount);
+    tiling.set_valueHeadCount(plan.tiling.valueHeadCount);
+    tiling.set_sequenceTokenLength(plan.tiling.sequenceTokenLength);
+    tiling.set_queryKeyHeadDim(plan.tiling.queryKeyHeadDim);
+    tiling.set_valueHeadDim(plan.tiling.valueHeadDim);
+    tiling.set_valueHeadsPerQueryKeyHead(plan.tiling.valueHeadsPerQueryKeyHead);
+    tiling.set_tokensPerChunk(plan.tiling.tokensPerChunk);
+    tiling.set_packedSequenceCount(plan.tiling.packedSequenceCount);
+    tiling.set_isVariableLengthPacked(plan.tiling.isVariableLengthPacked);
+    tiling.set_hasChunkIndexTable(plan.tiling.hasChunkIndexTable);
+    tiling.set_enableQueryKeyL2NormInKernel(plan.tiling.enableQueryKeyL2NormInKernel);
+    tiling.set_enableFusedGateSoftplus(plan.tiling.enableFusedGateSoftplus);
+    tiling.set_enableBetaSigmoid(plan.tiling.enableBetaSigmoid);
+    tiling.set_hasGateDtBias(plan.tiling.hasGateDtBias);
+    tiling.set_hasQueryHatGmOutput(plan.tiling.hasQueryHatGmOutput);
+    tiling.set_hasKeyHatGmOutput(plan.tiling.hasKeyHatGmOutput);
+    tiling.set_scaleBetaByTwoWhenNegEigval(plan.tiling.scaleBetaByTwoWhenNegEigval);
+    tiling.set_useExp2ForGateCumsum(plan.tiling.useExp2ForGateCumsum);
+    tiling.set_queryKeyStorageDtype(plan.tiling.queryKeyStorageDtype);
+    tiling.set_gateStorageDtype(plan.tiling.gateStorageDtype);
+    tiling.set_betaStorageDtype(plan.tiling.betaStorageDtype);
+    tiling.set_totalChunkTileCount(plan.tiling.totalChunkTileCount);
+    tiling.set_hasAOutput(plan.tiling.hasAOutput);
 
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    // Kernel GET_TILING_DATA opParaSize is GetDataSize()+8 on this CANN; mismatch
-    // leaves the tiling GM unbound (MTE 0x80000000).
     const size_t tilingBytes = tiling.GetDataSize();
     const size_t tilingBytesDevice = tilingBytes + 8;
     context->GetRawTilingData()->SetDataSize(tilingBytesDevice);
     context->SetTilingKey(0);
-    context->SetBlockDim(static_cast<uint32_t>(coreNum > 0 ? coreNum : 1));
+    context->SetBlockDim(plan.blockDim);
 
-    uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
     size_t *ws = context->GetWorkspaceSizes(1);
     if (ws == nullptr) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             context->GetNodeName(), "tiling",
             "GetWorkspaceSizes returned null");
-
         return ge::GRAPH_FAILED;
     }
-    // Per-core Y workspace: A6 uses three slots and A5 uses four.
-    ws[0] = sysWorkspaceSize + static_cast<size_t>(coreNum) * taskSlots * 16 * 1024;
+    ws[0] = plan.workspaceSize;
     OP_LOGD(context->GetNodeName(),"workspace = [%zu]", ws[0]);
     return ge::GRAPH_SUCCESS;
 }

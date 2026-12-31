@@ -65,31 +65,23 @@ __aicore__ inline void ChunkKdaBwdRecomputeKernelImpl(
 
 } // namespace KDA
 
-#ifndef TORCH_MODE
-using namespace AscendC;
-
+namespace KDA {
 __aicore__ inline void CopyTilingFromGm(
-    const __gm__ KDA::ChunkKdaBwdRecomputeTilingData *src, KDA::ChunkKdaBwdRecomputeTilingData &dst)
+    const __gm__ ChunkKdaBwdRecomputeTilingData *src, ChunkKdaBwdRecomputeTilingData &dst)
 {
-    dst.B = src->B;
-    dst.Hk = src->Hk;
-    dst.Hv = src->Hv;
-    dst.hvPerHk = src->hvPerHk;
-    dst.T = src->T;
-    dst.K = src->K;
-    dst.V = src->V;
-    dst.chunkNum = src->chunkNum;
-    dst.chunkSize = src->chunkSize;
-    dst.isVariable = src->isVariable;
-    dst.useGateInKernel = src->useGateInKernel;
-    dst.useExp2 = src->useExp2;
-    dst.hasALog = src->hasALog;
-    dst.hasDtBias = src->hasDtBias;
-    dst.lowerBoundBits = src->lowerBoundBits;
-    dst.vecRow = src->vecRow;
-    dst.usedAic = src->usedAic;
-    dst.reserved = src->reserved;
+    AscendC::GlobalTensor<uint32_t> in;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(const_cast<__gm__ ChunkKdaBwdRecomputeTilingData *>(src)));
+    auto *out = reinterpret_cast<uint8_t *>(&dst);
+    constexpr uint32_t words = sizeof(ChunkKdaBwdRecomputeTilingData) / 4U;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t w = in.GetValue(i);
+        __builtin_memcpy(out + i * 4U, &w, 4U);
+    }
 }
+} // namespace KDA
+
+#if !defined(TORCH_MODE) && !defined(FLA_DIRECT_LAUNCH)
+using namespace AscendC;
 
 template <int D_T_G, int D_T_BETA, int K_DIM>
 __global__ __aicore__ void chunk_kda_bwd_recompute(
@@ -109,7 +101,7 @@ __global__ __aicore__ void chunk_kda_bwd_recompute(
     }
     REGISTER_TILING_DEFAULT(KDA::ChunkKdaBwdRecomputeTilingData);
     KDA::ChunkKdaBwdRecomputeTilingData tilingData;
-    CopyTilingFromGm(
+    KDA::CopyTilingFromGm(
         reinterpret_cast<__gm__ KDA::ChunkKdaBwdRecomputeTilingData *>(tiling), tilingData);
 
     using Traits = KDA::RecomputeKernelTraits<D_T_G, D_T_BETA, K_DIM>;

@@ -87,7 +87,7 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- `attnOut/aqkOut` 为必选输出，`akkOut` 可选。Python/stable 默认仍返回 `Aqk/Akk`；
+- `attnOut` 为必选输出。Python/stable 的 chunk32 普通前向不返回分数矩阵，开启导出时返回 `Aqk/Akk`；
   `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
   `return_intermediate_states=true` 时额外导出 `h`。`w/u` 不导出，5 个反向保存值可按需写入调用方提供的张量。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
@@ -108,8 +108,8 @@ outputs = chunk_kda_fwd(
 | 0 | `attn_out` | 始终 | 固定 sequence-major（rank-4 为 BSND，rank-3 为 TND） |
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
 | 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
-| 3 | `Aqk` | `chunk_size=32/64` | head-major |
-| 4 | `Akk` | `chunk_size=32/64` | head-major |
+| 3 | `Aqk` | chunk64 或 chunk32 开启导出 | head-major |
+| 4 | `Akk` | chunk64 或 chunk32 开启导出 | head-major |
 | 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 7 | `qg` | chunk64 且 `disable_recompute=true`；chunk32 为 `qg_scaled` | head-major |
 | 8 | `kg` | `disable_recompute=true` | head-major |
@@ -225,7 +225,7 @@ aclnnStatus aclnnChunkKdaFwd(
 
 aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算策略：
 
-- chunk32/64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
+- chunk64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
   时不导出。chunk64 三算子组合入口此时落到 Prepare 的 `none` 档（少一次 `Akk` 搬出）。
 - `finalStateOut/gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 均为相互独立的可选输出。
 - `w/u/qg/kg/vNew/h` 的 L0 阶段固定写内部 compute 张量；对应可选输出非空时，L2 通过
@@ -263,7 +263,7 @@ V2 的 chunk32 和 chunk64 都支持 5 个可选输出指针
 
 #### chunk32 aclnn 输出契约
 
-- `q/k/v/g/beta/attnOut/aqkOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
+- `q/k/v/g/beta/attnOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
   Python 层的 `dt_bias=None` 零填充不属于 aclnn 的可空语义。
 - `initialStateOptional/finalStateOut` 可独立为空；请求 state IO 时 L2 要求
   `stateVFirst=false`，shape 为 `[N,HV,128,128]`、dtype FP32。未请求 `finalStateOut` 时，
@@ -272,7 +272,7 @@ V2 的 chunk32 和 chunk64 都支持 5 个可选输出指针
 - V2 可分别传入 `q_hat/k_hat/q_rstd/k_rstd/beta_eff` 输出。前四项按 query head 排列，
   `beta_eff` 按 value head 排列，均要求连续。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
-  为 `[HV,T_total,32]`，公开输出必须连续。`Aqk` 必选；`Akk` 可选。
+  为 `[HV,T_total,32]`，公开输出必须连续。开启导出时 `Aqk` 必选，`Akk` 可选。
 - `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
   `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
   其中 qg/kg 的 `D=K`，v_new 的 `D=V`。`h` 与 q 同为 BF16，dense 为

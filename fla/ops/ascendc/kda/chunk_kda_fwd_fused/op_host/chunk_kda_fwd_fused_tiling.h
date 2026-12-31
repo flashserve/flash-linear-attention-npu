@@ -20,14 +20,9 @@ TILING_DATA_FIELD_DEF(uint64_t, hvNumReal);
 TILING_DATA_FIELD_DEF(uint64_t, blockNum);
 TILING_DATA_FIELD_DEF(uint64_t, varlenMode);
 TILING_DATA_FIELD_DEF(uint64_t, outTokenMajor);
-TILING_DATA_FIELD_DEF(uint64_t, outputGk);
-TILING_DATA_FIELD_DEF(uint64_t, outputQg);
-TILING_DATA_FIELD_DEF(uint64_t, outputKg);
-TILING_DATA_FIELD_DEF(uint64_t, outputVNew);
-TILING_DATA_FIELD_DEF(uint64_t, outputH);
-TILING_DATA_FIELD_DEF(uint64_t, exportSavedValues);
 TILING_DATA_FIELD_DEF(uint64_t, epsilonBits);
 TILING_DATA_FIELD_DEF(uint64_t, gateFlags);
+TILING_DATA_FIELD_DEF(uint64_t, exportSavedValues);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwdFused, ChunkKdaFwdFusedTilingData)

@@ -383,10 +383,15 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
 aclnnStatus CheckChunkKdaFwd32Params(const ChunkKdaFwdParams &params, KdaFwdLayout &layout,
                                      KdaShapeInfo &info)
 {
-    // attnOut/aqkOut 必选；akkOut 缺省时由 fused L0 分配同形状内部缓冲区。
-    const aclTensor *required[] = {params.q, params.k, params.v, params.g, params.beta, params.attnOut, params.aqkOut};
-    const char *names[] = {"q", "k", "v", "g", "beta", "attnOut", "aqkOut"};
-    for (size_t i = 0; i < 7; ++i) {
+    // No score or saved tensor requested: keep the ordinary chunk32 schedule.
+    if (params.aqkOut == nullptr && (params.akkOut || params.gkOut || params.qgOut || params.kgOut ||
+                                     params.vNewOut || params.hOut || NeedsChunk32Saved(params))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnChunkKdaFwd", "aqkOut", "required for chunk32 exports");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    const aclTensor *required[] = {params.q, params.k, params.v, params.g, params.beta, params.attnOut};
+    const char *names[] = {"q", "k", "v", "g", "beta", "attnOut"};
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
         if (required[i] == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnChunkKdaFwd", names[i], "input argument must not be nullptr");
             return ACLNN_ERR_PARAM_NULLPTR;
@@ -520,9 +525,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         ps.attnOut = l0op::Reshape(params.attnOut, MakeShape({totalTok, info.hvNum, info.vDim}), executor);
         // score 的公开布局是 [B,HV,T,32]，不能直接复用 packed [HV,B*T,32]。
         // fused 仍走无大转置的 varlen 快路径，score 单独在返回前重排。
-        const aclTensor *packedAqk = AllocTensor(
+        const aclTensor *packedAqk = params.aqkOut == nullptr ? nullptr : AllocTensor(
             executor, MakeShape({info.hvNum, totalTok, params.chunkSize}), params.q->GetDataType());
-        const aclTensor *packedAkk = AllocTensor(
+        const aclTensor *packedAkk = params.akkOut == nullptr ? nullptr : AllocTensor(
             executor, MakeShape({info.hvNum, totalTok, params.chunkSize}), params.q->GetDataType());
         const aclTensor *packedQg = params.qgOut == nullptr ? nullptr : AllocTensor(
             executor, MakeShape({info.hvNum, totalTok, info.kDim}), params.q->GetDataType());
@@ -540,7 +545,8 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         ps.gkOut = packedGk;
         ps.cuSeqlensOptional = cuArr;
         aclnnStatus ret = ACLNN_ERR_INNER;
-        const bool allocated = packedAqk != nullptr && packedAkk != nullptr &&
+        const bool allocated = (params.aqkOut == nullptr || packedAqk != nullptr) &&
+            (params.akkOut == nullptr || packedAkk != nullptr) &&
             (params.qgOut == nullptr || packedQg != nullptr) &&
             (params.kgOut == nullptr || packedKg != nullptr) &&
             (params.vNewOut == nullptr || packedVNew != nullptr) &&
@@ -744,7 +750,8 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
-        params.aqkOut, params.akkOut,
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.aqkOut, params.q->GetDataType()),
+        params.akkOut,
         ChunkKdaFwd32OutputOrPlaceholder(executor, gkCompute, DataType::DT_FLOAT),
         ChunkKdaFwd32OutputOrPlaceholder(executor, qgCompute, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, kgCompute, params.q->GetDataType()),
@@ -978,7 +985,8 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
-        params.aqkOut, params.akkOut,
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.aqkOut, params.q->GetDataType()),
+        params.akkOut,
         ChunkKdaFwd32OutputOrPlaceholder(executor, gkCompute, DataType::DT_FLOAT),
         ChunkKdaFwd32OutputOrPlaceholder(executor, qgCompute, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, kgCompute, params.q->GetDataType()),

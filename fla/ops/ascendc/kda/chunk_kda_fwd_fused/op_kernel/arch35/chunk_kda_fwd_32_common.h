@@ -4,30 +4,7 @@
 
 #include "kernel_operator.h"
 
-// 与 op_host/chunk_kda_fwd_fused_tiling.h 的 ChunkKdaFwdFusedTilingData 一致。
-struct KdaFd32TilingData {
-    uint64_t nChunks;
-    uint64_t scaleBf16;
-    uint64_t gateScaleBits;
-    uint64_t headNum;
-    uint64_t seqLen;
-    uint64_t hasInitialState;
-    uint64_t outputFinalState;
-    uint64_t qkGroup;
-    uint64_t taskCount;
-    uint64_t hvNumReal;
-    uint64_t blockNum;
-    uint64_t varlenMode;
-    uint64_t outTokenMajor;
-    uint64_t outputGk;
-    uint64_t outputQg;
-    uint64_t outputKg;
-    uint64_t outputVNew;
-    uint64_t outputH;
-    uint64_t exportSavedValues;
-    uint64_t epsilonBits;
-    uint64_t gateFlags;
-};
+#include "../chunk_kda_fwd_fused_struct.h"
 
 constexpr int32_t fractal_len = 16;
 constexpr uint32_t l1_window_bytes = 512 * 1024;
@@ -142,3 +119,52 @@ public:
     }
 };
 #endif
+
+namespace KdaForward::Chunk32
+{
+// After drain, reuse two fixed-phase channels for a block-local rendezvous.
+// Both AIVs must finish before Cube releases either to reuse the next layout.
+__aicore__ inline void FinishTask()
+{
+    AscendC::PipeBarrier<PIPE_ALL>();
+#if defined(__DAV_C310_CUBE__)
+    AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(MTE3toMTE1_UBRelease);
+    AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE1>(MTE3toMTE1_UBRelease + peer_vector_flag_offset);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_FIX>(FIXtoMTE3_UBReady);
+    AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_FIX>(FIXtoMTE3_UBReady + peer_vector_flag_offset);
+#elif defined(__DAV_C310_VEC__)
+    AscendC::CrossCoreSetFlag<cv_sync_mode, PIPE_MTE3>(MTE3toMTE1_UBRelease);
+    AscendC::CrossCoreWaitFlag<cv_sync_mode, PIPE_MTE3>(FIXtoMTE3_UBReady);
+#endif
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
+class ScheduleKernel
+{
+protected:
+    SyncCV syncCV;
+
+    template <pipe_t pipe, uint32_t event> __aicore__ inline void Wait()
+    {
+        uint32_t flag = event;
+        if constexpr (event == MTE3toMTE1_L1Ready || event == VtoFIX_UBRelease || event == MTE3toFIX_UBRelease ||
+                      event == FIXtoV_UBReady || event == MTE1toMTE3_L1Release)
+        {
+            flag += (syncCV.flagCount[event]++ / sync_phase_period) & 1U;
+        }
+        AscendC::CrossCoreWaitFlag<cv_sync_mode, pipe>(flag);
+#if defined(__DAV_C310_CUBE__)
+        // Cube consumes the matching signal from each AIV.
+        AscendC::CrossCoreWaitFlag<cv_sync_mode, pipe>(flag + peer_vector_flag_offset);
+#endif
+    }
+};
+} // namespace KdaForward::Chunk32
+
+namespace KdaForward::Chunk32 {
+struct ExportBuffers {
+    __gm__ uint8_t *aqk, *akk, *gk, *qg, *kg, *vNew, *h;
+    __gm__ uint8_t *qHat, *kHat, *qRstd, *kRstd, *betaEff;
+};
+}

@@ -35,8 +35,7 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 | q_rstd / k_rstd | FP32，可选 | 每行归一化因子 [H,T] |
 | beta_eff | FP32，可选 | sigmoid(beta)，按 value head 排列 [HV,T] |
 
-key 0 和 key 1 共用 H2U1 和 H1U2 混合调度。key 1 额外导出重计算中间量或反向保存值。
-两条路径均写出 `Aqk/Akk`，不导出 `w/u`。
+三条路径共用 H2U1 和 H1U2 混合调度。key 0 不导出中间量，key 1 导出 `Aqk/Akk`、重计算中间量和按需请求的反向保存值，key 2 仅导出 `Aqk/Akk`。均不导出 `w/u`。
 
 ## 源码位置
 

@@ -1,32 +1,11 @@
 #pragma once
 
-#include "chunk_kda_fwd_32_common.h"
-
-namespace KdaForward::Chunk32 {
-struct ExportBuffers {
-    __gm__ uint8_t *aqk, *akk, *gk, *qg, *kg, *vNew, *h;
-    __gm__ uint8_t *qHat, *kHat, *qRstd, *kRstd, *betaEff;
-};
-}
-
-#include "head1/layout.h"
-#include "head2/layout.h"
-#include "schedule_sync.h"
-#if defined(__DAV_C310_CUBE__)
-#include "cube_ops.h"
-#include "head1/cube_schedule.h"
-#include "head2/cube_schedule.h"
-#elif defined(__DAV_C310_VEC__)
-#include "vector_compute.h"
-#include "vector_ops.h"
-#include "head1/vector_schedule.h"
-#include "head2/vector_schedule.h"
-#endif
+#include "schedule.h"
 
 namespace KdaForward {
 namespace Chunk32 {
 
-template <bool Full>
+template <bool Full, bool Scores = Full>
 __aicore__ inline void Run(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
     GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
@@ -54,12 +33,14 @@ __aicore__ inline void Run(
         if (td->varlenMode) {
             const auto cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
             // Advance the packed state offset only across newly visited sequences.
-            for (; nextSeq < seq; ++nextSeq) {
-                chunkBegin += (cu[nextSeq + 1] - cu[nextSeq] + 31) / 32;
+            if constexpr (Full) {
+                for (; nextSeq < seq; ++nextSeq) {
+                    chunkBegin += (cu[nextSeq + 1] - cu[nextSeq] + 31) / 32;
+                }
             }
             start = cu[seq];
             length = cu[seq + 1] - start;
-        } else {
+        } else if constexpr (Full) {
             chunkBegin = seq * ((length + 31) / 32);
         }
         for (uint64_t offset = 0; offset < count; offset += 2) {
@@ -73,7 +54,7 @@ __aicore__ inline void Run(
                 const int steps = static_cast<int>((length + 63) / 64);
 #if defined(__DAV_C310_CUBE__)
                 if (steps) {
-                    H2U1::CubeSchedule schedule;
+                    H2U1::CubeSchedule<Full> schedule;
                     schedule.Init();
                     if constexpr (Full) {
                         schedule.SetExport(exports, flat * td->seqLen + start, td->seqLen, length);
@@ -81,10 +62,10 @@ __aicore__ inline void Run(
                     schedule.RunPairs(steps);
                 }
 #elif defined(__DAV_C310_VEC__)
-                H2U1::VectorSchedule<Full> schedule;
-                schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                H2U1::VectorSchedule<Full, Scores> schedule;
+                schedule.kdaImp0.template Init<Full, Scores>(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
                                        task, 0, start, length, exports, chunkBegin);
-                schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                schedule.kdaImp1.template Init<Full, Scores>(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
                                        task, 1, start, length, exports, chunkBegin);
                 schedule.RunPairs(steps);
 #endif
@@ -92,7 +73,7 @@ __aicore__ inline void Run(
                 const int steps = static_cast<int>((length + 127) / 128);
 #if defined(__DAV_C310_CUBE__)
                 if (steps) {
-                    H1U2::CubeSchedule schedule;
+                    H1U2::CubeSchedule<Full> schedule;
                     schedule.Init();
                     if constexpr (Full) {
                         schedule.SetExport(exports, flat * td->seqLen + start, td->seqLen, length);
@@ -100,10 +81,10 @@ __aicore__ inline void Run(
                     schedule.RunPairs(steps);
                 }
 #elif defined(__DAV_C310_VEC__)
-                H1U2::VectorSchedule<Full> schedule;
-                schedule.kdaImp0.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                H1U2::VectorSchedule<Full, Scores> schedule;
+                schedule.kdaImp0.template Init<Full, Scores>(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
                                        task, 0, start, length, exports, chunkBegin);
-                schedule.kdaImp1.Init(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
+                schedule.kdaImp1.template Init<Full, Scores>(td, aLog, g, q, k, v, beta, dtBias, attnOut, initialState, finalState,
                                        task, 0, start, length, exports, chunkBegin);
                 schedule.RunPairs(steps);
 #endif

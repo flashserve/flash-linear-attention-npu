@@ -63,7 +63,6 @@ fi
 "$python" -I -c 'from obs import ObsClient'
 {
     echo "FLA_PKG_RUN_ROOT=$state"
-    echo "FLA_PKG_BUILD_JOBS=$(nproc)"
     echo "FLA_PKG_DOCKER_IMAGE=$id"
     echo "FLA_PKG_X86_DOCKER_IMAGE=$id"
     echo "TMPDIR=$state/tmp"
