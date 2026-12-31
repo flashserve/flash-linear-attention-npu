@@ -1151,7 +1151,9 @@ public:
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss1_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(qn1_ub_h0);
         if constexpr (phase != Fill) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h1);
+            if constexpr (!Full) {
+                syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h1);
+            }
         }
         AscendC::Mutex::Unlock<PIPE_V>(gamma1_pre_ub_h0);
         if constexpr (phase != Fill) {
@@ -1231,12 +1233,8 @@ public:
             AscendC::Mutex::Lock<PIPE_MTE3>(kn_ub_h0);
             kdaImp0.ExportNormalized<0>(Ptr(qn_ub_h0), Ptr(kn_ub_h0));
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(qdki_ub_h0);
-            kdaImp0.ExportGated<0>();
             AscendC::Mutex::Unlock<PIPE_MTE3>(kn_ub_h0);
             AscendC::Mutex::Unlock<PIPE_MTE3>(qn_ub_h0);
-            if (iter + 1 < steps) {
-                kdaImp0.stage_prepare_g_prefetch<0>(iter + 1);
-            }
         }
         AscendC::Mutex::Unlock<PIPE_V>(gamma_pre_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(qd_ub_h0);
@@ -1345,11 +1343,19 @@ public:
         AscendC::Mutex::Lock<PIPE_MTE3>(s2_ub_h1);
         if constexpr (phase != Fill) {
             stage_s1<Full, 1, false>(kdaImp1, iter - 1, s2_h1, s2_ub_h1, 1);
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_h1);
+            if constexpr (!Full) {
+                syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_h1);
+            }
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(out1_ub_h1);
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss2_ub_h1);
         AscendC::Mutex::Unlock<PIPE_MTE3>(s2_ub_h1);
+        if constexpr (Full && phase != Drain) {
+            kdaImp0.ExportGated<0>();
+            if (iter + 1 < steps) {
+                kdaImp0.stage_prepare_g_prefetch<0>(iter + 1);
+            }
+        }
         if constexpr (phase != Fill) {
             Wait<PIPE_V, FIXtoV_UBReady>();
         }
@@ -1540,7 +1546,9 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(gamma1_pre_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(qn1_ub_h1);
         if constexpr (phase != Drain) {
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h0);
+            if constexpr (!Full) {
+                syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h0);
+            }
         }
         if constexpr (phase != Fill) {
             Wait<PIPE_MTE3, FIXtoMTE3_UBReady>();
@@ -1615,12 +1623,8 @@ public:
             AscendC::Mutex::Lock<PIPE_MTE3>(kn_ub_h1);
             kdaImp1.ExportNormalized<1>(Ptr(qn_ub_h1), Ptr(kn_ub_h1));
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_h0);
-            kdaImp1.ExportGated<1>();
             AscendC::Mutex::Unlock<PIPE_MTE3>(kn_ub_h1);
             AscendC::Mutex::Unlock<PIPE_MTE3>(qn_ub_h1);
-            if (iter + 1 < steps) {
-                kdaImp1.stage_prepare_g_prefetch<1>(iter + 1);
-            }
         }
         if constexpr (phase != Drain) {
             Wait<PIPE_MTE3, MTE1toMTE3_L1Release>();
@@ -1650,6 +1654,12 @@ public:
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2_h1);
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(kdki_ub_h1);
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(qdki_ub_h1);
+        }
+        if constexpr (Full && phase != Drain) {
+            kdaImp1.ExportGated<1>();
+            if (iter + 1 < steps) {
+                kdaImp1.stage_prepare_g_prefetch<1>(iter + 1);
+            }
         }
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(kd2_ub_h1);
@@ -1710,7 +1720,9 @@ public:
         if constexpr (phase != Drain) {
             stage_s1<Full, 0, false>(kdaImp0, iter, s2_h0, s2_ub_h0, 1);
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(out1_ub_h0);
-            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_h0);
+            if constexpr (!Full) {
+                syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_h0);
+            }
         }
         AscendC::Mutex::Unlock<PIPE_MTE3>(s2_ub_h0);
         AscendC::Mutex::Unlock<PIPE_MTE3>(ss2_ub_h0);
@@ -2849,6 +2861,13 @@ public:
         if constexpr (phase != Fill) {
             syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(kds1_ub_h0);
         }
+        if constexpr (Full && phase != Fill) {
+            // Retire the previous head-0 gate after its L1 transfers, including the drain step.
+            kdaImp0.ExportGated<0>();
+            if (iter < steps) {
+                kdaImp0.stage_prepare_g_prefetch<0>(iter);
+            }
+        }
         AscendC::Mutex::Lock<PIPE_V>(kn1_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(qn1_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(gamma1_pre_ub_h1);
@@ -3075,12 +3094,6 @@ public:
         if constexpr (phase != Drain) {
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd_h1);
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2_h1);
-            if constexpr (Full) {
-                kdaImp1.ExportGated<1>();
-                if (iter + 1 < steps) {
-                    kdaImp1.stage_prepare_g_prefetch<1>(iter + 1);
-                }
-            }
         }
         if constexpr (phase != Fill) {
             Wait<PIPE_V, FIXtoV_UBReady>();
@@ -3149,6 +3162,13 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(gamma_ub_h0);
         if constexpr (!Full && phase != Drain) {
             syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_h1);
+        }
+        if constexpr (Full && phase != Drain) {
+            // Give the state snapshot priority over gate writes.
+            kdaImp1.ExportGated<1>();
+            if (iter + 1 < steps) {
+                kdaImp1.stage_prepare_g_prefetch<1>(iter + 1);
+            }
         }
         if constexpr (phase != Fill) {
             Wait<PIPE_MTE3, FIXtoMTE3_UBReady>();
@@ -3519,12 +3539,9 @@ public:
             // Transfer the two snapshot slots to MTE3. Only input reuse waits for GM completion.
             AscendC::Mutex::Lock<PIPE_MTE3>(qn_ub_h0);
             AscendC::Mutex::Lock<PIPE_MTE3>(kn_ub_h0);
-            kdaImp0.ExportPrepared<0>(Ptr(qn_ub_h0), Ptr(kn_ub_h0));
+            kdaImp0.ExportNormalized<0>(Ptr(qn_ub_h0), Ptr(kn_ub_h0));
             AscendC::Mutex::Unlock<PIPE_MTE3>(kn_ub_h0);
             AscendC::Mutex::Unlock<PIPE_MTE3>(qn_ub_h0);
-            if (iter + 1 < steps) {
-                kdaImp0.stage_prepare_g_prefetch<0>(iter + 1);
-            }
         }
     }
     __aicore__ inline void RunPairs(int count)

@@ -855,13 +855,6 @@ public:
     }
 
     template <uint32_t id>
-    __aicore__ inline void ExportPrepared(__ubuf__ void *qOdd, __ubuf__ void *kOdd)
-    {
-        ExportNormalized<id>(qOdd, kOdd);
-        ExportGated<id>();
-    }
-
-    template <uint32_t id>
     __aicore__ inline void ExportNormalized(__ubuf__ void *qOdd, __ubuf__ void *kOdd)
     {
         const uint32_t rows = ValidRows(prepareRow, 32);
@@ -1568,6 +1561,16 @@ protected:
         }
     }
 
+    __aicore__ inline void StoreSnapshot(Head &head, uint64_t chunk, AscendC::LocalTensor<bfloat16_t> nd)
+    {
+        if (chunk * 32 < head.length) {
+            const uint64_t index = head.stateIndex + chunk * head.headCount;
+            AscendC::GlobalTensor<bfloat16_t> dstH;
+            dstH.SetGlobalBuffer((__gm__ bfloat16_t *)head.outputs.h + index * 128 * 128 + head.subid * 64 * 128);
+            AscendC::DataCopy(dstH, nd, 64 * 128);
+        }
+    }
+
     // Only the first state read of a head can use the zero-initialized resident buffer.
     template <bool Full, int Slot, bool Initial>
     __aicore__ inline void stage_s1(Head &head, int step, uint32_t dst, uint32_t src, int half)
@@ -1585,19 +1588,19 @@ protected:
             // Snapshot is produced in ND during FP32 -> BF16 packing. Gather columns only on chip.
             auto nd = state.template ReinterpretCast<bfloat16_t>();
             auto nz = target.template ReinterpretCast<bfloat16_t>();
+            const uint64_t chunk = 2ULL * (Layout::Unroll * step + (Layout::Unroll == 2 ? Slot : 0)) + half;
+            // Stagger H2U1 writes: AIV1 exports H while AIV0 starts the L1 transfer.
+            const bool gmFirst = Layout::Unroll == 1 && head.subid == 1;
+            if (gmFirst) {
+                StoreSnapshot(head, chunk, nd);
+            }
             AscendC::DataCopyParams stripe{64, 1, 7, 0};
             for (int col = 0; col < 8; ++col) {
                 AscendC::DataCopy(nz[col * 128 * 16], nd[col * 16], stripe);
             }
-            if constexpr (Layout::Unroll == 1) {
-                syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(dst);
-            }
-            const uint64_t chunk = 2ULL * (Layout::Unroll * step + (Layout::Unroll == 2 ? Slot : 0)) + half;
-            if (chunk * 32 < head.length) {
-                const uint64_t index = head.stateIndex + chunk * head.headCount;
-                AscendC::GlobalTensor<bfloat16_t> dstH;
-                dstH.SetGlobalBuffer((__gm__ bfloat16_t *)head.outputs.h + index * 128 * 128 + head.subid * 64 * 128);
-                AscendC::DataCopy(dstH, nd, 64 * 128);
+            syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(dst);
+            if (!gmFirst) {
+                StoreSnapshot(head, chunk, nd);
             }
         } else {
             CopyNz<64, 128, 0, 64>(state, target);
