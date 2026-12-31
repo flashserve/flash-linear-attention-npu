@@ -15,8 +15,14 @@ if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950" OR
    "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
     # Keep the dependency cache for filtered kernel-source packaging as well as
     # adding each dependency host/config to the build below.
+    set(FUSED_DEP "")
+    set(V2_DEFINITIONS KDA_BWD_COMPOSED_V2)
+    if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950")
+        set(FUSED_DEP "fla/ops/ascendc/kda/chunk_kda_bwd_fused;")
+        list(APPEND V2_DEFINITIONS KDA_BWD_FUSED_A5)
+    endif()
     set(chunk_kda_bwd_depends
-        "fla/ops/ascendc/kda/chunk_kda_bwd_prepare;fla/ops/ascendc/kda/chunk_kda_bwd_finalize;fla/ops/ascendc/kda/chunk_kda_bwd_recompute;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu"
+        "fla/ops/ascendc/kda/chunk_kda_bwd_prepare;fla/ops/ascendc/kda/chunk_kda_bwd_finalize;fla/ops/ascendc/kda/chunk_kda_bwd_recompute;${FUSED_DEP}fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu"
         CACHE STRING "Optimized KDA backward L0 dependencies" FORCE)
     foreach(DEP_PATH IN LISTS chunk_kda_bwd_depends)
         get_filename_component(DEP_NAME "${DEP_PATH}" NAME)
@@ -64,7 +70,7 @@ if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950" OR
    "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/op_api/aclnn_chunk_kda_bwd_v2.cpp
         TARGET_DIRECTORY ${OPHOST_NAME}_opapi_obj PROPERTIES
-        COMPILE_DEFINITIONS KDA_BWD_COMPOSED_V2)
+        COMPILE_DEFINITIONS "${V2_DEFINITIONS}")
 endif()
 
 add_ops_compile_options(

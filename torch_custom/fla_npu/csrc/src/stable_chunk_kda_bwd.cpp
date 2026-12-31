@@ -39,6 +39,20 @@ using fla_npu_stable::stable::scalar;
 using fla_npu_stable::stable::size_of;
 using fla_npu_stable::stable::tensor;
 
+// Expose [B,T,H] or [T,H] while each chunk32 block writes contiguous tokens.
+Tensor allocate_kda_db(const std::vector<int64_t>& sizes, int32_t dtype,
+                       const TensorMeta& device, bool fused) {
+  if (!fused) return allocate_sizes(sizes, dtype, device);
+  const auto tokens = sizes[sizes.size() - 2];
+  const auto heads = sizes.back();
+  const int64_t strides[] = {heads * tokens, 1, tokens};
+  AtenTensorHandle handle = nullptr;
+  TORCH_ERROR_CODE_CHECK(aoti_torch_empty_strided(
+      static_cast<int64_t>(sizes.size()), sizes.data(), strides + (3 - sizes.size()),
+      dtype, device.device_type, device.device_index, &handle));
+  return Tensor(handle);
+}
+
 // ---------------------------------------------------------------------------
 // npu_chunk_kda_bwd
 // ---------------------------------------------------------------------------
@@ -92,8 +106,20 @@ run_npu_chunk_kda_bwd(
   if (!arch22 && ((!arch35 && !arch92) || !optimized)) {
     throw std::runtime_error("Single-layout backward requires A2/A3 or A5/A6 V2 (optimized=true)");
   }
-  if ((arch35 || arch92) && (beta_eff.has_value() || use_beta_sigmoid_in_kernel || allow_neg_eigval)) {
-    throw std::runtime_error("A5/A6 beta sigmoid backward is reserved: beta_eff=None and both flags False required");
+  if (arch92 && (chunk_size == 32 || beta_eff.has_value() || use_beta_sigmoid_in_kernel || allow_neg_eigval)) {
+    throw std::runtime_error("A6 backward requires chunk64 without beta sigmoid");
+  }
+  if (arch35 && chunk_size != 32 && (beta_eff.has_value() || use_beta_sigmoid_in_kernel)) {
+    throw std::runtime_error("beta sigmoid backward is only supported by the chunk32 fused route");
+  }
+  if (arch35 && allow_neg_eigval) {
+    throw std::runtime_error("allow_neg_eigval is not supported by the current backward");
+  }
+  if (arch35 && chunk_size == 32 && (!q_rstd.has_value() || !k_rstd.has_value())) {
+    throw std::runtime_error("chunk32 fused backward requires q_rstd and k_rstd");
+  }
+  if (arch35 && chunk_size == 32 && (!use_beta_sigmoid_in_kernel || !beta_eff.has_value())) {
+    throw std::runtime_error("chunk32 fused backward requires use_beta_sigmoid_in_kernel=true and beta_eff");
   }
   if (disable_recompute && !gk.has_value()) {
     throw std::runtime_error("saved KDA backward requires gk");
@@ -118,7 +144,7 @@ run_npu_chunk_kda_bwd(
   Tensor out_dq = allocate_sizes(output_shape, q_meta.scalar_type, q_meta);
   Tensor out_dk = allocate_sizes(output_shape, k_meta.scalar_type, k_meta);
   Tensor out_dv = allocate_sizes(output_shape, v_meta.scalar_type, v_meta);
-  Tensor out_db = allocate_sizes(beta_shape, meta_of(beta).scalar_type, q_meta);
+  Tensor out_db = allocate_kda_db(beta_shape, meta_of(beta).scalar_type, q_meta, arch35 && chunk_size == 32);
   Tensor out_dg = allocate_sizes(gate_shape, meta_of(*raw_g).scalar_type, q_meta);
   std::optional<Tensor> out_d_a_log;
   std::optional<Tensor> out_d_dt_bias;

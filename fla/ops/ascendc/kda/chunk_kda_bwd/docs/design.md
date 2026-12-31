@@ -1,5 +1,28 @@
 # KDA 反向优化设计
 
+## A5 V2 单 kernel 融合反向（chunk32）
+
+输入约束见 [反向总接口](api.md)。每个任务处理一条序列的一个 head，
+`blockDim = min(序列数 × H, 物理 AIC 数)`。各 block 按 blockDim 步长领取任务。
+切换任务前，Cube 与两个 AIV 完成同步，再复用片上存储。
+
+- **逆序流水**。H1U2 每轮逆序处理两个 chunk，交错执行 Prepare、Dhu 和 Finalize。
+  每条序列的 dH 和门控后缀和从零开始。递推 dH 以 FP32 常驻 UB，Cube 读取 BF16 快照，
+  前向保存的 h 仍为 BF16。通过 `P = Akk.T @ dvScan` 和 `termW = (beta_eff · kE).T @ P`
+  计算 W 相关项，省去从 GM 读取 W。
+- **精度分发**。raw_g 和 beta 均为 BF16 时使用 tiling key 0。任一为 FP32 时，
+  V2 将 raw_g 转为或保持 FP32，使用 key 1。两条路径均读取 FP32 beta_eff。
+- **变长与尾块**。每条变长序列记录起始 token、长度和首个保存的 chunk 编号。
+  变长或序列长度未对齐 32 时，除运行时开销外每个任务预留 94,720 字节 workspace。
+  尾块不足 32 行时，第一个 AIV 补齐输入并沿用最后一个有效行的门控前缀，再与 Cube 和另一个
+  AIV 同步。只写回有效行。chunk 数为奇数时，最后一对中缺失的 chunk 不写回，也不参与最终归约。
+- **参数梯度归约**。每个 AIV 在 UB 内按逆序累加 dA 和 dBias，仅在处理完 chunk 0 后写回。
+  单序列时，每个 head 只有两个 FP32 部分和，直接原子累加到清零的输出。多序列时，每个任务
+  额外分配 1,152 字节 workspace 保存两个部分和。所有 AIV 同步后，每个 head 由一个 AIV
+  按序列编号和子核编号依次累加。
+
+测试用例见 [chunk32 反向测试](../../../../../../tests/atk/chunk_kda_bwd_fused/atk_chunk_kda_bwd_fused.json)。
+
 ## A6 V2 组合接入
 
 方案设计规则版本：V2。公开契约见 [api.md](api.md)。A6 Recompute 的
