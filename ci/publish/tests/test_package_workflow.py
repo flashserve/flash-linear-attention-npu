@@ -90,31 +90,25 @@ class TriggerTests(unittest.TestCase):
     def test_one_model_day_or_disabled(self, build):
         for weekday in range(8):
             env = {"DAILY_MODEL_WEEKDAY": str(weekday)}
-            plans = [ci.workflow_plan("daily", "schedule", env, MONDAY + dt.timedelta(days=i)) for i in range(7)]
+            plans = [ci.workflow_plan("daily", "workflow_dispatch", env, MONDAY + dt.timedelta(days=i))
+                     for i in range(7)]
             self.assertEqual([i for i, plan in enumerate(plans, 1) if plan["run_models"]],
                              [weekday] if weekday else [])
             self.assertTrue(all(len(wheels.expected_rows(p)) == 6 for p in plans))
-        self.assertFalse(ci.workflow_plan("daily", "schedule", {}, MONDAY)["run_models"])
-        with self.assertRaises(ValueError):
-            ci.workflow_plan("daily", "push", {}, MONDAY)
+        self.assertFalse(ci.workflow_plan("daily", "workflow_dispatch", {}, MONDAY)["run_models"])
 
     @patch.object(ci, "build_plan", side_effect=daily)
-    def test_manual_daily_reuses_scheduled_plan_even_when_timer_is_off(self, build):
-        for weekday in ("0", "1", "7"):
-            env = {"DAILY_MODEL_WEEKDAY": weekday, "DAILY_MIRROR_SCHEDULE": "enabled"}
-            scheduled = ci.workflow_plan("daily", "schedule", env, MONDAY)
-            scheduled_call = build.call_args
-            env["DAILY_MIRROR_SCHEDULE"] = "disabled"
-            manual = ci.workflow_plan("daily", "workflow_dispatch", env, MONDAY)
-            self.assertEqual(build.call_args, scheduled_call)
-            self.assertEqual(manual, scheduled)
-            self.assertEqual(ci.build_matrix(manual), ci.build_matrix(scheduled))
+    def test_daily_rejects_schedule_and_push_before_planning(self, build):
+        for event in ("schedule", "push"):
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, "Daily requires workflow_dispatch"):
+                ci.workflow_plan("daily", event, {}, MONDAY)
+        build.assert_not_called()
 
     def test_invalid_configuration_fails_before_network(self):
         with patch.object(ci, "request_json") as request:
             for weekday in ("8", "-1", "Mon", "01"):
                 with self.assertRaises(ValueError):
-                    ci.workflow_plan("daily", "schedule", {"DAILY_MODEL_WEEKDAY": weekday}, MONDAY)
+                    ci.workflow_plan("daily", "workflow_dispatch", {"DAILY_MODEL_WEEKDAY": weekday}, MONDAY)
             for env in ({}, dict(SETTINGS, RELEASE_ENABLED="false"), dict(SETTINGS, RELEASE_VERSION=""),
                         dict(SETTINGS, RELEASE_VERSION="26.11.0.post1"), dict(SETTINGS, RELEASE_VERSION="../main")):
                 with self.assertRaises(ValueError):
@@ -148,34 +142,21 @@ class TriggerTests(unittest.TestCase):
         def load(name):
             return yaml.load((workflows / name).read_text(encoding="utf8"), Loader=yaml.BaseLoader)
 
-        for name, channel, switch in [
-            ("Nightly-CI-Version-pipeline_fla.yml", "daily", "vars.DAILY_MIRROR_SCHEDULE"),
-            ("release.yml", "release", "vars.RELEASE_ENABLED"),
+        for name, inputs in [
+            ("Nightly-CI-Version-pipeline_fla.yml", {"channel": "daily", "daily_scope": "version"}),
+            ("Nightly-CI-Main-pipeline_fla.yml", {"channel": "daily", "daily_scope": "main"}),
+            ("release.yml", {"channel": "release"}),
         ]:
             caller = load(name)
-            triggers = {"workflow_dispatch": ""}
-            if channel == "daily":
-                triggers["schedule"] = [{"cron": "0 18 * * *"}]
-            self.assertEqual(caller["on"], triggers)
+            self.assertEqual(caller["on"], {"workflow_dispatch": ""}, name)
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
             self.assertEqual(job.get("secrets"), "inherit", name)
-            expected_inputs = {"channel": channel}
-            if channel == "daily":
-                expected_inputs["daily_scope"] = "version"
-            self.assertEqual(job["with"], expected_inputs)
-            self.assertIn(switch, job["if"])
+            self.assertEqual(job["with"], inputs, name)
+            self.assertIn("github.repository == 'flashserve/flash-linear-attention-npu'", job["if"])
             self.assertIn("github.ref == 'refs/heads/main'", job["if"])
-            if channel == "daily":
-                self.assertIn("github.event_name == 'workflow_dispatch' ||", job["if"])
-                self.assertIn("github.event_name == 'schedule' && vars.DAILY_MIRROR_SCHEDULE == 'enabled'",
-                              job["if"])
-        main = load("Nightly-CI-Main-pipeline_fla.yml")
-        self.assertEqual(main["on"], {"workflow_dispatch": ""})
-        job = main["jobs"]["pipeline"]
-        self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
-        self.assertEqual(job["with"], {"channel": "daily", "daily_scope": "main"})
-        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+            if inputs["channel"] == "release":
+                self.assertIn("vars.RELEASE_ENABLED", job["if"])
         shared = load("build-regression.yml")
         self.assertEqual(list(shared["on"]), ["workflow_call"])
         jobs = shared["jobs"]
@@ -373,7 +354,7 @@ class PipelineTests(unittest.TestCase):
         with patch.object(ci, "DEFAULT_BRANCHES", branches), \
                 patch.object(ci, "has_formal_release", side_effect=lambda b, *_: (b in branches[1:3], "")), \
                 patch.object(ci, "resolve_commit", return_value=SHA):
-            plan = ci.workflow_plan("daily", "schedule", {}, MONDAY)
+            plan = ci.workflow_plan("daily", "workflow_dispatch", {}, MONDAY)
         self.assertEqual([r["branch"] for r in plan["branches"]], ["main", "v26.12.0"])
         for arch in ("arm", "x86"):
             self.exercise(plan, arch, ["v26.12.0"])
