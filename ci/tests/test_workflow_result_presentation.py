@@ -1110,6 +1110,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                     RUN_CHECKS_PATH,
                     REPO_ROOT / "ci/installed_opp.sh",
                     REPO_ROOT / "ci/classify_changes.py",
+                    REPO_ROOT / "ci/smoke_changes.py",
                     REPO_ROOT / "ci/manage_npu_ci_stage_report.py",
                 ):
                     shutil.copyfile(source, root / "ci" / source.name)

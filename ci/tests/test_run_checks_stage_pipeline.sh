@@ -38,6 +38,10 @@ export CI_TEST_REAL_PYTHON3
 
 python3() {
     local entrypoint="${1:-}"
+    if [[ "$entrypoint" == "ci/classify_changes.py" && "${2:-}" == "--paths-from-stdin" ]]; then
+        command "$CI_TEST_REAL_PYTHON3" "$@"
+        return
+    fi
     if [[ "$entrypoint" == "ci/manage_npu_ci_stage_report.py" ]]; then
         if [[ "${CI_TEST_FAIL_MANAGER_INIT:-false}" == "true" && \
               "${*: -1}" == "init" ]]; then
@@ -145,7 +149,6 @@ run_case() {
     local fail_stage="${8:-}"
     local fail_manager_init="${9:-false}"
     local fail_stable_coverage="${10:-false}"
-    local scope="${11:-full}"
     local case_dir="$test_root/$name"
     local case_repo="$case_dir/repo"
     local report_file="${case_repo#"$repo_dir"/}/.ci-tmp/stage-report.json"
@@ -162,7 +165,17 @@ run_case() {
         "$case_repo/torch_custom/fla_npu/test" \
         "$fake_package_dir/opp/vendors/fla_npu_transformer/op_api/lib" \
         "$fake_opp_dir/vendors/fla_npu_transformer/op_api/lib"
-    cp ci/run_checks.sh ci/installed_opp.sh ci/classify_changes.py ci/manage_npu_ci_stage_report.py "$case_repo/ci/"
+    cp ci/run_checks.sh ci/installed_opp.sh ci/classify_changes.py ci/smoke_changes.py \
+        ci/manage_npu_ci_stage_report.py "$case_repo/ci/"
+    if [[ "$name" == "partial" ]]; then
+        local ops="$case_repo/fla/ops/ascendc/demo"
+        mkdir -p "$ops/parent/op_host" "$ops/leaf/op_host"
+        echo 'add_modules_sources(OPTYPE leaf ACLNNTYPE aclnn_exclude)' >"$ops/leaf/op_host/CMakeLists.txt"
+        cat >"$ops/parent/op_host/CMakeLists.txt" <<'CMAKE'
+set(parent_depends "fla/ops/ascendc/demo/leaf")
+add_modules_sources(OPTYPE parent ACLNNTYPE aclnn)
+CMAKE
+    fi
     if [[ -n "${CI_ATK_SMOKE_OPS:-}" ]]; then
         cp tests/atk/smoke/run_parallel.py "$case_repo/tests/atk/smoke/"
     fi
@@ -206,8 +219,7 @@ PY
         CI_TEST_FAIL_STABLE_COVERAGE="$fail_stable_coverage" \
         CI_TEST_FAKE_PACKAGE_DIR="$fake_package_dir" \
         CI_MODE=quick \
-        CI_CHANGE_SCOPE="$scope" \
-        CI_CHANGE_OPS=chunk_fwd_o \
+        CI_CHANGE_SCOPE=full \
         CI_SOC=ascend910b \
         CI_RUN_EXAMPLE_ST="$run_example_st" \
         CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK=false \
@@ -245,7 +257,7 @@ PY
     fi
 
     if [[ "$name" == "partial" ]]; then
-        grep -Fq 'bash build.sh --pkg --soc=ascend910b --vendor_name=fla_npu --ops=chunk_fwd_o -j1' "$command_log"
+        grep -Fq 'bash build.sh --pkg --soc=ascend910b --vendor_name=fla_npu --ops=parent -j1' "$command_log"
         grep -Fq 'python3 -m pip install --pre' "$command_log"
         grep -Fq 'python3 -m fla_npu_opp_manage --overlay --source' "$command_log"
         grep -Fq 'python3 ci/run_example_st_cases.py' "$command_log"
@@ -353,7 +365,8 @@ run_case \
     '' \
     true
 
-run_case partial all false 0 success success,success,success,success,success true '' false false partial
+CI_CHANGED_FILES=fla/ops/ascendc/demo/leaf/op_kernel/leaf.cpp \
+    run_case partial all false 0 success success,success,success,success,success true
 
 CI_ACCURACY_PLATFORM=a5 CI_ATK_SMOKE_OPS=$'chunk_fwd_h\nrecurrent_kda' \
     run_case atk-smoke-failure all false 1 failure success,success,success,success,failure true atk-smoke
