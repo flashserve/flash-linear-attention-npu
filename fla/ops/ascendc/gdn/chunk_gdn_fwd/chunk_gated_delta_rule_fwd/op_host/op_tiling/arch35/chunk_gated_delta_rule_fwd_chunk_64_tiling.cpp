@@ -177,10 +177,12 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                 return ge::GRAPH_FAILED);
 
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-    const uint32_t groups = platform.GetCoreNumAic();
-    OP_CHECK_IF(groups == 0,
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-                    OP_NAME, "aicCoreNum", "0", "Sparse key64 requires AIC cores."),
+    const uint32_t aicCores = platform.GetCoreNumAic();
+    const uint32_t aivCores = platform.GetCoreNumAiv();
+    OP_CHECK_IF(aicCores < 2 || aivCores < 4,
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                    OP_NAME, "aicCores,aivCores", std::to_string(aicCores) + "," + std::to_string(aivCores),
+                    "Chunk64 needs at least 2 AIC and 4 AIV for one producer/consumer pair."),
                 return ge::GRAPH_FAILED);
 
     const bool *normAttr = attrs->GetAttrPointer<bool>(14);
@@ -230,10 +232,10 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     const bool pipeline = BuildChunkGatedDeltaRuleFwdPipelinePlan(
         static_cast<uint64_t>(batch), static_cast<uint64_t>(hv),
         static_cast<uint64_t>(tokens), static_cast<uint64_t>(sequenceCount),
-        chunkCount, varlen, static_cast<uint64_t>(groups), 512, &plan);
+        chunkCount, varlen, aicCores, aivCores, 512, &plan);
     OP_CHECK_IF(!pipeline,
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "B,Hv,T,sequenceCount,chunkCount,aicCores", "invalid pipeline geometry",
+                    OP_NAME, "B,Hv,T,sequenceCount,chunkCount,aicCores,aivCores", "invalid pipeline geometry",
                     "Sparse key64 requires one producer and one consumer group per chain."),
                 return ge::GRAPH_FAILED);
     uint64_t totalChains = 0;

@@ -370,6 +370,24 @@ stream_ptr = int(stream.npu_stream)
 
 如果外部框架无法把自己的 stream 暴露为 `torch.npu.current_stream(device)`，应在 `_stable.py` 的 stream provider 中统一适配 或上下文管理器，不能给每个算子各自增加一套 stream 参数。
 
+#### 流资源配额
+
+准备和发射分别在实际执行该阶段的线程上检查 AIC、AIV 配额。两项配额都与目标流
+一致时，直接调用 ACLNN，保留框架已有的资源绑定。旧版 CANN 缺少配额接口时也
+沿用直接调用路径。
+
+CANN 可以查询当前线程可用的核数，但没有返回外层绑定流句柄的配套接口。
+当配额不一致时，提交线程复用自己的辅助线程，在同一 ACL context 中绑定目标流、
+完成本次 ACLNN 调用并解绑。提交线程等到该阶段返回才继续，设备侧仍在原流上
+异步执行。辅助线程仅在首次需要时创建，短暂轮询后阻塞等待。
+
+调用失败时先在执行线程上保存 CANN 错误详情，再检查解绑结果。准备阶段失败时
+停止发射。已准备但未交给 Launch 的 executor 由启动库释放。队列拒绝入队时，
+描述符和 executor 一起交还给同步路径。队列执行阶段的失败通过异步错误通道报告。
+
+可用 `python -m unittest tests.test_stream_resources` 在有 C++17 编译器的主机上
+检查外层配额、错误传播、旧运行时兼容性及 A5 chunk64 的组数边界。
+
 ### 5.4 异步 launch 的对象生命周期
 
 aclnn launch 返回时，kernel 通常只完成 enqueue。runtime 必须保证：

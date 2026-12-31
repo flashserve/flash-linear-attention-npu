@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "stable/acl_meta.h"
+#include "stable/stream_resources.h"
 
 namespace fla_npu_stable {
 namespace stable {
@@ -292,15 +293,10 @@ inline std::string& async_failure_message() {
   return message;
 }
 
-inline void report_async_failure(const std::string& api, int code) {
+inline void report_async_failure(const std::string& message) {
   std::lock_guard<std::mutex> guard(async_failure_mutex());
   if (async_failure_message().empty()) {
-    async_failure_message() =
-        api + " failed asynchronously: " + std::to_string(code);
-    const auto details = Runtime::instance().recent_error_message();
-    if (!details.empty()) {
-      async_failure_message() += ". Error message: " + details;
-    }
+    async_failure_message() = message;
   }
 }
 
@@ -314,6 +310,31 @@ inline void check_async_failure() {
     message.swap(async_failure_message());
   }
   throw std::runtime_error("fla_npu(stable): " + message);
+}
+
+// ACLNN consumes an ordinary executor at Launch. If submission is cancelled
+// after preparation, no Launch will take ownership.
+struct CancelExecutor {
+  void operator()(aclOpExecutor* executor) const noexcept {
+    using Destroy = int (*)(aclOpExecutor*);
+    static auto destroy = reinterpret_cast<Destroy>(
+        Runtime::instance().acl_rt_symbol("aclDestroyAclOpExecutor"));
+    const int ret = destroy ? destroy(executor) : -1;
+    if (ret != 0) {
+      std::fprintf(stderr, "fla_npu(stable): aclDestroyAclOpExecutor failed: %d\n", ret);
+    }
+  }
+};
+
+using PendingExecutor = std::unique_ptr<aclOpExecutor, CancelExecutor>;
+
+inline StreamStatus submit_launch(LaunchFn launch, int64_t stream,
+                                  void* workspace_ptr, uint64_t workspace_size,
+                                  PendingExecutor& pending) {
+  return with_stream_resources(stream, [&] {
+    return launch(workspace_ptr, workspace_size, pending.release(),
+                  reinterpret_cast<void*>(stream));
+  });
 }
 
 // The argument tuple the macro builds is a tuple of references to holders, so
@@ -348,8 +369,12 @@ inline Held hold_args(Tuple& args, std::index_sequence<I...>) {
 template <class Held>
 struct QueuedLaunch {
   std::optional<Held> held;
+  PendingExecutor pending;
 
-  void release() { held.reset(); }
+  void release() {
+    pending.reset();
+    held.reset();
+  }
 };
 
 // Hand one launch to torch_npu's task queue, and say whether it went there.
@@ -377,25 +402,30 @@ struct QueuedLaunch {
 template <class Held>
 inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
                            int64_t stream, void* workspace_ptr,
-                           uint64_t workspace_size, aclOpExecutor* executor,
+                           uint64_t workspace_size, PendingExecutor& pending,
                            Held& held) {
   if (!runtime.enqueue_enabled()) {
     return false;
   }
   auto state = std::make_shared<QueuedLaunch<std::remove_reference_t<Held>>>();
   state->held.emplace(std::move(held));
+  state->pending = std::move(pending);
   // `api` is a literal in every caller, so the pointer is enough to capture and
   // costs nothing per call.
-  auto call = [state, launch, workspace_ptr, workspace_size, executor, api,
-               stream]() -> int {
-    const int ret = launch(workspace_ptr, workspace_size, executor,
-                           reinterpret_cast<void*>(stream));
-    if (ret != 0) {
-      report_async_failure(api, ret);
+  auto call = [state, launch, workspace_ptr, workspace_size, api, stream]() -> int {
+    try {
+      const auto status = submit_launch(launch, stream, workspace_ptr,
+                                        workspace_size, state->pending);
+      state->release();
+      if (status.code != 0) {
+        report_async_failure(status.message(api, true));
+      }
+      return status.code;
+    } catch (const std::exception& error) {
+      state->release();
+      report_async_failure(std::string(api) + " failed asynchronously: " + error.what());
+      return -1;
     }
-    // The descriptors have done their job once the launch has been submitted.
-    state->release();
-    return ret;
   };
   // The queue entry moves the callable out of `call`, so its state (and with it
   // every descriptor) lives exactly as long as the entry does.
@@ -405,6 +435,7 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
     // The enqueue was refused before it wrote to the queue, so nothing has been
     // submitted: hand the caller back its arguments and let it take the inline
     // path, which is how this stream was served before the queue existed.
+    pending = std::move(state->pending);
     held = std::move(*state->held);
     state->release();
     return false;
@@ -470,18 +501,17 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  const int get_ret =
-      detail::call_get_workspace(get_workspace, args,
-                                 std::make_index_sequence<
-                                     std::tuple_size<Elements>::value>{},
-                                 &workspace_size, &executor);
-  if (get_ret != 0) {
-    const auto details = runtime.recent_error_message();
-    throw std::runtime_error("fla_npu(stable): " + base +
-                             "GetWorkspaceSize failed: " +
-                             std::to_string(get_ret) +
-                             (details.empty() ? "" : ". Error message: " + details));
-  }
+  detail::PendingExecutor pending;
+  detail::with_stream_resources(stream, [&] {
+    const int ret = detail::call_get_workspace(
+        get_workspace, args,
+        std::make_index_sequence<std::tuple_size<Elements>::value>{},
+        &workspace_size, &executor);
+    if (ret == 0) {
+      pending.reset(executor);
+    }
+    return ret;
+  }).check(base + "GetWorkspaceSize");
   if (trace_enabled()) {
     trace_once(api, workspace_size, stream);
   }
@@ -517,18 +547,12 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
   auto held = detail::hold_args<Held>(
       args, std::make_index_sequence<std::tuple_size<Held>::value>{});
   if (detail::enqueue_launch(runtime, api, launch, stream, workspace_ptr,
-                             workspace_size, executor, held)) {
+                             workspace_size, pending, held)) {
     return;
   }
 
-  const int launch_ret = launch(workspace_ptr, workspace_size, executor,
-                                reinterpret_cast<void*>(stream));
-  if (launch_ret != 0) {
-    const auto details = runtime.recent_error_message();
-    throw std::runtime_error("fla_npu(stable): " + base + " failed: " +
-                             std::to_string(launch_ret) +
-                             (details.empty() ? "" : ". Error message: " + details));
-  }
+  detail::submit_launch(launch, stream, workspace_ptr, workspace_size, pending)
+      .check(base);
 }
 
 }  // namespace stable

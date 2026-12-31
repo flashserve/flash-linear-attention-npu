@@ -27,12 +27,14 @@ APrime 走 GM workspace。
   `ceil(T/64)`。
 - `globalPairs = ceil(chunksPerChain/2)`；pair `p` 覆盖 chunk `2p`（even lane）和 `2p+1`
   （odd lane）。AIV0 负责 even lane，AIV1 负责 odd lane。
-- `Npairs = min(Nchains, AIC/2)`；`launchGroups = 2*Npairs`。chain 数超过可用 pair 时，
+- 每对 Producer 和 Consumer 需要 2 个 AIC 和 4 个 AIV。按有效配额计算
+  `Npairs = min(Nchains, AIC // 2, AIV // 4)`，`launchGroups = 2*Npairs`。
+  无法组成一对时，tiling 返回错误。chain 数超过可用 pair 时，
   同一 pair 依次处理后续 chain set；末尾空闲 pair 仍参与全局 flag generation。
 - `chunkSize=64`、`K=V=128`；`B/Hk/Hv/T` 为正，`Hv % Hk == 0`。
 
 以 `B=1, Hv=14, T=8192` 为例：`Nchains=14`，每链 128 个 chunk，`globalPairs=64`；
-若 `AIC/2 >= 14`，则 `launchGroups=28`。
+若 `AIC >= 28` 且 `AIV >= 56`，则 `launchGroups=28`。
 
 ### 2.2 Stage 结果表
 

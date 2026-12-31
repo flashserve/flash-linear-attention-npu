@@ -5,6 +5,7 @@
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H
 #define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 
@@ -38,7 +39,7 @@ struct ChunkGatedDeltaRuleFwdPipelinePlan {
 inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
     uint64_t batch, uint64_t valueHeads, uint64_t tokens,
     uint64_t sequenceCount, uint64_t chunkCount, bool isVarlen,
-    uint64_t aicCores, uint64_t alignment,
+    uint64_t aicCores, uint64_t aivCores, uint64_t alignment,
     ChunkGatedDeltaRuleFwdPipelinePlan *plan)
 {
     constexpr uint64_t kChunk = 64;
@@ -51,7 +52,8 @@ inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
         chains > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
-    const uint64_t pairs = aicCores / 2;
+    // Each producer/consumer pair needs two MIX_AIC_1_2 groups.
+    const uint64_t pairs = std::min(aicCores / 2, aivCores / 4);
     if (pairs == 0) {
         return false;
     }
