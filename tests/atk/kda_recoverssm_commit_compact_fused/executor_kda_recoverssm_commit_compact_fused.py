@@ -134,8 +134,9 @@ def check_snapshot(actual, golden):
 
 
 def make_inputs(device, dtype, slots, aligned, conv_dtype, *, seed=1729,
-                layers=2, value_heads=4, key_heads=2, channels=3, history_extra=2):
-    # All values originate on CPU with contiguous row-major (PCW) layout.
+                layers=2, value_heads=4, key_heads=2, channels=3, history_extra=2,
+                conv_layout="pcw", conv_channel_pad=0, conv_time_pad=0, boundary_l1=False):
+    # All values originate on CPU with contiguous PCW or zero-copy PWC (transpose(1, 2)) layout.
     generator = torch.Generator().manual_seed(seed)
     pages = [[] for _ in range(5)]
     backing = [[] for _ in pages]
@@ -146,32 +147,46 @@ def make_inputs(device, dtype, slots, aligned, conv_dtype, *, seed=1729,
     for _ in range(layers):
         blocks, records = 8, 6
         history = slots + history_extra
-        conv = allocate((blocks, channels, history), conv_dtype)
+        if conv_layout == "pwc":
+            conv_owner = allocate((blocks, history + conv_time_pad, channels + conv_channel_pad), conv_dtype)
+            conv = conv_owner[:, :history, :channels].transpose(1, 2)
+        elif conv_layout == "pcw":
+            conv_owner = allocate((blocks, channels + conv_channel_pad, history + conv_time_pad), conv_dtype)
+            conv = conv_owner[:, :channels, :history]
+        else:
+            raise ValueError(f"Unsupported conv_layout: {conv_layout}")
         # Every committed window from block 6 includes three distinct 16-bit payloads.
         # One payload is NaN in both formats. A floating-point conversion could change its bits.
+        boundary_time = 0 if boundary_l1 else max(0, min(9, slots) - 1)
         for channel, payload in enumerate((-32768, 1, 0x7FC1)[:channels]):
-            time = max(0, slots - 1) if channel < 2 else max(0, min(9, slots) - 1)
-            conv[6, channel, time:time + 1].view(torch.int16).fill_(payload)
+            time = max(0, slots - 1) if channel < 2 else boundary_time
+            if conv_layout == "pwc":
+                conv_owner[6, time, channel:channel + 1].view(torch.int16).fill_(payload)
+            else:
+                conv_owner[6, channel, time:time + 1].view(torch.int16).fill_(payload)
         state = allocate((blocks, value_heads, 128, 128), dtype)
         corr = allocate((records, value_heads, slots, 128), torch.float32)
         key = allocate((records, key_heads, slots, 128), torch.bfloat16)
         decay = allocate((records, key_heads, slots, 128), torch.bfloat16)
         views = (conv, state, corr, key, decay)
-        for group, owners, page in zip(pages, backing, views):
+        owners = (conv_owner, state, corr, key, decay)
+        for group, group_owners, page, owner in zip(pages, backing, views, owners):
             group.append(page)
-            owners.append(page)
+            group_owners.append(owner)
 
     def vector(values):
         return torch.tensor(values, dtype=torch.int32, device=device)
 
-    # Rows cover a boundary on the source page, L=T on the final page,
-    # an ordinary in-place write, an empty row and a nonnegative sentinel.
-    lengths = [slots, min(2, slots), min(1, slots), 0, min(1, slots)]
+    # Rows cover a boundary on the source page (L=1 when boundary_l1=True), L=T on the final page,
+    # an ordinary in-place write (dst==src), an empty row and a nonnegative sentinel.
+    inplace_len = min(3, slots) if boundary_l1 else min(1, slots)
+    lengths = [slots, min(2, slots), inplace_len, 0, min(1, slots)]
     plan = [vector([6, 2, 4, 7, 0]), vector(lengths), vector([7, 3, 4, 2, 1])]
     if aligned:
+        row0_boundary = min(1, slots) if boundary_l1 else min(9, slots)
         plan.extend((vector([lengths[0], lengths[1], 0, 0, 0]),
                      vector([6, 3, 0, 0, 0]),
-                     vector([min(9, slots), lengths[1], 0, 0, 0])))
+                     vector([row0_boundary, lengths[1], 0, 0, 0])))
     written = set() if slots == 0 else ({3, 4, 6, 7} if aligned else {3, 4, 7})
     return pages, backing, plan, written
 
@@ -324,6 +339,12 @@ def check_rejected(kind, operator, pages, plan, options):
         pages[3] = [page[:4] for page in pages[3]]
     elif kind == "history":
         pages[0] = [page[..., :2].contiguous() for page in pages[0]]
+    elif kind == "conv-nonunit-strides":
+        pages[0] = [
+            torch.empty((page.shape[0], page.shape[1] * 2, page.shape[2] * 2),
+                        dtype=page.dtype, device=page.device)[:, ::2, ::2]
+            for page in pages[0]
+        ]
     else:
         raise ValueError(f"Unknown negative fixture: {kind}")
     try:

@@ -8,7 +8,7 @@ OP = "kda_recoverssm_commit_compact_fused"
 HERE = Path(__file__).resolve().parent
 KINDS = ("ordinary", "boundary", "empty")
 KNOWN_SEEDS = (1729, 2718, 8191)
-# Each profile is a separately identifiable branch or boundary (contiguous PCW only).
+# Each profile is a separately identifiable branch or boundary (PCW and zero-copy PWC views).
 PROFILES = {
     "pcw-short": dict(slots=3),
     "pcw-boundary": dict(slots=17, aligned=True),
@@ -30,6 +30,14 @@ PROFILES = {
                            channels=4, history_extra=4, aligned=True),
     "multi-slot-24": dict(slots=24, value_heads=2, key_heads=1,
                           channels=8, history_extra=4, aligned=True),
+    "pwc-ordinary": dict(slots=4, channels=32, history_extra=2, conv_layout="pwc"),
+    "pwc-padded-align-l1": dict(slots=6, channels=32, history_extra=3, aligned=True,
+                                conv_layout="pwc", conv_channel_pad=16, conv_time_pad=2,
+                                boundary_l1=True),
+    "pwc-odd-channels": dict(slots=9, channels=35, history_extra=64, aligned=True,
+                             conv_layout="pwc", conv_channel_pad=5, boundary_l1=True),
+    "pwc-wide-channels": dict(slots=6, channels=512, history_extra=2, aligned=True,
+                              conv_layout="pwc"),
 }
 CV_FUSED_DOUBLE_BENCHMARK = {
     "cv_fused_double_benchmark": {
@@ -41,7 +49,7 @@ CV_FUSED_DOUBLE_BENCHMARK = {
 NEGATIVES = ("empty-list", "layer-count", "state-width", "vector-length", "mixed-dtype", "key-dtype",
              "correction-dtype", "conv-dtype", "state-rank", "head-ratio", "missing-boundary", "vector-rank",
              "vector-dtype", "record-count", "history", "tail-state", "tail-correction", "tail-key",
-             "tail-decay")
+             "tail-decay", "conv-nonunit-strides")
 
 
 def candidate_name(index):

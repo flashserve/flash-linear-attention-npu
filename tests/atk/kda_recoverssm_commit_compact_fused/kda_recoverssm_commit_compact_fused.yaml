@@ -2,7 +2,7 @@ api: pytorch
 api_type: executor_kda_recoverssm_commit_compact_fused
 version: v2.1
 generate: generator_kda_recoverssm_commit_compact_fused
-dtype_numbers: 102
+dtype_numbers: 126
 extra_numbers: 0
 shape_distributions: [[0, 1.0]]
 name: kda_recoverssm_commit_compact_fused

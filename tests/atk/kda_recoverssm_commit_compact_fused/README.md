@@ -1,20 +1,20 @@
 # KDA RecoverSSM TensorList ATK
 
-用例通过公开 Python 接口和 Stable-ABI 调用内部 Inner ACLNN。五组逐层缓存为 `conv`、`state`、`correction`、`normalized_key` 和 `decay`。所有输入均采用行优先连续 ND 存储，卷积采用 PCW 布局 `[P, C, W]`。状态支持 FP32/BF16，卷积支持 FP16/BF16，校正量为 FP32，归一化 key 和 decay 为 BF16。K=V=128，HV 为 HK 的正整数倍。完整限制见[算子 API](../../../fla/ops/ascendc/kda/kda_recoverssm_commit_compact_fused/docs/api.md)。
+用例通过公开 Python 接口和 Stable-ABI 调用内部 Inner ACLNN。五组逐层缓存为 `conv`、`state`、`correction`、`normalized_key` 和 `decay`。所有输入均采用 ND 存储，卷积逻辑形状 `[P, C, W]` 同时支持 PCW（`W` 轴 `stride == 1`）与零拷贝 PWC（`C` 轴 `stride == 1`，例如物理 `[P, W, C]` 经 `transpose(1, 2)` 传入）。状态支持 FP32/BF16，卷积支持 FP16/BF16，校正量为 FP32，归一化 key 和 decay 为 BF16。K=V=128，HV 为 HK 的正整数倍。完整限制见[算子 API](../../../fla/ops/ascendc/kda/kda_recoverssm_commit_compact_fused/docs/api.md)。
 
-[ATK executor](executor_kda_recoverssm_commit_compact_fused.py) 中的 `golden` 提供独立的 CPU 标杆。executor 根据用例名用固定 seed 构造请求计划和连续 PCW 页池。确定性重复执行前恢复可写页。卷积按整数位模式返回，保留 NaN payload 和有符号零。
+[ATK executor](executor_kda_recoverssm_commit_compact_fused.py) 中的 `golden` 提供独立的 CPU 标杆。executor 根据用例名用固定 seed 构造请求计划和连续 PCW / 零拷贝 PWC 页池。确定性重复执行前恢复可写页。卷积按整数位模式返回，保留 NaN payload 和有符号零。
 
 ## 正式用例
 
 | 清单 | 用例数 | 用途 |
 | --- | ---: | --- |
-| `atk_kda_recoverssm_commit_compact_fused.json` | 261 | 精度和 ACLNN 异常检查（204 条正向 + 57 条异常） |
+| `atk_kda_recoverssm_commit_compact_fused.json` | 312 | 精度和 ACLNN 异常检查（252 条正向 + 60 条异常） |
 | `atk_kda_recoverssm_commit_compact_fused_perf.json` | 8 | PCW 模型用例，覆盖普通提交和边界快照 |
 | `atk_kda_recoverssm_commit_compact_fused_mss.json` | 12 | 确定性和 mssanitizer，覆盖两个 TilingKey |
 
 ### 精度用例 ID
 
-204 条正向用例由 17 个场景、4 个 dtype 组合和 3 个固定 seed 组成。ID 为 `68 × seed序号 + 4 × 场景序号 + dtype序号`。seed 顺序为 1729、2718、8191。dtype 顺序为 (FP32, FP16)、(FP32, BF16)、(BF16, FP16)、(BF16, BF16)，分别表示 state 和 conv。
+252 条正向用例由 21 个场景、4 个 dtype 组合和 3 个固定 seed 组成。ID 为 `84 × seed序号 + 4 × 场景序号 + dtype序号`。seed 顺序为 1729、2718、8191。dtype 顺序为 (FP32, FP16)、(FP32, BF16)、(BF16, FP16)、(BF16, BF16)，分别表示 state 和 conv。
 
 | 场景序号 | 首个 seed 的 ID | 覆盖 |
 | ---: | --- | --- |
@@ -32,30 +32,35 @@
 | 14 | 56–59 | 35 通道长历史窗口普通提交（`T=12`，非对齐模式） |
 | 15 | 60–63 | 高 GVA 比例（`HV=8, HK=1`）连续 PCW 双快照 |
 | 16 | 64–67 | 长窗口多槽（`S=24`，3 槽跨批重放）连续 PCW 双快照 |
+| 17 | 68–71 | 普通零拷贝 PWC（`C=32`，`transpose(1, 2)`），含原地 `dst==src` |
+| 18 | 72–75 | 带通道/时间 padding 的零拷贝 PWC 对齐双快照，覆盖 `bnd==src` + `L=1`（`shift=0`）、原地多步 `dst==src` 与 padding 逐位保护 |
+| 19 | 76–79 | 奇数通道（`C=35`）+ 通道 padding + 长历史（`F=65`）零拷贝 PWC 双快照，覆盖 2-AIV 非对齐分片 `DataCopyPad` 与 `DrainConv` ping-pong |
+| 20 | 80–83 | 宽通道（`C=512`）零拷贝 PWC 对齐双快照，覆盖 32B 对齐 2D `DataCopy` 满带宽搬运路径 |
 
-ID 204–260 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每类使用相同的三个 seed，在工作区查询阶段核对预期状态码。调用方需保证同组各层的 shape 和各维 stride 一致、存储格式为 ND 且尾轴步长为 `1`（`stride[-1] == 1`）、可写视图内的元素互不重叠。
+ID 252–311 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每类使用相同的三个 seed，在工作区查询阶段核对预期状态码。调用方需保证同组各层的 shape 和各维 stride 一致、存储格式为 ND、`conv` 满足 `stride[-1] == 1` 或 `stride[1] == 1`（其余输入尾轴 `stride[-1] == 1`）、可写视图内的元素互不重叠。
 
 | ID | 场景 | ACLNN 状态 |
 | --- | --- | ---: |
-| 204–206 | 空 state 列表 | 161001 |
-| 207–209 | conv 层数不一致 | 561002 |
-| 210–212 | state 的 K 为 127 | 561002 |
-| 213–215 | state_commit_lens 比 state_indices 短 1 | 561002 |
-| 216–218 | state 跨层 dtype 不一致 | 561002 |
-| 219–221 | normalized_key 使用 FP32 | 161002 |
-| 222–224 | correction 使用 BF16 | 161002 |
-| 225–227 | conv 使用 FP32 | 161002 |
-| 228–230 | state 的秩为 3 | 561002 |
-| 231–233 | HV 不是 HK 的整数倍 | 561002 |
-| 234–236 | 对齐模式缺少边界向量 | 161001 |
-| 237–239 | state_indices 的秩非法 | 561002 |
-| 240–242 | state_commit_lens 使用 INT64 | 161002 |
-| 243–245 | Verify 记录数 R 小于 B | 561002 |
-| 246–248 | 卷积时间槽 W 小于 S | 561002 |
-| 249–251 | state 尾轴 stride 为 2 | 561002 |
-| 252–254 | correction 尾轴 stride 为 2 | 561002 |
-| 255–257 | normalized_key 尾轴 stride 为 0 | 561002 |
-| 258–260 | decay 尾轴 stride 为 0 | 561002 |
+| 252–254 | 空 state 列表 | 161001 |
+| 255–257 | conv 层数不一致 | 561002 |
+| 258–260 | state 的 K 为 127 | 561002 |
+| 261–263 | state_commit_lens 比 state_indices 短 1 | 561002 |
+| 264–266 | state 跨层 dtype 不一致 | 561002 |
+| 267–269 | normalized_key 使用 FP32 | 161002 |
+| 270–272 | correction 使用 BF16 | 161002 |
+| 273–275 | conv 使用 FP32 | 161002 |
+| 276–278 | state 的秩为 3 | 561002 |
+| 279–281 | HV 不是 HK 的整数倍 | 561002 |
+| 282–284 | 对齐模式缺少边界向量 | 161001 |
+| 285–287 | state_indices 的秩非法 | 561002 |
+| 288–290 | state_commit_lens 使用 INT64 | 161002 |
+| 291–293 | Verify 记录数 R 小于 B | 561002 |
+| 294–296 | 卷积时间槽 W 小于 S | 561002 |
+| 297–299 | state 尾轴 stride 为 2 | 561002 |
+| 300–302 | correction 尾轴 stride 为 2 | 561002 |
+| 303–305 | normalized_key 尾轴 stride 为 0 | 561002 |
+| 306–308 | decay 尾轴 stride 为 0 | 561002 |
+| 309–311 | conv 通道轴与时间轴 stride 均非 1 | 561002 |
 
 ### 性能用例 ID
 
@@ -94,10 +99,10 @@ mssanitizer --tool=memcheck --log-file "$out/scanner.log" -- \
     task -c "atk_${op}_mss.json" -p "executor_$op.py" --task run -sp --mssanitizer -msl "$out/scanner.log"
 ```
 
-从仓库根目录重建精度清单时，先让 ATK 用本算子的 YAML 和固定 seed 生成候选，再按场景冻结正式清单。冻结结果为 204 条正向和 57 条异常用例。
+从仓库根目录重建精度清单时，先让 ATK 用本算子的 YAML 和固定 seed 生成候选，再按场景冻结正式清单。冻结结果为 252 条正向和 60 条异常用例。
 
 ```bash
-GEN_CASES_DTYPE_NUMBERS=102 GEN_CASES_EXTRA_NUMBERS=0 GEN_CASES_SEED=1729 \
+GEN_CASES_DTYPE_NUMBERS=126 GEN_CASES_EXTRA_NUMBERS=0 GEN_CASES_SEED=1729 \
     bash tests/atk/run_test_cpu.sh -op="$op" -scope=gen_cases
 python3 "tests/atk/$op/gen_$op.py" \
     --freeze "tests/atk/$op/result/$op/json/all_$op.json"
@@ -112,9 +117,9 @@ python3 "tests/atk/$op/gen_$op.py" \
 | 910B3 | 8/8 | 0 | 0 | 0 | 57/57 |
 | 950DT | 8/8 | 0.009109 | 2.952e-7 | 3.115e-6 | 57/57 |
 
-精度与异常清单的 SHA-256 为 `d42eb47c2d502bee612d5a51dda7ade7f89a93e6a005dc4b419f25443bafbbe9`。完整 memcheck 应核对 12 次融合内核的启动和完成记录，包括 4 条 S=0 用例，并检查扫描日志中的内存错误。
+精度与异常清单的 SHA-256 为 `dd9c2df410bf8749efc4fc12f99a7e9ea71ea78885f5ca886f6d4b16ca61711b`。完整 memcheck 应核对 12 次融合内核的启动和完成记录，包括 4 条 S=0 用例，并检查扫描日志中的内存错误。
 
-另外，ATK 的 204 个连续 PCW 正向用例与 57 个异常用例分别覆盖精度检查（`cv_fused_double_benchmark`）和 ACLNN 工作区查询错误码核对；所有输入均为标准行优先连续排布，msSanitizer 可直接扫描全部 12 次融合内核启动。
+另外，ATK 的 252 个正向用例（含 204 个连续 PCW 与 48 个零拷贝 PWC 用例）与 60 个异常用例分别覆盖精度检查（`cv_fused_double_benchmark`）和 ACLNN 工作区查询错误码核对；msSanitizer 可直接扫描全部 12 次融合内核启动。
 
 ### PCW 性能
 
