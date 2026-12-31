@@ -14,48 +14,24 @@
 
 namespace GDN {
 
-constexpr float FWD_H_ARCH22_LN2 = 0.69314718055994530942f;
-
-// All arch22 schedulers skip zero-length sequences. Their state still has
-// an output slot at the original sequence index, in the input's physical order.
+// Gated preload and CP compact their tasks before scan buffers are initialized.
 template <typename StateT>
-__aicore__ inline void FwdHStoreEmptyStates(const FwdHKernelArgs &args)
+__aicore__ inline void FwdHWriteSkippedHeads(GM_ADDR initial, GM_ADDR finalState,
+    uint64_t firstHead, uint32_t count, uint32_t stride)
 {
-    const uint32_t core = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
-    if (AscendC::GetSubBlockIdx() != 0 || core >= args.tiling.tokenBatch) {
-        return;
-    }
-    AscendC::GlobalTensor<int64_t> cu;
-    cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(args.cuSeqlens));
-    AscendC::GlobalTensor<StateT> out, initial;
-    out.SetGlobalBuffer(reinterpret_cast<__gm__ StateT *>(args.finalState));
-    if (args.tiling.useInitialState) {
-        initial.SetGlobalBuffer(reinterpret_cast<__gm__ StateT *>(args.initialState));
-    }
-    for (uint32_t seq = core; seq < args.tiling.tokenBatch; seq += AscendC::GetBlockNum()) {
-        if (cu.GetValue(seq) != cu.GetValue(seq + 1)) {
-            continue;
-        }
-        constexpr uint32_t elements = FWD_H_K * FWD_H_V;
-        AscendC::TPipe pipe;
-        AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
-        pipe.InitBuffer(buffer, elements * sizeof(StateT));
-        auto state = buffer.Get<StateT>();
-        if (!args.tiling.useInitialState) {
-            AscendC::Duplicate(state, static_cast<StateT>(0), elements);
-            AscendC::PipeBarrier<PIPE_ALL>();
-        }
-        for (uint32_t hv = 0; hv < args.tiling.vNumHead; ++hv) {
-            const uint64_t offset = (static_cast<uint64_t>(seq) * args.tiling.vNumHead + hv) * elements;
-            if (args.tiling.useInitialState) {
-                AscendC::DataCopy(state, initial[offset], elements);
-                AscendC::PipeBarrier<PIPE_ALL>();
-            }
-            AscendC::DataCopy(out[offset], state, elements);
-            AscendC::PipeBarrier<PIPE_ALL>();
-        }
-    }
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, FWD_H_K * FWD_H_V * sizeof(StateT));
+    const FwdHStateIo io{
+        static_cast<AscendC::TEventID>(pipe.FetchEventID(AscendC::HardEvent::MTE3_MTE2)),
+        static_cast<AscendC::TEventID>(pipe.FetchEventID(AscendC::HardEvent::MTE2_V)),
+        static_cast<AscendC::TEventID>(pipe.FetchEventID(AscendC::HardEvent::V_MTE3))};
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(io.free);
+    FwdHWriteIdentity(initial, finalState, firstHead, count, stride, buffer.Get<StateT>(), io);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(io.free);
 }
+
+constexpr float FWD_H_ARCH22_LN2 = 0.69314718055994530942f;
 
 // A2 向量 API 间无硬件 RAW 追踪，S1/S3 计算路径的中间屏障为必要保护，勿剪除。
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST, bool STORE_V_NEW = true,
@@ -148,6 +124,17 @@ public:
             cursor += unitHeads;
             if (unit.sequence.chunkCount != 0 && unit.headRound.activeHeadCount != 0) {
                 ProcessWorkUnit(unit, cursor < range.end);
+            } else if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
+                const uint32_t count = FwdHAivHeadCount(unit.headRound.activeHeadCount, aiv_);
+                if (count != 0) {
+                    using StateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
+                    constexpr uint32_t base = CompilePolicy::STATE_FP32 ? FP32_STATE0_BASE : STATE0_BASE;
+                    auto state = ubBuf_.Get<uint8_t>()[base].template ReinterpretCast<StateT>();
+                    const uint64_t first = static_cast<uint64_t>(sequence) * headsPerSequence + hvBegin + aiv_;
+                    FwdHWriteIdentity(args_.tiling.useInitialState ? args_.initialState : nullptr,
+                        args_.finalState, first, count, FWD_H_AIV_COUNT, state,
+                        {IoFreeEvent(0, 0), IoReadyEvent(0, 0), IoDoneEvent(0, 0)});
+                }
             }
         }
         DrainEvents();

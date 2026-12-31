@@ -55,14 +55,6 @@ template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
 __aicore__ inline void RunFwdHScan(const FwdHKernelArgs &args)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-    if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
-        if ASCEND_IS_AIV {
-            if (args.tiling.isVariedLen) {
-                using StateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
-                FwdHStoreEmptyStates<StateT>(args);
-            }
-        }
-    }
     if (RunFwdHGatedDispatch<GateT, CompilePolicy, STATE_V_FIRST>(args)) {
         return;
     }

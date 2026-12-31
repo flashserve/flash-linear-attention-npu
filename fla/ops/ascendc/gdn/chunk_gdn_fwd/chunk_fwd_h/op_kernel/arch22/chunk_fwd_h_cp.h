@@ -15,28 +15,20 @@ namespace GDN {
 constexpr uint16_t FWD_H_CP_PRODUCT_READY = 9;
 constexpr uint16_t FWD_H_CP_SEED_READY = 10;
 
-// The compact sequence index addresses scratch. Only public state pointers
-// need a displacement back to the original sequence (including empty slots).
-template <bool STATE_FP32>
-__aicore__ inline FwdHSequenceSpan FwdHCpSequence(const FwdHKernelArgs &args, uint32_t compact,
-                                                  uint64_t &stateDelta)
+__aicore__ inline FwdHSequenceSpan FwdHCpSequence(const FwdHKernelArgs &args, uint32_t sequence)
 {
     if (!args.tiling.isVariedLen) {
         FwdHSequenceCursor cursor{};
-        return FwdHResolveSequence(args, compact, cursor);
+        return FwdHResolveSequence(args, sequence, cursor);
     }
-    const auto *map = args.tiling.coreBoundsGm;
-    const uint32_t original = static_cast<uint32_t>(map[2 * compact]);
     AscendC::GlobalTensor<int64_t> cu;
     cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(args.cuSeqlens));
     FwdHSequenceSpan span{};
-    span.sequence = compact;
-    span.tokenBegin = static_cast<uint32_t>(cu.GetValue(original));
-    span.length = static_cast<uint32_t>(cu.GetValue(original + 1)) - span.tokenBegin;
+    span.sequence = sequence;
+    span.tokenBegin = static_cast<uint32_t>(cu.GetValue(sequence));
+    span.length = static_cast<uint32_t>(cu.GetValue(sequence + 1)) - span.tokenBegin;
     span.chunkCount = FwdHCeilDiv(span.length, FWD_H_CHUNK);
-    span.chunkPrefix = static_cast<uint32_t>(map[2 * compact + 1]);
-    constexpr uint32_t bytes = STATE_FP32 ? FWD_H_STATE_FP32_BYTES : FWD_H_STATE_BF16_BYTES;
-    stateDelta = static_cast<uint64_t>(original - compact) * args.tiling.vNumHead * bytes;
+    span.chunkPrefix = static_cast<uint32_t>(args.tiling.coreBoundsGm[2 * sequence + 1]);
     return span;
 }
 
@@ -345,17 +337,13 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
     }
     AscendC::SyncAll<false>();
 
-    uint64_t stateDelta = 0;
-    const auto seq = FwdHCpSequence<false>(args, chain / heads, stateDelta);
+    const auto seq = FwdHCpSequence(args, chain / heads);
     FwdHWorkUnit unit{seq, FwdHBuildHeadRange<Policy::GATE_MODE>(args.tiling, chain % heads, 1)};
     FwdHCpSetSequence(unit, seq.chunkCount, seq.length, segments, group);
     FwdHKernelArgs local = args;
     local.tiling.gatedEngine = 0;
     local.tiling.storeFinalState = true;
     if (group == 0) {
-        if (local.tiling.useInitialState) {
-            local.initialState += stateDelta;
-        }
         local.finalState = mem.seed;
         FwdHCpMixedScan<GateT, ScanPolicy, VK, FwdHCpScanKind::FIRST>(local, unit);
     } else {
@@ -409,9 +397,6 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
     local.tiling.storeFinalState = group + 2 == segments && args.tiling.storeFinalState;
     local.tiling.useInitialState = true;
     local.initialState = mem.seed + group * mem.stride;
-    if (local.tiling.storeFinalState) {
-        local.finalState += stateDelta;
-    }
     FwdHCpMixedScan<GateT, ScanPolicy, VK, FwdHCpScanKind::REPLAY>(local, unit);
 }
 
@@ -447,8 +432,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
         FwdHCpBuildCoreWork(core, coreCount, segments, batches, heads, false);
     const uint32_t segment = summary.segment;
     FwdHWorkUnit unit{};
-    uint64_t summaryDelta = 0;
-    unit.sequence = FwdHCpSequence<true>(args, summary.batch, summaryDelta);
+    unit.sequence = FwdHCpSequence(args, summary.batch);
     const uint32_t summaryTokenBegin = unit.sequence.tokenBegin;
     FwdHCpSetSequence(unit, unit.sequence.chunkCount, unit.sequence.length, segments, segment);
     unit.headRound = FwdHBuildHeadRange<CpPolicy::GATE_MODE>(
@@ -460,9 +444,6 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     local.tiling.gatedEngine = 0;
     local.tiling.storeFinalState = true;
     local.tiling.useInitialState = segment == 0 && args.tiling.useInitialState;
-    if (local.tiling.useInitialState) {
-        local.initialState += summaryDelta;
-    }
     // The first pass computes the real S_1, including the user's initial state.
     local.finalState = segment == 0 ? mem.seed + mem.headsBytes
         : mem.b + segment * mem.headsBytes;
@@ -510,8 +491,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     AscendC::SyncAll<false>();
     const FwdHCpCoreWorkArch22 replay =
         FwdHCpBuildCoreWork(core, coreCount, segments, batches, heads, true);
-    uint64_t replayDelta = 0;
-    unit.sequence = FwdHCpSequence<true>(args, replay.batch, replayDelta);
+    unit.sequence = FwdHCpSequence(args, replay.batch);
     const uint32_t sequenceTokenBegin = unit.sequence.tokenBegin;
     FwdHCpSetSequence(unit, unit.sequence.chunkCount, unit.sequence.length, segments, replay.segment);
     unit.headRound = FwdHBuildHeadRange<CpPolicy::GATE_MODE>(
@@ -525,7 +505,7 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     local.tiling.useInitialState = true;
     local.initialState = mem.seed + replay.segment * mem.headsBytes;
     local.finalState = replay.segment + 1 == segments && args.tiling.storeFinalState
-        ? args.finalState + replayDelta : mem.b + replay.segment * mem.headsBytes;
+        ? args.finalState : mem.b + replay.segment * mem.headsBytes;
     // Segment zero's public H/v_new already came from its first summary pass.
     FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST>(local, unit);
 }
@@ -533,13 +513,6 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
 template <typename GateT, typename Policy, bool STATE_V_FIRST>
 __aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
 {
-    if ASCEND_IS_AIV {
-        if (args.tiling.storeFinalState && args.tiling.isVariedLen &&
-            args.tiling.batch < args.tiling.tokenBatch) {
-            using StateT = std::conditional_t<Policy::STATE_FP32, float, bfloat16_t>;
-            FwdHStoreEmptyStates<StateT>(args);
-        }
-    }
     if constexpr (Policy::STATE_FP32) {
         FwdHCpFp32<GateT, Policy, STATE_V_FIRST>(args);
     } else {

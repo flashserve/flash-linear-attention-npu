@@ -313,11 +313,12 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 ## 7. 变长序列
 
 变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且非递减。
-A2 只用非空序列计算 CP 链数与最短扫描长度。普通路径仍按原始序列数分核。
+A2 变长输入中任一序列的 chunk 数为 0 时，整批跳过 CP，按原始序列编号走普通扫描或 gated 路径。
 空序列没有 chunk 和 token，递推为恒等映射。
-若请求末态，在 CP、gated 或通用扫描开始前，由每个 AIC 组的第一个 AIV
-按原序列编号轮转处理，逐 head 原样复制物理初态或补零。临时 UB 至多 64 KiB，
-写回完成后才交给扫描器复用。该步骤与非空序列写回区间互斥，无需跨核同步。
+A2 和 A5 的普通扫描在现有工作单元中处理 chunk 数为 0 的序列。
+请求末态时，各 AIV 只写回自己负责的 head，按原始布局复制初态或写零，不进入 Cube 流水。
+A5 使用两个 P/D 槽之后的状态区，避免与下一工作单元的 Fixpipe 输出重叠。
+A2 gated 在原有边界压缩循环中写回空序列。
 `chunk_indices` 若存在，必须是 sequence-major canonical `(seq_id, chunk_id)`。连续 head task
 区间跨 sequence 时按边界拆为独立 work unit；同一 sequence 的不同 value head 也可分配到
 不同核。state/final_state 的首维是 sequence 数，H 的 chunk 维使用全局 chunk 前缀，各 head
@@ -332,8 +333,8 @@ head round 的展开数组。kernel 在进入 chunk 循环前，按 `kNumHead/vN
 
 | 字段 | 语义 |
 | --- | --- |
-| `batch` | dense 时为逻辑 batch 数。变长时普通路径为原序列数，A2 CP 为非空序列数 |
-| `coreTaskBounds` | 普通扫描可存分核边界。A2 变长 CP 时按非空序列顺序存放原序号和全局 chunk 前缀，`coreBoundCount=0` |
+| `batch` | dense 时为逻辑 batch 数。变长时为原始序列数 |
+| `coreTaskBounds` | 普通扫描可存分核边界。A2 变长 CP 时按序存放序列编号和全局 chunk 前缀，`coreBoundCount=0` |
 | `seqlen` | k/w/u 容器的 token 维长度 |
 | `kNumHead` / `vNumHead` | Hk/Hv 数；g-only 要求 `vNumHead % kNumHead == 0` |
 | `kHeadDim` / `vHeadDim` | 当前均固定为 128 |
@@ -370,7 +371,7 @@ A5 的 P/D 走 L0C->AIV UB，不消费对应的 P/D GM scratch；为保持跨架
 | BF16 state CP | 1 | 1 | 0 | 16 |
 
 两条 CP 路径均需计算内部段状态，因此 `STORE_FINAL` 固定为 1。原始
-`tiling.storeFinalState` 仍控制空序列补写和末段的公开末态输出。
+`tiling.storeFinalState` 控制末段的公开末态输出。
 
 state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 时取 initial dtype；无 initial
 但写 final state 时取 final output dtype；二者都不存在时 rolling state 固定选择 FP32。
@@ -388,8 +389,8 @@ state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 
 ### 准入与分核
 
 Host 仅在 `DAV_2201` 上调用 [PlanCpArch22](../op_host/chunk_fwd_h_tiling_processor.h)。
-设 `C` 为可用 AIC 数，`A` 为非空序列数（定长时为 B），`L=A*HV` 为链数，
-`N_min` 为最短非空序列的 chunk 数，`J` 为段数。g 和 gk 使用相同的准入条件。
+设 `C` 为可用 AIC 数，`A` 为序列数（定长时为 B），`L=A*HV` 为链数，
+`N_min` 为最短序列的 chunk 数，`J` 为段数。g 和 gk 使用相同的准入条件。
 
 ```text
 0 < L ≤ floor(C/2) 且 N_min ≥ 80 且 (10*L ≤ 3*C 或 N_min ≥ 128)
@@ -399,8 +400,8 @@ J = min(floor(N_min/16) - 1, 1 + floor(C/L))   # BF16 state
 J ≥ 3，blockDim = min(C, (J-1)*L)
 ```
 
-变长时要求 L0 提供有效的逐序列 chunk 计数表。`coreTaskBounds` 最多容纳 16 条非空
-序列的映射。摘要与段入口按非空序列编号 `seq` 寻址，公开初态和末态按原序号寻址。
+变长 CP 要求 L0 提供逐序列 chunk 计数表，且每项均为正。`coreTaskBounds` 最多容纳 16 条
+序列的映射。摘要、段入口和公开初末态均按原始序列编号寻址。
 每段的 `h` 起点为全局 chunk 前缀加上段起始块号。L0 内部采用 BSND 时，仅 `k` 改用
 BSND 寻址，token 步长为 `HK*128` 个元素，`w/u/g/gk` 保持 head-major 布局。
 
