@@ -1631,7 +1631,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
         epsilon, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel,
         allow_neg_eigval, use_exp2,
         bool(output_final_state), bool(disable_recompute),
-        bool(return_intermediate_states),
+        bool(return_intermediate_states), torch.is_inference_mode_enabled(),
         q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out,
         _current_stream_ptr(),
     )

@@ -25,7 +25,7 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 | --- | --- | --- |
 | attn_out | BF16 | 头连续 [HV,T,V]（路由侧负责转置回公开布局） |
 | final_state | FP32，可选 | 缺省时按“未请求”处理，kernel 不写 |
-| aqk/akk | BF16 | 头连续 [HV,T,32]，公开 dense 输出由路由侧转成 [B,HV,T,32] |
+| aqk/akk | BF16，可选 | 头连续 [HV,T,32]，公开 dense 输出由路由侧转成 [B,HV,T,32] |
 | gk | FP32，可选 | 逐 token 的 `cumsum(gate)/ln(2)`，头连续 [HV,T,K] |
 | qg | BF16，可选 | 核内归一化 q 乘逐 token 累积 gate 和公开 `scale`，头连续 [HV,T,K] |
 | kg | BF16，可选 | 核内归一化 k 乘 chunk 末到当前 token 的反向累积 gate，头连续 [HV,T,K] |
@@ -35,7 +35,15 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 | q_rstd / k_rstd | FP32，可选 | 每行归一化因子 [H,T] |
 | beta_eff | FP32，可选 | sigmoid(beta)，按 value head 排列 [HV,T] |
 
-三条路径共用 H2U1 和 H1U2 混合调度。key 0 不导出中间量，key 1 导出 `Aqk/Akk`、重计算中间量和按需请求的反向保存值，key 2 仅导出 `Aqk/Akk`。均不导出 `w/u`。
+三条路径共用 H2U1 和 H1U2 混合调度，均不导出 `w/u`。Python 按下表选择路径。
+
+| TilingKey | 调用条件 | 导出的中间量 |
+| --- | --- | --- |
+| 0 | `torch.inference_mode()` 下未请求分块状态或反向缓存 | 无 |
+| 1 | `disable_recompute=True`、`return_intermediate_states=True` 或传入任一反向保存值输出张量 | `Aqk/Akk` 及调用方请求的中间量 |
+| 2 | 其余情况，包括默认的训练重计算和 `torch.no_grad()` | 仅 `Aqk/Akk` |
+
+`output_final_state` 不影响路径选择。各输出条件见 [Python 返回值](../chunk_kda_fwd/docs/api.md#返回)。
 
 ## 源码位置
 

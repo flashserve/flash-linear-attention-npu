@@ -135,7 +135,8 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
   与其它取值（含 `V=256`）都不支持，会在参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID`。
 - `chunk_size` 支持 `64` 和 `32`。chunk32 仅走 Ascend950 的 arch35 融合路径，要求
   BF16 q/k/v、`K=V=128`、safe gate、核内 q/k L2 normalization 和 beta sigmoid；
-  支持 GVA、dense/varlen、尾块及 initial/final state，按需导出 `Aqk/Akk`；`disable_recompute=true`
+  支持 GVA、dense/varlen、尾块及 initial/final state。Python 默认返回 `Aqk/Akk`，包括重计算和 `torch.no_grad()`。
+  仅在 `torch.inference_mode()` 下且未请求分块状态或反向缓存时省略这两项。`disable_recompute=true`
   时额外导出 `gk/qg_scaled/kg/v_new/h`，`return_intermediate_states=true` 时额外导出 `h`。
   `w/u` 接口保留，当前不导出。
 - TND/NTD 均支持多 head。

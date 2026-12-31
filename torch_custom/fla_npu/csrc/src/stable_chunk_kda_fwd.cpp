@@ -64,7 +64,7 @@ constexpr const char* kSchema_chunk_kda_fwd =
     "bool use_gate_in_kernel, bool state_v_first, float epsilon, "
     "bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel, "
     "bool allow_neg_eigval, bool use_exp2, bool output_final_state, "
-    "bool disable_recompute, bool return_intermediate_states, "
+    "bool disable_recompute, bool return_intermediate_states, bool inference_mode, "
     "Tensor? q_hat_out, Tensor? k_hat_out, Tensor? q_rstd_out, "
     "Tensor? k_rstd_out, Tensor? beta_eff_out, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, "
@@ -84,7 +84,7 @@ run_npu_chunk_kda_fwd(
     double epsilon, bool use_qk_l2norm_in_kernel,
     bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, bool use_exp2,
     bool output_final_state, bool disable_recompute,
-    bool return_intermediate_states,
+    bool return_intermediate_states, bool inference_mode,
     std::optional<Tensor> q_hat_out, std::optional<Tensor> k_hat_out,
     std::optional<Tensor> q_rstd_out, std::optional<Tensor> k_rstd_out,
     std::optional<Tensor> beta_eff_out, int64_t stream) {
@@ -137,7 +137,7 @@ run_npu_chunk_kda_fwd(
   }
   std::optional<Tensor> out_aqk;
   std::optional<Tensor> out_akk;
-  if (chunk_size != 32 || disable_recompute || return_intermediate_states || wants_saved) {
+  if (chunk_size != 32 || !inference_mode || disable_recompute || return_intermediate_states || wants_saved) {
     out_aqk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
     out_akk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
   }

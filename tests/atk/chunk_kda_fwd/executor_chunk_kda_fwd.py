@@ -787,7 +787,7 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
     ):
         selected[10] = None
     if int(spec["chunk_size"]) == 32:
-        if selected[10] is None:
+        if torch.is_inference_mode_enabled() and selected[10] is None:
             selected[3:5] = [None, None]
         # chunk32 不导出 w/u；qg 槽公开的是 qg_scaled。
         selected[5] = None

@@ -87,9 +87,7 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- `attnOut` 为必选输出。Python/stable 的 chunk32 普通前向不返回分数矩阵，开启导出时返回 `Aqk/Akk`；
-  `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
-  `return_intermediate_states=true` 时额外导出 `h`。`w/u` 不导出，5 个反向保存值可按需写入调用方提供的张量。
+- `attnOut` 为必选输出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
 - Python 的 `dt_bias=None` 会补成 FP32 零张量；aclnn chunk32 路径本身要求
   `aLogOptional/dtBiasOptional` 非空。Python 的 `state_v_first=true` 在调用前后转置，
@@ -108,16 +106,22 @@ outputs = chunk_kda_fwd(
 | 0 | `attn_out` | 始终 | 固定 sequence-major（rank-4 为 BSND，rank-3 为 TND） |
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
 | 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
-| 3 | `Aqk` | chunk64 或 chunk32 开启导出 | head-major |
-| 4 | `Akk` | chunk64 或 chunk32 开启导出 | head-major |
+| 3–4 | `Aqk` / `Akk` | chunk64 始终返回。chunk32 在训练（含重计算）、`torch.no_grad()` 或显式请求分块状态或反向缓存时返回 | head-major |
 | 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
-| 7 | `qg` | chunk64 且 `disable_recompute=true`；chunk32 为 `qg_scaled` | head-major |
+| 7 | `qg` | `disable_recompute=true`，chunk32 返回已乘 `scale` 的 `qg_scaled` | head-major |
 | 8 | `kg` | `disable_recompute=true` | head-major |
 | 9 | `v_new` | `disable_recompute=true` | head-major |
 | 10 | `h` | `disable_recompute=true` 或 `return_intermediate_states=true` | sequence-major |
 | 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
 
-保留策略与 fla-org
+chunk32 通过 `torch.is_inference_mode_enabled()` 判断推理模式。仅在 `torch.inference_mode()` 下，
+且以下三项均未请求时，`Aqk` 和 `Akk` 才为 `None`。单独设置 `output_final_state=True` 不影响这一判断。
+
+- `disable_recompute=True`，保存反向所需的中间量。
+- `return_intermediate_states=True`，返回每个 chunk 的入口状态 `h`。
+- 传入任一保存值输出张量（`q_hat_out`、`k_hat_out`、`q_rstd_out`、`k_rstd_out`、`beta_eff_out`）。
+
+chunk64 的保留策略与 fla-org
 [`chunk_kda_fwd`](https://github.com/fla-org/flash-linear-attention/blob/0f0f0c97af39343855b43bbbaddcedfda5cb9d77/fla/ops/kda/chunk_fwd.py)
 提交 `0f0f0c97af39343855b43bbbaddcedfda5cb9d77` 对齐。各槽位的完整 Shape 见
 [输入与输出布局](#输入与输出布局)。
@@ -272,7 +276,8 @@ V2 的 chunk32 和 chunk64 都支持 5 个可选输出指针
 - V2 可分别传入 `q_hat/k_hat/q_rstd/k_rstd/beta_eff` 输出。前四项按 query head 排列，
   `beta_eff` 按 value head 排列，均要求连续。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
-  为 `[HV,T_total,32]`，公开输出必须连续。开启导出时 `Aqk` 必选，`Akk` 可选。
+  为 `[HV,T_total,32]`，公开输出必须连续。直接调用 ACLNN V2 时，若仅请求 `attnOut` 和可选的
+  `finalStateOut`，两个矩阵均可省略。请求其他任一中间量时须提供 `aqkOut`，`akkOut` 可选。
 - `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
   `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
   其中 qg/kg 的 `D=K`，v_new 的 `D=V`。`h` 与 q 同为 BF16，dense 为
