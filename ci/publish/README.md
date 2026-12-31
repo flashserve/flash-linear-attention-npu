@@ -2,7 +2,7 @@
 
 | 入口 | 触发方式 | 模型回归 | 全量 ATK |
 | --- | --- | --- | --- |
-| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 版本分支，外部或手动触发，可选 GitHub 定时 | 默认关闭，可配置星期 | 仅限入选的 `v26.12.0` |
+| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 版本分支，外部或手动触发 | 默认关闭，可配置星期 | 仅限入选的 `v26.12.0` |
 | [FLA NPU Main Daily](../../.github/workflows/Nightly-CI-Main-pipeline_fla.yml) | `main`，外部或手动触发 | 跳过 | 跳过 |
 | [FLA NPU Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
@@ -31,12 +31,9 @@
 
 | 变量 | 作用 |
 | --- | --- |
-| `DAILY_MIRROR_SCHEDULE` | 仅 `enabled` 开启版本分支的 GitHub 定时任务（北京时间 02:00），外部触发时保持关闭 |
 | `DAILY_MODEL_WEEKDAY` | `1` 到 `7` 对应周一到周日，`0` 或留空关闭 Daily 模型回归 |
 | `RELEASE_ENABLED` | 设为 `true` 允许手动运行 Release |
 | `RELEASE_VERSION` | 填正式版本号，例如 `26.11.0`，对应分支 `v26.11.0` |
-
-切换到 Actions 定时运行前，先停用原主机上同一时段的出包任务，避免重复执行。
 
 ## 共用流程
 

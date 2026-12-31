@@ -29,23 +29,17 @@ class DailyPlanTests(unittest.TestCase):
         )
 
     @patch.object(package_plan, "resolve_snapshot", return_value={"version": "9.3.0"})
-    def test_cron_and_commit_query_cross_midnight_in_beijing(self, snapshot):
-        import yaml
-
-        workflow = Path(__file__).resolve().parents[3] / ".github/workflows/Nightly-CI-Version-pipeline_fla.yml"
-        schedule, = yaml.load(workflow.read_text(encoding="utf8"), Loader=yaml.BaseLoader)["on"]["schedule"]
-        self.assertNotIn("timezone", schedule)  # GitHub cron defaults to UTC.
-        minute, hour, *_ = schedule["cron"].split()
-        trigger = dt.datetime(2026, 12, 31, int(hour), int(minute), tzinfo=dt.timezone.utc)
+    def test_daily_dispatch_uses_beijing_cutoff_across_midnight(self, snapshot):
+        trigger = dt.datetime(2026, 12, 31, 20, tzinfo=dt.timezone.utc)
         local = trigger.astimezone(package_plan.TIMEZONE)
-        self.assertEqual(local.isoformat(), "2027-01-01T02:00:00+08:00")
-        for event, delay in (("schedule", 0), ("schedule", 7), ("workflow_dispatch", 12)):
+        self.assertEqual(local.isoformat(), "2027-01-01T04:00:00+08:00")
+        for delay in (0, 7, 12):
             day = (local + dt.timedelta(hours=delay)).date()
-            with self.subTest(event=event, delay=delay), \
+            with self.subTest(delay=delay), \
                     patch.object(package_plan, "DEFAULT_BRANCHES", ("v26.12.0",)), \
                     patch.object(package_plan, "has_formal_release", return_value=(False, "")), \
                     patch.object(package_plan, "request_json", return_value=[{"sha": "a" * 40}]) as get:
-                plan = package_plan.workflow_plan("daily", event, {"DAILY_MODEL_WEEKDAY": "5"}, day)
+                plan = package_plan.workflow_plan("daily", "workflow_dispatch", {"DAILY_MODEL_WEEKDAY": "5"}, day)
                 self.assertEqual(plan["cann"], snapshot.return_value)
                 self.assertEqual(snapshot.call_count, 1)
                 snapshot.reset_mock()
@@ -54,7 +48,6 @@ class DailyPlanTests(unittest.TestCase):
                 self.assertEqual(plan["cutoff"], "2027-01-01T01:45:00+08:00")
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(get.call_args.args[0]).query)
                 self.assertEqual(query["until"], ["2026-12-31T17:45:00Z"])
-                self.assertEqual(trigger - package_plan.parse_iso(query["until"][0]), dt.timedelta(minutes=15))
 
     def test_formal_release_branch_is_excluded(self):
         def released(branch, *_):
