@@ -1,0 +1,208 @@
+{
+  "architecture": "ascend950",
+  "kind": "design allocation, not device validation",
+  "bank_bytes": 786432,
+  "bank_regions_KiB": {
+    "E": [
+      0,
+      32
+    ],
+    "Z": [
+      32,
+      64
+    ],
+    "Qg": [
+      64,
+      96
+    ],
+    "Kt": [
+      96,
+      128
+    ],
+    "dO32": [
+      128,
+      160
+    ],
+    "state_base": [
+      160,
+      224
+    ],
+    "Qstate": [
+      224,
+      288
+    ],
+    "dY": [
+      288,
+      320
+    ],
+    "dZ": [
+      320,
+      352
+    ],
+    "E0": [
+      352,
+      384
+    ],
+    "dAwrite": [
+      384,
+      400
+    ],
+    "dA": [
+      400,
+      416
+    ],
+    "J": [
+      416,
+      432
+    ],
+    "D": [
+      432,
+      448
+    ],
+    "F": [
+      448,
+      480
+    ],
+    "X_local": [
+      480,
+      496
+    ],
+    "Q0_local": [
+      496,
+      528
+    ],
+    "dR_local": [
+      528,
+      560
+    ],
+    "dSnext_local": [
+      560,
+      624
+    ],
+    "dG": [
+      624,
+      656
+    ],
+    "tail_partials": [
+      656,
+      657
+    ],
+    "A32": [
+      657,
+      673
+    ],
+    "G": [
+      673,
+      705
+    ]
+  },
+  "ub_regions_KiB": {
+    "cv_rx_ping": [
+      0,
+      8
+    ],
+    "cv_rx_pong": [
+      8,
+      16
+    ],
+    "dma_ping": [
+      16,
+      48
+    ],
+    "dma_pong": [
+      48,
+      80
+    ],
+    "resident": [
+      80,
+      112
+    ],
+    "accumulator": [
+      112,
+      144
+    ],
+    "scan_output": [
+      144,
+      176
+    ],
+    "temporary": [
+      176,
+      200
+    ],
+    "spill_reservation": [
+      200,
+      232
+    ]
+  },
+  "capacity_KiB": {
+    "UB": 248,
+    "L1": 512,
+    "L0A": 64,
+    "L0B": 64,
+    "L0C": 256,
+    "FixBuf": 16
+  },
+  "live_or_reserved_KiB": {
+    "UB": 232,
+    "L1": 64,
+    "L0A": 16,
+    "L0B": 16,
+    "L0C": 32,
+    "FixBuf": 0
+  },
+  "register_plan": {
+    "vector_reg_upper_target": 24,
+    "bytes_per_vector_reg": 256,
+    "logical_live_bytes": 6144,
+    "mask_reg_target": 4,
+    "compiler_verified": false,
+    "spill_UB_reservation_bytes": 32768
+  },
+  "direct_edges": [
+    {
+      "producer": "S3",
+      "consumer": "S4",
+      "name": "RS",
+      "payload_bytes": 32768,
+      "avoided_gm_request_bytes": 65536
+    },
+    {
+      "producer": "S5",
+      "consumer": "S6",
+      "name": "state_update",
+      "payload_bytes": 65536,
+      "avoided_gm_request_bytes": 131072
+    },
+    {
+      "producer": "S10",
+      "consumer": "S11",
+      "name": "interR",
+      "payload_bytes": 32768,
+      "avoided_gm_request_bytes": 65536
+    },
+    {
+      "producer": "S12",
+      "consumer": "S13",
+      "name": "Ystate",
+      "payload_bytes": 65536,
+      "avoided_gm_request_bytes": 131072
+    },
+    {
+      "producer": "S15",
+      "consumer": "S16",
+      "name": "dY",
+      "payload_bytes": 32768,
+      "avoided_gm_request_bytes": 65536
+    },
+    {
+      "producer": "S17",
+      "consumer": "S18",
+      "name": "dAerase",
+      "payload_bytes": 16384,
+      "avoided_gm_request_bytes": 32768
+    }
+  ],
+  "avoided_gm_requests_per_chunk_bytes": 491520,
+  "cv_payload_per_chunk_bytes": 245760,
+  "caveat": "GM request reduction is not equal to HBM traffic or latency reduction; register/spill and actual capacities require target compiler/device."
+}

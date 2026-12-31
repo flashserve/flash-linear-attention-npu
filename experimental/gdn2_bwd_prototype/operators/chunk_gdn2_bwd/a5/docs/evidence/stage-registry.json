@@ -1,0 +1,385 @@
+[
+  {
+    "id": "S0",
+    "unit": "Vector",
+    "name": "P0 重算操作数",
+    "formula": "E=exp(cumsum(g))*b*K; Z=wg*V; A32=float(saved_A)",
+    "outputs": [
+      "E",
+      "Z",
+      "A32",
+      "G"
+    ],
+    "inputs": [
+      "K",
+      "V",
+      "b",
+      "wg",
+      "g",
+      "A",
+      "a_log",
+      "dt_bias"
+    ]
+  },
+  {
+    "id": "S1",
+    "unit": "Cube",
+    "name": "P0 重算 Y/U",
+    "formula": "Y=A32@E; U=A32@Z  # independent GEMMs",
+    "outputs": [
+      "Y",
+      "U"
+    ],
+    "inputs": [
+      "A32",
+      "E",
+      "Z"
+    ]
+  },
+  {
+    "id": "S2",
+    "unit": "Vector",
+    "name": "P1 前向状态准备",
+    "formula": "G=cumsum(g); Kt=exp(G[c-1]-G)*K; S_m=(h0 if first else previous Snext)",
+    "outputs": [
+      "Kt",
+      "S",
+      "G"
+    ],
+    "inputs": [
+      "K",
+      "g",
+      "h0",
+      "a_log",
+      "dt_bias"
+    ]
+  },
+  {
+    "id": "S3",
+    "unit": "Cube",
+    "name": "P1 状态到残差",
+    "formula": "RS=Y@S",
+    "outputs": [
+      "RS"
+    ],
+    "inputs": [
+      "Y",
+      "S"
+    ]
+  },
+  {
+    "id": "S4",
+    "unit": "Vector",
+    "name": "P1 残差及 decay",
+    "formula": "R=U-RS; state_base=exp(G[c-1])[:,None]*S",
+    "outputs": [
+      "R",
+      "state_base"
+    ],
+    "inputs": [
+      "U",
+      "RS",
+      "S",
+      "g",
+      "G"
+    ]
+  },
+  {
+    "id": "S5",
+    "unit": "Cube",
+    "name": "P1 状态更新乘法",
+    "formula": "state_update=Kt.T@R",
+    "outputs": [
+      "state_update"
+    ],
+    "inputs": [
+      "Kt",
+      "R"
+    ]
+  },
+  {
+    "id": "S6",
+    "unit": "Vector",
+    "name": "P1 发布下一状态",
+    "formula": "S_(m+1)=state_base+state_update; final chunk need not retain final S",
+    "outputs": [
+      "Snext"
+    ],
+    "inputs": [
+      "state_base",
+      "state_update"
+    ]
+  },
+  {
+    "id": "S7",
+    "unit": "Vector",
+    "name": "P2 Prepare 操作数",
+    "formula": "dO32=float(dO); A32=float(saved_Aqk)",
+    "outputs": [
+      "dO32",
+      "A32"
+    ],
+    "inputs": [
+      "dO",
+      "Aqk"
+    ]
+  },
+  {
+    "id": "S8",
+    "unit": "Cube",
+    "name": "P2 输出反向",
+    "formula": "X_raw=dO32@R.T; dR0=A32.T@dO32; Q0=dO32@S.T\n# X has a logical inclusive-causal mask; dR0 initially occupies dR region.",
+    "outputs": [
+      "X",
+      "dR",
+      "Q0"
+    ],
+    "inputs": [
+      "dO32",
+      "A32",
+      "R",
+      "S"
+    ]
+  },
+  {
+    "id": "S9",
+    "unit": "Vector",
+    "name": "P3 反向状态准备",
+    "formula": "G=cumsum(g); Qg=scale*exp(G)*Q; Kt=exp(G[c-1]-G)*K; dO32=float(dO)\ndSnext= dht if last_chunk else previous_reverse_carry\n# Empty sequence: write dh0=dht or zero, without touching token tensors.",
+    "outputs": [
+      "Qg",
+      "Kt",
+      "dO32",
+      "dSnext",
+      "G"
+    ],
+    "inputs": [
+      "Q",
+      "K",
+      "g",
+      "dO",
+      "dht",
+      "state_base",
+      "a_log",
+      "dt_bias"
+    ]
+  },
+  {
+    "id": "S10",
+    "unit": "Cube",
+    "name": "P3 state 梯度分支",
+    "formula": "interR=Kt@dSnext; Qstate=Qg.T@dO32",
+    "outputs": [
+      "interR",
+      "Qstate"
+    ],
+    "inputs": [
+      "Kt",
+      "dSnext",
+      "Qg",
+      "dO32"
+    ]
+  },
+  {
+    "id": "S11",
+    "unit": "Vector",
+    "name": "P3 汇合 dR",
+    "formula": "dR=dR0+interR",
+    "outputs": [
+      "dR"
+    ],
+    "inputs": [
+      "dR",
+      "interR"
+    ]
+  },
+  {
+    "id": "S12",
+    "unit": "Cube",
+    "name": "P3 erase 状态分支",
+    "formula": "Ystate=Y.T@dR",
+    "outputs": [
+      "Ystate"
+    ],
+    "inputs": [
+      "Y",
+      "dR"
+    ]
+  },
+  {
+    "id": "S13",
+    "unit": "Vector",
+    "name": "P3 发布反向 carry",
+    "formula": "state_base=Qstate+exp(G[c-1])[:,None]*dSnext-Ystate\nif first_chunk: dh0=state_base\n# dSnext remains protected through S15 and S21.",
+    "outputs": [
+      "state_base",
+      "dh0"
+    ],
+    "inputs": [
+      "Qstate",
+      "Ystate",
+      "g",
+      "dSnext",
+      "G"
+    ]
+  },
+  {
+    "id": "S14",
+    "unit": "Vector",
+    "name": "P4 WY 操作数",
+    "formula": "E=exp(cumsum(g))*b*K; Z=wg*V; A32=float(saved_A)",
+    "outputs": [
+      "E",
+      "Z",
+      "A32",
+      "G"
+    ],
+    "inputs": [
+      "K",
+      "V",
+      "b",
+      "wg",
+      "g",
+      "A",
+      "a_log",
+      "dt_bias"
+    ]
+  },
+  {
+    "id": "S15",
+    "unit": "Cube",
+    "name": "P4 WY 第一组",
+    "formula": "dY_positive=dR@S.T; dZ=A32.T@dR\ndAwrite=dR@Z.T; F=R@dSnext.T  # four independent GEMMs",
+    "outputs": [
+      "dY",
+      "dZ",
+      "dAwrite",
+      "F"
+    ],
+    "inputs": [
+      "dR",
+      "S",
+      "A32",
+      "Z",
+      "R",
+      "dSnext"
+    ]
+  },
+  {
+    "id": "S16",
+    "unit": "Vector",
+    "name": "P4 dY 符号",
+    "formula": "dY=-dY_positive",
+    "outputs": [
+      "dY"
+    ],
+    "inputs": [
+      "dY"
+    ]
+  },
+  {
+    "id": "S17",
+    "unit": "Cube",
+    "name": "P4 erase 梯度",
+    "formula": "E0=A32.T@dY; dAerase=dY@E.T",
+    "outputs": [
+      "E0",
+      "dAerase"
+    ],
+    "inputs": [
+      "A32",
+      "dY",
+      "E"
+    ]
+  },
+  {
+    "id": "S18",
+    "unit": "Vector",
+    "name": "P4 dA 汇合",
+    "formula": "dA=dAwrite+dAerase",
+    "outputs": [
+      "dA"
+    ],
+    "inputs": [
+      "dAwrite",
+      "dAerase"
+    ]
+  },
+  {
+    "id": "S19",
+    "unit": "Cube",
+    "name": "P4 逆矩阵反向左段",
+    "formula": "J=dA@A32.T",
+    "outputs": [
+      "J"
+    ],
+    "inputs": [
+      "dA",
+      "A32"
+    ]
+  },
+  {
+    "id": "S20",
+    "unit": "Cube",
+    "name": "P4 逆矩阵反向右段",
+    "formula": "D_raw=A32.T@J",
+    "outputs": [
+      "D"
+    ],
+    "inputs": [
+      "A32",
+      "J"
+    ]
+  },
+  {
+    "id": "S21",
+    "unit": "Vector",
+    "name": "P4 local/gate/norm 收尾",
+    "formula": "D=-tril(D_raw,-1); X=tril(X_raw)\nLq_i=sum(j<=i) X_ij*K_j*exp(G_i-G_j)\nLb_i=sum(j<i) D_ij*K_j*exp(G_i-G_j)\nRk_j=sum(i>=j) scale*X_ij*Q_i*exp(G_i-G_j)+sum(i>j) D_ij*b_i*K_i*exp(G_i-G_j)\ndq=scale*exp(G)*Q0+scale*Lq\ndk=exp(G)*b*E0+delta*F+b*Lb+Rk; db=exp(G)*K*E0+K*Lb\ndv=dZ*wg; dwg=dZ*V\ndG=scale*Q*exp(G)*Q0+b*K*exp(G)*E0-K*delta*F+scale*Q*Lq+b*K*Lb-K*Rk\ntail=exp(G[c-1])*sum_DV(dSnext*S)+sum_rows(K*delta*F)\ndG[c-1]+=tail; dg=reverse_cumsum(dG)\n# optional RAW activation VJP and norm VJP, then cast final outputs\n# raw mode also writes per-chunk dA_log/ddt_bias partials.",
+    "outputs": [
+      "dq",
+      "dk",
+      "dv",
+      "db",
+      "dwg",
+      "dg",
+      "dG",
+      "tail_partials",
+      "raw_partials"
+    ],
+    "inputs": [
+      "Q",
+      "K",
+      "V",
+      "b",
+      "wg",
+      "g",
+      "Q0",
+      "E0",
+      "F",
+      "X",
+      "D",
+      "dZ",
+      "dSnext",
+      "S",
+      "q_rstd",
+      "k_rstd",
+      "a_log",
+      "dt_bias",
+      "G"
+    ]
+  },
+  {
+    "id": "S22",
+    "unit": "Vector",
+    "name": "P5 RAW 参数归约",
+    "formula": "dA_log=sum_chunks(partial_a); ddt_bias=sum_chunks(partial_bias)\n# Fixed ascending (sequence,chunk) order for each head/channel. Empty sum=0.",
+    "outputs": [
+      "dA_log",
+      "ddt_bias"
+    ],
+    "inputs": [
+      "raw_partials"
+    ]
+  }
+]
