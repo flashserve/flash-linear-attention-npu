@@ -20,6 +20,10 @@ from typing import Iterable, Sequence
 ASCENDC_PREFIX = "fla/ops/ascendc/"
 TEST_PREFIXES = ("tests/", "examples/", "ci/", ".github/")
 
+# The Ascend950-only L0 kernel has no public ACLNN entry point. Its parent
+# supplies the public API and includes the fused dependency in filtered builds.
+OPERATOR_BUILD_TARGETS = {"chunk_kda_fwd_fused": "chunk_kda_fwd"}
+
 
 def _normalise(path: str) -> str:
     path = path.strip().replace("\\", "/")
@@ -135,7 +139,7 @@ def classify_paths(paths: Sequence[str], repo_root: Path | None = None) -> tuple
         if operator is None:
             has_other = True
         else:
-            operators.add(operator)
+            operators.add(OPERATOR_BUILD_TARGETS.get(operator, operator))
 
     # Documentation is neutral when mixed with tests or operator sources.
     # Any unrelated source/configuration change still requires a full build.
