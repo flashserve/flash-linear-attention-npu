@@ -106,7 +106,7 @@ outputs = chunk_kda_fwd(
 | 0 | `attn_out` | 始终 | 固定 sequence-major（rank-4 为 BSND，rank-3 为 TND） |
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
 | 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
-| 3–4 | `Aqk` / `Akk` | chunk64 始终返回。chunk32 在训练（含重计算）、`torch.no_grad()` 或显式请求分块状态或反向缓存时返回 | head-major |
+| 3–4 | `Aqk` / `Akk` | chunk64 始终返回。chunk32 在非 `torch.inference_mode()` 下始终返回 | head-major |
 | 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 7 | `qg` | `disable_recompute=true`，chunk32 返回已乘 `scale` 的 `qg_scaled` | head-major |
 | 8 | `kg` | `disable_recompute=true` | head-major |
@@ -114,8 +114,7 @@ outputs = chunk_kda_fwd(
 | 10 | `h` | `disable_recompute=true` 或 `return_intermediate_states=true` | sequence-major |
 | 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
 
-chunk32 通过 `torch.is_inference_mode_enabled()` 判断推理模式。仅在 `torch.inference_mode()` 下，
-且以下三项均未请求时，`Aqk` 和 `Akk` 才为 `None`。单独设置 `output_final_state=True` 不影响这一判断。
+在 `torch.inference_mode()` 下，chunk32 仅在满足以下任一条件时返回 `Aqk` 和 `Akk`。
 
 - `disable_recompute=True`，保存反向所需的中间量。
 - `return_intermediate_states=True`，返回每个 chunk 的入口状态 `h`。
