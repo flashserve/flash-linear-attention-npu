@@ -87,7 +87,6 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- `attnOut` 为必选输出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
 - Python 的 `dt_bias=None` 会补成 FP32 零张量；aclnn chunk32 路径本身要求
   `aLogOptional/dtBiasOptional` 非空。Python 的 `state_v_first=true` 在调用前后转置，
@@ -106,19 +105,13 @@ outputs = chunk_kda_fwd(
 | 0 | `attn_out` | 始终 | 固定 sequence-major（rank-4 为 BSND，rank-3 为 TND） |
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
 | 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
-| 3–4 | `Aqk` / `Akk` | chunk64 始终返回。chunk32 在非 `torch.inference_mode()` 下始终返回 | head-major |
+| 3–4 | `Aqk` / `Akk` | chunk64 始终返回。chunk32 在未开启 `torch.inference_mode()` 或请求中间量时返回 | head-major |
 | 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 7 | `qg` | `disable_recompute=true`，chunk32 返回已乘 `scale` 的 `qg_scaled` | head-major |
 | 8 | `kg` | `disable_recompute=true` | head-major |
 | 9 | `v_new` | `disable_recompute=true` | head-major |
 | 10 | `h` | `disable_recompute=true` 或 `return_intermediate_states=true` | sequence-major |
 | 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
-
-在 `torch.inference_mode()` 下，chunk32 仅在满足以下任一条件时返回 `Aqk` 和 `Akk`。
-
-- `disable_recompute=True`，保存反向所需的中间量。
-- `return_intermediate_states=True`，返回每个 chunk 的入口状态 `h`。
-- 传入任一保存值输出张量（`q_hat_out`、`k_hat_out`、`q_rstd_out`、`k_rstd_out`、`beta_eff_out`）。
 
 chunk64 的保留策略与 fla-org
 [`chunk_kda_fwd`](https://github.com/fla-org/flash-linear-attention/blob/0f0f0c97af39343855b43bbbaddcedfda5cb9d77/fla/ops/kda/chunk_fwd.py)
@@ -229,7 +222,8 @@ aclnnStatus aclnnChunkKdaFwd(
 aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算策略：
 
 - chunk64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
-  时不导出。chunk64 三算子组合入口此时落到 Prepare 的 `none` 档（少一次 `Akk` 搬出）。
+  时算子内部自建不导出的占位张量，三算子组合入口随之落到 Prepare 的 `none` 档
+  （少一次 `Akk` 搬出）。chunk32 默认只要求 `attnOut`，详见下面的 chunk32 输出契约。
 - `finalStateOut/gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 均为相互独立的可选输出。
 - `w/u/qg/kg/vNew/h` 的 L0 阶段固定写内部 compute 张量；对应可选输出非空时，L2 通过
   `ViewCopy` 导出，为空时只保留前向内部生命周期。`gkOut` 非空时直接复用为 `gkCompute`，
