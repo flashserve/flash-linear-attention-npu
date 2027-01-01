@@ -9,6 +9,7 @@
 
 #include "op_common/log/log.h"
 #include "chunk_kda_fwd.h"
+#include "chunk_kda_fwd_v2.h"
 
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
@@ -50,7 +51,7 @@ KdaCoreOutputs KdaChunkForward(
     const aclTensor *qgScaledOut,
     const aclTensor *uSeedOut,
     int64_t stage,
-    aclOpExecutor *executor)
+    aclOpExecutor *executor, const KdaFwdV2Args *prepared)
 {
     L0_DFX(KdaChunkForward, q, k, v, g, beta, aLogOptional, dtBiasOptional,
            initialStateOptional, cuSeqlensOptional, chunkIndicesOptional,
@@ -81,6 +82,8 @@ KdaCoreOutputs KdaChunkForward(
         const_cast<aclTensor *>(actualChunkIndices)->SetOriginalFormat(Format::FORMAT_ND);
     }
 
+    const float sigmoidScale = prepared && prepared->useBetaSigmoidInKernel ?
+        (prepared->allowNegEigval ? 2.0f : 1.0f) : 0.0f;
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkKdaFwd,
         OP_INPUT(q, k, v, g, beta, aLogOptional, dtBiasOptional,
@@ -89,7 +92,9 @@ KdaCoreOutputs KdaChunkForward(
                   qgOut, kgOut, vNewOut, hOut, qgScaledOut, uSeedOut),
         OP_ATTR(inputSequenceMajor ? "BSND" : "BNSD", scale, chunkSize,
                 safeGate, static_cast<float>(lowerBound), useGateInKernel,
-                false, stage));
+                false, stage, prepared != nullptr, !prepared || prepared->useExp2,
+                prepared && prepared->useQkL2normInKernel,
+                prepared ? static_cast<float>(prepared->epsilon) : 0.0f, sigmoidScale));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             "ChunkKdaFwd", "Kernel Launch",

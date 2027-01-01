@@ -8,6 +8,7 @@
 #include "aclnn_chunk_kda_fwd.h"
 #include "chunk_kda_fwd.h"
 #include "aclnn_chunk_kda_fwd_v2.h"
+#include "../../../chunk_kda_fwd_finalize/op_host/op_api/chunk_kda_fwd_finalize.h"
 #include "chunk_kda_fwd_v2.h"
 #include "../../../chunk_kda_fwd_fused/op_host/op_api/chunk_kda_fwd_fused.h"
 
@@ -46,6 +47,8 @@ constexpr int64_t KDA_FWD_KV_DIM_LARGE = 128;
 constexpr int64_t MAX_KDA_HEAD_NUM = 128;
 constexpr int64_t KDA_STAGE_FULL = -1;
 constexpr int64_t KDA_STAGE_GATE_PREPARE = 0;
+constexpr int64_t KDA_STAGE_POST_WU = 1;
+constexpr int64_t KDA_STAGE_FINALIZE = 3;
 constexpr int64_t KDA_STAGE_COUNT = 4;
 
 enum class KdaFwdLayout {
@@ -1032,7 +1035,7 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         params.chunkSize == 64 && info.kDim == 128 && info.vDim == 128 &&
         info.seqlen % params.chunkSize == 0;
     const bool splitStages =
-        IsAscend950() && info.totalChunks > 1 && !useDenseA5FastPath;
+        IsAscend950() && (params.finalStateOut || (info.totalChunks > 1 && !useDenseA5FastPath));
 
     const aclTensor *gkCompute = params.gkOut;
     if (gkCompute != nullptr && info.isRank3) {
@@ -1124,7 +1127,7 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
     }
     const bool outputFinalState = params.finalStateOut != nullptr;
     const aclTensor *finalStateCompute = AllocTensor(
-        executorPtr, outputFinalState || splitStages ? stateShape4 : placeholderShape,
+        executorPtr, outputFinalState ? stateShape4 : placeholderShape,
         DataType::DT_FLOAT);
     if (!(finalStateCompute != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -1175,6 +1178,23 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         // prepare, post-WU, recurrent, and output pipelines.
         for (int64_t stage = KDA_STAGE_GATE_PREPARE; stage < KDA_STAGE_COUNT;
              ++stage) {
+            if (stage == KDA_STAGE_POST_WU && outputFinalState && !params.wOut && !params.uOut && !params.kgOut) {
+                continue;
+            }
+            if (stage == KDA_STAGE_FINALIZE && outputFinalState && useDenseA5FastPath) {
+                // Dense BF16 normally fuses output into FwdH. Its replacement writes
+                // NT-first H and head-major V_new, just like the C64 V2 chain.
+                for (const auto *tensor : {qgScaledCompute, aqkCompute, vNewCompute, hCompute, attnCompute}) {
+                    auto *view = const_cast<aclTensor *>(tensor);
+                    view->SetStorageShape(tensor->GetViewShape());
+                    view->SetOriginalShape(tensor->GetViewShape());
+                }
+                if (!l0op::ChunkKdaFwdFinalize(qgScaledCompute, aqkCompute, vNewCompute, hCompute,
+                                               nullptr, nullptr, "BSND", false, attnCompute, executorPtr)) {
+                    return ACLNN_ERR_INNER_NULLPTR;
+                }
+                break;
+            }
             result = launchStage(stage);
             for (const aclTensor *tensor : result) {
                 if (!(tensor != nullptr)) {
@@ -1392,10 +1412,41 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
             "公开输出连续且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const aclnnStatus kdaFwdV2Status =
-        l0op::KdaFwdV2(MakeKdaFwdV2Args(params, info), executorPtr);
+    auto args = MakeKdaFwdV2Args(params, info);
+    args.fp32FwdH = IsAscend950() && params.finalStateOut;
+    if (args.fp32FwdH && (parsedLayout == KdaFwdLayout::TND || parsedLayout == KdaFwdLayout::BSND)) {
+        args.stateBeta = info.isRank3 ? Transpose(params.beta, {1, 0}, executorPtr)
+                                      : Transpose(params.beta, {0, 2, 1}, executorPtr);
+        if (!args.stateBeta) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    // The KDA state stage and its Finalize consumer use [K,V] throughout.
+    if (args.fp32FwdH && params.stateVFirst) {
+        args.stateVFirst = false;
+        if (args.initialState) {
+            args.initialState = TransposeLastTwo(args.initialState, executorPtr);
+        }
+        args.finalStateOut = AllocTensor(executorPtr, params.finalStateOut->GetViewShape(), DataType::DT_FLOAT);
+        if (params.hOut) {
+            args.hOut = AllocTensor(executorPtr, params.hOut->GetViewShape(), params.q->GetDataType());
+        }
+        if (!args.finalStateOut || (params.initialStateOptional && !args.initialState) || (params.hOut && !args.hOut)) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    const aclnnStatus kdaFwdV2Status = l0op::KdaFwdV2(args, executorPtr);
     if (!(kdaFwdV2Status == ACLNN_SUCCESS)) {
         return kdaFwdV2Status;
+    }
+    if (args.fp32FwdH && params.stateVFirst) {
+        auto copyState = [&](const aclTensor *src, const aclTensor *out) {
+            const auto *transposed = TransposeLastTwo(src, executorPtr);
+            return transposed && l0op::ViewCopy(transposed, out, executorPtr);
+        };
+        if (!copyState(args.finalStateOut, params.finalStateOut) || (params.hOut && !copyState(args.hOut, params.hOut))) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
 
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();

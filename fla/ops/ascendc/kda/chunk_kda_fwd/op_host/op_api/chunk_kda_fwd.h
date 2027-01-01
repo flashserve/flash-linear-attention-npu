@@ -13,6 +13,7 @@
 #include "opdev/op_executor.h"
 
 namespace l0op {
+struct KdaFwdV2Args;
 using KdaCoreOutputs = std::array<const aclTensor *, 13>;
 
 KdaCoreOutputs KdaChunkForward(
@@ -26,7 +27,7 @@ KdaCoreOutputs KdaChunkForward(
     const aclTensor *akkOut, const aclTensor *wOut, const aclTensor *uOut, const aclTensor *qgOut,
     const aclTensor *kgOut, const aclTensor *vNewOut, const aclTensor *hOut,
     const aclTensor *qgScaledOut, const aclTensor *uSeedOut, int64_t stage,
-    aclOpExecutor *executor);
+    aclOpExecutor *executor, const KdaFwdV2Args *prepared = nullptr);
 } // namespace l0op
 
 #endif

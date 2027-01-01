@@ -83,6 +83,17 @@ kernel 内直接按 BSND/TND 写出 `attn_out`。供反向使用的中间量保�
 
 ## 状态布局
 
+### A5 请求 FP32 终态时的 FwdH
+
+V1 和 C64 V2 在请求终态时复用 ChunkKdaFwd 的 FwdH 阶段。每个 AIV 处理一个序列、
+一个 value 头和连续 64 个 V 列。块首将状态保存到 `h`，随后从 Prepare 生成的 FP32
+累加门控中恢复每个 token 的门控增量，块首以前缀零为基准。按原始 K、V 和 beta 计算
+`P = exp(g) * S`、`delta = beta * (V - K^T P)`、`S = P + K delta^T`。
+递推保留 FP32，只在输出 `h` 和 `v_new` 时转换为输入精度。Finalize 消费这两项，
+注意力输出和保存的中间量可能出现末位变化。V1 无需返回 W、U、Kg 时可跳过独立 Post-WU。
+V1 的定长对齐 BF16 场景原本由稠密 FwdH 融合输出，改为复用 C64 V2 的 Finalize。
+V2 通过内部属性传入指数底数、归一化和 beta 变换参数。未请求终态、C32 和其他平台沿用原路径。
+
 内部递推统一使用 `[...,K,V]`。`state_v_first=true` 时，L2 在进入 FwdH 前转置 initial state。
 V2 组合的内部 `hCompute` 由共享 FwdH 原生写为 NT-first，Finalize 直接消费；
 公开 `hOut` 同样为 NT-first，无需 chunk/head 转置。旧融合路径的 prepare/post_wu/FwdH/Finalize

@@ -78,6 +78,11 @@ public:
         this->Attr("use_gate_in_kernel").AttrType(REQUIRED).Bool(false);
         this->Attr("state_v_first").AttrType(OPTIONAL).Bool(false);
         this->Attr("stage").AttrType(OPTIONAL).Int(-1);
+        this->Attr("prepared_state").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_exp2").AttrType(OPTIONAL).Bool(true);
+        this->Attr("normalize_key").AttrType(OPTIONAL).Bool(false);
+        this->Attr("epsilon").AttrType(OPTIONAL).Float(0.0f);
+        this->Attr("sigmoid_scale").AttrType(OPTIONAL).Float(0.0f);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

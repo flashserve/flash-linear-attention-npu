@@ -8,6 +8,7 @@
  */
 
 #include "chunk_kda_fwd_v2.h"
+#include "chunk_kda_fwd.h"
 
 #include "../../../chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_output_mask.h"
 #include "../../../chunk_kda_fwd_prepare/op_host/op_api/chunk_kda_fwd_prepare.h"
@@ -259,11 +260,15 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     }
 
     // ---- Stage 2: ChunkFwdH ----------------------------------------------
-    // state_v_first 由 ChunkFwdH 原生解释，不做 host 侧转置。
     const bool outputFinalState = args.finalStateOut != nullptr;
-    const aclTensor *hCompute = AllocTensor(
-        executor, MakeShape({args.batch, args.totalChunks, valueHeads, args.kDim, args.vDim}),
-        DataType::DT_BF16);
+    const auto hShape = MakeShape({args.batch, args.totalChunks, valueHeads, args.kDim, args.vDim});
+    // The inline stage already produces NT-first history. In V-first mode
+    // this buffer belongs to the executor and is transposed by L2 after Finalize.
+    const bool reuseH = args.fp32FwdH && args.hOut && IsContiguous(args.hOut);
+    const aclTensor *hCompute = reuseH ? args.hOut : AllocTensor(executor, hShape, DataType::DT_BF16);
+    if (reuseH && Rank(hCompute) == 4) {
+        hCompute = l0op::Reshape(hCompute, hShape, executor);
+    }
     const aclTensor *vNewCompute =
         ReuseOrAlloc(args.vNewOut,
                      MakeShape({args.batch, valueHeads, args.seqLen, args.vDim}), DataType::DT_BF16,
@@ -275,16 +280,39 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
-    const auto fwdHResult = l0op::ChunkFwdH(
-        kgHead, wHead, uHead, nullptr, gkHead, args.initialState, args.cuSeqlens, args.chunkIndices,
-        outputFinalState, chunkSize, true, args.useExp2, args.stateVFirst, hCompute,
-        vNewCompute, outputFinalState ? args.finalStateOut : nullptr, executor);
-    if (!(fwdHResult[0] != nullptr && fwdHResult[1] != nullptr &&
-                   (!outputFinalState || fwdHResult[2] != nullptr))) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "ChunkFwdH",
-            "L0 interface execution failed");
-        return ACLNN_ERR_INNER_NULLPTR;
+    if (args.fp32FwdH) {
+        // Reuse the existing private FwdH stage. Prepare supplies FP32 cumulative gates.
+        // Keep every output slot in the compiled kernel signature. Unused
+        // outputs have one element so tiling does not treat them as exports.
+        constexpr size_t unusedCount = 10;
+        const aclTensor *unused[unusedCount];
+        for (size_t i = 0; i < unusedCount; ++i) {
+            unused[i] = AllocTensor(executor, MakeShape({1}), i == 1 ? DataType::DT_FLOAT : DataType::DT_BF16);
+            if (!unused[i]) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+        constexpr int64_t fwdHStage = 2;
+        auto state = KdaChunkForward(
+            args.q, args.k, args.v, gkCompute, args.stateBeta ? args.stateBeta : args.beta, nullptr, nullptr, args.initialState,
+            args.cuSeqlens, args.chunkIndices, args.scale, chunkSize, false, args.stateBeta != nullptr, false, args.lowerBound,
+            unused[0], args.finalStateOut, unused[1], unused[2], unused[3], unused[4], unused[5], unused[6],
+            unused[7], vNewCompute, hCompute, unused[8], unused[9], fwdHStage, executor, &args);
+        if (!state[1]) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    } else {
+        const auto fwdHResult = l0op::ChunkFwdH(
+            kgHead, wHead, uHead, nullptr, gkHead, args.initialState, args.cuSeqlens, args.chunkIndices,
+            outputFinalState, chunkSize, true, args.useExp2, args.stateVFirst, hCompute,
+            vNewCompute, outputFinalState ? args.finalStateOut : nullptr, executor);
+        if (!(fwdHResult[0] != nullptr && fwdHResult[1] != nullptr &&
+                       (!outputFinalState || fwdHResult[2] != nullptr))) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ChunkFwdH",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
 
     // ---- Stage 3: ChunkKdaFwdFinalize ------------------------------------
@@ -319,7 +347,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
-    if (args.hOut != nullptr) {
+    if (args.hOut != nullptr && !reuseH) {
         const aclTensor *hSrc = hCompute;
         const aclTensor *hDst = args.hOut;
         if (Rank(hDst) == 4) {
