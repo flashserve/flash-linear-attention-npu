@@ -23,11 +23,31 @@ constexpr size_t INPUT_CU_SEQLENS_IDX = 8;
 
 constexpr size_t OUTPUT_FINAL_STATE_IDX = 1;
 
+constexpr size_t OUTPUT_AQK_IDX = 2;
+constexpr size_t OUTPUT_GK_IDX = 4;
+constexpr size_t OUTPUT_QG_IDX = 5;
+constexpr size_t OUTPUT_KG_IDX = 6;
+constexpr size_t OUTPUT_V_NEW_IDX = 7;
+constexpr size_t OUTPUT_H_IDX = 8;
+constexpr size_t OUTPUT_Q_HAT_IDX = 9;
+constexpr size_t OUTPUT_K_HAT_IDX = 10;
+constexpr size_t OUTPUT_Q_RSTD_IDX = 11;
+constexpr size_t OUTPUT_K_RSTD_IDX = 12;
+constexpr size_t OUTPUT_BETA_EFF_IDX = 13;
+
 constexpr size_t ATTR_LAYOUT_IDX = 0;
 constexpr size_t ATTR_SCALE_IDX = 1;
 constexpr size_t ATTR_LOWER_BOUND_IDX = 2;
 
-
+bool OutputRequested(gert::TilingContext *context, size_t index)
+{
+    const auto info = context->GetIrOutputInstanceInfo(index);
+    if (info == nullptr || info->GetInstanceNum() == 0) {
+        return false;
+    }
+    const auto shape = context->GetOutputShape(info->GetInstanceStart());
+    return shape != nullptr && shape->GetStorageShape().GetShapeSize() != 1;
+}
 } // namespace
 
 ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
@@ -110,7 +130,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
     const uint64_t stateHeads = isVarlen ? nSeq * hvNum : hvNum;
-    const uint64_t taskCount = stateHeads;
 
     const bool hasInitialState = context->GetOptionalInputDesc(INPUT_INITIAL_STATE_IDX) != nullptr;
     if (hasInitialState) {
@@ -151,6 +170,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
 
+    const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
     const bool gIsFp32 = context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT;
     const bool betaIsFp32 = context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT;
@@ -158,7 +178,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     if (!BuildChunkKdaFwdFusedPlan(
             headNum, hvNum, hvReal, seqLen, scale, lowerBound,
             hasInitialState, outputFinalState, isVarlen, nSeq,
-            headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, plan)) {
+            headMajorVarlen, outTokenMajor, gIsFp32, betaIsFp32, platform.GetCoreNumAic(), plan)) {
         OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "tiling", "invalid", "valid chunk_kda_fwd_fused plan");
         return ge::GRAPH_FAILED;
     }
@@ -181,6 +201,32 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_blockNum(plan.tiling.blockNum);
     tiling.set_varlenMode(plan.tiling.varlenMode);
     tiling.set_outTokenMajor(plan.tiling.outTokenMajor);
+    const bool outputGk = OutputRequested(context, OUTPUT_GK_IDX);
+    const bool outputQg = OutputRequested(context, OUTPUT_QG_IDX);
+    const bool outputKg = OutputRequested(context, OUTPUT_KG_IDX);
+    const bool outputVNew = OutputRequested(context, OUTPUT_V_NEW_IDX);
+    const bool outputH = OutputRequested(context, OUTPUT_H_IDX);
+    const bool fullExports = outputGk && outputQg && outputKg && outputVNew && outputH;
+    const bool anyRecompute = outputGk || outputQg || outputKg || outputVNew;
+    if (anyRecompute && !fullExports) {
+        OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "chunk32 recompute outputs",
+            "partial", "gk/qg/kg/v_new/h must be requested together");
+        return ge::GRAPH_FAILED;
+    }
+
+    const bool exportSavedValues = OutputRequested(context, OUTPUT_Q_HAT_IDX) ||
+                                   OutputRequested(context, OUTPUT_K_HAT_IDX) ||
+                                   OutputRequested(context, OUTPUT_Q_RSTD_IDX) ||
+                                   OutputRequested(context, OUTPUT_K_RSTD_IDX) ||
+                                   OutputRequested(context, OUTPUT_BETA_EFF_IDX);
+    const bool scores = OutputRequested(context, OUTPUT_AQK_IDX);
+    if ((!scores && fullExports) || (!fullExports && (exportSavedValues || outputH))) {
+        OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "chunk32 outputs",
+            "partial", "saved tensors require the full chunk32 export route");
+        return ge::GRAPH_FAILED;
+    }
+    context->SetTilingKey(fullExports ? 1 : (scores ? 2 : 0));
+    tiling.set_exportSavedValues(exportSavedValues ? 1 : 0);
     tiling.set_epsilonBits(plan.tiling.epsilonBits);
     tiling.set_gateFlags(plan.tiling.gateFlags);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),

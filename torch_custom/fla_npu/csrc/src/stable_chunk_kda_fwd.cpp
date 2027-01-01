@@ -64,7 +64,7 @@ constexpr const char* kSchema_chunk_kda_fwd =
     "bool use_gate_in_kernel, bool state_v_first, float epsilon, "
     "bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel, "
     "bool allow_neg_eigval, bool use_exp2, bool output_final_state, "
-    "bool disable_recompute, bool return_intermediate_states, "
+    "bool disable_recompute, bool return_intermediate_states, bool inference_mode, "
     "Tensor? q_hat_out, Tensor? k_hat_out, Tensor? q_rstd_out, "
     "Tensor? k_rstd_out, Tensor? beta_eff_out, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, "
@@ -84,7 +84,7 @@ run_npu_chunk_kda_fwd(
     double epsilon, bool use_qk_l2norm_in_kernel,
     bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, bool use_exp2,
     bool output_final_state, bool disable_recompute,
-    bool return_intermediate_states,
+    bool return_intermediate_states, bool inference_mode,
     std::optional<Tensor> q_hat_out, std::optional<Tensor> k_hat_out,
     std::optional<Tensor> q_rstd_out, std::optional<Tensor> k_rstd_out,
     std::optional<Tensor> beta_eff_out, int64_t stream) {
@@ -137,8 +137,7 @@ run_npu_chunk_kda_fwd(
   }
   std::optional<Tensor> out_aqk;
   std::optional<Tensor> out_akk;
-  if (chunk_size != 32) {
-    // chunk32 大融合不导出中间量；保留空返回槽且不给 ACLNN 分配/传输出指针。
+  if (chunk_size != 32 || !inference_mode || disable_recompute || return_intermediate_states || wants_saved) {
     out_aqk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
     out_akk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
   }
@@ -148,8 +147,10 @@ run_npu_chunk_kda_fwd(
   std::optional<Tensor> out_kg;
   std::optional<Tensor> out_v_new;
   if (disable_recompute) {
-    out_w = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
-    out_u = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    if (chunk_size != 32) {
+      out_w = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
+      out_u = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    }
     out_qg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
     out_kg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
     out_v_new = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
@@ -194,12 +195,6 @@ run_npu_chunk_kda_fwd(
   const bool use_v2 = v2_scenario &&
                       (switches_requested || arch960 ||
                        work_items >= kChunkKdaFwdV2MinWorkItems);
-
-  if (chunk_size == 32 && wants_saved) {
-    throw std::runtime_error(
-        "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
-        "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).");
-  }
 
   if (use_v2) {
     FLA_STABLE_EXEC(

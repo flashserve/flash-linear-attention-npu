@@ -23,6 +23,7 @@ struct KdaFd32TilingData {
     uint64_t outTokenMajor;
     uint64_t epsilonBits;
     uint64_t gateFlags;
+    uint64_t exportSavedValues;
 };
 
 #endif // CHUNK_KDA_FWD_FUSED_STRUCT_H

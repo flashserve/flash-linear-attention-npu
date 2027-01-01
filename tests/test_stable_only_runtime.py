@@ -323,8 +323,10 @@ assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules
         canonical = [0, 0, 0, 1, 0, 2, 1, 0, 1, 1]
         explicit = torch.tensor(canonical, dtype=torch.int64,
                                 device=self.metadata_device)
-        for label, indices in (("missing", None), ("explicit", explicit)):
-            with self.subTest(indices=label):
+        for label, indices, mode in (("missing", None, torch.enable_grad),
+                                     ("explicit", explicit, torch.no_grad),
+                                     ("inference", explicit, torch.inference_mode)):
+            with self.subTest(indices=label), mode():
                 dispatch = mock.Mock(return_value=(x,) * 9)
                 device_api = types.SimpleNamespace(
                     get_device_name=lambda _: "Ascend950")
@@ -338,6 +340,7 @@ assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules
                         use_qk_l2norm_in_kernel=True,
                         use_beta_sigmoid_in_kernel=True)
                 dispatch.assert_called_once()
+                self.assertIs(dispatch.call_args.args[25], mode is torch.inference_mode)
                 for value, expected in zip(dispatch.call_args.args[8:10],
                                            ([0, 65, 128], canonical)):
                     self.assertEqual(value.device.type, "cpu")
