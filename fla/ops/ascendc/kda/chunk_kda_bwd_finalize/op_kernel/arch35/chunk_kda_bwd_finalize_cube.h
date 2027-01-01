@@ -186,7 +186,6 @@ private:
     enum class ResultPath : uint32_t {
         GM_FP32,
         L1_BF16,
-        L1_BF16_WITH_RAW,
         AIV_UB_FP32,
         AIV_UB_BF16,
     };
@@ -203,6 +202,10 @@ private:
     static constexpr uint32_t STREAM_H = 64 * 1024;
     static constexpr uint32_t STREAM_V = 96 * 1024;
     static constexpr uint32_t L1_TZA = 416 * 1024;
+    // Stage0 residual streams reuse the Stage3 Tza arena. All Stage0
+    // MTE1 reads finish before the Stage1/3 MMAD -> FIX handoff.
+    static constexpr uint32_t RESIDUAL_BYTES = 48 * 1024;
+    static constexpr uint32_t RESIDUAL_DV = 32 * 1024;
     static constexpr uint32_t STAGE0_READY_COUNT = 4;
     static constexpr uint32_t L0_BYTES = 32 * 1024;
     static constexpr uint32_t L0C_BYTES = 128 * 1024;
@@ -367,7 +370,7 @@ private:
             params.quantPre = QuantMode_t::NoQuant;
             params.unitFlag = 0;
             AscendC::Fixpipe<float, float, AscendC::CFG_ROW_MAJOR>(dst, l0C, params);
-        } else if constexpr (PATH == ResultPath::L1_BF16 || PATH == ResultPath::L1_BF16_WITH_RAW) {
+        } else if constexpr (PATH == ResultPath::L1_BF16) {
             AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> params;
             params.nSize = n;
             params.mSize = m;
@@ -376,16 +379,6 @@ private:
             params.quantPre = QuantMode_t::F322BF16;
             params.unitFlag = 0;
             AscendC::Fixpipe<DT, Acc, FIX_NZ_L1>(l1Dst, l0C, params);
-            if constexpr (PATH == ResultPath::L1_BF16_WITH_RAW) {
-                const uint64_t flagOffset = aiv * KDA_FINALIZE_SUBBLOCK_FLAG_STRIDE;
-                AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_FIX>(freeFlag + flagOffset + aivSlot);
-                auto dst = resource.ubBuf.template GetBufferByByte<float>(aivUbOffset);
-                auto tensorUb = tla::MakeTensor(dst, tla::MakeLayout<float, LayoutRM>(m, n), Catlass::Arch::PositionUB{});
-                auto tileUb = tla::GetTile(tensorUb, tla::MakeCoord(0, 0), tla::MakeShape(m, n));
-                typename CopyTransBToUb::template CopyL0CToDst<decltype(tileUb)>{}(
-                    tileUb, tensorL0C, static_cast<uint8_t>(aiv), 0);
-                AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_FIX>(readyFlag + flagOffset + aivSlot);
-            }
             if constexpr (SIGNAL_L1_READY) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(
                     static_cast<AscendC::TEventID>(readyFlag));
@@ -459,12 +452,25 @@ private:
             vNewL1, vNew_ + token * sizeof(DT), rows, KDA_FINALIZE_DIM, chunk.validRows);
         LoadGmToL1B<CopyTransB, LayoutCM>(
             dhL1, dh_ + state * sizeof(DT), KDA_FINALIZE_DIM, KDA_FINALIZE_DIM);
+        const uint32_t residual = L1_TZA + stream * RESIDUAL_BYTES;
+        if (tiling_->splitScan) {
+            const int64_t plane = tiling_->totalChunkNum * tiling_->NV * KDA_FINALIZE_STATE_ELEMS;
+            auto low = resource.l1Buf.template GetBufferByByte<DT>(residual);
+            LoadGmToL1B<CopyTransB, LayoutCM>(
+                low, dh_ + (plane + state) * sizeof(DT), KDA_FINALIZE_DIM, KDA_FINALIZE_DIM);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 0));
 
         LoadGmToL1A<CopyTransA, LayoutCM>(
             akkL1, akk_ + akkToken * sizeof(DT), rows, rows, chunk.validRows, chunk.validRows);
         LoadGmToL1A<CopyRegular, LayoutRM>(
             dvScanL1, dvScan_ + token * sizeof(DT), rows, KDA_FINALIZE_DIM, chunk.validRows);
+        if (tiling_->splitScan) {
+            const int64_t plane = tiling_->B * tiling_->NV * tiling_->T * KDA_FINALIZE_DIM;
+            auto low = resource.l1Buf.template GetBufferByByte<DT>(residual + RESIDUAL_DV);
+            LoadGmToL1A<CopyRegular, LayoutRM>(
+                low, dvScan_ + (plane + token) * sizeof(DT), rows, KDA_FINALIZE_DIM, chunk.validRows);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 1));
 
         LoadGmToL1B<CopyTransB, LayoutCM>(
@@ -549,25 +555,60 @@ private:
 
         const uint64_t ws = FinalizeWorkspaceSlotBase(coreIdx, groupGeneration, owner);
         GM_ADDR wsBase = workspace_ + ws;
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 0));
-        RunGemm<CopyTransB, ResultPath::GM_FP32>(
-            resource, vNewL1, dhL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
-            NextSlot(), wsBase + KDA_FINALIZE_WS_DK_STATE_RAW, {}, 0, 0, 0, 0, 0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 1));
-        RunGemm<CopyTransA, ResultPath::GM_FP32>(
-            resource, akkL1, dvScanL1, rows, KDA_FINALIZE_DIM, rows,
-            NextSlot(), wsBase + KDA_FINALIZE_WS_DVB, {}, 0, 0, 0, 0, 0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 2));
-        RunGemm<CopyTransB, ResultPath::L1_BF16_WITH_RAW>(
-            resource, dvScanL1, hL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
-            NextSlot(), nullptr, dwL1, aiv, aivSlot, 64 * 1024,
-            KDA_FINALIZE_LOCAL_READY_BASE, KDA_FINALIZE_ZB_READY_BASE);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 3));
-        RunGemm<CopyTransB, ResultPath::AIV_UB_FP32>(
-            resource, dvScanL1, vL1, rows, rows, KDA_FINALIZE_DIM,
-            NextSlot(), nullptr, {}, aiv, aivSlot,
-            KDA_FINALIZE_UB_ZV + aivSlot * KDA_FINALIZE_MATRIX_FP32_BYTES,
-            KDA_FINALIZE_ZV_FREE_BASE, KDA_FINALIZE_ZV_READY_BASE);
+        if (tiling_->splitScan) {
+            const uint32_t residual = L1_TZA + stream * RESIDUAL_BYTES;
+            auto dhLow = resource.l1Buf.template GetBufferByByte<DT>(residual);
+            auto dvLow = resource.l1Buf.template GetBufferByByte<DT>(residual + RESIDUAL_DV);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 0));
+            RunGemm<CopyTransB, ResultPath::GM_FP32, false, true, false, 2>(
+                resource, vNewL1, dhL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
+                NextSlot(), wsBase + KDA_FINALIZE_WS_DK_STATE_RAW, {}, 0, 0, 0, 0, 0, {}, dhLow);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 1));
+            RunGemm<CopyTransA, ResultPath::GM_FP32, false, true, false, 2>(
+                resource, akkL1, dvScanL1, rows, KDA_FINALIZE_DIM, rows,
+                NextSlot(), wsBase + KDA_FINALIZE_WS_DVB, {}, 0, 0, 0, 0, 0, {}, dvLow);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 2));
+            // Each Fixpipe destination needs an independent L0C result.
+            RunGemm<CopyTransB, ResultPath::L1_BF16, false, true, false, 1>(
+                resource, dvScanL1, hL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
+                NextSlot(), nullptr, dwL1, aiv, aivSlot, 64 * 1024,
+                KDA_FINALIZE_LOCAL_READY_BASE, KDA_FINALIZE_ZB_READY_BASE, dvLow);
+            RunGemm<CopyTransB, ResultPath::AIV_UB_FP32, false, true, false, 1>(
+                resource, dvScanL1, hL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
+                NextSlot(), nullptr, {}, aiv, aivSlot, 64 * 1024,
+                KDA_FINALIZE_LOCAL_READY_BASE, KDA_FINALIZE_ZB_READY_BASE, dvLow);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 3));
+            RunGemm<CopyTransB, ResultPath::AIV_UB_FP32, false, true, false, 1>(
+                resource, dvScanL1, vL1, rows, rows, KDA_FINALIZE_DIM,
+                NextSlot(), nullptr, {}, aiv, aivSlot,
+                KDA_FINALIZE_UB_ZV + aivSlot * KDA_FINALIZE_MATRIX_FP32_BYTES,
+                KDA_FINALIZE_ZV_FREE_BASE, KDA_FINALIZE_ZV_READY_BASE, dvLow);
+        } else {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 0));
+            RunGemm<CopyTransB, ResultPath::GM_FP32>(
+                resource, vNewL1, dhL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
+                NextSlot(), wsBase + KDA_FINALIZE_WS_DK_STATE_RAW, {}, 0, 0, 0, 0, 0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 1));
+            RunGemm<CopyTransA, ResultPath::GM_FP32>(
+                resource, akkL1, dvScanL1, rows, KDA_FINALIZE_DIM, rows,
+                NextSlot(), wsBase + KDA_FINALIZE_WS_DVB, {}, 0, 0, 0, 0, 0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 2));
+            // Each Fixpipe destination needs an independent L0C result.
+            RunGemm<CopyTransB, ResultPath::L1_BF16>(
+                resource, dvScanL1, hL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
+                NextSlot(), nullptr, dwL1, aiv, aivSlot, 64 * 1024,
+                KDA_FINALIZE_LOCAL_READY_BASE, KDA_FINALIZE_ZB_READY_BASE);
+            RunGemm<CopyTransB, ResultPath::AIV_UB_FP32>(
+                resource, dvScanL1, hL1, rows, KDA_FINALIZE_DIM, KDA_FINALIZE_DIM,
+                NextSlot(), nullptr, {}, aiv, aivSlot, 64 * 1024,
+                KDA_FINALIZE_LOCAL_READY_BASE, KDA_FINALIZE_ZB_READY_BASE);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(Stage0Ready(stream, 3));
+            RunGemm<CopyTransB, ResultPath::AIV_UB_FP32>(
+                resource, dvScanL1, vL1, rows, rows, KDA_FINALIZE_DIM,
+                NextSlot(), nullptr, {}, aiv, aivSlot,
+                KDA_FINALIZE_UB_ZV + aivSlot * KDA_FINALIZE_MATRIX_FP32_BYTES,
+                KDA_FINALIZE_ZV_FREE_BASE, KDA_FINALIZE_ZV_READY_BASE);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(stream);
     }
 
@@ -623,10 +664,16 @@ private:
             L1_TZA + owner * 2 * KDA_FINALIZE_MATRIX_BF16_BYTES);
         auto zBLow = resource.l1Buf.template GetBufferByByte<DT>(
             L1_ZB + (owner * 2 + 1) * KDA_FINALIZE_MATRIX_BF16_BYTES);
-        RunGemm<CopyTransB, ResultPath::L1_BF16_WITH_RAW, false, true, false, 1>(
+        // Each Fixpipe destination needs an independent L0C result.
+        RunGemm<CopyTransB, ResultPath::L1_BF16, false, true, false, 1>(
             resource, zBL1, akkL1, rows, rows, rows,
             NextSlot(), nullptr,
             tzaL1, aiv, aivSlot, 0, KDA_FINALIZE_ZV_FREE_BASE,
+            KDA_FINALIZE_ZW_READY_BASE, zBLow, {});
+        RunGemm<CopyTransB, ResultPath::AIV_UB_FP32, false, true, false, 1>(
+            resource, zBL1, akkL1, rows, rows, rows,
+            NextSlot(), nullptr,
+            {}, aiv, aivSlot, 0, KDA_FINALIZE_ZV_FREE_BASE,
             KDA_FINALIZE_ZW_READY_BASE, zBLow, {});
         // PIPE_FIX is deliberately used for the return credit, matching the
         // mature fwd_h L1 producer/consumer protocol.  It is conservative:

@@ -140,11 +140,17 @@ public:
             return Fail("Finalize requires NQ=NV, K=V=128 and nonempty tensors");
         }
         const int64_t chunks = variable ? tiling_.totalChunkNum : tiling_.denseChunkNum;
-        const bool validStates = (base == 0 || (h.GetDim(0) == tiling_.B && dh.GetDim(0) == tiling_.B)) &&
+        const auto dvScan = ctx_.dvScan->GetStorageShape();
+        tiling_.splitScan = dh.GetDim(base + 3) == 2 * tiling_.V;
+        const bool validScan = dvScan.GetDimNum() == tokenRank &&
+            dvScan.GetDim(base + 2) == dh.GetDim(base + 3) &&
+            (!tiling_.splitScan || ((base == 0 || dvScan.GetDim(0) == tiling_.B) &&
+                dvScan.GetDim(base) == tiling_.NV && dvScan.GetDim(base + 1) == tiling_.T));
+        const bool validStates = validScan && (base == 0 || (h.GetDim(0) == tiling_.B && dh.GetDim(0) == tiling_.B)) &&
             h.GetDim(base + 1) == tiling_.NV && h.GetDim(base + 2) == tiling_.K &&
             h.GetDim(base + 3) == tiling_.V && dh.GetDim(base) == chunks &&
             dh.GetDim(base + 1) == tiling_.NV && dh.GetDim(base + 2) == tiling_.K &&
-            dh.GetDim(base + 3) == tiling_.V &&
+            (tiling_.splitScan || dh.GetDim(base + 3) == tiling_.V) &&
             (variable || chunks == (tiling_.T + ctx_.chunkSize - 1) / ctx_.chunkSize);
         if (!validStates) {
             return Fail("expected NT-first h and dh");

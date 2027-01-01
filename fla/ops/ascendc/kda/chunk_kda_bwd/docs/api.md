@@ -43,6 +43,16 @@ BSND；融合 sigmoid 时保存并传入原始 beta 与 beta_eff；删除接入�
 A2/A3 与 A5/A6 V2 使用相同的单 `layout` 接口。返回顺序为
 `(dq, dk, dv, db, dg, dh0, dA, dbias)`。
 
+## A5 V2 参数梯度精度
+
+对于每个 head，若有任意一个 token 满足
+`abs(1 - beta * sum(k * k)) > 1`，其秩一更新可能放大 BF16 前向缓存误差。
+此时从原始输入按 FP32 状态递推重新求出该 head 的 db、dg、dA、dbias。
+这些梯度以独立端到端递推为参考，与逐项固定 BF16 缓存的反向公式可能不同。
+其余 head 保持原有缓存计算。该判定是局部放大风险的充分提示，
+不能保证其他输入完全没有舍入误差，也不改变 dq、dk、dv 的计算方式。
+`disable_recompute` 仍控制前向缓存的提供方式。该精度保护额外占用工作空间和时间。
+
 ## 布局和 dtype
 
 `layout` 支持 `BSND/BNSD/TND/NTD`，默认 `BNSD`。下表中的 head-major 为

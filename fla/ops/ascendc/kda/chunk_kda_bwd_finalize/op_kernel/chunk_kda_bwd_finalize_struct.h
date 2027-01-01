@@ -36,6 +36,7 @@ struct ChunkKdaBwdFinalizeTilingData {
     uint32_t rawTokenMajor = 0;
     uint32_t gateOutputTokenMajor = 0;
     uint32_t betaMode;
+    uint32_t splitScan = 0;
     float scale;
     float lowerBound;
     uint64_t slotWorkspaceOffset;

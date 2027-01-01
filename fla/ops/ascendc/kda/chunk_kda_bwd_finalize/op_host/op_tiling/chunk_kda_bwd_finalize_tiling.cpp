@@ -160,7 +160,7 @@ ge::graphStatus ValidateFinalize(
         {INPUT_V, "v", 128, shape.vTokenMajor},
         {INPUT_GK, "gk", 128, false},
         {INPUT_V_NEW, "v_new", 128, false},
-        {INPUT_DV_SCAN, "dv_scan", 128, false},
+        {INPUT_DV_SCAN, "dv_scan", shape.splitScan ? 256 : 128, false},
         {INPUT_DQ_RAW, "dq_raw", 128, false},
         {INPUT_AKK, "akk", 64, false},
         {INPUT_D_AQK, "d_aqk", 64, false}};
