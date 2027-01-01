@@ -52,7 +52,9 @@ chunk_bwd_dqkwg
 `tests/atk/chunk_gated_delta_rule_bwd_finalize/scripts/chunk_gated_delta_rule_bwd_finalize_cpu.py`
 中经 GPU/Triton 对齐的 `chunk_gated_delta_rule_bwd_finalize_golden` 为唯一目标语义。
 该 golden 覆盖从 `chunk_bwd_dqkwg` 到 `fused_beta_sigmoid_bwd` 的完整调用链，
-并显式保留 GPU 路径中的 BF16 落盘边界。
+并显式保留跨 Stage 落盘张量的 BF16 边界（使用 IEEE RNE / `CAST_RINT` 舍入）；
+Stage 8 中 `d_a/ad_a` 仅在单 VF 寄存器内参与 `dg_prepare` 行/列和归约（保持 FP32），
+写回供 Stage 9 Cube 消费的 `d_a` 仍转换为 BF16。
 
 实现结构参考 Ascend C
 [`chunk_gated_delta_rule_bwd_dhu`](https://github.com/flashserve/flash-linear-attention-npu/tree/main/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu)
@@ -701,8 +703,9 @@ dg_prepare = dg0 + dg_A                    # dg_prepare: [BT]
 ```
 
 前序依赖：`dA2/dkbg0` 均由 S7 产生，`a2` 由 S5 产生，`db_v_partial` 由 S6
-产生，`gate_dA/k/bg/g_exp/beta` 由 S0 产生或保留。S8 将 `dA` 写入
-`dA0Workspace`，其余 `db_v/dg_prepare` 留在 UB。
+产生，`gate_dA/k/bg/g_exp/beta` 由 S0 产生或保留。S8 在寄存器内保持 FP32 完成
+`dA`、`AdA` 及 `dg_A` 行/列和归约，同时将 `dA` 按 `CAST_RINT` 打包为 BF16 写入
+`dA0Workspace` 供 Stage 9 消费，其余 `db_v/dg_prepare` 留在 UB。
 
 空间布局（UB，单位 KiB）：
 
