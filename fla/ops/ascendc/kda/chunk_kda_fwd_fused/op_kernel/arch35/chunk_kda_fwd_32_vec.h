@@ -1589,8 +1589,10 @@ protected:
             auto nd = state.template ReinterpretCast<bfloat16_t>();
             auto nz = target.template ReinterpretCast<bfloat16_t>();
             const uint64_t chunk = 2ULL * (Layout::Unroll * step + (Layout::Unroll == 2 ? Slot : 0)) + half;
-            // Stagger H2U1 writes: AIV1 exports H while AIV0 starts the L1 transfer.
-            const bool gmFirst = Layout::Unroll == 1 && head.subid == 1;
+            // H1U2: FIX reuses the upper 8 KiB of s2_ub_h1 for KDS once L1 is ready.
+            // Finish the snapshot first. Keep the staggered H2U1 writes unchanged.
+            const bool gmFirst = (Layout::Unroll == 2 && Slot == 1 && half == 1) ||
+                                 (Layout::Unroll == 1 && head.subid == 1);
             if (gmFirst) {
                 StoreSnapshot(head, chunk, nd);
             }
