@@ -1,0 +1,50 @@
+{
+  "seed": 20261117,
+  "cases": 96,
+  "invalid_inputs_rejected": 4,
+  "device": "cpu",
+  "qkv_dtypes": [
+    "bfloat16",
+    "float16"
+  ],
+  "K_equals_V": [
+    64,
+    128
+  ],
+  "layouts": [
+    "BSND",
+    "BNSD",
+    "TND",
+    "NTD"
+  ],
+  "lengths": [
+    1,
+    64,
+    65
+  ],
+  "raw_gate_modes": [
+    "preactivated",
+    "softplus",
+    "safe_sigmoid"
+  ],
+  "fla_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "fla_naive_sha256": "6a65805401eb300df85b6297611a0dd158dd183423cf2bcd5e0f0ecdde3e9e7a",
+  "fla_source": "https://github.com/fla-org/flash-linear-attention/blob/b0de6fc886300ef99b019591cd67abca3f77527b/fla/ops/gdn2/naive.py",
+  "cpu_chunk_vs_recurrent_max_abs_o_state": [
+    2.0816681711721685e-17,
+    2.0122792321330962e-16
+  ],
+  "cpu_chunk_vs_fla_naive_fp32_max_abs_o_state": [
+    5.6482811865155025e-09,
+    5.4579993219450174e-08
+  ],
+  "algebra_tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-11
+  },
+  "fla_naive_tolerance_candidate": {
+    "rtol": 0.0002,
+    "atol": 2e-06
+  },
+  "scope": "CPU algebra and original FLA naive only; no FLA Triton/NPU/L1/performance acceptance"
+}

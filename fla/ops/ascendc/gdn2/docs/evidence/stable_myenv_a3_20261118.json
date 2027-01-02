@@ -1,0 +1,2066 @@
+{
+  "scope": "development correctness; not ATK/performance acceptance",
+  "acceptance": "CT0.6.1 L1; CPU FP64 gt / pinned FLA saved bench / installed AscendC DUT",
+  "environment": {
+    "python": "/home/liufujiang/miniconda3/envs/myenv/bin/python",
+    "torch": "2.7.1+cpu",
+    "torch_npu": "2.7.1.post6",
+    "ct": "0.6.1",
+    "fla_npu": "/home/liufujiang/miniconda3/envs/myenv/lib/python3.11/site-packages/fla_npu/__init__.py",
+    "device": 0,
+    "device_name": "Ascend910_9382",
+    "cann_root": "/usr/local/Ascend/cann-9.0.0-beta.1"
+  },
+  "cases": [
+    {
+      "name": "bf16_d64_BSND",
+      "reference": "reference_varlen_bf16_d64_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "6fef3b354c4538a92c7e3202e4841c5466e654bc474b6eb8c447e0df69a52c01",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010505413856364693,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006526486843092816,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.1610382789916116e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011297059245407581,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004713546978765415,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005793409194639887,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0016221819364514722,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008430362176409245,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009605666253721945,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0023405581406096276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008623335352353767,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d64_BNSD",
+      "reference": "reference_varlen_bf16_d64_20261118",
+      "layout": "BNSD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "6fef3b354c4538a92c7e3202e4841c5466e654bc474b6eb8c447e0df69a52c01",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010505413856364693,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006526486843092816,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.1610382789916116e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011297059245407581,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004713546978765415,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005793409194639887,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0016221819364514722,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008430362176409245,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009605666253721945,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0023405581406096276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008623335352353767,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d64_TND",
+      "reference": "reference_varlen_bf16_d64_20261118",
+      "layout": "TND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "6fef3b354c4538a92c7e3202e4841c5466e654bc474b6eb8c447e0df69a52c01",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010505413856364693,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006526486843092816,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.1610382789916116e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011297059245407581,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004713546978765415,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005793409194639887,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0016221819364514722,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008430362176409245,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009605666253721945,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0023405581406096276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008623335352353767,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d64_NTD",
+      "reference": "reference_varlen_bf16_d64_20261118",
+      "layout": "NTD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "6fef3b354c4538a92c7e3202e4841c5466e654bc474b6eb8c447e0df69a52c01",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010505413856364693,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006526486843092816,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.1610382789916116e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011297059245407581,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004713546978765415,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005793409194639887,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0016221819364514722,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008430362176409245,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009605666253721945,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0023405581406096276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008623335352353767,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d64_NTD_strided",
+      "reference": "reference_varlen_bf16_d64_20261118",
+      "layout": "NTD",
+      "noncontiguous": true,
+      "reference_inputs_sha256": "6fef3b354c4538a92c7e3202e4841c5466e654bc474b6eb8c447e0df69a52c01",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010505413856364693,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006526486843092816,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.1610382789916116e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011297059245407581,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004713546978765415,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005793409194639887,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0016221819364514722,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008430362176409245,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009605666253721945,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0023405581406096276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008623335352353767,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d128_BSND",
+      "reference": "reference_varlen_bf16_d128_unit_off",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0171312665948176e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006464912612818147,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.09245920702578e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004681716994884566,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.000476766876310597,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018158499288160046,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009331498512289427,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006600750673008693,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0027759110045463276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008889915106119889,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d128_BNSD",
+      "reference": "reference_varlen_bf16_d128_unit_off",
+      "layout": "BNSD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0171312665948176e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006464912612818147,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.09245920702578e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004681716994884566,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.000476766876310597,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018158499288160046,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009331498512289427,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006600750673008693,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0027759110045463276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008889915106119889,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d128_TND",
+      "reference": "reference_varlen_bf16_d128_unit_off",
+      "layout": "TND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0171312665948176e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006464912612818147,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.09245920702578e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004681716994884566,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.000476766876310597,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018158499288160046,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009331498512289427,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006600750673008693,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0027759110045463276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008889915106119889,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d128_NTD",
+      "reference": "reference_varlen_bf16_d128_unit_off",
+      "layout": "NTD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0171312665948176e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006464912612818147,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.09245920702578e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004681716994884566,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.000476766876310597,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018158499288160046,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009331498512289427,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006600750673008693,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0027759110045463276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008889915106119889,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d128_NTD_strided",
+      "reference": "reference_varlen_bf16_d128_unit_off",
+      "layout": "NTD",
+      "noncontiguous": true,
+      "reference_inputs_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0171312665948176e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006464912612818147,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.09245920702578e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004681716994884566,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.000476766876310597,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018158499288160046,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009331498512289427,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006600750673008693,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0027759110045463276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008889915106119889,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "fp16_d64_BSND",
+      "reference": "reference_dense_fp16_d64_cached",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "46b7e286ec4e9e00a8ad33d7a30aa375d13c2afc729d740c696336a9f738dc31",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.2727981722221449e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.585427921658061e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.250819735927223e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.4452402423065225e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.098689732653151e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.631847910028687e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00020845727438112416,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010441583069098481,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012169143657825288,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00034739055406951547,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010784887147073652,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d64_BNSD",
+      "reference": "reference_dense_fp16_d64_cached",
+      "layout": "BNSD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "46b7e286ec4e9e00a8ad33d7a30aa375d13c2afc729d740c696336a9f738dc31",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.2727981722221449e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.585427921658061e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.250819735927223e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.4452402423065225e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.098689732653151e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.631847910028687e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00020845727438112416,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010441583069098481,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012169143657825288,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00034739055406951547,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010784887147073652,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d64_TND",
+      "reference": "reference_dense_fp16_d64_cached",
+      "layout": "TND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "46b7e286ec4e9e00a8ad33d7a30aa375d13c2afc729d740c696336a9f738dc31",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.2727981722221449e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.585427921658061e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.250819735927223e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.4452402423065225e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.098689732653151e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.631847910028687e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00020845727438112416,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010441583069098481,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012169143657825288,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00034739055406951547,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010784887147073652,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d64_NTD",
+      "reference": "reference_dense_fp16_d64_cached",
+      "layout": "NTD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "46b7e286ec4e9e00a8ad33d7a30aa375d13c2afc729d740c696336a9f738dc31",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.2727981722221449e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.585427921658061e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.250819735927223e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.4452402423065225e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.098689732653151e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.631847910028687e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00020845727438112416,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010441583069098481,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012169143657825288,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00034739055406951547,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010784887147073652,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d64_NTD_strided",
+      "reference": "reference_dense_fp16_d64_cached",
+      "layout": "NTD",
+      "noncontiguous": true,
+      "reference_inputs_sha256": "46b7e286ec4e9e00a8ad33d7a30aa375d13c2afc729d740c696336a9f738dc31",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.2727981722221449e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.585427921658061e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.250819735927223e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.4452402423065225e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.098689732653151e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.631847910028687e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00020845727438112416,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010441583069098481,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012169143657825288,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00034739055406951547,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010784887147073652,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d128_BSND",
+      "reference": "reference_varlen_fp16_d128",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "79234a5fefb8d944cd00e8cb16ad1ddca80d0d83282b386e47a2d05983524ea8",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.872629616399729e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010060250276969912,
+          "mixed_pass": false
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.437453691645779e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.3379983092849415e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0277039144546185e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023727043222199207,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.515644795898837e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011596493322185708,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003781638943292087,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011169866622924574,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d128_BNSD",
+      "reference": "reference_varlen_fp16_d128",
+      "layout": "BNSD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "79234a5fefb8d944cd00e8cb16ad1ddca80d0d83282b386e47a2d05983524ea8",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.872629616399729e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010060250276969912,
+          "mixed_pass": false
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.437453691645779e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.3379983092849415e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0277039144546185e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023727043222199207,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.515644795898837e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011596493322185708,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003781638943292087,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011169866622924574,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d128_TND",
+      "reference": "reference_varlen_fp16_d128",
+      "layout": "TND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "79234a5fefb8d944cd00e8cb16ad1ddca80d0d83282b386e47a2d05983524ea8",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.872629616399729e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010060250276969912,
+          "mixed_pass": false
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.437453691645779e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.3379983092849415e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0277039144546185e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023727043222199207,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.515644795898837e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011596493322185708,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003781638943292087,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011169866622924574,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d128_NTD",
+      "reference": "reference_varlen_fp16_d128",
+      "layout": "NTD",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "79234a5fefb8d944cd00e8cb16ad1ddca80d0d83282b386e47a2d05983524ea8",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.872629616399729e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010060250276969912,
+          "mixed_pass": false
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.437453691645779e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.3379983092849415e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0277039144546185e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023727043222199207,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.515644795898837e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011596493322185708,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003781638943292087,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011169866622924574,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "fp16_d128_NTD_strided",
+      "reference": "reference_varlen_fp16_d128",
+      "layout": "NTD",
+      "noncontiguous": true,
+      "reference_inputs_sha256": "79234a5fefb8d944cd00e8cb16ad1ddca80d0d83282b386e47a2d05983524ea8",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.872629616399729e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010060250276969912,
+          "mixed_pass": false
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.437453691645779e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.3379983092849415e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0277039144546185e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023727043222199207,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.515644795898837e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011596493322185708,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003781638943292087,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011169866622924574,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "raw_softplus_bfloat16_d64",
+      "reference": "reference_raw_softplus_bfloat16_d64_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "54e033463f5a7a1493c8d35f7db849f105708bdfc5301d2a536adc0869e18ef9",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00016271824244385238,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006167918390575788,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.6156997846294985e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011699958116337394,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004818412213929979,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005322321923239559,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.001631781516468922,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009708965125840296,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008950488890451802,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.002917122191959498,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008590597892999541,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "raw_softplus_bfloat16_d128",
+      "reference": "reference_raw_softplus_bfloat16_d128_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "688c66d2696bcdd46be2749a67e3feb75231cc55384b65e72b080485eace2ba4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.672377010003352e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005903759008310874,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.7135302874393687e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.854810901186405e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00024284084391366922,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004331215227318108,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018677235626812783,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0007886282260786692,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004868427171382528,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.003531244537381739,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006316631781826815,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "raw_softplus_float16_d64",
+      "reference": "reference_raw_softplus_float16_d64_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "961b410521a86c55f31c7c04e81c713c34a746967509ac10005f7ef8351641cf",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.6895513394545036e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0001195914638719986,
+          "mixed_pass": false
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.6156997846294985e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.4585769332151055e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.9272827747702816e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.977197260335746e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0002132803201675415,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011772111198016244,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011502480596270459,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00034496437243158873,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 8.847496202632477e-05,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "raw_softplus_float16_d128",
+      "reference": "reference_raw_softplus_float16_d128_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "b30de52e0adf2e47390b0c86147865295499270cfdb8637170a81190abf5abd2",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.9246576417398426e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0001044435045399611,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.7135302874393687e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.112660431476958e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.013379635502747e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.893441196569427e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0002320681343231934,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011991116860576856,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010591171943913347,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004226620209132337,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011766238116212024,
+          "mixed_pass": false
+        }
+      }
+    },
+    {
+      "name": "raw_safe_bfloat16_d64",
+      "reference": "reference_raw_safe_bfloat16_d64_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "b9b1fbcfc4418c769a03f537907f4675f053310dfe0f305c8d63ef7dc74cc2d1",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.32979627469342e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0005305404746597103,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 4.9425139366121584e-05,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.925384074449539e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 9.836775446828844e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00011669954379463915,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.001674814851165829,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00020646905497130608,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00022414576865922853,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0016748148507249594,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003283584770487208,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "raw_safe_bfloat16_d128",
+      "reference": "reference_raw_safe_bfloat16_d128_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "2f05dcc7c531858373b7212f1de47f727d2595894fb6bbca6d726ad47003128f",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 4.308432235886842e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00040273450004173206,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.547320409959866e-05,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.0765544924231965e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0511375436254206e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00010851907866166188,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.001900497498552367,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012134856900748031,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012030820557226013,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.001900497498552367,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004411798810702583,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "raw_safe_float16_d64",
+      "reference": "reference_raw_safe_float16_d64_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "55e83e22c8f8c02a0ca8c945d285af6e1a6c818b03dd719a2d7b8a7891fcc221",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.0890929045326292e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.965600321886089e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 4.9425139366121584e-05,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.1692143743857741e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.3620286590597386e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.3764903445401266e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023504752646597016,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.907533033494336e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.5885125141747456e-05,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023504752646597016,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.0169043556216875e-05,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "raw_safe_float16_d128",
+      "reference": "reference_raw_safe_float16_d128_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "8ea824e70d05993f50e80e54b002e55d73cfb0f57f34db8421d996150fc06903",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.245574361648729e-06,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 3.537350184600052e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.547320409959866e-05,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.893613712290192e-06,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.843636661701957e-06,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.3411921772496505e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00021947626624552186,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.5017020596634623e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.5118941040413725e-05,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00021947626624552186,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.186569921183937e-05,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "model13_noinitial",
+      "reference": "reference_model13_bfloat16_d128_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "ccecb432babdb8cff85bc2a933a8f642ea6e26cf3a7fa774c35f41942e6fb670",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 7.42744552765396e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0003568734714985422,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 8.146999326186233e-05,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.037196103811718e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0001096071356027975,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00012205115846186665,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0019514556021179574,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00022412455826682776,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00022239539571551614,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.002130629375007076,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0007005183886890642,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "fp16_d64_noinitial",
+      "reference": "reference_noinitial_float16_d64_20261118",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "reference_inputs_sha256": "9bbd06c54f69566bca40087d8c40c6c9191cd883150d944d1e2059c6c9ae3565",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.0890929045326292e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.965600321886089e-05,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 4.9425139366121584e-05,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.1692143743857741e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.3620286590597386e-05,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 1.3764903445401266e-05,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023504752646597016,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.907533033494336e-05,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.5885125141747456e-05,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.00023504752646597016,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 5.0169043556216875e-05,
+          "mixed_pass": true
+        }
+      }
+    },
+    {
+      "name": "bf16_d128_compose",
+      "reference": "reference_varlen_bf16_d128_unit_off",
+      "layout": "BSND",
+      "noncontiguous": false,
+      "inactive_epsilon_route_probe": true,
+      "reference_inputs_sha256": "ca28a3e3088b29198e5b1580d5cdb3465750682acbc4acb42cfa77aa0569f1e4",
+      "success": true,
+      "outputs": 11,
+      "checks": {
+        "attn_out": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.0171312665948176e-05,
+          "mixed_pass": true
+        },
+        "final_state": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006464912612818147,
+          "mixed_pass": true
+        },
+        "gk": {
+          "ct_l1_success": true,
+          "max_abs_error": 2.172141391199034e-06,
+          "mixed_pass": true
+        },
+        "Aqk": {
+          "ct_l1_success": true,
+          "max_abs_error": 6.09245920702578e-05,
+          "mixed_pass": true
+        },
+        "Akk": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0004681716994884566,
+          "mixed_pass": true
+        },
+        "w": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.000476766876310597,
+          "mixed_pass": true
+        },
+        "u": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0018158499288160046,
+          "mixed_pass": true
+        },
+        "qg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0009331498512289427,
+          "mixed_pass": true
+        },
+        "kg": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0006600750673008693,
+          "mixed_pass": true
+        },
+        "v_new": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0027759110045463276,
+          "mixed_pass": true
+        },
+        "h": {
+          "ct_l1_success": true,
+          "max_abs_error": 0.0008889915106119889,
+          "mixed_pass": true
+        }
+      }
+    }
+  ],
+  "success": true,
+  "case_count": 31,
+  "output_checks": 341
+}

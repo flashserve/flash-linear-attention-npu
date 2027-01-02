@@ -1,0 +1,8 @@
+loaded libcust_opapi.so: /tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/opp/vendors/fla_npu_transformer/op_api/lib/libcust_opapi.so
+loaded md5:              016c3ff53a17ad0f45cfcc3a4ea3541f
+built  libcust_opapi.so: build_out/.fla_npu_linux-aarch64.run.libcust_opapi.so
+built  md5:              016c3ff53a17ad0f45cfcc3a4ea3541f
+[OK] loaded libcust_opapi.so matches the freshly built one.
+runtime kernel: /tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/opp/vendors/fla_npu_transformer/op_impl/ai_core/tbe/kernel (6 .o)
+built   kernel: /home/liufujiang/workspace/GDN2/flash-linear-attention-npu/build/_CPack_Packages/Linux/External/fla_npu_linux-aarch64.run/packages/vendors/fla_npu_transformer/op_impl/ai_core/tbe/kernel (6 .o)
+[OK] all 6 kernel .o files match the freshly built OPP.

@@ -1,0 +1,6 @@
+{
+  "success": true,
+  "built_wheel": "dist/flash_linear_attention_npu_a3-26.10.0+main.dev67dc99d-py3-none-manylinux_2_34_aarch64.whl",
+  "installed_path": "/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/libfla_npu_stable.so",
+  "sha256": "67a0d07dc01deccf618b53bcc7aa7ebf511d19f0b8885639dc84a36da30b8e86"
+}

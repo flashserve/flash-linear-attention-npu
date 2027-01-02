@@ -1,0 +1,28 @@
+{
+  "soc": "ascend950",
+  "build_success": true,
+  "hardware_tested": false,
+  "cann": "9.0.0-beta.1",
+  "python_environment": "myenv",
+  "run_sha256": "d5dc2dfab844f55dd19933194dc2181af5fbc750216fca069a0fba1257812ffc",
+  "kernel_files": {
+    "config/ascend950/chunk_kda_fwd_finalize.json": "8cec4636802d196a7774df3ac3b596d2cadc68138767ad6ceb42e92472edbd10",
+    "config/ascend950/chunk_gdn2_fwd_prepare.json": "65f1dc0c42bf91d4fa22d04bf353f5b776c402f73ef81d99834cf66486ad8e1f",
+    "config/ascend950/chunk_gdn2_fwd.json": "430800ff611b3b87cc628d94311dfb86d04d9104f771931a3e620f5925f5566e",
+    "config/ascend950/chunk_fwd_h.json": "adc4aaabfa63c00778fe933fbe0633fb7e6669d888fde6992c0d0468d6661497",
+    "config/ascend950/binary_info_config.json": "dbfe184ce7bfa40521270d517de9d0386875a1b4894bc492289889640e6bd430",
+    "ascend950/chunk_kda_fwd_finalize/ChunkKdaFwdFinalize_c0d447f32579acd296e1c16d6d9c7d38.o": "f675bdbf14a98342b85c1638ddf6933a9293f4d91feba1c946933fbc19feabf0",
+    "ascend950/chunk_kda_fwd_finalize/ChunkKdaFwdFinalize_c0d447f32579acd296e1c16d6d9c7d38.json": "477c02a9418abc1719ed14ac773e45cd5a3ce2c10161326f9065864f6d856f85",
+    "ascend950/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_fd780c11b237c132aeffcd7ffe027819.o": "824aa63b1c4fd6b0d5c2c20068a5c2d8a7711b3a601153d1309a8d3e2d932e3c",
+    "ascend950/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_fd780c11b237c132aeffcd7ffe027819.json": "bb0ced5b8a64874c0a135225fedc1d87aacf4c87ab6e289fc1c72229b198b04d",
+    "ascend950/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_e2312884de5690ae38bf36727bdcca0e.o": "c50e3a1f581836f7ac508ccce6b5c9066e80350b7e4666dfe545ce95baf6b94f",
+    "ascend950/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_e2312884de5690ae38bf36727bdcca0e.json": "67dc66925d3efbce53e7ea09cfb9e9c66f2abed73c8ad77f487b533c7b3e50c3",
+    "ascend950/chunk_gdn2_fwd/ChunkGdn2Fwd_9d8f1e6c04996d479f3bd1965701dd6f.o": "78b9fb0af36b715606c97876be9c7efe16dc710bd6bae2c84caee3d79eebec63",
+    "ascend950/chunk_gdn2_fwd/ChunkGdn2Fwd_9d8f1e6c04996d479f3bd1965701dd6f.json": "14bebe73283e84df2c7b5c0b7ff1bce5097c545a4789163fbf4c50ab28c1829b",
+    "ascend950/chunk_gdn2_fwd/ChunkGdn2Fwd_0e6ecca08ff07e33ac781d0f4b529cad.o": "aa24cba82c6df08ce3f6f3028f0af264ac6809e21f374c72cb896f6ed090796a",
+    "ascend950/chunk_gdn2_fwd/ChunkGdn2Fwd_0e6ecca08ff07e33ac781d0f4b529cad.json": "d3e19ec4b5c526e5328fef1f007ae6a7120cd1fdc9c59f40e4e047cdd8c76192",
+    "ascend950/chunk_fwd_h/ChunkFwdH_72371232203476155baf45810c33a7f9.o": "9fdbe014201948928bec01b7b5132bad68af5e1b76b9dd99e1821bdd4d42e820",
+    "ascend950/chunk_fwd_h/ChunkFwdH_72371232203476155baf45810c33a7f9.json": "dfd88151c05da19cf6b9628b5cf0e2a185f7f67394c9888f65dd6ee2306fdbd0"
+  },
+  "nz_stride_review": "C310 FP32 channel-split 32-row T: dstStride=32*8 elements"
+}

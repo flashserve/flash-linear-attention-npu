@@ -1,0 +1,414 @@
+{
+  "success": true,
+  "scope": "CPU FP64 mixed tolerance and public output contract; does not claim fixed-FLA L1 for these extra cases",
+  "records": [
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16"
+      ],
+      "noncontiguous_initial_state": false,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 7.534250147340138e-06
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00014934187807919344
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.6807222896764173e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.6286297517151905e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00019636651923253534
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.float32"
+      ],
+      "noncontiguous_initial_state": true,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 1.0364413647920723e-05
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00017097966901138267
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.4957167893125956e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.828433141623468e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00012149322451020933
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.bfloat16",
+        "torch.float32",
+        "torch.bfloat16"
+      ],
+      "noncontiguous_initial_state": false,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 8.378015474840234e-06
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00013500571179723628
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.7233418242446064e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.4627555971381068e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00012185946505188783
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.bfloat16",
+        "torch.float32",
+        "torch.float32"
+      ],
+      "noncontiguous_initial_state": true,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 1.0020082133528618e-05
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00016905397123150034
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.7171776806046424e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.9218389850593773e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00012126319391092544
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.float32",
+        "torch.bfloat16",
+        "torch.bfloat16"
+      ],
+      "noncontiguous_initial_state": false,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 8.624603570887325e-06
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0001268094008154176
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.8857628980573082e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.8646933782079664e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00012199703310654397
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.float32",
+        "torch.bfloat16",
+        "torch.float32"
+      ],
+      "noncontiguous_initial_state": true,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 1.1173337187560597e-05
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0001826048162307907
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.632674807572343e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.66194405861616e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0001207679179843213
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.float32",
+        "torch.float32",
+        "torch.bfloat16"
+      ],
+      "noncontiguous_initial_state": false,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 8.865282320903787e-06
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00014971934641325874
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.9372104897996678e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.9573281426463482e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00012079528795354982
+        }
+      }
+    },
+    {
+      "case": "dense_GVA_gate_dtypes",
+      "gate_dtypes": [
+        "torch.float32",
+        "torch.float32",
+        "torch.float32"
+      ],
+      "noncontiguous_initial_state": true,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 1.0089613556225376e-05
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00020086307586674075
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.9690349639667204e-07
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.9077340045103803e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00012112429062480223
+        }
+      }
+    },
+    {
+      "case": "raw_gate_switches",
+      "safe": false,
+      "norm": true,
+      "exp2": true,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 1.8742226349601258e-05
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0002279400443176453
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.8205036358409643e-06
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 7.913272976882088e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0006062448434286105
+        },
+        "5": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0008025300749707198
+        },
+        "6": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00048440300879351583
+        },
+        "7": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0009308845923314824
+        },
+        "8": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0008507712828155767
+        },
+        "9": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0006516039286776076
+        },
+        "10": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00028061858913056015
+        }
+      }
+    },
+    {
+      "case": "raw_gate_switches",
+      "safe": true,
+      "norm": true,
+      "exp2": true,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 1.2030232717245327e-05
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0001347046400692331
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 6.239243131744843e-05
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 5.9318815688759637e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00010120024730439839
+        },
+        "5": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0001548601610018574
+        },
+        "6": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0004674429892335963
+        },
+        "7": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00019756571688427788
+        },
+        "8": {
+          "mixed_pass": true,
+          "max_abs_error": 0.000890873418984639
+        },
+        "9": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0004674429899268473
+        },
+        "10": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00019242506490464717
+        }
+      }
+    },
+    {
+      "case": "raw_gate_switches",
+      "safe": false,
+      "norm": false,
+      "exp2": false,
+      "checks": {
+        "0": {
+          "mixed_pass": true,
+          "max_abs_error": 8.134270208361356e-06
+        },
+        "1": {
+          "mixed_pass": true,
+          "max_abs_error": 8.150527621654177e-05
+        },
+        "2": {
+          "mixed_pass": true,
+          "max_abs_error": 1.2462896723519634e-06
+        },
+        "3": {
+          "mixed_pass": true,
+          "max_abs_error": 2.355040722730288e-05
+        },
+        "4": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00010789541543516218
+        },
+        "5": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0002405668435563335
+        },
+        "6": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00046732080837003087
+        },
+        "7": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0004009008439933015
+        },
+        "8": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0004382807001999667
+        },
+        "9": {
+          "mixed_pass": true,
+          "max_abs_error": 0.0006169416644399295
+        },
+        "10": {
+          "mixed_pass": true,
+          "max_abs_error": 0.00011814013123512268
+        }
+      }
+    },
+    {
+      "case": "rank3_g_without_cu_rejected",
+      "success": true
+    }
+  ]
+}

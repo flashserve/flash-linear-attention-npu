@@ -1,0 +1,131 @@
+{
+  "fla_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "reference_mode": "original FLA Triton Ascend, separate source tree",
+  "source_sha256": {
+    "fla/ops/gdn2/chunk_fwd.py": "fd0616717c1847562a9a8d71035c0d00e433ea0848af1a624df85de0c8ff3139",
+    "fla/ops/gdn2/chunk_intra.py": "8d88d591baacd4981867d2a423b63aae702e1f99b884ee37d8c6865f41e5158b",
+    "fla/ops/gdn2/wy_fast.py": "0655ab9c9ff37b1bd7eadb434fd2c309cdbb6e70f4c69f58b7f24dcf784385d5",
+    "fla/ops/common/backends/triton_ascend/chunk_delta_h.py": "6ec430af03abe32b8be76c55c727a784df134b01ef311ff5c6e50140d32cac43"
+  },
+  "compile_adaptations": [
+    {
+      "compile_option": "enable_ubuf_saving",
+      "original": true,
+      "change": "omitted for older compiler; formulas unchanged"
+    },
+    {
+      "compile_option": "unit_flag",
+      "original": true,
+      "change": "False for diagnostic reference; scheduling differs, formulas unchanged"
+    }
+  ],
+  "torch": "2.7.1+cpu",
+  "triton": "3.2.0",
+  "shape_b_s_h_k_v": [
+    1,
+    65,
+    2,
+    64,
+    64
+  ],
+  "seed": 20261117,
+  "qkv_dtype": "float16",
+  "lengths": [
+    65
+  ],
+  "cu_seqlens": null,
+  "state_v_first": false,
+  "reference_initial_state_unchanged": true,
+  "stage_synchronization_for_diagnosis": true,
+  "timing_seconds_including_JIT": 7.729175279848278,
+  "observations": {
+    "attn_out": {
+      "max_abs": 2.0218785963320267e-05,
+      "mean_abs": 1.6903419079683685e-06,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "final_state": {
+      "max_abs": 9.092431047180022e-05,
+      "mean_abs": 1.0356789972799288e-05,
+      "fla_dtype": "torch.float32",
+      "finite": true
+    }
+  },
+  "intermediate_observations": {
+    "gk": {
+      "max_abs": 2.0759600465325434e-06,
+      "mean_abs": 2.2726906722934801e-07,
+      "rounding_floor_max_abs": 2.3831166728882636e-07,
+      "max_abs_vs_rounded_cpu": 1.9073486328125e-06,
+      "fla_dtype": "torch.float32",
+      "finite": true
+    },
+    "Aqk": {
+      "max_abs": 1.4452402423065225e-05,
+      "mean_abs": 4.5135021504786923e-07,
+      "rounding_floor_max_abs": 1.4452402423065225e-05,
+      "max_abs_vs_rounded_cpu": 1.9073486328125e-06,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "Akk": {
+      "max_abs": 6.098689732653151e-05,
+      "mean_abs": 1.7899064335199168e-06,
+      "rounding_floor_max_abs": 6.098689732653151e-05,
+      "max_abs_vs_rounded_cpu": 3.814697265625e-06,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "w": {
+      "max_abs": 0.0001137458062212271,
+      "mean_abs": 3.3446467896951755e-06,
+      "rounding_floor_max_abs": 5.631847910028687e-05,
+      "max_abs_vs_rounded_cpu": 0.0001220703125,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "u": {
+      "max_abs": 0.00027982397561887584,
+      "mean_abs": 2.0232317332728703e-05,
+      "rounding_floor_max_abs": 0.00020845727438112416,
+      "max_abs_vs_rounded_cpu": 0.00048828125,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "qg": {
+      "max_abs": 0.00010441583069098481,
+      "mean_abs": 4.570624692790876e-06,
+      "rounding_floor_max_abs": 0.00010441583069098481,
+      "max_abs_vs_rounded_cpu": 7.62939453125e-06,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "kg": {
+      "max_abs": 0.00012169143657825288,
+      "mean_abs": 4.302411760315329e-06,
+      "rounding_floor_max_abs": 0.00012169143657825288,
+      "max_abs_vs_rounded_cpu": 0.0001220703125,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "v_new": {
+      "max_abs": 0.00047513145039579374,
+      "mean_abs": 2.421531924915935e-05,
+      "rounding_floor_max_abs": 0.00024107447538213034,
+      "max_abs_vs_rounded_cpu": 0.00048828125,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    },
+    "h": {
+      "max_abs": 0.00010162741904065631,
+      "mean_abs": 6.890563919506655e-06,
+      "rounding_floor_max_abs": 6.069679501150005e-05,
+      "max_abs_vs_rounded_cpu": 0.0001220703125,
+      "fla_dtype": "torch.float16",
+      "finite": true
+    }
+  },
+  "status": "executed_not_precision_accepted",
+  "scope": "fixed-FLA reference execution; no AscendC DUT, threshold or L1 acceptance"
+}

@@ -1,0 +1,27 @@
+{
+  "soc": "ascend910b",
+  "build_success": true,
+  "hardware_tested": false,
+  "cann": "9.0.0-beta.1",
+  "python_environment": "myenv",
+  "run_sha256": "a11eabf02ff8e3315513aa7afcfd3f418228aa10d05efa06c4db6e4df8f78efb",
+  "kernel_files": {
+    "config/ascend910b/chunk_kda_fwd_finalize.json": "23cfcd623f66a160246a52d1c816ed5ad61e26d94562493faa8bee37fc1d8f07",
+    "config/ascend910b/chunk_gdn2_fwd_prepare.json": "91b9a569df46421fd8f70a90ca17522c889c0b17e6a5cd2b969881c34bc48bb5",
+    "config/ascend910b/chunk_gdn2_fwd.json": "62d0ad5d29f75f0fcf4d47f640bca15b9dcb33b8003a1d19a6c760a1611f8508",
+    "config/ascend910b/chunk_fwd_h.json": "deafd73102574fa620cf5b0a5915c666b2bd6675d4a83782d878b66a0766e1be",
+    "config/ascend910b/binary_info_config.json": "cf202eee256b3ac90ac527c319c2b2a0ba17398e91a2728243f516a338fdfa46",
+    "ascend910b/chunk_kda_fwd_finalize/ChunkKdaFwdFinalize_c0d447f32579acd296e1c16d6d9c7d38.o": "b7319b5a497ac60e89cb5b8ee56f83bf6e9f5c4fca863a6d37a470dee0b0faf4",
+    "ascend910b/chunk_kda_fwd_finalize/ChunkKdaFwdFinalize_c0d447f32579acd296e1c16d6d9c7d38.json": "0b1228a7d8aad3ae081eafc651f5c64c4dc70f40834c1af392ff71326b1da599",
+    "ascend910b/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_fd780c11b237c132aeffcd7ffe027819.o": "7d115fd5ab41a943b383d88d639d44a3d87a38c225d52bb421e0f28839cfa44c",
+    "ascend910b/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_fd780c11b237c132aeffcd7ffe027819.json": "36eb0005d2746ef39ad892bff35f13f90a759cbdded59a33e2473f9d840886fb",
+    "ascend910b/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_e2312884de5690ae38bf36727bdcca0e.o": "b8b321f7260516b7112cc4cbef8f3ba89281f0d27a8f87980932d18edc2f9676",
+    "ascend910b/chunk_gdn2_fwd_prepare/ChunkGdn2FwdPrepare_e2312884de5690ae38bf36727bdcca0e.json": "440f6e4821162796045b847f49af2c13ae421d52f3b45591ad5ad59a8e647e6c",
+    "ascend910b/chunk_gdn2_fwd/ChunkGdn2Fwd_9d8f1e6c04996d479f3bd1965701dd6f.o": "1db8cf19ca9093a7205158caf03641a3aa6482bd23672c723e799df22b30c365",
+    "ascend910b/chunk_gdn2_fwd/ChunkGdn2Fwd_9d8f1e6c04996d479f3bd1965701dd6f.json": "ce557d966a2e215e359c5c5688fe1a77ac41dadf7d4fcd882b44e3cb20b4ed40",
+    "ascend910b/chunk_gdn2_fwd/ChunkGdn2Fwd_0e6ecca08ff07e33ac781d0f4b529cad.o": "f8b41fb6dfb5704ea547683b915fa8ea7c83026f23d45e4201d3eb73cd2e83ee",
+    "ascend910b/chunk_gdn2_fwd/ChunkGdn2Fwd_0e6ecca08ff07e33ac781d0f4b529cad.json": "3acd2fec86be34aeee13ad3f5aad136b11764d5054a6049d864febb699161040",
+    "ascend910b/chunk_fwd_h/ChunkFwdH_72371232203476155baf45810c33a7f9.o": "23f68054d5387eca65bd766ecaf1dbad58e4dbac20f9eef8fcad4ee55af96a3c",
+    "ascend910b/chunk_fwd_h/ChunkFwdH_72371232203476155baf45810c33a7f9.json": "3716b82f991e30c88bf309547088a6d8c0200f223cf8c540e3ad4482305b8a39"
+  }
+}

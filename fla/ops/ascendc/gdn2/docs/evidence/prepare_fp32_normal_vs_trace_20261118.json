@@ -1,0 +1,75 @@
+{
+  "success": true,
+  "cases": {
+    "identity": {
+      "gk_dut.bin": true,
+      "aqk_dut.bin": true,
+      "akk_dut.bin": true,
+      "w_dut.bin": true,
+      "u_dut.bin": true,
+      "qg_dut.bin": true,
+      "kg_dut.bin": true,
+      "qg_scaled_dut.bin": true,
+      "q_hat_dut.bin": true,
+      "k_hat_dut.bin": true,
+      "q_rstd_dut.bin": true,
+      "k_rstd_dut.bin": true
+    },
+    "norm_varlen": {
+      "gk_dut.bin": true,
+      "aqk_dut.bin": true,
+      "akk_dut.bin": true,
+      "w_dut.bin": true,
+      "u_dut.bin": true,
+      "qg_dut.bin": true,
+      "kg_dut.bin": true,
+      "qg_scaled_dut.bin": true,
+      "q_hat_dut.bin": true,
+      "k_hat_dut.bin": true,
+      "q_rstd_dut.bin": true,
+      "k_rstd_dut.bin": true
+    },
+    "softplus": {
+      "gk_dut.bin": true,
+      "aqk_dut.bin": true,
+      "akk_dut.bin": true,
+      "w_dut.bin": true,
+      "u_dut.bin": true,
+      "qg_dut.bin": true,
+      "kg_dut.bin": true,
+      "qg_scaled_dut.bin": true,
+      "q_hat_dut.bin": true,
+      "k_hat_dut.bin": true,
+      "q_rstd_dut.bin": true,
+      "k_rstd_dut.bin": true
+    },
+    "safe": {
+      "gk_dut.bin": true,
+      "aqk_dut.bin": true,
+      "akk_dut.bin": true,
+      "w_dut.bin": true,
+      "u_dut.bin": true,
+      "qg_dut.bin": true,
+      "kg_dut.bin": true,
+      "qg_scaled_dut.bin": true,
+      "q_hat_dut.bin": true,
+      "k_hat_dut.bin": true,
+      "q_rstd_dut.bin": true,
+      "k_rstd_dut.bin": true
+    },
+    "reuse": {
+      "gk_dut.bin": true,
+      "aqk_dut.bin": true,
+      "akk_dut.bin": true,
+      "w_dut.bin": true,
+      "u_dut.bin": true,
+      "qg_dut.bin": true,
+      "kg_dut.bin": true,
+      "qg_scaled_dut.bin": true,
+      "q_hat_dut.bin": true,
+      "k_hat_dut.bin": true,
+      "q_rstd_dut.bin": true,
+      "k_rstd_dut.bin": true
+    }
+  }
+}

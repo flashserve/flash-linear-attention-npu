@@ -1,0 +1,26 @@
+/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/torch_npu/utils/collect_env.py:58: UserWarning: Warning: The /usr/local/Ascend/cann-9.0.0-beta.1 owner does not match the current owner.
+  warnings.warn(f"Warning: The {path} owner does not match the current owner.")
+/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/torch_npu/utils/collect_env.py:58: UserWarning: Warning: The /usr/local/Ascend/cann-9.0.0-beta.1/aarch64-linux/ascend_toolkit_install.info owner does not match the current owner.
+  warnings.warn(f"Warning: The {path} owner does not match the current owner.")
+/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/torch_npu/utils/collect_env.py:58: UserWarning: Warning: The /usr/local/Ascend/cann-9.0.0-beta.1 owner does not match the current owner.
+  warnings.warn(f"Warning: The {path} owner does not match the current owner.")
+/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/torch_npu/utils/collect_env.py:58: UserWarning: Warning: The /usr/local/Ascend/cann-9.0.0-beta.1/aarch64-linux/ascend_toolkit_install.info owner does not match the current owner.
+  warnings.warn(f"Warning: The {path} owner does not match the current owner.")
+KERNEL_BEGIN stable_forward
+[Warning]: tiling struct [ReduceOpTilingDataV2] is conflict with one in file lp_norm_reduce.cc, line 41
+[Warning]: tiling struct [ReduceOpTilingDataV2] is conflict with one in file lp_norm_reduce.cc, line 41
+Traceback (most recent call last):
+  File "/home/liufujiang/workspace/GDN2/flash-linear-attention-npu/tests/atk/chunk_gdn2_fwd/dev/run_stable_forward.py", line 25, in <module>
+    result=npu_chunk_gdn2_fwd(*inputs,**kwargs);torch.npu.synchronize();elapsed=time.monotonic()-start
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/ops/ascendc/__init__.py", line 596, in wrapper
+    return bound[0](*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/ops/ascendc/_stable.py", line 1307, in npu_chunk_gdn2_fwd
+    result = _op("npu_chunk_gdn2_fwd")(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/torch/_ops.py", line 1158, in __call__
+    return self._op(*args, **(kwargs or {}))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: fla_npu(stable): aclnnChunkGdn2FwdGetWorkspaceSize failed: 561103
+[ERROR] 2026-11-18-03:49:49 (PID:3418424, Device:0, RankID:-1) ERR99999 UNKNOWN applicaiton exception
