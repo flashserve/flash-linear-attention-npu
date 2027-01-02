@@ -141,6 +141,23 @@ class PublishedModelsTest(unittest.TestCase):
             self.assertEqual(resolve.call_count, 2)
             self.assertNotIn("test-credential", output.read_text())
 
+    def test_local_prepare_skips_mirror_only_for_valid_package_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = dict(MODEL_PLATFORMS="both", MODEL_SOURCE="package", MODEL_DEFAULT_SERVERS=json.dumps(self.servers()),
+                       MODEL_SERVERS="", GITHUB_REPOSITORY="owner/repo", GITHUB_OUTPUT=str(output),
+                       CI_MODEL_PACKAGE_VERSION="26.11.0", CI_MODEL_CHANNEL="release", CI_MODEL_LOCAL_BUILD="build-1")
+            with patch.dict(workflow.os.environ, env), patch.object(sys, "argv", ["workflow.py", "prepare"]), \
+                    patch.object(workflow, "registered_runners", return_value=self.runners()), \
+                    patch.object(workflow, "resolve") as resolve:
+                workflow.main()
+                self.assertEqual(len(json.loads(output.read_text().removeprefix("matrix="))["include"]), 2)
+                for change in (dict(MODEL_SOURCE="pr"), dict(MODEL_SOURCE="branch"),
+                               dict(CI_MODEL_LOCAL_BUILD="../build"), dict(CI_MODEL_PACKAGE_VERSION="latest")):
+                    with self.subTest(change=change), patch.dict(workflow.os.environ, change), self.assertRaises(ValueError):
+                        workflow.main()
+                resolve.assert_not_called()
+
     def test_case_timeout_is_recorded_and_later_case_runs(self):
         from types import SimpleNamespace
         from subprocess import TimeoutExpired
