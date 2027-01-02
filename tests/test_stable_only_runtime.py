@@ -45,6 +45,34 @@ class StableOnlyRuntimeTests(unittest.TestCase):
         self.ascendc = importlib.import_module("fla_npu.ops.ascendc")
         self.stable = self.ascendc._stable
 
+    def test_gdn_checkpoint_contract(self):
+        op = self.stable.npu_chunk_gated_delta_rule_fwd
+        q = mock.Mock(shape=(1, 1, 64, 128), device="npu:0")
+        offsets = mock.Mock(device=q.device)
+        state = mock.Mock(device=q.device)
+        args = (q,) * 5
+        with mock.patch.object(self.stable, "_op") as dispatch, \
+                mock.patch.object(self.stable, "_current_stream_ptr", return_value=0), \
+                mock.patch.object(self.stable, "_modules", return_value=(mock.Mock(),)), \
+                mock.patch.object(self.stable, "_host_ints", side_effect=lambda x: x):
+            run = dispatch.return_value
+            self.assertIs(op(*args), run.return_value)
+            self.assertEqual(run.call_args.args[-3:-1], (None, None))
+            for kw in (dict(checkpoint_state=state), dict(checkpoint_offsets=offsets),
+                       dict(checkpoint_state=state, checkpoint_offsets=offsets)):
+                with self.assertRaises(ValueError):
+                    op(*args, **kw)
+            run.assert_called_once()
+            opts = dict(chunk_size=32, state_v_first=True, output_final_state=True,
+                        use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+                        cu_seqlens=[0, 64], checkpoint_offsets=offsets, checkpoint_state=state)
+            self.assertIs(op(*args, **opts), run.return_value)
+            self.assertEqual(run.call_args.args[-3:-1], (offsets, state))
+            state.is_contiguous.return_value = False
+            with self.assertRaises(ValueError):
+                op(*args, **opts)
+            self.assertEqual(run.call_count, 2)
+
     def tearDown(self):
         self.env.stop()
         for name in list(sys.modules):

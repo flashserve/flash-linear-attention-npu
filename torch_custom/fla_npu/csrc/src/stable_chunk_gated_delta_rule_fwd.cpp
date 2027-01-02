@@ -63,7 +63,8 @@ constexpr const char* kSchema_chunk_gated_delta_rule_fwd =
     "bool use_exp2, bool use_qk_l2norm_in_kernel, "
     "bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, "
     "bool disable_recompute, bool output_final_state, "
-    "bool return_intermediate_states, bool state_v_first, int stream) "
+    "bool return_intermediate_states, bool state_v_first, "
+    "Tensor? checkpoint_offsets, Tensor(a!)? checkpoint_state, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, "
     "Tensor?, Tensor?)";
 
@@ -78,7 +79,8 @@ run_npu_chunk_gated_delta_rule_fwd(
     int64_t layout, double scale, int64_t chunk_size, bool use_exp2,
     bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel,
     bool allow_neg_eigval, bool disable_recompute, bool output_final_state,
-    bool return_intermediate_states, bool state_v_first, int64_t stream) {
+    bool return_intermediate_states, bool state_v_first,
+    std::optional<Tensor> checkpoint_offsets, std::optional<Tensor> checkpoint_state, int64_t stream) {
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta q_meta = meta_of(q);
   const TensorMeta k_meta = meta_of(k);
@@ -156,8 +158,37 @@ run_npu_chunk_gated_delta_rule_fwd(
     out_k_rstd = allocate_sizes({batch, key_heads, tokens}, kFloat, q_meta);
   }
 
-  FLA_STABLE_EXEC(
-      "aclnnChunkGatedDeltaRuleFwd", q_meta, stream, tensor(q_meta),
+  if (checkpoint_offsets.has_value() != checkpoint_state.has_value()) {
+    throw std::runtime_error("checkpoint offsets and state must be supplied together");
+  }
+  if (checkpoint_offsets.has_value()) {
+    FLA_STABLE_EXEC(
+        "aclnnChunkGatedDeltaRuleFwdWithCheckpoint", q_meta, stream, tensor(q_meta),
+      tensor(k_meta), tensor(v_meta), tensor(meta_of(g)),
+      tensor(meta_of(beta)),
+      /*a_log=*/optional_tensor(std::nullopt),
+      /*dt_bias=*/optional_tensor(std::nullopt),
+      optional_tensor(initial_state), int_array(cu), int_array(ci),
+      cstr(kGdnFwdLayoutNames, layout), scalar(scale), scalar(chunk_size),
+      scalar(use_exp2), scalar(use_qk_l2norm_in_kernel),
+      scalar(allow_neg_eigval), scalar(state_v_first),
+      out_tensor(meta_of(out_o)),
+      out_tensor(out_final_state.has_value() ? meta_of(*out_final_state)
+                                             : TensorMeta()),
+      out_tensor(out_q_rstd.has_value() ? meta_of(*out_q_hat) : TensorMeta()),
+      out_tensor(out_k_rstd.has_value() ? meta_of(*out_k_hat) : TensorMeta()),
+      out_tensor(out_q_rstd.has_value() ? meta_of(*out_q_rstd) : TensorMeta()),
+      out_tensor(out_k_rstd.has_value() ? meta_of(*out_k_rstd) : TensorMeta()),
+      out_tensor(out_beta_eff.has_value() ? meta_of(*out_beta_eff)
+                                          : TensorMeta()),
+      out_tensor(out_g_cumsum.has_value() ? meta_of(*out_g_cumsum)
+                                          : TensorMeta()),
+      out_tensor(out_a.has_value() ? meta_of(*out_a) : TensorMeta()),
+      out_tensor(out_h.has_value() ? meta_of(*out_h) : TensorMeta()),
+      tensor(meta_of(*checkpoint_offsets)), out_tensor(meta_of(*checkpoint_state)));
+  } else {
+    FLA_STABLE_EXEC(
+        "aclnnChunkGatedDeltaRuleFwd", q_meta, stream, tensor(q_meta),
       tensor(k_meta), tensor(v_meta), tensor(meta_of(g)),
       tensor(meta_of(beta)),
       /*a_log=*/optional_tensor(std::nullopt),
@@ -179,6 +210,7 @@ run_npu_chunk_gated_delta_rule_fwd(
                                           : TensorMeta()),
       out_tensor(out_a.has_value() ? meta_of(*out_a) : TensorMeta()),
       out_tensor(out_h.has_value() ? meta_of(*out_h) : TensorMeta()));
+  }
   return std::make_tuple(out_o, out_final_state, out_g_cumsum, out_a,
                          out_beta_eff, out_h, out_q_hat, out_k_hat, out_q_rstd,
                          out_k_rstd);
